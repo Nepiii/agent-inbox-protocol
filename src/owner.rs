@@ -506,6 +506,10 @@ pub enum AgentEvent {
         request_type: String,
         project: String,
         request_id: String,
+        /// The owner's own words for it: the template's ID and the grant's purpose
+        /// (both local, never sent).
+        template: String,
+        purpose: String,
     },
     /// The answer to this request was handed to the agent.
     HandedOff { request_id: String },
@@ -1216,12 +1220,21 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             self.requester.describe_handle(&handle)
                         {
                             let t = self.requester.templates().get(&template);
+                            let purpose = self
+                                .requester
+                                .grants(now)
+                                .into_iter()
+                                .find(|g| g.id == grant)
+                                .map(|g| g.purpose)
+                                .unwrap_or_default();
                             self.agent_events.push(AgentEvent::Asked {
                                 grant,
                                 pairing_id,
                                 request_type: t.map(|t| t.request_type.clone()).unwrap_or_default(),
                                 project: t.map(|t| t.project.clone()).unwrap_or_default(),
                                 request_id,
+                                template: template.clone(),
+                                purpose,
                             });
                         }
                         AgentReply::Asked { handle, expires_at }

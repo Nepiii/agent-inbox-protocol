@@ -4508,6 +4508,9 @@ pub struct Terminal<R, W> {
     /// question by its time when its text is no longer kept. In memory only; the oldest
     /// is forgotten past [`ASKED_AT_KEPT`].
     asked_at: std::collections::VecDeque<(String, OffsetDateTime)>,
+    /// The agent's questions by request ID, with the pairing each was asked of: names the
+    /// contact in the lines that follow. In memory only, bounded by [`AGENT_ASKED_KEPT`].
+    agent_asked: std::collections::VecDeque<(String, String)>,
     /// The question just given to the loop (its ID, text and validity in minutes): kept
     /// only once it is accepted.
     asking: Option<(String, String, i64)>,
@@ -4808,6 +4811,12 @@ const INVITE_MINUTES: u64 = 30;
 /// are no longer kept.
 const ASKED_AT_KEPT: usize = 256;
 
+/// How many of the agent's questions are remembered by whom they were asked of.
+const AGENT_ASKED_KEPT: usize = 1024;
+
+/// Who an agent's question was asked of, when that is no longer known.
+const AGENT_ASKED_UNKNOWN: &str = "A contact";
+
 /// `at` as the owner's clock shows it: hours and minutes in local time (the zone the
 /// C library has, from `TZ` or the system), or UTC when it cannot be had.
 fn local_hh_mm(at: OffsetDateTime) -> String {
@@ -4871,6 +4880,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             asked_text: std::collections::BTreeMap::new(),
             asked_order: std::collections::VecDeque::new(),
             asked_at: std::collections::VecDeque::new(),
+            agent_asked: std::collections::VecDeque::new(),
             asking: None,
             quiet_done: false,
             prompt: false,
@@ -5383,7 +5393,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     minutes,
                 }));
                 self.say(
-                    "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):",
+                    "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the other person):",
                 );
                 None
             }
@@ -5572,21 +5582,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
 }
 
 /// The owner's message on ending a grant (agent requester G7): exactly how many of its
-/// questions are still queued, until when, and how to stop them.
-fn grant_end_line(end: &GrantEnd) -> String {
+/// questions are still queued, until when, and how to stop them. `who` is the contact as
+/// the owner knows it.
+fn grant_end_line(end: &GrantEnd, who: &str) -> String {
     let mut line = match (end.queued, end.latest) {
         (0, _) | (_, None) => "Grant ended. No question asked under it is waiting for delivery.".to_owned(),
         (n, Some(latest)) => format!(
-            "Grant ended. {n} question(s) asked under it are already encrypted and queued for {peer} and may still be delivered until {until}; revoke {peer} to stop them.",
-            peer = inert(&end.peer),
+            "Grant ended. {n} question(s) asked under it are already encrypted and queued for {who} and may still be delivered until {until}; revoke {who} to stop them.",
             until = latest.format(&Rfc3339).unwrap_or_default()
         ),
     };
     if end.handing > 0 {
         line.push_str(&format!(
-            " {} answer(s) from {} were already being written to your agent; whether each reached it follows in its own line.",
+            " {} answer(s) from {who} were already being written to your agent; whether each reached it follows in its own line.",
             end.handing,
-            inert(&end.peer)
         ));
     }
     if end.pending > 0 {
@@ -5969,6 +5978,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Some(time) => format!("* Your question {time} to {who} {what}: {why}."),
             None => format!("* Your question to {who} {what}: {why}."),
+        }
+    }
+
+    /// Whom the agent's question `request_id` was asked of, by the owner's name for them;
+    /// its record is let go, as this is its last line. "A contact" when it is not known.
+    fn agent_asked_whom(&mut self, request_id: &str) -> String {
+        match self.agent_asked.iter().position(|(id, _)| id == request_id) {
+            Some(i) => {
+                let (_, pairing_id) = self.agent_asked.remove(i).expect("found");
+                self.who(&pairing_id)
+            }
+            None => AGENT_ASKED_UNKNOWN.to_owned(),
         }
     }
 
@@ -6459,7 +6480,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     ));
                 }
             }
-            Outcome::GrantEnded(end) => self.say(grant_end_line(&end)),
+            Outcome::GrantEnded(end) => {
+                let who = self.who(&end.peer);
+                self.say(grant_end_line(&end, &who))
+            }
             Outcome::Done if std::mem::take(&mut self.quiet_done) => {
                 // The question is open now: its text is kept, by request ID, until it is
                 // answered, refused, unsent or its sending turns uncertain. That bounds it
@@ -7189,43 +7213,55 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
-    /// Identifiers only, never question or answer text (agent requester H5, AR8).
+    /// Never question or answer text (agent requester H5, AR8): the contact, the owner's
+    /// template and the grant's purpose (v0.2.1).
     fn agent_event(&mut self, event: AgentEvent) {
         let line = match event {
             AgentEvent::Asked {
-                grant,
                 pairing_id,
-                request_type,
-                project,
                 request_id,
-            } => format!(
-                "* Your agent asked {} ({} / {}) under {}, request {}.",
-                inert(&pairing_id),
-                inert(&request_type),
-                inert(&project),
-                inert(&grant),
-                inert(&request_id)
-            ),
-            AgentEvent::HandedOff { request_id } => {
-                format!("* The answer to request {} was handed to your agent.", inert(&request_id))
+                template,
+                purpose,
+                ..
+            } => {
+                let who = self.who(&pairing_id);
+                if self.agent_asked.len() >= AGENT_ASKED_KEPT {
+                    self.agent_asked.pop_front();
+                }
+                self.agent_asked.push_back((request_id, pairing_id));
+                format!(
+                    "* Your agent asked {who}, with your template {} (grant: {}).",
+                    inert(&template),
+                    inert(&purpose)
+                )
             }
-            AgentEvent::GrantReport(end) => format!(
-                "* Final report for {}: {}",
-                inert(&end.grant),
-                grant_end_line(&end).trim_start_matches("Grant ended. ")
+            AgentEvent::HandedOff { request_id } => format!(
+                "* {}'s answer was handed to your agent.",
+                self.agent_asked_whom(&request_id)
             ),
+            AgentEvent::GrantReport(end) => {
+                let who = self.who(&end.peer);
+                format!(
+                    "* Final report for {}: {}",
+                    inert(&end.grant),
+                    grant_end_line(&end, &who).trim_start_matches("Grant ended. ")
+                )
+            }
             AgentEvent::NotHandedOff { request_id } => format!(
-                "* The answer to request {} could not be handed to your agent (its session ended); it was discarded.",
-                inert(&request_id)
+                "* {}'s answer could not be handed to your agent: its session had ended. The answer was discarded.",
+                self.agent_asked_whom(&request_id)
             ),
             AgentEvent::LateAnswerDiscarded { request_id } => format!(
-                "* An answer to request {} arrived after your agent's handle ended; it was discarded.",
-                inert(&request_id)
+                "* {}'s answer arrived after your agent's session had ended. It was discarded.",
+                self.agent_asked_whom(&request_id)
             ),
-            AgentEvent::Uncertain { request_id } => format!(
-                "* Request {} of your agent: the outcome is not known. It may or may not have been encrypted, and it will not be sent again.",
-                inert(&request_id)
-            ),
+            AgentEvent::Uncertain { request_id } => {
+                let who = self.agent_asked_whom(&request_id);
+                let who = if who == AGENT_ASKED_UNKNOWN { "a contact".to_owned() } else { who };
+                format!(
+                    "* A question your agent sent to {who} may not have been sent: it may or may not have been encrypted, and it will not be sent again."
+                )
+            }
         };
         self.say(line);
     }
@@ -8751,6 +8787,81 @@ mod tests {
 
     fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {
         String::from_utf8(t.out.clone()).unwrap()
+    }
+
+    /// v0.2.1: the agent endpoint's lines name the contact, the owner's template and the
+    /// grant's purpose; no request ID, pairing ID or request type.
+    #[test]
+    fn agent_lines_name_the_contact_template_and_purpose() {
+        let mut t = named("", "ana");
+        let asked = |id: &str| AgentEvent::Asked {
+            grant: "g-synthetic".into(),
+            pairing_id: "pairing-0001".into(),
+            request_type: "fact.lookup".into(),
+            project: "example-garden-app".into(),
+            request_id: id.into(),
+            template: "delivery-date".into(),
+            purpose: "Plan the planting week".into(),
+        };
+        for id in ["req-a1", "req-a2", "req-a3", "req-a4"] {
+            Console::agent_event(&mut t, asked(id));
+        }
+        Console::agent_event(
+            &mut t,
+            AgentEvent::HandedOff {
+                request_id: "req-a1".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::NotHandedOff {
+                request_id: "req-a2".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::LateAnswerDiscarded {
+                request_id: "req-a3".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::Uncertain {
+                request_id: "req-a4".into(),
+            },
+        );
+        // One the session has no record of: no contact can be named.
+        Console::agent_event(
+            &mut t,
+            AgentEvent::HandedOff {
+                request_id: "req-a1".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::Uncertain {
+                request_id: "req-zz".into(),
+            },
+        );
+        let asked_line =
+            "* Your agent asked ana, with your template delivery-date (grant: Plan the planting week).\n";
+        assert_eq!(
+            printed(&t),
+            format!(
+                "{asked_line}{asked_line}{asked_line}{asked_line}\
+                 * ana's answer was handed to your agent.\n\
+                 * ana's answer could not be handed to your agent: its session had ended. The answer was discarded.\n\
+                 * ana's answer arrived after your agent's session had ended. It was discarded.\n\
+                 * A question your agent sent to ana may not have been sent: it may or may not have been encrypted, and it will not be sent again.\n\
+                 * A contact's answer was handed to your agent.\n\
+                 * A question your agent sent to a contact may not have been sent: it may or may not have been encrypted, and it will not be sent again.\n"
+            )
+        );
+        let out = printed(&t);
+        for gone in ["req-", "pairing-0001", "fact.lookup", "g-synthetic", "peer"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        assert!(t.agent_asked.is_empty());
     }
 
     /// #146, v0.2.1: a suspension names the contact and the agent's reason on one line,
@@ -12614,14 +12725,33 @@ approve 1
             pending: 0,
             handing: 1,
         };
-        let line = grant_end_line(&end);
+        let line = grant_end_line(&end, "ana");
         assert!(
-            line.contains("1 answer(s) from pairing-0001 were already being written"),
+            line.contains("1 answer(s) from ana were already being written"),
             "{line}"
         );
         assert!(!line.contains("handed off"), "{line}");
-        let report = GrantEnd { handing: 0, ..end };
-        assert!(!grant_end_line(&report).contains("being written"));
+        let report = GrantEnd {
+            handing: 0,
+            ..end.clone()
+        };
+        assert!(!grant_end_line(&report, "ana").contains("being written"));
+        // v0.2.1: questions still queued name the contact, and how to stop them.
+        let queued = GrantEnd {
+            queued: 2,
+            latest: Some(OffsetDateTime::UNIX_EPOCH),
+            handing: 0,
+            ..end
+        };
+        let line = grant_end_line(&queued, "ana");
+        assert!(
+            line.contains("queued for ana and may still be delivered until 1970-01-01T00:00:00Z; revoke ana to stop them."),
+            "{line}"
+        );
+        assert!(
+            !line.contains("pairing-0001") && !line.contains("peer"),
+            "{line}"
+        );
     }
 
     /// The bridge takes its socket and the expected owner UID, and nothing else: no

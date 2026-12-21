@@ -663,7 +663,7 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     at = a
         .wait_for(
             at,
-            "Every input value your agent chooses is sent to the peer",
+            "Every input value your agent chooses is sent to the other person",
         )
         .1;
     at = a.wait_for(at, "Type yes to grant exactly this").1;
@@ -739,7 +739,7 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     at = a
         .wait_for(
             at,
-            "* Your agent asked pairing-0001 (fact.lookup / example-garden-app) under g-",
+            "* Your agent asked pairing-0001, with your template delivery-date (grant: ",
         )
         .1;
     let started = std::time::Instant::now();
@@ -769,7 +769,9 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
         4,
         "only isolation, status, untrusted, statements: {keys:?}"
     );
-    at = a.wait_for(at, "was handed to your agent.").1;
+    at = a
+        .wait_for(at, "* pairing-0001's answer was handed to your agent.")
+        .1;
     let spent = mcp.tool("inbox_answer", serde_json::json!({ "handle": handle }));
     assert_eq!(spent["error"], "unknown-handle", "handed off once");
     assert!(
