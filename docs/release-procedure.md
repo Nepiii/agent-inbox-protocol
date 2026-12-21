@@ -96,7 +96,10 @@ In both, from the same exact commit:
   machine and tar name from `arch_profile`; the tar is `agent-inbox-linux-aarch64.tar`. There
   is no aarch64 static build: the pinned toolchain makes no static PIE for
   `aarch64-unknown-linux-musl`, and a static program at a fixed address is not released.
-- `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
+- `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does. The answerer's
+  box is validated per macOS major version (Decision 017), so when GitHub's runner image
+  moves to a new major version, this job stops a release until that version is validated
+  natively and added (a minor update within a validated major does not).
 - Each build job prints its tar's SHA-256.
 
 Only for a tag, the `release` job then runs. It is the only job with write permissions:

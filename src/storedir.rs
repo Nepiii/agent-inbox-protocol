@@ -297,6 +297,61 @@ fn prepare_socket_dir_as(
     Ok((absolute, lock))
 }
 
+/// An existing private folder, checked and never created: the answerer's work folder on
+/// macOS, before any path in it is given to the answerer or to Seatbelt. On the rules of
+/// the endpoint directory ([`prepare_socket_dir`]): an absolute path with no `..` and no
+/// link anywhere in it (it is the path the file system resolves it to), a real folder
+/// (not a link) of the current user, mode exactly 0700, and the directories above it pass
+/// the same rule as a store's; on macOS, no access-control entry on it or above it lets
+/// anyone in ([`no_access_granted`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn check_private_folder(dir: &Path) -> Result<(), String> {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    check_private_folder_as(dir, me, &|_, meta| meta.uid())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn check_private_folder_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
+    let shown = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{}: the work folder must be an absolute path without ..",
+            dir.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| shown(dir, e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    if dir.canonicalize().map_err(|e| shown(dir, e))? != dir {
+        return Err(format!(
+            "{} is reached through a link; give the real path",
+            dir.display()
+        ));
+    }
+    if owner_of(dir, &meta) != me {
+        return Err(format!("{} is not the current user's", dir.display()));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        return Err(format!(
+            "{} has mode {:o}; the work folder must be mode 700",
+            dir.display(),
+            meta.mode() & 0o7777
+        ));
+    }
+    check_above(&above(dir, owner_of)?, me)?;
+    #[cfg(target_os = "macos")]
+    no_access_granted(dir)?;
+    Ok(())
+}
+
 /// macOS: `path` and every directory above it have no extended access-control entry
 /// that allows anything; an entry that only denies is accepted (a home directory has
 /// one). This fails closed:
@@ -1019,5 +1074,45 @@ mod tests {
             std::fs::remove_file(&other_name).unwrap();
         }
         check(&store, me(), &real_owner).unwrap();
+    }
+
+    /// The answerer's work folder: accepted only as a real, private folder of the current
+    /// user's, mode 700, on a path with no link; each refusal has its control.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_work_folder_must_be_private() {
+        let root = private("work-folder");
+        let root = root.canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        chmod(&work, 0o700);
+        check_private_folder(&work).unwrap();
+        // Any access for group or others, or less for the owner.
+        for mode in [0o750, 0o705, 0o755, 0o500, 0o1700] {
+            chmod(&work, mode);
+            assert!(check_private_folder(&work).is_err(), "{mode:o}");
+        }
+        chmod(&work, 0o700);
+        // Another user's.
+        let other = |p: &Path, m: &std::fs::Metadata| if p == work { m.uid() + 1 } else { m.uid() };
+        assert!(check_private_folder_as(&work, me(), &other).is_err());
+        // A link to it, or a path through a link.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        assert!(check_private_folder(&link).is_err());
+        let via = root.join("via");
+        std::os::unix::fs::symlink(&root, &via).unwrap();
+        assert!(check_private_folder(&via.join("work")).is_err());
+        // A relative path, or one with ..
+        assert!(check_private_folder(Path::new("work")).is_err());
+        assert!(check_private_folder(&work.join("..").join("work")).is_err());
+        // A file, and nothing at all.
+        let file = root.join("file");
+        std::fs::write(&file, "x").unwrap();
+        chmod(&file, 0o700);
+        assert!(check_private_folder(&file).is_err());
+        assert!(check_private_folder(&root.join("missing")).is_err());
+        // The directories above it pass the store's rule (its own tests cover that rule).
+        check_private_folder(&work).unwrap();
     }
 }

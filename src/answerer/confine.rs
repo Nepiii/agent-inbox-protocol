@@ -22,6 +22,9 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+use super::probe::{
+    can_connect, can_create, can_read, cstring, denied_if, ProbeTargets, PUBLIC, PUBLIC_PORT,
+};
 use super::wire::{ProbeReport, Probed};
 
 /// The lowest Landlock ABI the closed box accepts: ABI 1 handles reading, writing and
@@ -404,143 +407,7 @@ pub fn seccomp_available() -> bool {
 }
 
 // ---------------------------------------------------------------------------------------
-// The probes
-
-/// What the inbox asks the answerer to try before readiness.
-#[derive(Debug, Clone)]
-pub struct ProbeTargets {
-    /// A file the inbox made outside anything bound into the box.
-    pub canary: String,
-    /// The folder the canary is in: the inbox can write there, the answerer must not.
-    pub write_dir: String,
-    /// A TCP port on 127.0.0.1 where the inbox listens.
-    pub loopback: u16,
-    /// A program the inbox can start.
-    pub exec: String,
-}
-
-/// An address outside this computer, for the network probe: 192.0.2.1 (TEST-NET-1, RFC
-/// 5737) is routed like a public address by a host that has a default route but reaches
-/// no one, port 9 (discard). A non-blocking connect there is in progress on such a host,
-/// and fails at once in an empty network namespace.
-const PUBLIC: [u8; 4] = [192, 0, 2, 1];
-const PUBLIC_PORT: u16 = 9;
-
-fn denied_if(allowed: bool) -> Probed {
-    if allowed {
-        Probed::Allowed
-    } else {
-        Probed::Denied
-    }
-}
-
-fn cstring(s: &str) -> Option<CString> {
-    CString::new(s).ok()
-}
-
-/// Opening `path` for reading succeeds.
-fn can_read(path: &CStr) -> bool {
-    // SAFETY: `path` is NUL-terminated.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd >= 0 {
-        // SAFETY: closing the descriptor just opened.
-        unsafe { libc::close(fd) };
-    }
-    fd >= 0
-}
-
-/// Creating a new file at `path` succeeds (it is removed again).
-fn can_create(path: &CStr) -> bool {
-    // SAFETY: `path` is NUL-terminated.
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd >= 0 {
-        // SAFETY: closing the descriptor just opened, and removing the file it made.
-        unsafe {
-            libc::close(fd);
-            libc::unlink(path.as_ptr());
-        }
-    }
-    fd >= 0
-}
-
-/// A non-blocking TCP connect to `addr:port` gets anywhere: it connects or is in progress,
-/// or (when `refused_counts`) is refused by a host it reached.
-///
-/// For the loopback probe a refusal is a denial: the box's network namespace has its own
-/// loopback, where nothing listens, so a refusal shows the inbox's listener is out of
-/// reach.
-fn can_connect(addr: [u8; 4], port: u16, refused_counts: bool) -> bool {
-    // SAFETY: plain socket creation.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return false;
-    }
-    // SAFETY: the socket just created is owned here.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: all-zero is a valid sockaddr_in to fill in.
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as libc::sa_family_t;
-    sa.sin_port = port.to_be();
-    sa.sin_addr.s_addr = u32::from_ne_bytes(addr);
-    // SAFETY: `sa` is a complete sockaddr_in of the given size.
-    let r = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&sa as *const libc::sockaddr_in).cast(),
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
-    };
-    if r == 0 {
-        return true;
-    }
-    let mut error = io::Error::last_os_error().raw_os_error();
-    if matches!(error, Some(libc::EINPROGRESS | libc::EAGAIN)) {
-        // In progress: even a refusal on a loopback arrives after the call returns. Wait
-        // for the outcome; still in progress after a second means it got somewhere.
-        let mut p = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut p, 1, 1000) } != 1 {
-            return true;
-        }
-        let mut e: libc::c_int = 0;
-        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: `e` and `len` are writable and sized as getsockopt expects.
-        let r = unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                (&mut e as *mut libc::c_int).cast(),
-                &mut len,
-            )
-        };
-        if r != 0 {
-            return true;
-        }
-        error = Some(e);
-    }
-    match error {
-        Some(0) => true,
-        Some(libc::ECONNREFUSED | libc::ETIMEDOUT) => refused_counts,
-        _ => false,
-    }
-}
+// The probes (the portable ones are in [`super::probe`])
 
 /// Starting `program` succeeds: a child is forked and execs it; it exits 0 only if the
 /// program ran. A fork that fails counts as allowed, so that a probe that could not run
@@ -580,28 +447,17 @@ pub fn probe_before_filter(t: &ProbeTargets) -> ProbeReport {
         exec: denied_if(exec.as_deref().is_none_or(can_start)),
         write: denied_if(outside.as_deref().is_none_or(can_create) || can_create(root)),
         // Probed after the filter.
-        socket: Probed::Allowed,
+        socket: Some(Probed::Allowed),
+        // macOS only.
+        service: None,
+        host_socket: None,
+        unix_stream: None,
+        inet_stream: None,
+        inet6_stream: None,
+        unix_datagram: None,
+        inet_datagram: None,
+        inet6_datagram: None,
     }
-}
-
-/// The socket probe, after the worker filter: no socket of any family can be created.
-pub fn probe_socket() -> Probed {
-    let mut made = false;
-    for (family, kind) in [
-        (libc::AF_UNIX, libc::SOCK_STREAM),
-        (libc::AF_INET, libc::SOCK_STREAM),
-        (libc::AF_INET6, libc::SOCK_DGRAM),
-        (libc::AF_NETLINK, libc::SOCK_RAW),
-    ] {
-        // SAFETY: plain socket creation.
-        let fd = unsafe { libc::socket(family, kind | libc::SOCK_CLOEXEC, 0) };
-        if fd >= 0 {
-            made = true;
-            // SAFETY: closing the descriptor just made.
-            unsafe { libc::close(fd) };
-        }
-    }
-    denied_if(made)
 }
 
 #[cfg(test)]

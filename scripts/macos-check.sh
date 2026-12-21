@@ -8,7 +8,10 @@
 # are the ones that do not need the Linux relay or its sandbox: the library's own, the
 # owner runtime (with the agent endpoint over real sockets), the endpoint itself
 # (disconnects, peer credentials, path bound, links, access-control lists), retrieval and
-# release, the bundled SQLite's version and the secret prompt on a real terminal. Then
+# release, the bundled SQLite's version, the secret prompt on a real terminal, and the
+# answerer's closed box (Decision 017, layer 2: Seatbelt; the test-support build runs it on
+# the runner's major version only, so these tests fail on purpose elsewhere, and the
+# release program built here runs it on no Mac until a version and build are cleared). Then
 # the release program's own bridge, end to end with the real owner loop (the relay leg
 # played in memory). The path between two machines is tested in #48, not here.
 #
@@ -31,6 +34,24 @@ head="$(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=all)" ] || fail "the checkout is not clean"
 echo "HEAD $head, clean; macOS $(sw_vers -productVersion) $(uname -m)"
 
+# The answerer's box runs only on the macOS major versions validated natively
+# (VALIDATED_MAJORS in src/answerer/launch_macos.rs, Decision 017); its tests fail on purpose
+# on any other. A runner image that moves to another major stops here, with the cause,
+# rather than as a bare test failure further on.
+echo "== macOS version for the answerer's box"
+found="$(sw_vers -productVersion)"
+list_file=src/answerer/launch_macos.rs
+[ -f "$list_file" ] || fail "$list_file is missing, so the validated macOS versions cannot be read"
+validated="$(sed -n 's/^pub const VALIDATED_MAJORS: \[u32; [0-9]*\] = \[\(.*\)\];$/\1/p' \
+  "$list_file" | tr -d ' ' || true)"
+printf '%s' "$validated" | grep -Eq '^[0-9]+(,[0-9]+)*$' \
+  || fail "VALIDATED_MAJORS in $list_file could not be read as a list of major versions ('$validated')"
+echo "macOS $found; validated majors: $validated"
+case ",$validated," in
+  *",${found%%.*},"*) ;;
+  *) fail "answerer box: macOS $found is not validated (validated: $validated); validate it natively and add it, see Decision 017" ;;
+esac
+
 # The advertised deployment target: the oldest macOS the program is built for. The tests
 # here run on the runner's own macOS (printed above), not on that oldest version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -38,7 +59,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 echo "== toolchain"
 scripts/dev-toolchain.sh
 
-# Every suite listed runs, and runs tests: eight suites (the library and seven test files),
+# Every suite listed runs, and runs tests: nine suites (the library and eight test files),
 # each with tests passed and none ignored or filtered out. The test-only seams they use
 # are checked absent from the release program below.
 echo "== the release installer, with synthetic releases, on macOS's own tools"
@@ -49,14 +70,49 @@ mkdir -p target
 # self_install runs the real install under $HOME (its folders from / down are checked as
 # the program checks them; the temporary folder is under /var, a link, which it refuses).
 export AIP_SELF_INSTALL_PARENT="$HOME" AIP_SELF_INSTALL_REQUIRED=1
-scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt --test self_install --test answerer 2>&1 \
+scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt --test self_install --test answerer --test answerer_box 2>&1 \
   | tee "$suites"
 results="$(grep -E '^test result: ' "$suites" || true)"
-[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 8 ] \
-  && [ "$(printf '%s\n' "$results" | grep -c .)" = 8 ] \
-  || fail "not all eight suites ran tests with none ignored or filtered out"
+[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 9 ] \
+  && [ "$(printf '%s\n' "$results" | grep -c .)" = 9 ] \
+  || fail "not all nine suites ran tests with none ignored or filtered out"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
+# The answerer box's socket boundary on this Mac (Decision 017, macOS): each socket probe's
+# attempts and errors, the inbox's own delivery checks, the Unix bind in the scratch and the
+# descriptor limit, as the tests print them (they passed above; printed here for the log).
+echo "== the answerer box's socket boundary, as printed"
+scripts/cargo.sh test --locked --features test-support --lib --test answerer_box -- --nocapture \
+  --test-threads=1 the_profile_denies_every_socket_family each_socket_probe_fails \
+  an_arrival_at_a_peer no_unix_socket_can_be_bound the_answerers_descriptors_are_bounded \
+  no_network_and_no_socket 2>target/macos-socket-stderr.txt \
+  | grep -E '^MACOS-' | tee target/macos-socket-lines.txt || true
+# Each expected line, not merely some: a test that stops printing its line fails here.
+socket_lines=target/macos-socket-lines.txt
+need() {
+  grep -qE "$1" "$socket_lines" && return
+  tail -n 40 target/macos-socket-stderr.txt >&2 || true
+  fail "the socket boundary's line was not printed: $1"
+}
+need '^MACOS-PROFILE-SOCKET confined SOCKETS-MADE '
+need '^MACOS-PROFILE-SOCKET unconfined SOCKETS-MADE '
+for probe in unix-stream inet-stream inet6-stream unix-datagram inet-datagram inet6-datagram; do
+  need "^MACOS-PROFILE-SOCKET confined .*${probe}/"
+  need "^MACOS-PROFILE-SOCKET unconfined .*${probe}/.* NOT-HELD\$"
+  need "^MACOS-PROFILE-SOCKET arrival ${probe}=nothing\$"
+  need "^MACOS-PROFILE-SOCKET control ${probe}=passed\$"
+  need "^MACOS-SOCKET-PROBE ${probe}/"
+  need "^MACOS-SOCKET-ARRIVAL ${probe}: BoxNotHolding"
+done
+need '^MACOS-UNIX-BIND-SCRATCH confined: '
+need '^MACOS-UNIX-BIND-SCRATCH unconfined: '
+need '^MACOS-FD-LIMIT limit 32: '
+need '^MACOS-FD-LIMIT limit 16: '
+need '^MACOS-SOCKET-CREATE under Seatbelt: '
+! grep -E '^MACOS-PROFILE-SOCKET confined .* NOT-HELD$' "$socket_lines" \
+  || fail "a socket probe got through under the profile (lines above)"
+! grep -E '^MACOS-SOCKET-PROBE .* NOT-HELD$' "$socket_lines" \
+  || fail "a socket probe got through in the box (lines above)"
 
 echo "== release build"
 scripts/cargo.sh build --locked --release --bin agent-inbox

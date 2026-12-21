@@ -5,6 +5,7 @@
 //! The answerer is started as `agent-inbox __answerer --fd <n>`: an internal argument,
 //! never in the usage or the documented command line.
 
+#[cfg(any(target_os = "linux", target_os = "macos", feature = "test-support"))]
 use std::io;
 #[cfg(feature = "test-support")]
 use std::os::fd::AsRawFd;
@@ -35,11 +36,12 @@ pub const ANSWERER_ARG: &str = "__answerer";
 #[derive(Debug)]
 pub struct Run {
     pub outcome: super::Outcome,
-    /// The process the inbox started, if it started one: bubblewrap for the box (the
-    /// answerer runs inside it), or the answerer itself on the test-only unboxed path.
+    /// The process the inbox started, if it started one: on Linux bubblewrap for the box
+    /// (the answerer runs inside it), on macOS the answerer itself, and the answerer
+    /// itself on the test-only unboxed path.
     pub pid: Option<u32>,
     /// How that process ended. bubblewrap reports the answerer's exit code, or 128 plus
-    /// the signal that ended it.
+    /// the signal that ended it; on macOS it is the answerer's own status.
     pub status: Option<ExitStatus>,
     /// Every process of the question is gone, and with them the box's scratch folder.
     pub torn_down: bool,
@@ -48,7 +50,8 @@ pub struct Run {
 /// Runs one question: starts the answerer in the closed box and serves it (Decision 017,
 /// layer 2).
 ///
-/// On Linux the answerer runs only inside the full profile ([`super::launch`]); when that
+/// On Linux the answerer runs only inside the full profile ([`super::launch`]); on macOS
+/// only under Seatbelt, on a validated version ([`super::launch_macos`]). When the box
 /// cannot run, nothing is started and the outcome is [`super::Outcome::BoxUnavailable`].
 /// On any other system the outcome is always `BoxUnavailable`: there is no path to an
 /// answerer without its box.
@@ -64,7 +67,11 @@ pub fn ask(
     {
         super::launch::ask_boxed(profile, question, snapshot, route, still_admitted, bounds)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        super::launch_macos::ask_boxed(profile, question, snapshot, route, still_admitted, bounds)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (profile, question, snapshot, route, still_admitted, bounds);
         Run {
@@ -148,7 +155,7 @@ pub fn ask_with_hooks(
 /// `--info-fd` pipe and the verified program it binds (`--ro-bind-fd`, [`Boundary::binding`]).
 /// Any error fails the spawn.
 #[cfg_attr(
-    not(any(target_os = "linux", feature = "test-support")),
+    not(any(target_os = "linux", target_os = "macos", feature = "test-support")),
     allow(dead_code)
 )]
 pub(super) struct Boundary {
@@ -162,7 +169,7 @@ pub(super) struct Boundary {
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", feature = "test-support")),
+    not(any(target_os = "linux", target_os = "macos", feature = "test-support")),
     allow(dead_code)
 )]
 impl Boundary {
@@ -443,7 +450,142 @@ pub(super) fn await_ready(
     }
 }
 
+/// How long a process killed at its deadline is waited for before it is held ([`hold`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) const REAP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What else of a held process must be gone before it is released (on Linux the box's PID
+/// 1, on macOS the answerer's process group): checked without waiting, and killed again
+/// while it is there. True once it is gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) type GoneCheck = Box<dyn FnMut() -> bool + Send>;
+
+/// What is known of the box a held process started.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) enum BoxInit {
+    /// It started no box (`bwrap --version`, the exec probe's control): gone once reaped.
+    None,
+    /// What else must be gone with it, checked by its own [`GoneCheck`]: on Linux the
+    /// box's PID 1, by pidfd (every process of a PID namespace ends with its PID 1); on
+    /// macOS the answerer's process group, and what the question left. Held until that
+    /// check confirms it gone; one never confirmed stays held.
+    Known(GoneCheck),
+    /// A box whose PID 1 was never identified (on Linux, bubblewrap's report missing or not
+    /// verified; the check, which has none). Its processes cannot be proven absent
+    /// without an identity: a reaped bubblewrap, or `--die-with-parent`, is not proof. It
+    /// is never treated as gone; it stays held for the rest of this process, and every
+    /// later boxed question is refused ([`super::Unavailable::LifecycleUnknown`]).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Unknown,
+}
+
+/// A process the inbox started that was not confirmed gone by its deadline, or whose box
+/// cannot be, with what is known of its box: held, killed, to be reaped later.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Held {
+    /// `None` for a leftover held without a process of its own ([`hold_leftover`]).
+    child: Option<std::process::Child>,
+    init: BoxInit,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static HELD: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Holds `child`, unreaped (so its number, and on macOS its process group, cannot be
+/// anyone else's), until it and its box (`init`) are confirmed gone ([`reap_held`]):
+/// never, for a box of unknown PID 1.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn hold(child: std::process::Child, init: BoxInit) {
+    held().push(Held {
+        child: Some(child),
+        init,
+    });
+}
+
+/// Holds what a question left that is not a process (on macOS, the tests' scratch folder
+/// not confirmed removed) until `gone` confirms it gone ([`reap_held`]); later questions
+/// are refused until then.
+#[cfg(target_os = "macos")]
+pub(super) fn hold_leftover(gone: GoneCheck) {
+    held().push(Held {
+        child: None,
+        init: BoxInit::Known(gone),
+    });
+}
+
+/// Checks, without waiting, what was held: its box first, then the process itself, reaped
+/// only once its box is gone; kills again what is still there. `Ok` when nothing is held
+/// any more; [`super::Unavailable::LifecycleUnknown`] while a box of unknown PID 1 is held
+/// (for good); otherwise [`super::Unavailable::CleanupPending`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn reap_held() -> Result<(), super::Unavailable> {
+    let mut held = held();
+    held.retain_mut(|h| {
+        let gone = match &mut h.init {
+            BoxInit::None => true,
+            BoxInit::Known(gone) => gone(),
+            BoxInit::Unknown => false,
+        };
+        let Some(child) = h.child.as_mut() else {
+            return !gone;
+        };
+        let reaped = gone && matches!(child.try_wait(), Ok(Some(_)));
+        if !reaped {
+            let _ = child.kill();
+        }
+        !reaped
+    });
+    if held.iter().any(|h| matches!(h.init, BoxInit::Unknown)) {
+        Err(super::Unavailable::LifecycleUnknown)
+    } else if held.is_empty() {
+        Ok(())
+    } else {
+        Err(super::Unavailable::CleanupPending)
+    }
+}
+
+/// For the tests only: forgets the held boxes of unknown PID 1 whose bubblewrap is
+/// reaped, after the test has seen for itself that none of their processes is left.
+/// Returns how many were forgotten. Never in a normal build: there, only a new process
+/// ends the refusal.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub fn forget_unknown_boxes() -> usize {
+    let mut held = held();
+    let before = held.len();
+    held.retain_mut(|h| {
+        let reaped = h
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+        !(matches!(h.init, BoxInit::Unknown) && reaped)
+    });
+    before - held.len()
+}
+
+/// Waits for `child` until `by`; its status if it ended by then.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn wait_for(
+    child: &mut std::process::Child,
+    by: Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < by => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Where the box's scratch folder is, inside the box.
+#[cfg(target_os = "linux")]
 pub(super) const BOX_SCRATCH: &str = "/scratch";
 /// Where the answerer's program is, inside the box.
 #[cfg(target_os = "linux")]
@@ -462,6 +604,9 @@ struct Args {
     write_dir: Option<String>,
     loopback: Option<u16>,
     exec: Option<String>,
+    /// macOS: the socket probes' peers (`--peers`).
+    #[cfg(target_os = "macos")]
+    peers: Option<super::sockets::SocketTargets>,
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     tests: Vec<String>,
     /// Test-only `--report-fds <file>`: the descriptors held at the first instruction.
@@ -470,7 +615,8 @@ struct Args {
 }
 
 const USAGE: &str = "usage: __answerer (--fd <n> | --check) [--scratch <dir>] \
-[--canary <file> --write-dir <dir> --loopback <port> --exec <program>]";
+[--canary <file> --write-dir <dir> --loopback <port> --exec <program>] \
+(macOS, with the probes: --peers <tcp4>,<tcp6>,<udp4>,<udp6>,<dir>)";
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
@@ -516,6 +662,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--loopback is given twice".into());
                 }
             }
+            #[cfg(target_os = "macos")]
+            "--peers" => {
+                let peers = super::sockets::SocketTargets::parse(&value)
+                    .ok_or("--peers needs <tcp4>,<tcp6>,<udp4>,<udp6>,<dir>")?;
+                if a.peers.replace(peers).is_some() {
+                    return Err("--peers is given twice".into());
+                }
+            }
             #[cfg(feature = "test-support")]
             "--test" => a.tests.push(value),
             #[cfg(feature = "test-support")]
@@ -528,8 +682,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
         a.write_dir.is_some(),
         a.loopback.is_some(),
         a.exec.is_some(),
+        #[cfg(target_os = "macos")]
+        a.peers.is_some(),
     ];
     if probes.iter().any(|p| *p) && !probes.iter().all(|p| *p) {
+        #[cfg(target_os = "macos")]
+        return Err("the probes need --canary, --write-dir, --loopback, --exec and --peers".into());
+        #[cfg(not(target_os = "macos"))]
         return Err("the probes need --canary, --write-dir, --loopback and --exec".into());
     }
     if a.check && probes[0] {
@@ -538,9 +697,29 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
+impl Args {
+    /// What the inbox asked the probes to try, when it asked.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn targets(&self) -> Option<super::probe::ProbeTargets> {
+        match (&self.canary, &self.write_dir, self.loopback, &self.exec) {
+            (Some(canary), Some(write_dir), Some(loopback), Some(exec)) => {
+                Some(super::probe::ProbeTargets {
+                    canary: canary.clone(),
+                    write_dir: write_dir.clone(),
+                    loopback,
+                    exec: exec.clone(),
+                    #[cfg(target_os = "macos")]
+                    peers: self.peers.clone()?,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The answerer's internal mode: `args` are what follows [`ANSWERER_ARG`]. It closes every
 /// descriptor except 0, 1, 2 and the socket, refuses to run unless that is a Unix stream
-/// socket, confines itself and runs the probes (on Linux), reports ready, and only then
+/// socket, confines itself and runs the probes (on Linux and macOS), reports ready, and only then
 /// reads the question and runs the answerer loop.
 pub fn run_answerer(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
@@ -570,40 +749,69 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
         None => None,
     };
     #[cfg(feature = "test-support")]
-    let skip_landlock = acts.skip_landlock;
-    #[cfg(not(feature = "test-support"))]
-    let skip_landlock = false;
+    {
+        acts.scratch = a.scratch.clone();
+    }
     #[cfg(target_os = "linux")]
     let mut probes = {
-        use super::confine;
+        use super::{confine, probe};
+        #[cfg(feature = "test-support")]
+        let skip_landlock = acts.skip_landlock;
+        #[cfg(not(feature = "test-support"))]
+        let skip_landlock = false;
         confine::no_new_privs()?;
         if !skip_landlock {
             confine::landlock(a.scratch.as_deref())?;
         }
-        let targets = match (&a.canary, &a.write_dir, a.loopback, &a.exec) {
-            (Some(canary), Some(write_dir), Some(loopback), Some(exec)) => {
-                Some(confine::ProbeTargets {
-                    canary: canary.clone(),
-                    write_dir: write_dir.clone(),
-                    loopback,
-                    exec: exec.clone(),
-                })
-            }
-            _ => None,
-        };
-        let mut report = targets.as_ref().map(confine::probe_before_filter);
+        let mut report = a.targets().as_ref().map(confine::probe_before_filter);
         #[cfg(feature = "test-support")]
         acts.before_filter();
         confine::install(&confine::worker_filter())?;
         if let Some(r) = report.as_mut() {
-            r.socket = confine::probe_socket();
+            r.socket = Some(probe::probe_socket());
         }
         confine::install(&confine::seal_filter())?;
         report
     };
-    #[cfg(not(target_os = "linux"))]
+    // macOS: Seatbelt, in this process, before anything is read from the socket; then the
+    // probes, under it.
+    #[cfg(target_os = "macos")]
+    let mut probes = {
+        use super::seatbelt;
+        #[cfg(feature = "test-support")]
+        let (skip, profile) = (
+            acts.skip_seatbelt,
+            if acts.bad_seatbelt {
+                seatbelt::BROKEN
+            } else {
+                seatbelt::PROFILE
+            },
+        );
+        #[cfg(not(feature = "test-support"))]
+        let (skip, profile) = (false, seatbelt::PROFILE);
+        // A scratch folder only in the test-support build, for the tests' acts: a normal
+        // build's answerer can write nothing ([`seatbelt::PROFILE`]), and refuses one.
+        if !skip {
+            seatbelt::confine(profile, a.scratch.as_deref())?;
+        }
+        #[cfg(feature = "test-support")]
+        let tried = |p: super::Probe| acts.tries_socket_probe(p);
+        #[cfg(not(feature = "test-support"))]
+        let tried = |_: super::Probe| true;
+        let probed = a.targets().as_ref().map(|t| seatbelt::probe(t, &tried));
+        let report = probed.map(|(report, _lines)| {
+            #[cfg(feature = "test-support")]
+            {
+                acts.attempts = _lines;
+            }
+            report
+        });
+        #[cfg(feature = "test-support")]
+        acts.before_filter();
+        report
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut probes: Option<ProbeReport> = {
-        let _ = skip_landlock;
         #[cfg(feature = "test-support")]
         acts.before_filter();
         None

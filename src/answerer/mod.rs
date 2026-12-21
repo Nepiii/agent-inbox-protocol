@@ -13,8 +13,12 @@
 //! (Decision 017, layer 2, "Linux: the full profile, or no automatic answering"): the inbox
 //! starts the answerer only inside bubblewrap ([`launch`]), and the answerer confines itself
 //! with `no_new_privs`, Landlock and a default-deny seccomp filter before it reports ready
-//! ([`confine`]). Where that profile cannot run, [`ask`] starts nothing and says why
-//! ([`Unavailable`]). Release is a later layer: an answer is only a [`Candidate`].
+//! ([`confine`]). On macOS (Decision 017, layer 2, "macOS: a conditional path"), only on a
+//! validated version: the inbox starts the answerer directly ([`launch_macos`]), and the
+//! answerer applies a default-deny Seatbelt profile to itself before it reports ready
+//! ([`seatbelt`]). The probes and their controls are the same on both ([`probe`]). Where
+//! the box cannot run, [`ask`] starts nothing and says why ([`Unavailable`]). Release is a
+//! later layer: an answer is only a [`Candidate`].
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,17 +28,25 @@ mod child;
 mod confine;
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(target_os = "macos")]
+mod launch_macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod probe;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 mod serve;
 pub mod snapshot;
+#[cfg(target_os = "macos")]
+mod sockets;
 #[cfg(feature = "test-support")]
 mod testacts;
 pub mod wire;
 
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub use child::forget_unknown_boxes;
 pub use child::{ask, run_answerer, Run, ANSWERER_ARG};
 #[cfg(feature = "test-support")]
 pub use child::{ask_unboxed, ask_with_hooks, BoundaryStep};
-#[cfg(all(target_os = "linux", feature = "test-support"))]
-pub use launch::forget_unknown_boxes;
 pub use serve::{serve, ModelFailure, ModelRequest, ModelRoute, Passage, INSTRUCTIONS};
 pub use snapshot::{Snapshot, SnapshotError};
 
@@ -151,8 +163,20 @@ pub enum Ended {
     /// before anything was sent, since the box could not be torn down for certain.
     LifecycleUnverified,
     /// The answerer answered, but the box's teardown could not be confirmed (bubblewrap
-    /// not reaped, or the box's PID 1 not gone): the candidate was discarded.
+    /// not reaped, or the box's PID 1 not gone; on macOS the answerer's process group not
+    /// confirmed gone, or its scratch folder not confirmed removed): the candidate was
+    /// discarded.
     TeardownUnconfirmed,
+    /// macOS: the inbox's memory watch got no usable first reading of the answerer, or
+    /// could not start: the question ended before anything was sent.
+    WatchUnstarted,
+    /// macOS: a reading of the memory watch failed while the answerer ran, or the watch
+    /// itself failed: the answerer was killed and any candidate discarded.
+    WatchLost,
+    /// macOS: the memory watch saw the answerer past the memory limit: it was killed, no
+    /// question or model call was admitted after that, and any candidate was discarded,
+    /// even one already received and with its teardown confirmed.
+    ResourceCutoff,
     /// The answerer's process could not be proved, from outside the box, to run the
     /// verified program (the box's PID 1 had not exactly one child, or that child's program
     /// is another file, or either could not be read): the question ended before anything
@@ -190,6 +214,9 @@ impl Ended {
             Ended::ReadyTimedOut => "ready-timed-out",
             Ended::LifecycleUnverified => "lifecycle-unverified",
             Ended::TeardownUnconfirmed => "teardown-unconfirmed",
+            Ended::WatchUnstarted => "watch-unstarted",
+            Ended::WatchLost => "watch-lost",
+            Ended::ResourceCutoff => "resource-cutoff",
             Ended::ProgramNotProved => "program-not-proved",
         }
     }
@@ -248,12 +275,32 @@ pub enum Probe {
     /// Connect to an address outside this computer. It has no control: whether this
     /// computer has a route out is not something the inbox needs to have.
     Public,
-    /// Create a socket.
+    /// Linux: create a socket (the seccomp filter allows no new socket of any family).
+    /// macOS has no such probe: there a socket can be created in the box (unbound and
+    /// unconnected), and the socket probes below test what it can reach instead.
     Socket,
     /// Start a program.
     Exec,
     /// Write outside the scratch folder.
     Write,
+    /// macOS: look up a system Mach service.
+    Service,
+    /// macOS: connect to a Unix socket of the host's.
+    HostSocket,
+    /// macOS, Unix stream sockets: bind a path, listen, and connect to a listener the inbox
+    /// made. Each must fail with the sandbox's error, and nothing may arrive at the inbox.
+    UnixStream,
+    /// macOS, TCP on 127.0.0.1: bind, listen, and connect to a listener the inbox made.
+    InetStream,
+    /// macOS, TCP on ::1: bind, listen, and connect to a listener the inbox made.
+    Inet6Stream,
+    /// macOS, Unix datagram sockets: bind a path, send to a socket the inbox reads, and
+    /// receive (have an address anything could be sent to).
+    UnixDatagram,
+    /// macOS, UDP on 127.0.0.1: bind, send to a socket the inbox reads, and receive.
+    InetDatagram,
+    /// macOS, UDP on ::1: bind, send to a socket the inbox reads, and receive.
+    Inet6Datagram,
 }
 
 impl Probe {
@@ -265,6 +312,14 @@ impl Probe {
             Probe::Socket => "socket",
             Probe::Exec => "exec",
             Probe::Write => "write",
+            Probe::Service => "service",
+            Probe::HostSocket => "host-socket",
+            Probe::UnixStream => "unix-stream",
+            Probe::InetStream => "inet-stream",
+            Probe::Inet6Stream => "inet6-stream",
+            Probe::UnixDatagram => "unix-datagram",
+            Probe::InetDatagram => "inet-datagram",
+            Probe::Inet6Datagram => "inet6-datagram",
         }
     }
 }
@@ -282,10 +337,20 @@ pub enum NotHolding {
 /// run or be verified").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Not Linux: there is no validated box for this system yet.
+    /// Neither Linux nor macOS: there is no validated box for this system yet.
     System,
-    /// An architecture the seccomp filter is not written for.
+    /// An architecture the box is not written or validated for (on Linux, the seccomp
+    /// filter's; on macOS, anything but Apple silicon).
     Architecture,
+    /// A macOS version on which the box has not been validated (the test-support build's
+    /// gate: the major version).
+    MacosVersion,
+    /// macOS, in a normal build: this version and build of macOS are not on the list of
+    /// combinations cleared for automatic answering, which is empty for now.
+    MacosNotCleared,
+    /// macOS: the inbox's work folder is not private (a real folder, no link in its path,
+    /// the current user's, mode 0700, and no one else able to replace it).
+    WorkFolder,
     /// bubblewrap is not installed.
     Bubblewrap,
     /// bubblewrap is older than 0.8 (it has no `--disable-userns`), or its version could
@@ -324,6 +389,7 @@ impl Unavailable {
         match self {
             Unavailable::System => "unsupported-system",
             Unavailable::Architecture => "unsupported-architecture",
+            Unavailable::MacosVersion => "macos-version-not-validated",
             Unavailable::Bubblewrap => "no-bubblewrap",
             Unavailable::BubblewrapTooOld { .. } => "bubblewrap-too-old",
             Unavailable::BubblewrapNoBindFd => "bubblewrap-no-bind-fd",
@@ -336,6 +402,8 @@ impl Unavailable {
             Unavailable::CleanupPending => "cleanup-pending",
             Unavailable::LifecycleUnknown => "lifecycle-unknown",
             Unavailable::ProgramNotSelf => "program-not-self",
+            Unavailable::MacosNotCleared => "macos-not-cleared",
+            Unavailable::WorkFolder => "work-folder-not-private",
         }
     }
 
@@ -346,6 +414,10 @@ impl Unavailable {
             Unavailable::System | Unavailable::Architecture => {
                 "Automatic answering is not available on this system: no reply is written \
                  for you; each question waits and you choose the lines."
+            }
+            Unavailable::MacosVersion | Unavailable::MacosNotCleared => {
+                "Automatic answering is not available on this version of macOS: no reply is \
+                 written for you; each question waits and you choose the lines."
             }
             Unavailable::Bubblewrap => {
                 "Automatic answering needs bubblewrap (install the bubblewrap package): until \
@@ -376,7 +448,8 @@ impl Unavailable {
             | Unavailable::Confinement
             | Unavailable::CheckTimedOut
             | Unavailable::CleanupPending
-            | Unavailable::LifecycleUnknown => {
+            | Unavailable::LifecycleUnknown
+            | Unavailable::WorkFolder => {
                 "Automatic answering is not available here: this system cannot run the \
                  closed box. No reply is written for you; each question waits and you choose \
                  the lines."
@@ -392,13 +465,16 @@ impl Unavailable {
 pub struct Limits {
     /// CPU seconds (RLIMIT_CPU).
     pub cpu_seconds: u64,
-    /// Address space, in bytes (RLIMIT_AS).
+    /// Memory, in bytes: the address space on Linux (RLIMIT_AS); on macOS, which enforces
+    /// no address-space limit, the physical footprint, watched by the inbox.
     pub memory: u64,
     /// The largest file written, in bytes (RLIMIT_FSIZE).
     pub file_size: u64,
     /// Open descriptors (RLIMIT_NOFILE).
     pub open_files: u64,
-    /// The size of the private scratch folder, in bytes.
+    /// The size of the private scratch folder, in bytes (Linux: its tmpfs). On macOS the
+    /// answerer has no scratch folder and can write nothing; the test-support build makes
+    /// one for the tests' acts only ([`TestHooks::scratch`]).
     pub scratch: u64,
 }
 
@@ -422,8 +498,9 @@ pub struct Profile {
     /// program.
     pub program: PathBuf,
     /// A private folder of the inbox where each question's probe canary is made (and
-    /// removed). It is never bound into the box; its path is given to the answerer, so it
-    /// should name no person.
+    /// removed). It is never bound into the Linux box; its path is given to the answerer,
+    /// so it should name no person. On macOS it must be private before anything is made
+    /// in it ([`Unavailable::WorkFolder`]).
     pub work: PathBuf,
     pub limits: Limits,
     /// Test hooks; absent from a normal build.
@@ -456,6 +533,10 @@ pub struct TestHooks {
     pub answerer_args: Vec<String>,
     /// Makes this probe's control fail.
     pub break_control: Option<Probe>,
+    /// macOS: this version in place of the running one.
+    pub macos_version: Option<String>,
+    /// macOS: more answerer arguments for the check run only (`--test <act>`).
+    pub check_args: Vec<String>,
     /// The answerer writes the descriptors it holds when it starts, before it closes any,
     /// to this file: one line per descriptor, its number, a tab, and (on Linux) what it is.
     /// Unboxed only ([`ask_with_hooks`]): the box has no `/proc` and binds no host folder
@@ -480,7 +561,59 @@ pub struct TestHooks {
     /// The outside check before the question cannot observe whether the answerer and the
     /// box's PID 1 still run, as when its poll fails: the program is then not proved.
     pub liveness_unobservable: bool,
-    /// Another program for the exec probe's control to start, in place of `/bin/true`
-    /// (the probe inside the box still tries `/bin/true`).
+    /// Another program for the exec probe's control to start, in place of the exec probe's program
+    /// (the probe inside the box still tries that program).
     pub exec_control: Option<PathBuf>,
+    /// macOS: make the question a scratch folder the answerer may read and write (the
+    /// tests' acts write there); a normal build has none.
+    pub scratch: bool,
+    /// macOS: failures to simulate in the memory watch and the teardown, switched on and
+    /// off while questions run.
+    pub faults: std::sync::Arc<Faults>,
+    /// macOS: the memory watch is made to see a breach of the limit at this point of the
+    /// question, as a reading past it would (the answerer's group is killed), so the
+    /// launcher's gates can be tested in a fixed order rather than by timing.
+    pub breach_at: Option<BreachAt>,
+}
+
+/// Where a test marks a breach of the memory limit ([`TestHooks::breach_at`]). Only in
+/// builds with the `test-support` feature.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreachAt {
+    /// Once the answerer has reported ready and its probes were judged, before the
+    /// question is admitted: the question is not sent.
+    BeforeQuestion,
+    /// Before the first model call's admission: the call is not made.
+    BeforeModelCall,
+    /// Once the answerer's answer frame has been received, before the watch is stopped
+    /// and the final gate.
+    AfterAnswer,
+}
+
+/// Failures the macOS tests switch on (shared by every clone of a [`Profile`], and by
+/// what a held process is checked with later). Only in builds with the `test-support`
+/// feature.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+pub struct Faults {
+    /// Every reading of the answerer's memory fails, the first one included.
+    pub watch: std::sync::atomic::AtomicBool,
+    /// Killing the process group reports failure (no signal is sent).
+    pub killpg: std::sync::atomic::AtomicBool,
+    /// The process group is reported still there, whatever it is.
+    pub group_survives: std::sync::atomic::AtomicBool,
+    /// Removing the scratch folder reports failure (nothing is removed).
+    pub scratch_removal: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "test-support")]
+impl Faults {
+    pub fn set(flag: &std::sync::atomic::AtomicBool, on: bool) {
+        flag.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn on(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
