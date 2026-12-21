@@ -1257,6 +1257,23 @@ fn a_box_that_runs_another_file_is_ended_before_anything_is_sent() {
 }
 
 #[test]
+fn a_box_whose_liveness_cannot_be_observed_is_ended_before_anything_is_sent() {
+    if !require_box() {
+        return;
+    }
+    let _one = one_at_a_time();
+    // The right program runs, but whether it and the box's PID 1 still run cannot be
+    // observed (as when the poll fails): that is not proof, so nothing is sent.
+    let mut p = profile("unobservable");
+    p.test.liveness_unobservable = true;
+    let asked = run(&p);
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ProgramNotProved));
+    assert!(asked.calls.is_empty());
+    assert!(asked.run.pid.is_some(), "the box was started");
+    assert!(asked.run.torn_down, "the box is torn down as usual");
+}
+
+#[test]
 fn a_program_replaced_at_its_path_after_it_was_verified_is_never_run() {
     if !require_box() {
         return;

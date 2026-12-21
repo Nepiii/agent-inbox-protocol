@@ -192,6 +192,10 @@ pub(super) fn ask_boxed(
     let ready_by = deadline.min(Instant::now() + bounds.ready_time);
     let pid1 = box_init(info_read, child.id(), ready_by);
     #[cfg(feature = "test-support")]
+    let unobservable = profile.test.liveness_unobservable;
+    #[cfg(not(feature = "test-support"))]
+    let unobservable = false;
+    #[cfg(feature = "test-support")]
     let mut probes = probes;
     #[cfg(feature = "test-support")]
     probes.break_control(profile.test.break_control);
@@ -209,7 +213,7 @@ pub(super) fn ask_boxed(
             Ok(None) => Outcome::Ended(Ended::ReadyMalformed),
             Ok(Some(report)) => match probes.judge(&report) {
                 Some(not) => Outcome::BoxNotHolding(not),
-                None if !program_proved(init, *init_pid, plan.program_id) => {
+                None if !program_proved(init, *init_pid, plan.program_id, unobservable) => {
                     Outcome::Ended(Ended::ProgramNotProved)
                 }
                 None => serve(
@@ -1139,7 +1143,7 @@ fn parent_of(pid: u32) -> Option<u32> {
 /// held by a pidfd from before its parent and program are read, and both it and the box's
 /// PID 1 are still alive after (a process does not come back, so the reads were of them).
 /// Anything that cannot be established is `false`.
-fn program_proved(init: &OwnedFd, init_pid: u32, planned: (u64, u64)) -> bool {
+fn program_proved(init: &OwnedFd, init_pid: u32, planned: (u64, u64), unobservable: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return false;
@@ -1168,8 +1172,38 @@ fn program_proved(init: &OwnedFd, init_pid: u32, planned: (u64, u64)) -> bool {
     let Ok(program) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
         return false;
     };
-    let alive = |fd: &OwnedFd| !readable(fd.as_raw_fd(), Instant::now());
+    let alive = |fd: &OwnedFd| still_running(fd.as_raw_fd(), unobservable);
     alive(&answerer) && alive(init) && (program.dev(), program.ino()) == planned
+}
+
+/// How many times an interrupted observation of a pidfd is tried again.
+const OBSERVE_TRIES: usize = 8;
+
+/// Whether the process the pidfd `fd` names is still running, observed now: only a poll
+/// that succeeded and reported no event says so. Any event (the process ended, or
+/// `POLLERR`/`POLLNVAL`), an error, a descriptor that is not one (`poll` ignores a negative
+/// one and reports nothing), or interruptions past [`OBSERVE_TRIES`] are not proof that it
+/// runs. `unobservable` makes the observation fail as an error would (test-support).
+fn still_running(fd: RawFd, unobservable: bool) -> bool {
+    if fd < 0 || unobservable {
+        return false;
+    }
+    for _ in 0..OBSERVE_TRIES {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, no wait.
+        let r = unsafe { libc::poll(&mut p, 1, 0) };
+        match r {
+            0 => return true,
+            r if r > 0 => return false,
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Ends the box: it may end by itself within [`GRACE`] (its socket is closed); otherwise
@@ -1312,6 +1346,26 @@ fn wait_for(child: &mut Child, by: Instant) -> Option<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clean_empty_poll_says_a_process_runs() {
+        // A running process: its pidfd reports nothing.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let fd = pidfd_open(child.id()).unwrap();
+        assert!(still_running(fd.as_raw_fd(), false));
+        // An observation that fails is not proof, whatever the process does.
+        assert!(!still_running(fd.as_raw_fd(), true));
+        // An ended process: its pidfd is readable.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!still_running(fd.as_raw_fd(), false));
+        // A descriptor that is not one: poll ignores it and reports nothing, which must
+        // not read as a running process.
+        assert!(!still_running(-1, false));
+    }
 
     #[test]
     fn the_programs_own_libraries_resolve() {

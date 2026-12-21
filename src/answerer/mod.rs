@@ -477,6 +477,9 @@ pub struct TestHooks {
     pub replace_program: Option<PathBuf>,
     /// Teardown is reported unconfirmed, whatever happened.
     pub teardown_unconfirmed: bool,
+    /// The outside check before the question cannot observe whether the answerer and the
+    /// box's PID 1 still run, as when its poll fails: the program is then not proved.
+    pub liveness_unobservable: bool,
     /// Another program for the exec probe's control to start, in place of `/bin/true`
     /// (the probe inside the box still tries `/bin/true`).
     pub exec_control: Option<PathBuf>,
