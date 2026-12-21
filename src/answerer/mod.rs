@@ -154,6 +154,13 @@ pub enum Ended {
     ReadyMalformed,
     /// No readiness came in time.
     ReadyTimedOut,
+    /// The box's first process (its PID 1) could not be read from bubblewrap's report, or
+    /// could not be opened and verified as this bubblewrap's child: the question ended
+    /// before anything was sent, since the box could not be torn down for certain.
+    LifecycleUnverified,
+    /// The answerer answered, but the box's teardown could not be confirmed (bubblewrap
+    /// not reaped, or the box's PID 1 not gone): the candidate was discarded.
+    TeardownUnconfirmed,
 }
 
 impl Ended {
@@ -184,6 +191,8 @@ impl Ended {
             Ended::ReadyMissing => "ready-missing",
             Ended::ReadyMalformed => "ready-malformed",
             Ended::ReadyTimedOut => "ready-timed-out",
+            Ended::LifecycleUnverified => "lifecycle-unverified",
+            Ended::TeardownUnconfirmed => "teardown-unconfirmed",
         }
     }
 }
@@ -293,8 +302,15 @@ pub enum Unavailable {
     Seccomp,
     /// The answerer's program file, or a library it needs, could not be resolved.
     Program,
+    /// The answerer's program is not this program's own file.
+    ProgramNotSelf,
     /// The answerer could not confine itself inside the box.
     Confinement,
+    /// The check of the full profile did not finish within its deadline.
+    CheckTimedOut,
+    /// A process an earlier box or check left could not be confirmed gone; it is held to
+    /// be reaped, and nothing more is started until it is.
+    CleanupPending,
 }
 
 impl Unavailable {
@@ -309,6 +325,9 @@ impl Unavailable {
             Unavailable::Seccomp => "no-seccomp",
             Unavailable::Program => "program-unresolved",
             Unavailable::Confinement => "confinement-failed",
+            Unavailable::CheckTimedOut => "check-timed-out",
+            Unavailable::CleanupPending => "cleanup-pending",
+            Unavailable::ProgramNotSelf => "program-not-self",
         }
     }
 
@@ -333,7 +352,10 @@ impl Unavailable {
             | Unavailable::Landlock
             | Unavailable::Seccomp
             | Unavailable::Program
-            | Unavailable::Confinement => {
+            | Unavailable::ProgramNotSelf
+            | Unavailable::Confinement
+            | Unavailable::CheckTimedOut
+            | Unavailable::CleanupPending => {
                 "Automatic answering is not available here: this system cannot run the \
                  closed box. No reply is written for you; each question waits and you choose \
                  the lines."
@@ -375,7 +397,9 @@ impl Default for Limits {
 /// Everything the inbox needs to start the answerer in its box.
 #[derive(Debug, Clone)]
 pub struct Profile {
-    /// The answerer's program: this program's own file.
+    /// The answerer's program: this program's own file. The launcher refuses any other
+    /// ([`Unavailable::ProgramNotSelf`]): its path and file must be those of the running
+    /// program.
     pub program: PathBuf,
     /// A private folder of the inbox where each question's probe canary is made (and
     /// removed), and on macOS each question's scratch folder. It is never bound into the
@@ -424,4 +448,12 @@ pub struct TestHooks {
     /// One step of the descriptor boundary between fork and exec fails, as its system
     /// call would: on every path that starts an answerer, boxed or not.
     pub fail: Option<BoundaryStep>,
+    /// Accept `program` as the answerer though it is not the running program (the tests
+    /// run as their own program and start the real `agent-inbox`).
+    pub trust_program: bool,
+    /// Teardown is reported unconfirmed, whatever happened.
+    pub teardown_unconfirmed: bool,
+    /// Another program for the exec probe's control to start, in place of `/bin/true`
+    /// (the probe inside the box still tries `/bin/true`).
+    pub exec_control: Option<PathBuf>,
 }

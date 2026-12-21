@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::child::{await_ready, wait_for, wait_until, Boundary, Run, ANSWERER_ARG};
+use super::child::{await_ready, reap_held, wait_for, wait_until, Boundary, Run, ANSWERER_ARG};
 use super::probe::{random_hex, Probes};
 use super::serve::{serve, ModelRoute};
 use super::snapshot::Snapshot;
@@ -61,6 +61,13 @@ pub(super) fn ask_boxed(
         status: None,
         torn_down: true,
     };
+    // Nothing new starts while a process of an earlier question is not confirmed gone.
+    if !reap_held() {
+        return Run {
+            torn_down: false,
+            ..unavailable(Unavailable::CleanupPending)
+        };
+    }
     let program = match supported(profile) {
         Ok(program) => program,
         Err(why) => return unavailable(why),

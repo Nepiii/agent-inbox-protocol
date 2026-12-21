@@ -440,8 +440,58 @@ pub(super) fn await_ready(
     }
 }
 
-/// Waits for `child` until `by`, then kills it; its status if it ended by itself.
+/// How long a process killed at its deadline is waited for before it is held ([`hold`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) const REAP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What else of a held process must be gone before it is released (on Linux the box's PID
+/// 1, on macOS the answerer's process group): checked without waiting, and killed again
+/// while it is there. True once it is gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) type GoneCheck = Box<dyn FnMut() -> bool + Send>;
+
+/// A process the inbox started that was not confirmed gone by its deadline, with what
+/// else must be gone with it: held, killed, to be reaped later.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Held {
+    child: std::process::Child,
+    also: Option<GoneCheck>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static HELD: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Holds `child`, unreaped (so its number, and on macOS its process group, cannot be
+/// anyone else's), until it and `also` are confirmed gone ([`reap_held`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn hold(child: std::process::Child, also: Option<GoneCheck>) {
+    held().push(Held { child, also });
+}
+
+/// Checks, without waiting, what was held: what else must be gone first, then the process
+/// itself, reaped only once the rest is gone; kills again what is still there. True when
+/// nothing is held any more.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn reap_held() -> bool {
+    let mut held = held();
+    held.retain_mut(|h| {
+        let gone = h.also.as_mut().is_none_or(|also| also());
+        let reaped = gone && matches!(h.child.try_wait(), Ok(Some(_)));
+        if !reaped {
+            let _ = h.child.kill();
+        }
+        !reaped
+    });
+    held.is_empty()
+}
+
+/// Waits for `child` until `by`, then kills it; its status if it ended by itself.
+#[cfg(target_os = "macos")]
 pub(super) fn wait_until(
     child: &mut std::process::Child,
     by: Instant,

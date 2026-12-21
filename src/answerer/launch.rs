@@ -15,11 +15,12 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use super::child::{
-    await_ready, wait_for, wait_until, Boundary, Run, ANSWERER_ARG, BOX_PROGRAM, BOX_SCRATCH,
+    await_ready, hold, reap_held, wait_for, Boundary, Run, ANSWERER_ARG, BOX_PROGRAM, BOX_SCRATCH,
+    REAP,
 };
 use super::confine;
 use super::probe::Probes;
@@ -35,6 +36,10 @@ const BWRAP: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
 const GRACE: Duration = Duration::from_millis(500);
 /// How long teardown waits for the killed box.
 const TEARDOWN: Duration = Duration::from_secs(5);
+/// The end of the check's deadline kept for killing and reaping it.
+const CHECK_REAP: Duration = Duration::from_millis(500);
+/// The most of the check's standard error that is kept.
+const DIAGNOSTIC_CAP: usize = 4096;
 
 /// What the full profile needs on this computer: bubblewrap, and the files to bind.
 struct Plan {
@@ -62,12 +67,24 @@ pub(super) fn ask_boxed(
         status: None,
         torn_down: true,
     };
+    // Nothing new starts while a process of an earlier question is not confirmed gone.
+    if !reap_held() {
+        return Run {
+            torn_down: false,
+            ..unavailable(Unavailable::CleanupPending)
+        };
+    }
     let plan = match plan(profile) {
         Ok(plan) => plan,
         Err(why) => return unavailable(why),
     };
-    if let Err(why) = check(&plan, profile, deadline.min(started + bounds.ready_time)) {
-        return unavailable(why);
+    if let Err((why, held)) = check(&plan, profile, deadline.min(started + bounds.ready_time)) {
+        // A check that could not be reaped by its deadline is held, and reported.
+        return Run {
+            pid: held,
+            torn_down: held.is_none(),
+            ..unavailable(why)
+        };
     }
     let ended = |why| Run {
         outcome: Outcome::Ended(why),
@@ -117,7 +134,7 @@ pub(super) fn ask_boxed(
     let spawned = command.spawn();
     drop(theirs);
     drop(info_write);
-    let mut child = match spawned {
+    let child = match spawned {
         Ok(child) => child,
         Err(_) => {
             probes.remove();
@@ -130,28 +147,45 @@ pub(super) fn ask_boxed(
     let mut probes = probes;
     #[cfg(feature = "test-support")]
     probes.break_control(profile.test.break_control);
-    let outcome = match await_ready(&mut ours, ready_by) {
-        Err(why) => Outcome::Ended(why),
-        Ok(None) => Outcome::Ended(Ended::ReadyMalformed),
-        Ok(Some(report)) => match probes.judge(&report) {
-            Some(not) => Outcome::BoxNotHolding(not),
-            None => serve(
-                &mut ours,
-                question,
-                snapshot,
-                route,
-                still_admitted,
-                bounds,
-                deadline,
-            ),
+    #[cfg(feature = "test-support")]
+    if let Some(control) = &profile.test.exec_control {
+        probes.exec_control = control.clone();
+    }
+    // Nothing is sent, not even after readiness, without the box's PID 1 in hand: without
+    // it, the box cannot be torn down for certain.
+    let outcome = match pid1 {
+        None => Outcome::Ended(Ended::LifecycleUnverified),
+        Some(_) => match await_ready(&mut ours, ready_by) {
+            Err(why) => Outcome::Ended(why),
+            Ok(None) => Outcome::Ended(Ended::ReadyMalformed),
+            Ok(Some(report)) => match probes.judge(&report) {
+                Some(not) => Outcome::BoxNotHolding(not),
+                None => serve(
+                    &mut ours,
+                    question,
+                    snapshot,
+                    route,
+                    still_admitted,
+                    bounds,
+                    deadline,
+                ),
+            },
         },
     };
     drop(ours);
-    let (status, torn_down) = teardown(&mut child, pid1);
+    let pid = child.id();
+    let (status, torn_down) = teardown(child, pid1);
+    #[cfg(feature = "test-support")]
+    let torn_down = torn_down && !profile.test.teardown_unconfirmed;
     probes.remove();
+    // A candidate from a box not confirmed gone is discarded, not returned.
+    let outcome = match outcome {
+        Outcome::Answer(_) if !torn_down => Outcome::Ended(Ended::TeardownUnconfirmed),
+        other => other,
+    };
     Run {
         outcome,
-        pid: Some(child.id()),
+        pid: Some(pid),
         status,
         torn_down,
     }
@@ -182,12 +216,35 @@ fn plan(profile: &Profile) -> Result<Plan, Unavailable> {
     if !executable(&program) {
         return Err(Unavailable::Program);
     }
+    #[cfg(feature = "test-support")]
+    let trusted = profile.test.trust_program;
+    #[cfg(not(feature = "test-support"))]
+    let trusted = false;
+    if !trusted && !is_self(&program) {
+        return Err(Unavailable::ProgramNotSelf);
+    }
     let libraries = libraries(&program).ok_or(Unavailable::Program)?;
     Ok(Plan {
         bwrap,
         program,
         libraries,
     })
+}
+
+/// `program` (canonical) is the running program: the same path, and the same file as the
+/// one this process runs (so not a file put in its place since).
+fn is_self(program: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(me) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    let (Ok(running), Ok(named)) = (
+        std::fs::metadata("/proc/self/exe"),
+        std::fs::metadata(program),
+    ) else {
+        return false;
+    };
+    me == program && running.dev() == named.dev() && running.ino() == named.ino()
 }
 
 fn find_bwrap() -> Option<PathBuf> {
@@ -249,7 +306,12 @@ fn bwrap_args(plan: &Plan, profile: &Profile) -> Vec<OsString> {
 /// Runs the full profile once with the answerer's check mode (it confines itself and exits
 /// 0, with no socket and no question). It tells a box that cannot be set up (bubblewrap's
 /// own error) from an answerer that cannot confine itself.
-fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), Unavailable> {
+///
+/// Everything, its standard error included, ends by `by`: the check is killed at
+/// [`CHECK_REAP`] before it, its standard error is read only as it comes (never waiting for
+/// its end, which a process the check left may hold back), and if the killed check cannot
+/// be reaped by `by` it is held ([`hold`]) and its pid returned with the refusal.
+fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable, Option<u32>)> {
     let mut args = bwrap_args(plan, profile);
     args.extend(
         [
@@ -263,21 +325,106 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), Unavailable>
         .map(OsString::from),
     );
     // No descriptor crosses exec but the standard ones.
-    let boundary = Boundary::new(None, None).map_err(|_| Unavailable::Bubblewrap)?;
+    let refused = |why| (why, None);
+    let boundary = Boundary::new(None, None).map_err(|_| refused(Unavailable::Bubblewrap))?;
     let mut command = Command::new(&plan.bwrap);
     command.args(&args);
     prepare(&mut command, &profile.limits, boundary);
     command.stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| Unavailable::Bubblewrap)?;
-    let status = wait_until(&mut child, by);
-    let mut said = Vec::new();
-    if let Some(err) = child.stderr.as_mut() {
-        let _ = err.take(4096).read_to_end(&mut said);
-    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| refused(Unavailable::Bubblewrap))?;
+    let mut said = Diagnostic::new(child.stderr.take());
+    let kill_by = by.checked_sub(CHECK_REAP).unwrap_or(by);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        let now = Instant::now();
+        if now >= kill_by {
+            break None;
+        }
+        said.read_until((now + Duration::from_millis(10)).min(kill_by));
+    };
+    // What the check wrote before it ended is in the pipe already: no waiting for more.
+    said.drain();
     match status {
         Some(s) if s.success() => Ok(()),
-        _ if said.starts_with(b"bwrap:") => Err(Unavailable::Namespaces),
-        _ => Err(Unavailable::Confinement),
+        Some(_) if said.text.starts_with(b"bwrap:") => Err(refused(Unavailable::Namespaces)),
+        Some(_) => Err(refused(Unavailable::Confinement)),
+        None => {
+            let _ = child.kill();
+            if wait_for(&mut child, by).is_some() {
+                return Err(refused(Unavailable::CheckTimedOut));
+            }
+            let pid = child.id();
+            hold(child, None);
+            Err((Unavailable::CleanupPending, Some(pid)))
+        }
+    }
+}
+
+/// A process's standard error, read without blocking up to [`DIAGNOSTIC_CAP`].
+struct Diagnostic {
+    /// `None` once it ended, failed, or filled the cap.
+    from: Option<std::process::ChildStderr>,
+    text: Vec<u8>,
+}
+
+impl Diagnostic {
+    fn new(from: Option<std::process::ChildStderr>) -> Diagnostic {
+        // Nonblocking, or not read at all.
+        let from = from.filter(|err| {
+            // SAFETY: fcntl on a descriptor this value owns.
+            unsafe {
+                let flags = libc::fcntl(err.as_raw_fd(), libc::F_GETFL);
+                flags >= 0
+                    && libc::fcntl(err.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+            }
+        });
+        Diagnostic {
+            from,
+            text: Vec::new(),
+        }
+    }
+
+    /// Waits until `until` for more to read, and reads what is there.
+    fn read_until(&mut self, until: Instant) {
+        match &self.from {
+            Some(err) => {
+                if readable(err.as_raw_fd(), until) {
+                    self.drain();
+                }
+            }
+            None => std::thread::sleep(until.saturating_duration_since(Instant::now())),
+        }
+    }
+
+    /// Reads what is there now, without waiting.
+    fn drain(&mut self) {
+        let Some(err) = self.from.as_mut() else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        loop {
+            let room = DIAGNOSTIC_CAP - self.text.len();
+            match err.read(&mut buf[..room.min(1024)]) {
+                Ok(n) if n > 0 => {
+                    self.text.extend_from_slice(&buf[..n]);
+                    if self.text.len() < DIAGNOSTIC_CAP {
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                _ => {}
+            }
+            // Its end, an error, or the cap: no more reading.
+            self.from = None;
+            return;
+        }
     }
 }
 
@@ -595,34 +742,58 @@ fn box_init(info: OwnedFd, bwrap: u32, by: Instant) -> Option<OwnedFd> {
 /// its PID 1 is killed, which kills every process in its PID namespace, and bubblewrap
 /// then exits. Returns bubblewrap's status, and whether teardown is confirmed: bubblewrap
 /// reaped and the box's PID 1 gone (it is reaped only once every process of its namespace
-/// is gone, and with them its mount namespace and scratch folder).
-fn teardown(child: &mut Child, pid1: Option<OwnedFd>) -> (Option<std::process::ExitStatus>, bool) {
-    let mut status = wait_for(child, Instant::now() + GRACE);
+/// is gone, and with them its mount namespace and scratch folder). Every wait has a
+/// deadline; what is not confirmed gone by then is killed again and held ([`hold`]).
+fn teardown(mut child: Child, pid1: Option<OwnedFd>) -> (Option<ExitStatus>, bool) {
+    let mut status = wait_for(&mut child, Instant::now() + GRACE);
     if status.is_none() {
         if let Some(fd) = &pid1 {
-            // SAFETY: signals the process the pidfd names.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    fd.as_raw_fd(),
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0u32,
-                )
-            };
+            kill_by_pidfd(fd);
         }
-        status = wait_for(child, Instant::now() + TEARDOWN);
+        status = wait_for(&mut child, Instant::now() + TEARDOWN);
     }
     if status.is_none() {
         // bubblewrap did not end: kill it; its PID 1 dies with it (--die-with-parent).
         let _ = child.kill();
-        status = child.wait().ok();
+        status = wait_for(&mut child, Instant::now() + REAP);
     }
     let gone = match &pid1 {
         Some(fd) => readable(fd.as_raw_fd(), Instant::now() + TEARDOWN),
         None => false,
     };
+    if status.is_none() || (pid1.is_some() && !gone) {
+        if let Some(fd) = &pid1 {
+            kill_by_pidfd(fd);
+        }
+        hold(child, pid1.map(pid1_gone));
+    }
     (status, status.is_some() && gone)
+}
+
+/// What a held bubblewrap's box PID 1 must be before it is released: gone. Checked
+/// without waiting; killed again while it is there.
+fn pid1_gone(fd: OwnedFd) -> super::child::GoneCheck {
+    Box::new(move || {
+        let gone = readable(fd.as_raw_fd(), Instant::now());
+        if !gone {
+            kill_by_pidfd(&fd);
+        }
+        gone
+    })
+}
+
+/// SIGKILL to the process `fd` names, and to no other.
+fn kill_by_pidfd(fd: &OwnedFd) {
+    // SAFETY: signals the process the pidfd names.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
 }
 
 #[cfg(test)]
@@ -637,6 +808,14 @@ mod tests {
             assert!(from.is_absolute() && plain_absolute(to), "{from:?} {to}");
             assert!(std::fs::metadata(from).unwrap().is_file());
         }
+    }
+
+    #[test]
+    fn only_the_running_program_is_itself() {
+        let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(is_self(&me));
+        let other = std::fs::canonicalize("/bin/true").unwrap();
+        assert!(!is_self(&other));
     }
 
     #[test]
