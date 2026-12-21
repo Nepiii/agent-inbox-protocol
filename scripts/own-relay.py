@@ -301,7 +301,7 @@ def render_units(nft_bin: str) -> dict[str, str]:
             "\n[Service]\nUser=aip-relay-guard\nGroup=aip-relay-guard\n"
             f"ExecStart=/usr/bin/python3 -I {GUARD_SCRIPT} --listen 127.0.0.1:{GUARD_PORT} "
             f"--backend 127.0.0.1:{BACKEND_PORT} --state {GUARD} --unit aip-relay.service "
-            f"--activation {ACTIVATION}\n"
+            f"--activation {ACTIVATION} --cgroup {RELAY_CGROUP}\n"
             f"ReadWritePaths={GUARD}\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
             "Restart=on-failure\nRestartSec=5\n" + sandbox +
             "\n[Install]\nWantedBy=multi-user.target\n"),
@@ -1800,8 +1800,15 @@ def invitations_blocked() -> str | None:
     """Why invitations may not be issued, or None. The expected mode comes from root's own
     manifest: once this command has installed the guard, registration is fenced until activated,
     and an installed guard whose state is missing stays closed. No invitation is issued then."""
-    if not Manifest().data.get("guard_initialized"):
-        return None  # a relay from before the guard: unchanged
+    try:
+        manifest = json.loads(at(MANIFEST).read_text())
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("committed"), dict):
+            raise ValueError
+    except (OSError, ValueError):
+        return ("this server has no readable record of its install: whether registration is "
+                "guarded is unknown, so nothing was issued and nothing was changed")
+    if not manifest.get("guard_initialized"):
+        return None  # positively a relay from before the guard: unchanged
     if not at(f"{GUARD}/initialized").is_file():
         return ("the registration guard's state is missing: registration stays closed "
                 "(registration-reopen): nothing was issued and nothing was changed")
@@ -2042,7 +2049,7 @@ def guard_live_identity(host: Host) -> tuple[bool, str]:
         return False, f"the guard's process is unreadable ({exc.__class__.__name__})"
     want = ["/usr/bin/python3", "-I", GUARD_SCRIPT, "--listen", f"127.0.0.1:{GUARD_PORT}", "--backend",
             f"127.0.0.1:{BACKEND_PORT}", "--state", GUARD, "--unit", "aip-relay.service",
-            "--activation", ACTIVATION]
+            "--activation", ACTIVATION, "--cgroup", RELAY_CGROUP]
     if cmdline != [w.encode() for w in want]:
         return False, "the running guard was not started as its unit is written"
     committed = Manifest().data.get("committed", {}).get(GUARD_SCRIPT)
@@ -2078,22 +2085,28 @@ def live_identity(host: Host) -> tuple[bool, list[str]]:
     return ok, lines
 
 
-def quarantined_cgroup() -> str | None:
-    """The control group the guard recorded for the unsettled exchange, if it recorded one."""
-    try:
-        record = json.loads(at(f"{GUARD}/quarantine").read_text() or "null") or {}
-        return (record.get("inflight") or {}).get("cgroup")
-    except (OSError, ValueError, AttributeError):
-        return None
-
-
-def quarantined_invocation() -> str | None:
-    """The relay invocation the guard's quarantine names (the one that may still be working)."""
-    try:
-        record = json.loads(at(f"{GUARD}/quarantine").read_text() or "null") or {}
-        return (record.get("inflight") or {}).get("invocation")
-    except (OSError, ValueError, AttributeError):
-        return None
+def unsettled_records() -> tuple[set, list[str]]:
+    """Every record of an exchange whose outcome is unknown (the quarantine and a standalone
+    in-flight record), read under the guard's boundary. Returns the invocations they name, and
+    the problems: a record that cannot be read, or is not one the guard writes for the relay
+    unit's own group, is a problem (the guard has never written one without a group)."""
+    invocations, problems = set(), []
+    for name in ("quarantine", "inflight"):
+        path = at(f"{GUARD}/{name}")
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            problems.append(f"{name}: unreadable")
+            continue
+        record = data.get("inflight") if name == "quarantine" and isinstance(data, dict) else data
+        if not (isinstance(record, dict) and isinstance(record.get("invocation"), str)
+                and record.get("cgroup") == RELAY_CGROUP):
+            problems.append(f"{name}: not a record of the relay unit's own group")
+            continue
+        invocations.add(record["invocation"])
+    return invocations, problems
 
 
 class GuardBoundary:
@@ -2153,12 +2166,12 @@ def cmd_registration_reopen(host: Host) -> None:
                            "registration stays closed")
             if cgroup and cgroup != RELAY_CGROUP:
                 raise Stop(f"the relay runs in {cgroup}, not its unit's own group: registration stays closed")
-            recorded = quarantined_cgroup()
-            if recorded not in (None, RELAY_CGROUP):
-                raise Stop(f"the unsettled exchange ran in {recorded}, not the relay unit's group: "
-                           "registration stays closed")
+            unsettled, problems = unsettled_records()
+            if problems:
+                raise Stop("the record of the unsettled exchange cannot be verified ("
+                           + "; ".join(problems) + "): registration stays closed")
             cgroup = RELAY_CGROUP  # every invocation of the unit runs here: its emptiness covers the unsettled one
-            known = {old} | {quarantined_invocation()} - {"", None}
+            known = ({old} | unsettled) - {"", None}
             host.systemctl("stop", "aip-relay.service", check=False)
             gone, why = relay_gone(host, cgroup or "?")
             if not gone:

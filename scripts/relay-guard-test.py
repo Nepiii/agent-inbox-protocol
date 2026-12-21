@@ -23,6 +23,7 @@ g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
 MARKER = "synthetic-invitation-marker"
+GROUP = "/system.slice/aip-relay.service"
 
 
 class FakeRelay:
@@ -34,7 +35,7 @@ class FakeRelay:
         self.drip, self.undefined_end, self.cut = False, False, 0
         self.active = self.peak = self.count = 0
         self.mutex = threading.Lock()
-        self.invocation = ("inv-1", 100)
+        self.invocation = ("inv-1", 100, GROUP)
         self.on_request = None
         relay = self
 
@@ -96,6 +97,7 @@ class FakeRelay:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.server.daemon_threads = True
+        self.server.handle_error = lambda request, address: None  # cut on purpose by some tests
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.port = self.server.server_address[1]
 
@@ -122,6 +124,7 @@ class GuardCase(unittest.TestCase):
         kw = {k: v for k, v in kw.items() if k not in server_kw}
         kw.setdefault("activation", self.activation)
         kw.setdefault("activation_owner", os.getuid())  # root's role in production
+        kw.setdefault("expected_cgroup", GROUP)
         self.guard = g.Guard(("127.0.0.1", self.relay.port), self.state, lambda: self.relay.invocation,
                              log=self.lines.append, **kw)
         self.server = g.BoundedServer(("127.0.0.1", 0), g.make_handler(self.guard), **server_kw)
@@ -237,6 +240,7 @@ class Boundary(GuardCase):
         self.assertEqual(self.call()[0], 200)
         self.assertEqual(seen[0]["invocation"], "inv-1")
         self.assertEqual(seen[0]["pid"], 100)
+        self.assertEqual(seen[0]["cgroup"], GROUP)
         self.assertFalse(Path(self.state, "inflight").exists())
 
 
@@ -263,7 +267,7 @@ class Quarantine(GuardCase):
         self.assert_quarantined("no complete answer")
 
     def test_the_relay_restarted_during_the_exchange(self):
-        self.relay.on_request = lambda: setattr(self.relay, "invocation", ("inv-2", 200))
+        self.relay.on_request = lambda: setattr(self.relay, "invocation", ("inv-2", 200, GROUP))
         self.assertEqual(self.call()[0], 503)
         self.assert_quarantined("invocation changed")
 
@@ -308,21 +312,54 @@ class Bounds(GuardCase):
 
     def test_the_boundary_stays_held_until_an_abandoned_exchange_ends(self):
         self.restart_guard(wait_seconds=0.3)
-        lingering = threading.Thread(target=time.sleep, args=(1.5,), daemon=True)
-        original = self.guard.forward
-
-        def abandon(*a):
-            self.guard.forward = original
-            lingering.start()
-            self.guard.local.dangling = lingering
-            raise TimeoutError("exchange bound")
-        self.guard.forward = abandon
+        finished = self.stub_abandon(1.5)
         self.assertEqual(self.call()[0], 503)
         os.unlink(os.path.join(self.state, "quarantine"))  # as after recovery: only the boundary is left
         self.assertEqual(self.call()[0], 429, "a registration got in while the abandoned exchange lived")
-        lingering.join()
-        time.sleep(0.2)
+        time.sleep(1.5)
+        self.assertEqual(finished and self.call()[0], 200)
+
+    def stub_abandon(self, seconds):
+        """Make the next forward an exchange abandoned at its deadline whose worker lives on."""
+        finished = []
+        original = self.guard.forward
+
+        class Slow:
+            def finish(self):
+                time.sleep(seconds)
+                finished.append(time.monotonic())
+
+        def abandon(*a):
+            self.guard.forward = original
+            self.guard.local.dangling = Slow()
+            raise TimeoutError("exchange bound")
+        self.guard.forward = abandon
+        return finished
+
+    def test_an_abandoned_read_keeps_its_worker_slot_until_it_ends(self):
+        self.restart_guard(workers=1)
+        finished = self.stub_abandon(1.0)
+        first = threading.Thread(target=lambda: self.call("GET", "/_matrix/client/v3/register/available"))
+        first.start()
+        time.sleep(0.3)
+        other = socket.create_connection(("127.0.0.1", self.port))
+        other.sendall(b"GET /_matrix/client/v3/register/available HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn(b" 503 ", other.recv(200), "the slot was free while the abandoned read lived")
+        other.close()
+        first.join()
+        self.assertEqual(len(finished), 1, "the abandoned read was not finished")
+
+    def test_an_abandoned_registration_is_finished_before_the_boundary_is_released(self):
+        self.restart_guard(wait_seconds=0.3)
+        finished = self.stub_abandon(1.0)
+        self.assertEqual(self.call()[0], 503)
+        os.unlink(os.path.join(self.state, "quarantine"))
+        released_before = time.monotonic()
+        self.assertEqual(self.call()[0], 429)
+        time.sleep(1.0)
+        self.assertEqual(len(finished), 1)
         self.assertEqual(self.call()[0], 200)
+        self.assertGreater(finished[0], released_before - 1.0)
 
     def test_an_answer_whose_end_is_not_defined_is_not_definitive(self):
         self.relay.undefined_end = True
@@ -385,6 +422,14 @@ class Closed(GuardCase):
         self.restart_guard(activation=None)
         self.assertEqual(self.call()[0], 503)
         self.assertEqual(self.relay.count, 0)
+
+    def test_a_relay_outside_its_own_group_is_closed(self):
+        for reading in (("inv-1", 100, "/system.slice/other.service"), ("inv-1", 100)):
+            with self.subTest(reading):
+                self.relay.invocation = reading
+                self.assertEqual(self.call()[0], 503)
+        self.assertEqual(self.relay.count, 0)
+        self.assertEqual(self.state_files(), ["initialized"])
 
     def test_an_unknown_relay_invocation_is_closed(self):
         self.relay.invocation = None

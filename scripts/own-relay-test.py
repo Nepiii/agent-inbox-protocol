@@ -234,7 +234,8 @@ class GuardWiring(unittest.TestCase):
         u = r.render_units("/usr/sbin/nft")["aip-relay-guard.service"]
         self.assertIn("User=aip-relay-guard\n", u)
         self.assertIn(f"--listen 127.0.0.1:{r.GUARD_PORT} --backend 127.0.0.1:{r.BACKEND_PORT} "
-                      f"--state {r.GUARD} --unit aip-relay.service --activation {r.ACTIVATION}\n", u)
+                      f"--state {r.GUARD} --unit aip-relay.service --activation {r.ACTIVATION} "
+                      f"--cgroup {r.RELAY_CGROUP}\n", u)
         self.assertIn(f"ReadWritePaths={r.GUARD}\n", u)
         self.assertIn("NoNewPrivileges=yes", u)
         self.assertIn(f"ConditionPathExists=!{r.MARK_INCOMPLETE}", u)
@@ -279,10 +280,15 @@ class GuardWiring(unittest.TestCase):
         r.at(r.ACTIVATION).write_text("1\n")
         os.chmod(r.at(r.ACTIVATION), 0o644)
 
-    def quarantine(self):
+    @staticmethod
+    def record(invocation="inv-0", cgroup=None):
+        return {"invocation": invocation, "pid": 9, "cgroup": cgroup or r.RELAY_CGROUP, "since": 0}
+
+    def quarantine(self, inflight="default"):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
         self.activate()
-        r.at(f"{r.GUARD}/quarantine").write_text('{"why": "synthetic"}\n')
+        rec = self.record() if inflight == "default" else inflight
+        r.at(f"{r.GUARD}/quarantine").write_text(json.dumps({"why": "synthetic", "inflight": rec}) + "\n")
 
     def test_reopen_needs_the_old_relay_gone(self):
         self.quarantine()
@@ -304,7 +310,7 @@ class GuardWiring(unittest.TestCase):
 
     def test_reopen_clears_only_after_both_proofs(self):
         self.quarantine()
-        r.at(f"{r.GUARD}/inflight").write_text("{}\n")
+        r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record("inv-0")) + "\n")
         calls = self.reopen()
         self.assertEqual(r.guard_state(), "open")
         self.assertIn(("stop", "aip-relay.service"), calls)
@@ -324,7 +330,7 @@ class GuardWiring(unittest.TestCase):
 
     def test_reopen_never_activates(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
-        r.at(f"{r.GUARD}/quarantine").write_text("{}\n")
+        r.at(f"{r.GUARD}/quarantine").write_text(json.dumps({"why": "x", "inflight": self.record()}) + "\n")
         self.assertEqual(r.guard_state(), "not activated", "the fence comes before the quarantine")
         self.reopen()
         self.assertFalse(r.at(r.ACTIVATION).exists())
@@ -371,14 +377,14 @@ class GuardWiring(unittest.TestCase):
                          "ControlGroup": r.RELAY_CGROUP, "KillMode": "control-group", **before}
                 with self.assertRaisesRegex(r.Stop, why):
                     self.reopen(before=props)
-        r.at(f"{r.GUARD}/quarantine").write_text('{"inflight": {"invocation": "inv-0", "cgroup": "/x.slice/y"}}\n')
-        with self.assertRaisesRegex(r.Stop, "unsettled exchange ran in /x.slice/y"):
+        self.quarantine(self.record("inv-0", "/x.slice/y"))
+        with self.assertRaisesRegex(r.Stop, "cannot be verified.*own group"):
             self.reopen()
         self.assertEqual(r.guard_state(), "quarantine")
 
     def test_reopen_says_fenced_when_not_activated(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
-        r.at(f"{r.GUARD}/quarantine").write_text("{}\n")
+        r.at(f"{r.GUARD}/quarantine").write_text(json.dumps({"why": "x", "inflight": self.record()}) + "\n")
         lines = []
         self.addCleanup(setattr, r, "say", r.say)
         r.say = lines.append
@@ -403,7 +409,7 @@ class GuardWiring(unittest.TestCase):
         self.quarantine()
         with self.assertRaisesRegex(r.Stop, "not a new one"):
             self.reopen(live=(True, "proven", "inv-1"))
-        r.at(f"{r.GUARD}/quarantine").write_text('{"inflight": {"invocation": "inv-0"}}\n')
+        self.quarantine(self.record("inv-0"))
         with self.assertRaisesRegex(r.Stop, "not a new one"):
             self.reopen(live=(True, "proven", "inv-0"))
         self.assertEqual(r.guard_state(), "quarantine")
@@ -420,6 +426,40 @@ class GuardWiring(unittest.TestCase):
         self.quarantine()
         self.reopen()
         self.assertEqual(self.seen["cgroup"], "/system.slice/aip-relay.service")
+
+    def test_reopen_handles_a_standalone_in_flight_record(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        self.activate()
+        r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record("inv-0")) + "\n")
+        with self.assertRaisesRegex(r.Stop, "not a new one"):
+            self.reopen(live=(True, "proven", "inv-0"))
+        self.reopen()
+        self.assertEqual(r.guard_state(), "open")
+
+    def test_reopen_refuses_records_it_cannot_verify(self):
+        for label, files in {
+                "unreadable in-flight": {"inflight": "not json"},
+                "in-flight without a group": {"inflight": json.dumps({"invocation": "inv-0", "pid": 9})},
+                "quarantine without its in-flight part": {"quarantine": json.dumps({"why": "x", "inflight": None})},
+                "unreadable quarantine": {"quarantine": "{"}}.items():
+            with self.subTest(label):
+                self.setUp()
+                r.at(f"{r.GUARD}/initialized").write_text("1\n")
+                self.activate()
+                for name, text in files.items():
+                    r.at(f"{r.GUARD}/{name}").write_text(text)
+                with self.assertRaisesRegex(r.Stop, "cannot be verified"):
+                    self.reopen()
+                for name, text in files.items():
+                    self.assertEqual(r.at(f"{r.GUARD}/{name}").read_text(), text, "a record was changed")
+
+    def test_invitations_need_positive_evidence_of_the_install(self):
+        r.at(r.MANIFEST).unlink()
+        self.assertRegex(r.invitations_blocked(), "no readable record of its install")
+        r.write_file(r.MANIFEST, "not json", 0o600)
+        self.assertRegex(r.invitations_blocked(), "no readable record")
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": []}), 0o600)
+        self.assertIsNone(r.invitations_blocked(), "a relay from before the guard is unchanged")
 
     def test_reopen_on_an_open_guard_changes_nothing(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
@@ -526,7 +566,7 @@ class GuardIdentity(unittest.TestCase):
                                              "paths": [], "units": [], "users": []}), 0o600)
         argv = ["/usr/bin/python3", "-I", r.GUARD_SCRIPT, "--listen", f"127.0.0.1:{r.GUARD_PORT}", "--backend",
                 f"127.0.0.1:{r.BACKEND_PORT}", "--state", r.GUARD, "--unit", "aip-relay.service",
-                "--activation", r.ACTIVATION]
+                "--activation", r.ACTIVATION, "--cgroup", r.RELAY_CGROUP]
         r.at("/proc/5151/cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
         boot = int(time.time()) - 1000
         r.at("/proc/stat").write_text(f"btime {boot}\n")

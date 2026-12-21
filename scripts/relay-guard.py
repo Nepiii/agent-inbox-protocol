@@ -96,46 +96,37 @@ def sync_dir(folder: str) -> None:
         os.close(fd)
 
 
-def systemd_cgroup(unit: str) -> str | None:
-    """The relay unit's control group, recorded with each exchange (recovery checks it)."""
-    try:
-        out = subprocess.run(["systemctl", "show", "-p", "ControlGroup", "--value", unit],
-                             capture_output=True, text=True, timeout=10, check=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return out or None
-
-
-def systemd_invocation(unit: str) -> tuple[str, int] | None:
-    """The relay unit's current invocation ID and main PID, or None if it is not running or
-    cannot be read (then registration stays closed)."""
+def systemd_invocation(unit: str) -> tuple[str, int, str] | None:
+    """One reading of the relay unit: its invocation ID, main PID and control group, or None if
+    it is not running or cannot be read (then registration stays closed)."""
     try:
         out = subprocess.run(["systemctl", "show", "-p", "InvocationID", "-p", "MainPID",
-                              "-p", "ActiveState", unit], capture_output=True, text=True,
-                             timeout=10, check=True).stdout
+                              "-p", "ActiveState", "-p", "ControlGroup", unit], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    if props.get("ActiveState") != "active" or not props.get("InvocationID"):
+    if props.get("ActiveState") != "active" or not props.get("InvocationID") or not props.get("ControlGroup"):
         return None
     try:
         pid = int(props.get("MainPID", "0"))
     except ValueError:
         return None
-    return (props["InvocationID"], pid) if pid > 0 else None
+    return (props["InvocationID"], pid, props["ControlGroup"]) if pid > 0 else None
 
 
 class Guard:
     def __init__(self, backend: tuple[str, int], state: str, invocation, log=None,
                  exchange_seconds: float = EXCHANGE_SECONDS, wait_seconds: float = WAIT_SECONDS,
                  max_waiting: int = MAX_WAITING, activation: str | None = None,
-                 activation_owner: int = 0, cgroup=lambda: None, grace_seconds: float = GRACE_SECONDS):
+                 activation_owner: int = 0, expected_cgroup: str | None = None,
+                 grace_seconds: float = GRACE_SECONDS):
         self.backend = backend
         self.state = state
         self.invocation = invocation
         self.activation = activation
         self.activation_owner = activation_owner
-        self.cgroup = cgroup
+        self.expected_cgroup = expected_cgroup
         self.grace_seconds = grace_seconds
         self.exchange_seconds = exchange_seconds
         self.wait_seconds = wait_seconds
@@ -232,11 +223,11 @@ class Guard:
             def release():
                 for undo in reversed(held):
                     undo()
-            if dangling is not None and dangling.is_alive():
+            if dangling is not None:
                 self.log("guard: an abandoned exchange is still ending; registration stays held")
 
                 def reap():
-                    dangling.join()
+                    dangling.finish()
                     release()
                 threading.Thread(target=reap, daemon=True).start()
             else:
@@ -246,9 +237,9 @@ class Guard:
         if self.closed_reason():
             return closed()
         before = self.invocation()
-        if before is None:
-            return closed()
-        record = {"invocation": before[0], "pid": before[1], "cgroup": self.cgroup(), "since": time.time()}
+        if before is None or len(before) != 3 or before[2] != self.expected_cgroup:
+            return closed()  # not one verified reading of the relay in its own group
+        record = {"invocation": before[0], "pid": before[1], "cgroup": before[2], "since": time.time()}
         try:
             write_durably(self.paths["inflight"], json.dumps(record).encode() + b"\n")
         except OSError:
@@ -312,10 +303,11 @@ class Guard:
             except OSError:
                 pass
             worker.join(self.grace_seconds)
+            abandoned = Abandoned(worker, box, conn, raw)
             if worker.is_alive():
-                self.local.dangling = worker
+                self.local.dangling = abandoned
             else:
-                close_all(box, conn, raw)
+                abandoned.finish()
             raise TimeoutError("exchange bound")
         close_all(box, conn, raw)
         if "error" in box:
@@ -323,13 +315,32 @@ class Guard:
         return box["result"]
 
     def passthrough(self, method, target, headers):
-        """A read-only GET: forwarded without the boundary, still bounded."""
+        """A read-only GET: forwarded without the boundary, still bounded. If its exchange is
+        abandoned at the deadline and its worker lives on, this request's worker slot stays
+        held (this thread waits) until that worker has ended and its resources are closed."""
         if self.closed_reason() == "not initialized":
             return closed()
         try:
             return self.forward(method, target, headers, None)
         except Exception:  # noqa: BLE001
             return unavailable()
+        finally:
+            dangling = getattr(self.local, "dangling", None)
+            self.local.dangling = None
+            if dangling is not None:
+                dangling.finish()
+
+
+class Abandoned:
+    """An exchange cut at its deadline whose worker had not yet ended: finishing it waits for the
+    worker, then closes its answer, connection and socket."""
+
+    def __init__(self, worker, box, conn, raw):
+        self.worker, self.box, self.conn, self.raw = worker, box, conn, raw
+
+    def finish(self) -> None:
+        self.worker.join()
+        close_all(self.box, self.conn, self.raw)
 
 
 def close_all(box: dict, conn, raw) -> None:
@@ -501,6 +512,12 @@ class BoundedServer(http.server.ThreadingHTTPServer):
             self._timers.pop(id(request), None)
             self.slots.release()
 
+    def handle_error(self, request, client_address):
+        """A caller that left mid-way is ordinary: no traceback (and nothing of the request)."""
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, OSError):
+            print(f"guard: request failed ({exc.__class__.__name__})", file=sys.stderr, flush=True)
+
     def request_read(self, request) -> None:
         """The whole request is in: its read deadline no longer applies."""
         timer = getattr(self, "_timers", {}).get(id(request))
@@ -529,10 +546,11 @@ def main(argv=None) -> None:
     p.add_argument("--state", required=True)
     p.add_argument("--unit", required=True)
     p.add_argument("--activation", required=True)
+    p.add_argument("--cgroup", required=True, help="the relay unit's own control group")
     a = p.parse_args(argv)
     listen, backend = parse_hostport(a.listen), parse_hostport(a.backend)
     guard = Guard(backend, a.state, lambda: systemd_invocation(a.unit), activation=a.activation,
-                  cgroup=lambda: systemd_cgroup(a.unit))
+                  expected_cgroup=a.cgroup)
     server = BoundedServer(listen, make_handler(guard))
     guard.log(f"guard: listening on {a.listen}, registration {guard.closed_reason() or 'open'}")
     server.serve_forever()
