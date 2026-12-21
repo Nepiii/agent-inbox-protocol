@@ -85,6 +85,9 @@ BACKEND_PORT = 6167
 GUARD_PORT = 6168                       # the registration guard (scripts/relay-guard.py), loopback
 GUARD = "/var/lib/aip-relay/guard"      # the guard's state, its user only
 GUARD_SCRIPT = f"{LIB}/relay-guard.py"
+ACTIVATION = f"{ETC}/registration-activated"  # root's: the guard reads it and cannot write it
+ACTIVATION_OWNER = 0
+RELAY_CGROUP = "/system.slice/aip-relay.service"  # the relay unit's own control group
 MARK_STOPPED = f"{STATE}/stopped"
 MARK_INCOMPLETE = f"{STATE}/incomplete"
 MANIFEST = f"{STATE}/owned.json"
@@ -297,7 +300,8 @@ def render_units(nft_bin: str) -> dict[str, str]:
             "Requires=aip-relay-firewall.service\n" + guard +
             "\n[Service]\nUser=aip-relay-guard\nGroup=aip-relay-guard\n"
             f"ExecStart=/usr/bin/python3 -I {GUARD_SCRIPT} --listen 127.0.0.1:{GUARD_PORT} "
-            f"--backend 127.0.0.1:{BACKEND_PORT} --state {GUARD} --unit aip-relay.service\n"
+            f"--backend 127.0.0.1:{BACKEND_PORT} --state {GUARD} --unit aip-relay.service "
+            f"--activation {ACTIVATION}\n"
             f"ReadWritePaths={GUARD}\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
             "Restart=on-failure\nRestartSec=5\n" + sandbox +
             "\n[Install]\nWantedBy=multi-user.target\n"),
@@ -946,13 +950,24 @@ def dir_size(p: Path) -> int:
     return total
 
 
+def activated() -> bool:
+    """Protected registration is activated: the activation file is root's own regular file,
+    writable by no one else (as relay-guard.py checks it)."""
+    import stat as _stat
+    try:
+        st = os.lstat(at(ACTIVATION))
+    except OSError:
+        return False
+    return _stat.S_ISREG(st.st_mode) and st.st_uid == ACTIVATION_OWNER and not st.st_mode & 0o022
+
+
 def guard_state() -> str:
     """'open', 'quarantine', 'inflight', 'not initialized' or 'not activated': the guard's own
     reading, in the guard's own order."""
     try:
         if not at(f"{GUARD}/initialized").is_file():
             return "not initialized"
-        if not at(f"{GUARD}/activated").is_file():
+        if not activated():
             return "not activated"
         if at(f"{GUARD}/quarantine").exists():
             return "quarantine"
@@ -1719,14 +1734,19 @@ class AdminOp:
     """One admin operation (Decision 008): lock, mark, stop; private console runs while down;
     then commit and start. Any failure inside leaves the mark, so the relay stays down."""
 
-    def __init__(self, host: Host):
+    def __init__(self, host: Host, precheck=None):
         self.host = host
+        self.precheck = precheck  # under the lock, before the first change; its text stops it
 
     def __enter__(self):
         self.lock = Lock().__enter__()
         if incomplete():
             self.lock.__exit__(None, None, None)
             raise Stop("an unfinished change: run install or rollback first")
+        why = self.precheck() if self.precheck else None
+        if why:
+            self.lock.__exit__(None, None, None)
+            raise Stop(why)
         try:
             marker(MARK_INCOMPLETE, True)
             stop_services(self.host)
@@ -1777,9 +1797,15 @@ def record_invites(entries: list[dict]) -> list[dict]:
 
 
 def invitations_blocked() -> str | None:
-    """Why invitations may not be issued, or None. With the guard installed, registration is
-    fenced until activated, so an invitation could not be used: none is issued (Decision 017)."""
-    if at(GUARD).exists() and not at(f"{GUARD}/activated").is_file():
+    """Why invitations may not be issued, or None. The expected mode comes from root's own
+    manifest: once this command has installed the guard, registration is fenced until activated,
+    and an installed guard whose state is missing stays closed. No invitation is issued then."""
+    if not Manifest().data.get("guard_initialized"):
+        return None  # a relay from before the guard: unchanged
+    if not at(f"{GUARD}/initialized").is_file():
+        return ("the registration guard's state is missing: registration stays closed "
+                "(registration-reopen): nothing was issued and nothing was changed")
+    if not activated():
         return ("registration is fenced until protected registration is activated "
                 "(registration-activate): nothing was issued and nothing was changed")
     return None
@@ -1799,14 +1825,11 @@ def cmd_registration_activate(host: Host) -> None:
 
 
 def cmd_invite(host: Host, days: int) -> None:
-    why = invitations_blocked()
-    if why:
-        raise Stop(why)
     if not sys.stdout.isatty():
         raise Stop("invite shows the token once, on a terminal only: run it at a terminal")
     if not 1 <= days <= 30:
         raise Stop("--days is 1 to 30")
-    with AdminOp(host) as op:
+    with AdminOp(host, precheck=invitations_blocked) as op:
         out = op.console([f"token issue --once --max-age {days}d", "token list"])
         m = ISSUED_RE.search(re.sub(r"\s*\n\s*", " ", out[0]))
         if not m:
@@ -1889,7 +1912,7 @@ STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOM
 
 def unit_props(host: Host, unit: str) -> dict:
     out = host.systemctl("show", "-p", "ActiveState", "-p", "InvocationID", "-p", "MainPID",
-                         "-p", "ControlGroup", unit, check=False).stdout
+                         "-p", "ControlGroup", "-p", "KillMode", unit, check=False).stdout
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
@@ -2018,7 +2041,8 @@ def guard_live_identity(host: Host) -> tuple[bool, str]:
     except (ValueError, OSError) as exc:
         return False, f"the guard's process is unreadable ({exc.__class__.__name__})"
     want = ["/usr/bin/python3", "-I", GUARD_SCRIPT, "--listen", f"127.0.0.1:{GUARD_PORT}", "--backend",
-            f"127.0.0.1:{BACKEND_PORT}", "--state", GUARD, "--unit", "aip-relay.service"]
+            f"127.0.0.1:{BACKEND_PORT}", "--state", GUARD, "--unit", "aip-relay.service",
+            "--activation", ACTIVATION]
     if cmdline != [w.encode() for w in want]:
         return False, "the running guard was not started as its unit is written"
     committed = Manifest().data.get("committed", {}).get(GUARD_SCRIPT)
@@ -2052,6 +2076,15 @@ def live_identity(host: Host) -> tuple[bool, list[str]]:
     ok &= guard_ok
     lines.append(("guard: " if guard_ok else "guard NOT proven: ") + why)
     return ok, lines
+
+
+def quarantined_cgroup() -> str | None:
+    """The control group the guard recorded for the unsettled exchange, if it recorded one."""
+    try:
+        record = json.loads(at(f"{GUARD}/quarantine").read_text() or "null") or {}
+        return (record.get("inflight") or {}).get("cgroup")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def quarantined_invocation() -> str | None:
@@ -2115,6 +2148,16 @@ def cmd_registration_reopen(host: Host) -> None:
             old, cgroup = before.get("InvocationID", ""), before.get("ControlGroup", "")
             if before.get("ActiveState") == "active" and not (old and cgroup):
                 raise Stop("the running relay's invocation or control group is unknown: registration stays closed")
+            if before.get("KillMode") != "control-group":
+                raise Stop("the relay's unit does not stop its whole control group (KillMode): "
+                           "registration stays closed")
+            if cgroup and cgroup != RELAY_CGROUP:
+                raise Stop(f"the relay runs in {cgroup}, not its unit's own group: registration stays closed")
+            recorded = quarantined_cgroup()
+            if recorded not in (None, RELAY_CGROUP):
+                raise Stop(f"the unsettled exchange ran in {recorded}, not the relay unit's group: "
+                           "registration stays closed")
+            cgroup = RELAY_CGROUP  # every invocation of the unit runs here: its emptiness covers the unsettled one
             known = {old} | {quarantined_invocation()} - {"", None}
             host.systemctl("stop", "aip-relay.service", check=False)
             gone, why = relay_gone(host, cgroup or "?")
@@ -2142,8 +2185,12 @@ def cmd_registration_reopen(host: Host) -> None:
             if not at(f"{GUARD}/initialized").is_file():
                 write_guard_file("initialized", b"1\n")
             sync_dir(at(GUARD))
-        say("registration-reopen: done; the relay was restarted and registration is open again "
-            "(nothing was replayed: check accounts for any made before the stop)")
+        if activated():
+            say("registration-reopen: done; the relay was restarted and registration is open again "
+                "(nothing was replayed: check accounts for any made before the stop)")
+        else:
+            say("registration-reopen: recovered; the relay was restarted, and registration stays "
+                "fenced: protected registration is not activated (nothing was replayed)")
 
 
 def teardown(host: Host, confirm=input) -> bool:

@@ -212,6 +212,9 @@ class GuardWiring(unittest.TestCase):
         import shutil
         shutil.rmtree(r.at("/"), ignore_errors=True)
         r.at(r.GUARD).mkdir(parents=True)
+        r.at(r.ETC).mkdir(parents=True)
+        self.addCleanup(setattr, r, "ACTIVATION_OWNER", r.ACTIVATION_OWNER)
+        r.ACTIVATION_OWNER = os.getuid()  # root's role in production
         r.at(r.STATE).mkdir(parents=True, exist_ok=True)
         r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": []}), 0o600)
 
@@ -231,7 +234,7 @@ class GuardWiring(unittest.TestCase):
         u = r.render_units("/usr/sbin/nft")["aip-relay-guard.service"]
         self.assertIn("User=aip-relay-guard\n", u)
         self.assertIn(f"--listen 127.0.0.1:{r.GUARD_PORT} --backend 127.0.0.1:{r.BACKEND_PORT} "
-                      f"--state {r.GUARD} --unit aip-relay.service", u)
+                      f"--state {r.GUARD} --unit aip-relay.service --activation {r.ACTIVATION}\n", u)
         self.assertIn(f"ReadWritePaths={r.GUARD}\n", u)
         self.assertIn("NoNewPrivileges=yes", u)
         self.assertIn(f"ConditionPathExists=!{r.MARK_INCOMPLETE}", u)
@@ -254,7 +257,7 @@ class GuardWiring(unittest.TestCase):
         host = FakeHost({})
         host.systemctl = lambda *a, check=True: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")
         before = before or {"ActiveState": "active", "InvocationID": "inv-1", "MainPID": "10",
-                            "ControlGroup": "/system.slice/aip-relay.service"}
+                            "ControlGroup": r.RELAY_CGROUP, "KillMode": "control-group"}
         after = after or (lambda: {"ActiveState": "active", "InvocationID": live[2], "MainPID": "20"})
         for name in ("relay_gone", "relay_live_identity", "GUARD_WAIT", "RELAY_PROOF_SECONDS", "unit_props"):
             self.addCleanup(setattr, r, name, getattr(r, name))
@@ -272,9 +275,13 @@ class GuardWiring(unittest.TestCase):
         self.seen = seen
         return calls
 
+    def activate(self):
+        r.at(r.ACTIVATION).write_text("1\n")
+        os.chmod(r.at(r.ACTIVATION), 0o644)
+
     def quarantine(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
-        r.at(f"{r.GUARD}/activated").write_text("1\n")
+        self.activate()
         r.at(f"{r.GUARD}/quarantine").write_text('{"why": "synthetic"}\n')
 
     def test_reopen_needs_the_old_relay_gone(self):
@@ -320,28 +327,76 @@ class GuardWiring(unittest.TestCase):
         r.at(f"{r.GUARD}/quarantine").write_text("{}\n")
         self.assertEqual(r.guard_state(), "not activated", "the fence comes before the quarantine")
         self.reopen()
-        self.assertFalse(r.at(f"{r.GUARD}/activated").exists())
+        self.assertFalse(r.at(r.ACTIVATION).exists())
         self.assertEqual(r.guard_state(), "not activated")
+
+    def invite_attempt(self):
+        """invite through the real AdminOp: the refusal must come before its first change."""
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": [],
+                                             "guard_initialized": True}), 0o600)
+        self.addCleanup(setattr, r, "Console", r.Console)
+        r.Console = lambda *a, **k: (_ for _ in ()).throw(AssertionError("console reached"))
+        self.addCleanup(setattr, r, "stop_services", r.stop_services)
+        r.stop_services = lambda *a, **k: (_ for _ in ()).throw(AssertionError("services stopped"))
+        stdout = sys.stdout
+        self.addCleanup(setattr, sys, "stdout", stdout)
+        sys.stdout = type("Tty", (), {"isatty": lambda self: True, "write": stdout.write, "flush": stdout.flush})()
+        with self.assertRaises(r.Stop) as cm:
+            r.cmd_invite(FakeHost({}), 7)
+        self.assertFalse(r.at(r.MARK_INCOMPLETE).exists(), "the relay was marked before the refusal")
+        return str(cm.exception)
 
     def test_invitations_are_blocked_while_fenced_before_any_change(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
-        calls = []
-        self.addCleanup(setattr, r, "AdminOp", r.AdminOp)
-        r.AdminOp = lambda host: calls.append("console") or (_ for _ in ()).throw(AssertionError("console reached"))
-        with self.assertRaisesRegex(r.Stop, "fenced.*nothing was issued"):
-            r.cmd_invite(FakeHost({}), 7)
-        self.assertEqual(calls, [])
+        self.assertRegex(self.invite_attempt(), "fenced.*nothing was issued")
+
+    def test_an_installed_guard_with_its_state_missing_blocks_invitations(self):
+        import shutil
+        shutil.rmtree(r.at(r.GUARD))
+        self.assertRegex(self.invite_attempt(), "state is missing.*nothing was issued")
+
+    def test_an_activation_the_guard_could_have_written_does_not_count(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        self.activate()
+        os.chmod(r.at(r.ACTIVATION), 0o664)
+        self.assertEqual(r.guard_state(), "not activated")
+        self.assertRegex(self.invite_attempt(), "fenced")
+
+    def test_reopen_refuses_another_kill_mode_or_group(self):
+        self.quarantine()
+        for before, why in (({"KillMode": "process"}, "KillMode"),
+                            ({"ControlGroup": "/system.slice/other.service"}, "not its unit's own group")):
+            with self.subTest(why):
+                props = {"ActiveState": "active", "InvocationID": "inv-1", "MainPID": "10",
+                         "ControlGroup": r.RELAY_CGROUP, "KillMode": "control-group", **before}
+                with self.assertRaisesRegex(r.Stop, why):
+                    self.reopen(before=props)
+        r.at(f"{r.GUARD}/quarantine").write_text('{"inflight": {"invocation": "inv-0", "cgroup": "/x.slice/y"}}\n')
+        with self.assertRaisesRegex(r.Stop, "unsettled exchange ran in /x.slice/y"):
+            self.reopen()
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_says_fenced_when_not_activated(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.at(f"{r.GUARD}/quarantine").write_text("{}\n")
+        lines = []
+        self.addCleanup(setattr, r, "say", r.say)
+        r.say = lines.append
+        self.reopen()
+        self.assertIn("stays fenced", lines[-1])
+        self.assertNotIn("open again", lines[-1])
 
     def test_activation_is_refused_by_this_version(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
         with self.assertRaisesRegex(r.Stop, "cannot be activated.*nothing was changed"):
             r.cmd_registration_activate(FakeHost({}))
-        self.assertFalse(r.at(f"{r.GUARD}/activated").exists())
+        self.assertFalse(r.at(r.ACTIVATION).exists())
 
     def test_reopen_needs_the_old_control_group_known(self):
         self.quarantine()
         with self.assertRaisesRegex(r.Stop, "control group is unknown"):
-            self.reopen(before={"ActiveState": "active", "InvocationID": "inv-1", "MainPID": "10", "ControlGroup": ""})
+            self.reopen(before={"ActiveState": "active", "InvocationID": "inv-1", "MainPID": "10", "ControlGroup": "",
+                                "KillMode": "control-group"})
         self.assertEqual(r.guard_state(), "quarantine")
 
     def test_reopen_needs_a_new_invocation(self):
@@ -368,7 +423,7 @@ class GuardWiring(unittest.TestCase):
 
     def test_reopen_on_an_open_guard_changes_nothing(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
-        r.at(f"{r.GUARD}/activated").write_text("1\n")
+        self.activate()
         self.assertEqual(self.reopen(), [])
 
 
@@ -470,7 +525,8 @@ class GuardIdentity(unittest.TestCase):
         r.write_file(r.MANIFEST, json.dumps({"committed": {r.GUARD_SCRIPT: r.sha256_file(r.at(r.GUARD_SCRIPT))},
                                              "paths": [], "units": [], "users": []}), 0o600)
         argv = ["/usr/bin/python3", "-I", r.GUARD_SCRIPT, "--listen", f"127.0.0.1:{r.GUARD_PORT}", "--backend",
-                f"127.0.0.1:{r.BACKEND_PORT}", "--state", r.GUARD, "--unit", "aip-relay.service"]
+                f"127.0.0.1:{r.BACKEND_PORT}", "--state", r.GUARD, "--unit", "aip-relay.service",
+                "--activation", r.ACTIVATION]
         r.at("/proc/5151/cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
         boot = int(time.time()) - 1000
         r.at("/proc/stat").write_text(f"btime {boot}\n")

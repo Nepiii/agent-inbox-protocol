@@ -31,7 +31,7 @@ class FakeRelay:
 
     def __init__(self):
         self.delay, self.hang, self.oversize = 0.2, False, False
-        self.drip, self.undefined_end = False, False
+        self.drip, self.undefined_end, self.cut = False, False, 0
         self.active = self.peak = self.count = 0
         self.mutex = threading.Lock()
         self.invocation = ("inv-1", 100)
@@ -65,11 +65,16 @@ class FakeRelay:
                     if relay.drip:
                         self.send_response(200)
                         self.send_header("Content-Length", "64")
+                        if relay.drip == "close":
+                            self.send_header("Connection", "close")  # the response takes the socket
                         self.end_headers()
-                        for _ in range(64):
-                            self.wfile.write(b" ")
-                            self.wfile.flush()
-                            time.sleep(0.05)
+                        try:
+                            for _ in range(64):
+                                self.wfile.write(b" ")
+                                self.wfile.flush()
+                                time.sleep(0.05)
+                        except OSError:
+                            relay.cut += 1
                         return
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -105,7 +110,9 @@ class GuardCase(unittest.TestCase):
         self.state = os.path.join(self.dir, "state")
         os.mkdir(self.state, 0o700)
         Path(self.state, "initialized").write_text("1\n")
-        Path(self.state, "activated").write_text("1\n")
+        self.activation = os.path.join(self.dir, "registration-activated")
+        Path(self.activation).write_text("1\n")
+        os.chmod(self.activation, 0o644)
         self.relay = FakeRelay()
         self.lines = []
         self.start_guard()
@@ -113,6 +120,8 @@ class GuardCase(unittest.TestCase):
     def start_guard(self, **kw):
         server_kw = {k: kw[k] for k in ("workers", "read_seconds") if k in kw}
         kw = {k: v for k, v in kw.items() if k not in server_kw}
+        kw.setdefault("activation", self.activation)
+        kw.setdefault("activation_owner", os.getuid())  # root's role in production
         self.guard = g.Guard(("127.0.0.1", self.relay.port), self.state, lambda: self.relay.invocation,
                              log=self.lines.append, **kw)
         self.server = g.BoundedServer(("127.0.0.1", 0), g.make_handler(self.guard), **server_kw)
@@ -187,7 +196,7 @@ class Boundary(GuardCase):
             t.join()
         self.assertEqual(self.relay.peak, 1)
         self.assertEqual(results.count(200), 6)
-        self.assertEqual(self.state_files(), ["activated", "initialized"])
+        self.assertEqual(self.state_files(), ["initialized"])
 
     def test_a_caller_that_leaves_does_not_end_the_exchange(self):
         self.relay.delay = 1.0
@@ -200,7 +209,7 @@ class Boundary(GuardCase):
         self.assertEqual(self.call()[0], 200)
         self.assertGreater(time.monotonic() - started, 0.5, "the second exchange did not wait for the first")
         self.assertEqual(self.relay.peak, 1)
-        self.assertEqual(self.state_files(), ["activated", "initialized"])
+        self.assertEqual(self.state_files(), ["initialized"])
 
     def test_admission_is_bounded(self):
         self.restart_guard(max_waiting=1, wait_seconds=0.5)
@@ -288,6 +297,33 @@ class Bounds(GuardCase):
         self.assertLess(time.monotonic() - started, 2.0, "the bound was per operation, not for the whole")
         self.assertTrue(Path(self.state, "quarantine").exists())
 
+    def test_the_deadline_cuts_the_relay_connection_whoever_holds_it(self):
+        self.restart_guard(exchange_seconds=1.0)
+        self.relay.drip = "close"
+        workers = threading.active_count()
+        self.assertEqual(self.call()[0], 503)
+        time.sleep(1.0)
+        self.assertEqual(self.relay.cut, 1, "the relay's side of the exchange was not cut")
+        self.assertLessEqual(threading.active_count(), workers + 1, "the exchange's worker lingers")
+
+    def test_the_boundary_stays_held_until_an_abandoned_exchange_ends(self):
+        self.restart_guard(wait_seconds=0.3)
+        lingering = threading.Thread(target=time.sleep, args=(1.5,), daemon=True)
+        original = self.guard.forward
+
+        def abandon(*a):
+            self.guard.forward = original
+            lingering.start()
+            self.guard.local.dangling = lingering
+            raise TimeoutError("exchange bound")
+        self.guard.forward = abandon
+        self.assertEqual(self.call()[0], 503)
+        os.unlink(os.path.join(self.state, "quarantine"))  # as after recovery: only the boundary is left
+        self.assertEqual(self.call()[0], 429, "a registration got in while the abandoned exchange lived")
+        lingering.join()
+        time.sleep(0.2)
+        self.assertEqual(self.call()[0], 200)
+
     def test_an_answer_whose_end_is_not_defined_is_not_definitive(self):
         self.relay.undefined_end = True
         self.assertEqual(self.call()[0], 503)
@@ -335,16 +371,26 @@ class Closed(GuardCase):
         self.assertEqual(self.relay.count, 0)
 
     def test_registration_is_fenced_until_activated(self):
-        os.unlink(os.path.join(self.state, "activated"))
+        os.unlink(self.activation)
         self.assertEqual(self.call()[0], 503)
         self.assertEqual(self.relay.count, 0)
         self.assertEqual(self.call("GET", "/_matrix/client/v3/register/available")[0], 200)
+
+    def test_only_an_activation_the_service_cannot_have_made_counts(self):
+        os.chmod(self.activation, 0o664)  # writable by its group
+        self.assertEqual(self.call()[0], 503)
+        os.chmod(self.activation, 0o644)
+        self.restart_guard(activation_owner=os.getuid() + 1)  # owned by someone else than root's stand-in
+        self.assertEqual(self.call()[0], 503)
+        self.restart_guard(activation=None)
+        self.assertEqual(self.call()[0], 503)
+        self.assertEqual(self.relay.count, 0)
 
     def test_an_unknown_relay_invocation_is_closed(self):
         self.relay.invocation = None
         self.assertEqual(self.call()[0], 503)
         self.assertEqual(self.relay.count, 0)
-        self.assertEqual(self.state_files(), ["activated", "initialized"])
+        self.assertEqual(self.state_files(), ["initialized"])
 
     def test_an_unwritable_state_keeps_registration_closed(self):
         if os.geteuid() == 0:

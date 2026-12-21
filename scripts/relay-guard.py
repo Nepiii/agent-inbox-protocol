@@ -22,8 +22,9 @@ and the relay, on loopback only, and is the one way registration reaches the rel
   is gone and a new, healthy one runs. Nothing is retried or replayed.
 - Missing expected state is closed, not fresh: without <state>/initialized (written by install)
   registration is refused.
-- Registration is fenced until activated: without <state>/activated, written only by
-  `own-relay.py registration-activate` once its readiness checks pass, every POST register is
+- Registration is fenced until activated: without the activation file (--activation, owned by
+  root and writable by no one else, so this service cannot make it; written only by
+  `own-relay.py registration-activate` once its readiness checks pass) every POST register is
   refused. Recovery never activates.
 
 It logs one line per request: method, route, status, milliseconds; never the query, headers or
@@ -59,6 +60,8 @@ WAIT_SECONDS = 10.0             # for the boundary
 MAX_WAITING = 8                 # admission: more are refused at once
 MAX_WORKERS = 32                # connections served at once; more are refused before any read
 READ_SECONDS = 10.0             # to receive a whole request (headers and body)
+WRITE_SECONDS = 10.0            # for each write of an answer to a caller
+GRACE_SECONDS = 5.0             # for an exchange's worker to end once its socket is shut
 PASS_REQUEST = ("content-type", "authorization", "user-agent", "x-forwarded-for", "accept", "host")
 PASS_RESPONSE = ("content-type", "retry-after")
 
@@ -93,6 +96,16 @@ def sync_dir(folder: str) -> None:
         os.close(fd)
 
 
+def systemd_cgroup(unit: str) -> str | None:
+    """The relay unit's control group, recorded with each exchange (recovery checks it)."""
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "ControlGroup", "--value", unit],
+                             capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out or None
+
+
 def systemd_invocation(unit: str) -> tuple[str, int] | None:
     """The relay unit's current invocation ID and main PID, or None if it is not running or
     cannot be read (then registration stays closed)."""
@@ -115,17 +128,23 @@ def systemd_invocation(unit: str) -> tuple[str, int] | None:
 class Guard:
     def __init__(self, backend: tuple[str, int], state: str, invocation, log=None,
                  exchange_seconds: float = EXCHANGE_SECONDS, wait_seconds: float = WAIT_SECONDS,
-                 max_waiting: int = MAX_WAITING):
+                 max_waiting: int = MAX_WAITING, activation: str | None = None,
+                 activation_owner: int = 0, cgroup=lambda: None, grace_seconds: float = GRACE_SECONDS):
         self.backend = backend
         self.state = state
         self.invocation = invocation
+        self.activation = activation
+        self.activation_owner = activation_owner
+        self.cgroup = cgroup
+        self.grace_seconds = grace_seconds
         self.exchange_seconds = exchange_seconds
         self.wait_seconds = wait_seconds
         self.lock = threading.Lock()
         self.admission = threading.BoundedSemaphore(max_waiting)
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self.local = threading.local()
         self.paths = {name: os.path.join(state, name)
-                      for name in ("initialized", "activated", "inflight", "quarantine", "boundary.lock")}
+                      for name in ("initialized", "inflight", "quarantine", "boundary.lock")}
         self.startup()
 
     # ---------------------------------------------------------------- state
@@ -157,7 +176,7 @@ class Guard:
         try:
             if not os.path.isfile(self.paths["initialized"]):
                 return "not initialized"
-            if not os.path.isfile(self.paths["activated"]):
+            if not self.activated():
                 return "not activated"
             for name in ("quarantine", "inflight"):
                 if os.path.lexists(self.paths[name]):
@@ -166,36 +185,62 @@ class Guard:
             return "state unreadable"
         return None
 
+    def activated(self) -> bool:
+        """The activation file exists, is a regular file owned by the expected owner (root), and
+        nobody else may write it: this service cannot have made it."""
+        if not self.activation:
+            return False
+        try:
+            st = os.lstat(self.activation)
+        except OSError:
+            return False
+        import stat as _stat
+        return (_stat.S_ISREG(st.st_mode) and st.st_uid == self.activation_owner
+                and not st.st_mode & 0o022)
+
     # ---------------------------------------------------------------- the boundary
 
     def exchange(self, method: str, target: str, headers: dict, body: bytes):
-        """One POST register under the boundary. Returns (status, headers, body)."""
+        """One POST register under the boundary. Returns (status, headers, body). The boundary,
+        and the admission slot, stay held until the exchange with the relay has really ended."""
         if not self.admission.acquire(blocking=False):
             return busy()
+        held = [self.admission.release]
         try:
             deadline = time.monotonic() + self.wait_seconds
             if not self.lock.acquire(timeout=self.wait_seconds):
                 return busy()
+            held.append(self.lock.release)
             try:
                 fd = os.open(self.paths["boundary.lock"], os.O_RDWR | os.O_CREAT, 0o600)
             except OSError:
-                self.lock.release()
                 return closed()
-            try:
-                while True:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            return busy()
-                        time.sleep(0.05)
-                return self.under_boundary(method, target, headers, body)
-            finally:
-                os.close(fd)  # releases the flock
-                self.lock.release()
+            held.append(lambda: os.close(fd))  # releases the flock
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        return busy()
+                    time.sleep(0.05)
+            return self.under_boundary(method, target, headers, body)
         finally:
-            self.admission.release()
+            dangling = getattr(self.local, "dangling", None)
+            self.local.dangling = None
+
+            def release():
+                for undo in reversed(held):
+                    undo()
+            if dangling is not None and dangling.is_alive():
+                self.log("guard: an abandoned exchange is still ending; registration stays held")
+
+                def reap():
+                    dangling.join()
+                    release()
+                threading.Thread(target=reap, daemon=True).start()
+            else:
+                release()
 
     def under_boundary(self, method, target, headers, body):
         if self.closed_reason():
@@ -203,7 +248,7 @@ class Guard:
         before = self.invocation()
         if before is None:
             return closed()
-        record = {"invocation": before[0], "pid": before[1], "since": time.time()}
+        record = {"invocation": before[0], "pid": before[1], "cgroup": self.cgroup(), "since": time.time()}
         try:
             write_durably(self.paths["inflight"], json.dumps(record).encode() + b"\n")
         except OSError:
@@ -226,16 +271,20 @@ class Guard:
 
     def forward(self, method, target, headers, body):
         """Send to the relay and read its whole answer, within an absolute wall-clock bound
-        enforced from outside the exchange: at the deadline its socket is shut and the exchange
-        counts as unknown. Only an answer whose end is defined (Content-Length, or chunked to
-        its last chunk) and of bounded size is definitive."""
+        enforced from outside the exchange. The guard opens the socket itself and keeps it, so
+        shutting it at the deadline ends the exchange whichever object holds it then. Only an
+        answer whose end is defined (Content-Length, or chunked to its last chunk) and of
+        bounded size is definitive."""
         box: dict = {}
+        started = time.monotonic()
+        raw = socket.create_connection(self.backend, timeout=self.exchange_seconds)
         conn = http.client.HTTPConnection(*self.backend, timeout=self.exchange_seconds)
+        conn.sock = raw
 
         def run():
             try:
                 conn.request(method, target, body=body, headers=headers)
-                resp = conn.getresponse()
+                resp = box["response"] = conn.getresponse()
                 if resp.length is None and not resp.chunked:
                     raise ValueError("an answer whose end is not defined")
                 chunks, size = [], 0
@@ -256,16 +305,19 @@ class Guard:
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
-        worker.join(self.exchange_seconds)
+        worker.join(max(0.0, self.exchange_seconds - (time.monotonic() - started)))
         if worker.is_alive():
             try:
-                if conn.sock is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
+                raw.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            conn.close()
+            worker.join(self.grace_seconds)
+            if worker.is_alive():
+                self.local.dangling = worker
+            else:
+                close_all(box, conn, raw)
             raise TimeoutError("exchange bound")
-        conn.close()
+        close_all(box, conn, raw)
         if "error" in box:
             raise box["error"]
         return box["result"]
@@ -278,6 +330,17 @@ class Guard:
             return self.forward(method, target, headers, None)
         except Exception:  # noqa: BLE001
             return unavailable()
+
+
+def close_all(box: dict, conn, raw) -> None:
+    """Close the answer, the connection and the socket: the answer's file holds the socket open
+    otherwise."""
+    for thing in (box.get("response"), conn, raw):
+        try:
+            if thing is not None:
+                thing.close()
+        except OSError:
+            pass
 
 
 def busy():
@@ -364,6 +427,7 @@ def make_handler(guard: Guard):
 
         def answer(self, status, headers, body):
             try:
+                self.request.settimeout(WRITE_SECONDS)  # a caller that never reads cannot hold a worker
                 self.send_response(status)
                 for k, v in headers.items():
                     self.send_header(k, v)
@@ -413,7 +477,8 @@ class BoundedServer(http.server.ThreadingHTTPServer):
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
             try:
-                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                request.setblocking(False)  # never wait on the accept thread
+                request.send(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             except OSError:
                 pass
             self.shutdown_request(request)
@@ -463,9 +528,11 @@ def main(argv=None) -> None:
     p.add_argument("--backend", required=True)
     p.add_argument("--state", required=True)
     p.add_argument("--unit", required=True)
+    p.add_argument("--activation", required=True)
     a = p.parse_args(argv)
     listen, backend = parse_hostport(a.listen), parse_hostport(a.backend)
-    guard = Guard(backend, a.state, lambda: systemd_invocation(a.unit))
+    guard = Guard(backend, a.state, lambda: systemd_invocation(a.unit), activation=a.activation,
+                  cgroup=lambda: systemd_cgroup(a.unit))
     server = BoundedServer(listen, make_handler(guard))
     guard.log(f"guard: listening on {a.listen}, registration {guard.closed_reason() or 'open'}")
     server.serve_forever()
