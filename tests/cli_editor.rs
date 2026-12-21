@@ -26,6 +26,8 @@ use owners::*;
 const WAITING: &str = "* A reply is waiting for you. Type:  review";
 const PASTE_REFUSED: &str = "Pasting is not accepted here. Type your command.";
 const NOT_TYPABLE: &str = "That key or character cannot be used here. Your line was cleared and nothing was sent. Type it again.";
+const KEYS_HINT: &str =
+    "Arrow keys are not used here. Backspace corrects; Ctrl-U or Escape clears the line.";
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 
@@ -392,8 +394,12 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.typed("\r");
     b.wait_rows(&["inbox> ñandú €", "Not a command. Type: help", "inbox>"]);
     // Arrow keys and Tab do nothing, visibly.
-    b.typed("he\x1b[A\x1b[D\tld");
-    b.wait_rows(&["Not a command. Type: help", "inbox> held"]);
+    // The first arrow says, once, what works here; the line is unchanged. Then silent.
+    b.typed("he\x1b[A");
+    b.wait_rows(&["inbox> he", KEYS_HINT, "inbox> he"]);
+    b.typed("\x1b[D\tld\x1b[H");
+    b.wait_rows(&[KEYS_HINT, "inbox> held"]);
+    assert_eq!(b.count(KEYS_HINT), 1);
     b.typed("\x15");
     // A character that cannot be shown faithfully refuses the line, visibly.
     b.typed("peers\u{200b}\r");
@@ -572,6 +578,33 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.typed(&format!("ask pairing-0001 {question}\r"));
     b.wait_count("Asked pairing-0001", 2);
     b.wait_count(&format!("your question \"{question}\""), 1);
+
+    // The Escape key alone clears the line; help says how a line is corrected.
+    b.typed("revoke pairing-0001\x1b");
+    b.wait_rows(&[
+        "inbox> revoke pairing-0001",
+        "Escape clears the line. Nothing was sent.",
+        "inbox>",
+    ]);
+    b.typed("help\r");
+    b.wait_rows(&[
+        "At inbox>: Backspace corrects, Ctrl-U or Escape clears the line, Return sends.",
+        "inbox>",
+    ]);
+    let lines = b.screen().lines();
+    let at = lines
+        .iter()
+        .rposition(|l| l == "inbox> revoke pairing-0001")
+        .unwrap();
+    assert_eq!(
+        lines[at + 1..at + 4],
+        [
+            "Escape clears the line. Nothing was sent.",
+            "inbox> help",
+            "Commands:"
+        ],
+        "nothing ran in between"
+    );
 
     // Ctrl-C mid-line stops the session; the terminal is as it was.
     b.typed("hel\x03");

@@ -5057,8 +5057,14 @@ fn run_help() -> String {
             text.push_str(&format!("\n  {usage}\n  {:<30}{}", "", c.about));
         }
     }
+    text.push('\n');
+    text.push_str(EDITING_HELP);
     text
 }
+
+/// How a line is corrected at `inbox> ` (design-ux), the last line of `help`.
+pub const EDITING_HELP: &str =
+    "At inbox>: Backspace corrects, Ctrl-U or Escape clears the line, Return sends.";
 
 impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     pub fn new(input: R, out: W) -> Self {

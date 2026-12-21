@@ -22,8 +22,9 @@
 //!
 //! Keys: printable text, Backspace (one character, the last: a combining mark or a joiner
 //! is removed alone, and the line is drawn again), Ctrl-U, Ctrl-D on an empty line, and
-//! Return. The arrow keys, Home, End, Insert, Delete, Page Up and Down, F1 to F12 and Tab
-//! do nothing. Another key that arrives whole (a complete sequence, a control key) is
+//! Return. The arrow keys, Home, End and Delete do nothing but say, once a session,
+//! [`KEYS_HINT`]; Insert, Page Up and Down, F1 to F12 and Tab do nothing. The Escape key
+//! alone clears the line ([`ESCAPE_CLEARS`]). Another key that arrives whole (a complete sequence, a control key) is
 //! ignored with [`KEY_IGNORED`] and the line kept ([`IGNORE_SINGLE_KEYS`]). A malformed,
 //! incomplete or timed-out sequence, a character that is invisible or misleading
 //! ([`refused`]), invalid UTF-8 and a line over [`MAX_COMMAND`] refuse the whole line:
@@ -41,6 +42,11 @@ pub const MAX_COMMAND: usize = 16 * 1024;
 pub const PASTE_REFUSED: &str = "Pasting is not accepted here. Type your command.";
 /// design-ux's line for a key that is ignored, the line kept.
 pub const KEY_IGNORED: &str = "That key cannot be used here. Your line is unchanged.";
+/// design-ux's line for the Escape key alone: it clears the line.
+pub const ESCAPE_CLEARS: &str = "Escape clears the line. Nothing was sent.";
+/// design-ux's hint, once a session, for an arrow, Home, End or Delete.
+pub const KEYS_HINT: &str =
+    "Arrow keys are not used here. Backspace corrects; Ctrl-U or Escape clears the line.";
 /// design-ux's line for a refused key or character: the line was cleared.
 pub const NOT_TYPABLE: &str = "That key or character cannot be used here. Your line was cleared and nothing was sent. Type it again.";
 /// design-ux's line for a line past [`MAX_COMMAND`].
@@ -123,6 +129,8 @@ pub struct LineEditor {
     resized: bool,
     /// A write to the screen failed: what is shown is not known.
     uncertain: bool,
+    /// [`KEYS_HINT`] was shown this session.
+    hinted: bool,
 }
 
 impl Default for LineEditor {
@@ -136,6 +144,7 @@ impl Default for LineEditor {
             drawn: false,
             resized: false,
             uncertain: false,
+            hinted: false,
         }
     }
 }
@@ -256,7 +265,8 @@ enum Sequence {
     Incomplete,
     /// A key this editor knows (arrows, Home, End, Insert, Delete, Page Up and Down, F1 to
     /// F12), this many bytes: it does nothing.
-    Known(usize),
+    /// `true` for an arrow, Home, End or Delete: keys that move or delete elsewhere.
+    Known(usize, bool),
     /// A complete sequence this editor has no use for, this many bytes.
     Other(usize),
     PasteStart(usize),
@@ -281,10 +291,11 @@ fn sequence(input: &[u8]) -> Sequence {
                         let (params, last) = (&input[2..i], b);
                         return if &input[..n] == PASTE_START {
                             Sequence::PasteStart(n)
-                        } else if known_csi(params, last) {
-                            Sequence::Known(n)
                         } else {
-                            Sequence::Other(n)
+                            match known_csi(params, last) {
+                                Some(moves) => Sequence::Known(n, moves),
+                                None => Sequence::Other(n),
+                            }
                         };
                     }
                     _ => return Sequence::Invalid,
@@ -298,7 +309,8 @@ fn sequence(input: &[u8]) -> Sequence {
         }
         b'O' => match input.get(2) {
             None => Sequence::Incomplete,
-            Some(b'A'..=b'D' | b'H' | b'F' | b'P'..=b'S') => Sequence::Known(3),
+            Some(b'A'..=b'D' | b'H' | b'F') => Sequence::Known(3, true),
+            Some(b'P'..=b'S') => Sequence::Known(3, false),
             Some(0x40..=0x7e) => Sequence::Other(3),
             Some(_) => Sequence::Invalid,
         },
@@ -310,23 +322,27 @@ fn sequence(input: &[u8]) -> Sequence {
 
 /// Arrows, Home, End (with any modifiers), and the `~` keys: Home, Insert, Delete, End,
 /// Page Up, Page Down, F1 to F12.
-fn known_csi(params: &[u8], last: u8) -> bool {
+/// `Some(true)` for a key that moves or deletes in other editors (an arrow, Home, End,
+/// Delete), `Some(false)` for another known key, `None` for an unknown one.
+fn known_csi(params: &[u8], last: u8) -> Option<bool> {
     let digits_and_semicolons = params.iter().all(|b| b.is_ascii_digit() || *b == b';');
     if !digits_and_semicolons {
-        return false;
+        return None;
     }
     match last {
-        b'A'..=b'D' | b'H' | b'F' => true,
+        b'A'..=b'D' | b'H' | b'F' => Some(true),
         b'~' => {
             let first = params.split(|b| *b == b';').next().unwrap_or_default();
-            matches!(
-                std::str::from_utf8(first)
-                    .ok()
-                    .and_then(|n| n.parse::<u8>().ok()),
-                Some(1..=8 | 11..=15 | 17..=21 | 23 | 24)
-            )
+            match std::str::from_utf8(first)
+                .ok()
+                .and_then(|n| n.parse::<u8>().ok())
+            {
+                Some(1 | 3 | 4 | 7 | 8) => Some(true),
+                Some(2 | 5 | 6 | 11..=15 | 17..=21 | 23 | 24) => Some(false),
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -529,8 +545,14 @@ impl LineEditor {
         if !IGNORE_SINGLE_KEYS {
             return self.refuse(NOT_TYPABLE, out);
         }
+        self.say_below(KEY_IGNORED, out);
+    }
+
+    /// `text` said below the line, and the prompt and the same line drawn again on a fresh
+    /// row: the line is unchanged.
+    fn say_below(&mut self, text: &str, out: &mut Output) {
         out.display.push_str(self.below());
-        out.display.push_str(KEY_IGNORED);
+        out.display.push_str(text);
         out.display.push_str("\r\n");
         let cols = self.cols;
         out.display.push_str(&self.draw(cols));
@@ -560,7 +582,10 @@ impl LineEditor {
         self.resize(cols, &mut out);
         match std::mem::replace(&mut self.mode, Mode::Typing) {
             Mode::Typing => {
-                if !self.input.is_empty() {
+                if self.input == [0x1b] {
+                    // The Escape key alone: it clears the line.
+                    self.refuse(ESCAPE_CLEARS, &mut out);
+                } else if !self.input.is_empty() {
                     self.refuse(NOT_TYPABLE, &mut out);
                 }
             }
@@ -665,7 +690,14 @@ impl LineEditor {
             b'\t' => take(self, 1),
             0x1b => match sequence(&self.input) {
                 Sequence::Incomplete => return false,
-                Sequence::Known(n) => take(self, n),
+                Sequence::Known(n, moves) => {
+                    take(self, n);
+                    if moves && !self.hinted {
+                        // Once a session: what corrects and clears here instead.
+                        self.hinted = true;
+                        self.say_below(KEYS_HINT, out);
+                    }
+                }
                 Sequence::Other(n) => {
                     take(self, n);
                     self.ignore(out);
@@ -808,12 +840,74 @@ mod tests {
     #[test]
     fn known_keys_and_tab_do_nothing() {
         let mut editor = drawn();
+        editor.hinted = true;
         let out = typed(
             &mut editor,
             b"he\x1b[A\x1b[D\x1b[1;5C\tl\x1bOP\x1b[3~\x1b[15~\x1b[Hl\x1bOFo",
         );
         assert_eq!(out.display, "hello");
         assert_eq!(editor.line(), "hello");
+    }
+
+    #[test]
+    fn arrows_home_end_and_delete_say_once_what_works_here() {
+        // Tab, Page Up and Down, Insert and the F-keys: silent from the start.
+        let mut editor = drawn();
+        let out = typed(
+            &mut editor,
+            b"ab\t\x1b[5~\x1b[6~\x1b[2~\x1bOP\x1b[15~\x1b[24~",
+        );
+        assert_eq!(out.display, "ab");
+        for key in [
+            &b"\x1b[D"[..],
+            b"\x1b[H",
+            b"\x1b[F",
+            b"\x1b[3~",
+            b"\x1bOA",
+            b"\x1b[1;5C",
+        ] {
+            let mut editor = drawn();
+            typed(&mut editor, b"ab");
+            let out = typed(&mut editor, key);
+            assert_eq!(
+                out.display,
+                format!("\r\n{KEYS_HINT}\r\ninbox> ab"),
+                "{key:?}"
+            );
+            assert!(!out.discard_input);
+            // Then silent, also after a command (the session goes on).
+            assert_eq!(typed(&mut editor, b"\x1b[A\x1b[3~c").display, "c");
+            assert_eq!(typed(&mut editor, b"\r").submitted, line("abc"));
+            editor.clear();
+            editor.draw(80);
+            assert_eq!(typed(&mut editor, b"\x1b[C").display, "");
+        }
+        // Append only: on a fresh row, nothing erased, the line unchanged.
+        let mut editor = drawn();
+        typed(&mut editor, "ask sam 明日".as_bytes());
+        let out = typed(&mut editor, b"\x1b[D");
+        assert_eq!(
+            out.display,
+            format!("\r\n{KEYS_HINT}\r\ninbox> ask sam 明日")
+        );
+        assert_eq!(editor.line(), "ask sam 明日");
+    }
+
+    #[test]
+    fn the_escape_key_alone_clears_the_line() {
+        for first in ["revoke ana", "ask sam 明日"] {
+            let mut editor = drawn();
+            typed(&mut editor, first.as_bytes());
+            assert_eq!(typed(&mut editor, b"\x1b").display, "");
+            let out = editor.timeout(80);
+            assert_eq!(out.display, refused_with(ESCAPE_CLEARS));
+            assert_eq!(editor.line(), "");
+            assert_eq!(out.submitted, None);
+        }
+        // A sequence that never finished is not the Escape key.
+        let mut editor = drawn();
+        typed(&mut editor, b"ab\x1b[");
+        assert_eq!(editor.timeout(80).display, refused_with(NOT_TYPABLE));
     }
 
     #[test]
@@ -842,6 +936,7 @@ mod tests {
     #[test]
     fn a_sequence_split_across_reads_is_one_key() {
         let mut editor = drawn();
+        editor.hinted = true;
         assert_eq!(typed(&mut editor, b"a\x1b").display, "a");
         assert_eq!(editor.wants_timeout(), Some(KEY_WAIT));
         assert_eq!(typed(&mut editor, b"[").display, "");
@@ -852,8 +947,8 @@ mod tests {
 
     #[test]
     fn incomplete_or_malformed_framing_refuses_the_line() {
-        // Timed out: the Escape key alone, a sequence or a character that did not end.
-        for start in [&b"\x1b"[..], b"\x1b[1;", b"\xe2\x82"] {
+        // Timed out: a sequence or a character that did not end.
+        for start in [&b"\x1b[1;"[..], b"\x1bO", b"\xe2\x82"] {
             let mut editor = drawn();
             typed(&mut editor, b"ab");
             typed(&mut editor, start);
