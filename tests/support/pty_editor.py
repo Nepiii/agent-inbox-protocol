@@ -8,6 +8,7 @@ The helper writes lines to its standard output:
   R <hex>      bytes the program wrote to the terminal, exactly as they came
   MODE icanon=<0|1> echo=<0|1>   the terminal's mode once the program has ended
   EXIT <code>  the program's exit status
+On SIGTERM it kills and reaps the program it started, and ends.
 
 Usage: pty_editor.py <columns> <program> [arguments...]   Test helper; not part of the
 program. Synthetic input only.
@@ -16,6 +17,7 @@ import fcntl
 import os
 import pty
 import select
+import signal
 import struct
 import sys
 import termios
@@ -31,6 +33,23 @@ pid, fd = pty.fork()
 if pid == 0:
     resize(0, columns)
     os.execv(args[0], args)
+
+
+def end(_signum, _frame):
+    """Asked to end (the test is over, however it ended): the program this helper
+    started, and only it, is killed and reaped, then the helper ends."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    os._exit(1)
+
+
+signal.signal(signal.SIGTERM, end)
 
 out = sys.stdout
 typed = b""

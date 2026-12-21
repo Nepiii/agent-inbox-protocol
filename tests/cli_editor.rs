@@ -11,6 +11,7 @@ mod common;
 
 use std::{
     io::{BufRead, BufReader, Write},
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -331,10 +332,62 @@ impl OnTerminal {
 
 /// A test that fails stops the helper: its terminal closes, and the program with it.
 impl Drop for OnTerminal {
+    /// The helper is asked to end (it kills and reaps the program it started), then, if
+    /// it has not, killed; it is reaped here. Only these exact processes are signalled.
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: a signal to the exact child this test started and has not reaped.
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let end = Instant::now() + Duration::from_secs(5);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A program on the pty bridge that is stopped when the test ends, passed or failed:
+/// [`Running`] alone stops it only on a failure.
+struct Stopped(Running);
+
+impl std::ops::Deref for Stopped {
+    type Target = Running;
+    fn deref(&self) -> &Running {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Stopped {
+    fn deref_mut(&mut self) -> &mut Running {
+        &mut self.0
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        common::process::stop(&mut self.0.child, Duration::from_secs(5));
+    }
+}
+
+/// The processes whose command line names `folder`: none may outlive the test.
+fn processes_in(folder: &Path) -> Vec<String> {
+    let folder = folder.to_string_lossy().into_owned();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.bytes().all(|b| b.is_ascii_digit()) || name == std::process::id().to_string() {
+            continue;
+        }
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            if cmdline.contains(&folder) {
+                found.push(format!("{name}: {cmdline}"));
+            }
+        }
+    }
+    found
 }
 
 /// What was written, without carriage returns (the terminal adds one before every line
@@ -371,9 +424,20 @@ fn settle() {
 }
 
 /// The screens of design-ux and the boundary of review-security, at a real terminal.
+/// Every process the test started ends with it: none naming its folder remains.
 #[test]
 fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     let root = common::scratch("cli-editor");
+    editor_session(&root);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !processes_in(&root).is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(processes_in(&root), Vec::<String>::new());
+}
+
+fn editor_session(root: &Path) {
+    let root = root.to_path_buf();
     let relay = DevRelay::start(&format!("t-{}-editor", std::process::id()));
     let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
@@ -399,7 +463,7 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
         b.output().contains("\x1b[?2004hinbox> "),
         "pastes are marked at the prompt"
     );
-    let mut a = Running::start_separate(alice.command(&["run"]));
+    let mut a = Stopped(Running::start_separate(alice.command(&["run"])));
     let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
     at = until_active(&mut a, at, true);
 
