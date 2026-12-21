@@ -832,13 +832,28 @@ fn ended_unreaped(pid: libc::pid_t, by: Instant) -> bool {
 
 /// SIGKILL to the group of `pid` (a child not reaped yet, the leader of its own group);
 /// whether that worked: sent, or no process of the group was left to send it to.
+///
+/// On macOS, a group whose only member is its ended, unreaped leader answers `EPERM`, not
+/// `ESRCH` (seen on the Apple silicon runner: `killpg` = -1, errno 1, while
+/// `proc_listpids` still listed the zombie leader and nothing else). That answer counts as
+/// "nothing left to signal" only when the leader is confirmed ended and no other process is
+/// listed in the group; any other refusal is a failure.
 fn kill_group(pid: libc::pid_t, faults: &Faults) -> bool {
     if faults.on(Fault::Killpg) {
         return false;
     }
     // SAFETY: a signal to the group of a child not reaped yet: still its own.
     let r = unsafe { libc::killpg(pid, libc::SIGKILL) };
-    r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    if r == 0 {
+        return true;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => true,
+        Some(libc::EPERM) => {
+            ended_unreaped(pid, Instant::now()) && others_in_group(pid, pid) == Some(0)
+        }
+        _ => false,
+    }
 }
 
 /// The processes of group `pgid` other than `leader`, or `None` when they cannot be
