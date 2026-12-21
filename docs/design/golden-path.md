@@ -505,8 +505,43 @@ To go back to reviewing each reply:  allow ana
 
 Type y to allow automatic replies for these facts.
 Press Return to keep reviewing each reply: y
-ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
+ana's inbox now gets automatic replies about general, from this 1 fact only.
 ```
+
+With two facts listed, the last line ends "from these 2 facts only".
+
+Any answer but `y` allows nothing, and the line after it says what holds, which depends on
+what ana could already receive:
+
+```
+Nothing was allowed. Each reply to ana still waits for you.
+```
+
+when each reply to ana already waited for Sam;
+
+```
+Nothing was allowed. ana still gets no answers from you.
+To let ana ask, with each reply waiting for you:  allow ana
+```
+
+when Sam had not allowed ana at all; and
+
+```
+Nothing was allowed, and nothing changed. Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.
+```
+
+when some replies to ana could already go out this way.
+
+- In the last two cases the screen's final prompt reads "Press Return to leave permissions
+  unchanged:". Only when each reply already waited does it read "Press Return to keep
+  reviewing each reply:".
+- `rules` shows the permissions in force: for each, its scope, whether replies wait or go
+  out, and the number of facts it is bound to. It does not list replies or fact text.
+- In a project other than `general`, the hint carries the project, so that the owner allows
+  the scope they were looking at: `allow ana --project garden`.
+
+Declining a wider permission never withdraws an earlier one, and the line must not read as if
+it did.
 
 When Ana next asks a question these facts answer, she sees the answer at once, in the same
 words as in step 5. Sam's open inbox shows one line, with no content:
