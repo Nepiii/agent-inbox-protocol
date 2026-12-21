@@ -398,8 +398,8 @@ pairing number, with how to name it: `Your contacts: ana, and 1 with no name yet
 (pairing-0002; name it:  rename pairing-0002 <name>).`
 
 When the agent suspends a pairing, `run` prints it once it has finished handling the
-news that caused it: `* Your connection with ana is paused: <the agent's reason>.`, then,
-on its own line, what to do (`  To use it again: revoke it, retire it, and pair again.`). The
+news that caused it: `* Your connection with ana has stopped: <the agent's reason>.`, then,
+on its own line, `  Nothing is sent to ana or accepted from them any more. To use it again: revoke it, retire it, and pair again.` The
 reasons include, for example, a failed check of the peer's identity or device, an
 unexpected member in the pairing room, and full replay capacity (see Limits). A
 suspended pairing sends and accepts nothing more. The line is printed again at each

@@ -2683,7 +2683,12 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(bt, "Nothing was done: the answer was pasted, not typed")
         .1;
-    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    assert!(
+        !b.text()
+            .contains("Accepted, but the name could not be saved"),
+        "{}",
+        b.text()
+    );
     // An answer that is not a completed line (y, then Ctrl-D): nothing accepted.
     b.type_line("accept");
     bt = b.wait_for(bt, "Paste the block you were sent").1;
@@ -2691,7 +2696,12 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "Is it the same, every digit?").1;
     b.type_raw("y\u{4}");
     bt = b.wait_for(bt, "Nothing was done: no answer was typed").1;
-    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    assert!(
+        !b.text()
+            .contains("Accepted, but the name could not be saved"),
+        "{}",
+        b.text()
+    );
     // Again, and this time the y is typed. Then Bob names the contact (Decision 015,
     // 3): a malformed name and the reserved form are refused and asked again.
     b.type_line("accept");
@@ -3071,7 +3081,10 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
         assert!(shown.contains("TTY-MODE icanon=1"), "{shown:?}");
         let (on, off) = (shown.rfind("\x1b[?2004h"), shown.rfind("\x1b[?2004l"));
         assert!(on.is_some() && off > on, "paste marking left on: {shown:?}");
-        assert!(!shown.contains("Accepted as"), "{shown}");
+        assert!(
+            !shown.contains("Accepted, but the name could not be saved"),
+            "{shown}"
+        );
         let (status, _) = bob.once(&["status"], "");
         assert!(status.contains("status: 0 pairings"), "{status}");
     }

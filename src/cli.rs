@@ -6211,17 +6211,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let bytes = crate::pairfile::significant(&bytes);
                 let code = crate::pairfile::code(crate::pairfile::Kind::Acceptance, bytes);
                 let block = crate::pairtext::encode(crate::pairfile::Kind::Acceptance, bytes);
+                // A name that could not be saved: the inbox has stopped, and the block (still
+                // printed below) is sent as usual before it is opened again.
                 let (named, who) = match &name {
-                    Some(name) => (format!("You named this contact {name}"), name.clone()),
+                    Some(name) => (format!("You named this contact {name}. "), name.clone()),
                     None => (
                         format!(
-                            "Accepted as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Send the block below as usual; then quit, open the inbox again and type: rename {pairing_id} <name>"
+                            "Accepted, but the name could not be saved, so your inbox has stopped.\nSend the block below as usual. Then quit, open your inbox again and name this contact:  rename {pairing_id} <name>\n"
                         ),
                         "them".to_owned(),
                     ),
                 };
                 self.say(format!(
-                    "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
+                    "{named}Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
                 ));
             }
             Outcome::FactAdded(project, any_rule) => {
@@ -6302,7 +6304,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "Paired with {name}. They have no permission to receive an answer yet.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
                 )),
                 None => self.say(format!(
-                    "Paired as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Quit, open the inbox again and type: rename {pairing_id} <name>"
+                    "Paired, but the name could not be saved, so your inbox has stopped.\nQuit, then open your inbox again and name this contact:  rename {pairing_id} <name>"
                 )),
             },
             Outcome::Summary(held) => {
@@ -7245,9 +7247,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
-            "* Your connection with {} is paused: {}.\n  To use it again: revoke it, retire it, and pair again.",
-            self.who(pairing_id),
-            inert(reason)
+            "* Your connection with {who} has stopped: {}.\n  Nothing is sent to {who} or accepted from them any more. To use it again: revoke it, retire it, and pair again.",
+            inert(reason),
+            who = self.who(pairing_id),
         ));
     }
 
@@ -7297,7 +7299,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 let who = self.agent_asked_whom(&request_id);
                 let who = if who == AGENT_ASKED_UNKNOWN { "a contact".to_owned() } else { who };
                 format!(
-                    "* A question your agent sent to {who} may not have been sent: it may or may not have been encrypted, and it will not be sent again."
+                    "* A question your agent sent to {who} may not have been sent. It will not be sent again."
                 )
             }
         };
@@ -8907,6 +8909,60 @@ mod tests {
         );
     }
 
+    /// v0.2.1: a contact name that could not be saved stops the inbox; the lines say so,
+    /// keep the steps that are true (the accepter still sends the block printed below),
+    /// and name the contact by its pairing number only to rename it.
+    #[test]
+    fn a_name_not_saved_keeps_the_steps() {
+        let acceptance = crate::pairing::Acceptance {
+            aip: "synthetic".into(),
+            kind: crate::pairing::AcceptanceKind::Acceptance,
+            invite_id: "synthetic-invite".into(),
+            invitee: crate::pairing::Pin {
+                user_id: "@synthetic:relay.test".into(),
+                device_id: "SYNTHETICDEVICE".into(),
+                master_key: "synthetic-master".into(),
+                device_key: "synthetic-device".into(),
+            },
+            room_id: "!synthetic:relay.test".into(),
+        };
+        let mut t = terminal("");
+        t.answer(Outcome::Accepted(
+            "pairing-0002".into(),
+            None,
+            Box::new(acceptance.clone()),
+        ));
+        let out = printed(&t);
+        assert!(
+            out.starts_with(
+                "Accepted, but the name could not be saved, so your inbox has stopped.\n\
+                 Send the block below as usual. Then quit, open your inbox again and name this contact:  rename pairing-0002 <name>\n\
+                 Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n"
+            ),
+            "{out}"
+        );
+        let mut t = terminal("");
+        t.answer(Outcome::Accepted(
+            "pairing-0002".into(),
+            Some("ana".into()),
+            Box::new(acceptance),
+        ));
+        assert!(
+            printed(&t).starts_with(
+                "You named this contact ana. Not paired yet: one more exchange.\n\nSend ana this block"
+            ),
+            "{}",
+            printed(&t)
+        );
+        let mut t = terminal("");
+        t.answer(Outcome::Confirmed("pairing-0002".into(), None));
+        assert_eq!(
+            printed(&t),
+            "Paired, but the name could not be saved, so your inbox has stopped.\n\
+             Quit, then open your inbox again and name this contact:  rename pairing-0002 <name>\n"
+        );
+    }
+
     /// v0.2.1: the agent endpoint's lines name the contact, the owner's template and the
     /// grant's purpose; no request ID, pairing ID or request type.
     #[test]
@@ -8970,9 +9026,9 @@ mod tests {
                  * ana's answer was handed to your agent.\n\
                  * ana's answer could not be handed to your agent: its session had ended. The answer was discarded.\n\
                  * ana's answer arrived after your agent's session had ended. It was discarded.\n\
-                 * A question your agent sent to ana may not have been sent: it may or may not have been encrypted, and it will not be sent again.\n\
+                 * A question your agent sent to ana may not have been sent. It will not be sent again.\n\
                  * A contact's answer was handed to your agent.\n\
-                 * A question your agent sent to a contact may not have been sent: it may or may not have been encrypted, and it will not be sent again.\n"
+                 * A question your agent sent to a contact may not have been sent. It will not be sent again.\n"
             )
         );
         let out = printed(&t);
@@ -8991,7 +9047,7 @@ mod tests {
         Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
         assert_eq!(
             printed(&t),
-            "* Your connection with pairing-0001 is paused: device key differs from the pin.\n  To use it again: revoke it, retire it, and pair again.\n"
+            "* Your connection with pairing-0001 has stopped: device key differs from the pin.\n  Nothing is sent to pairing-0001 or accepted from them any more. To use it again: revoke it, retire it, and pair again.\n"
         );
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
