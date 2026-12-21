@@ -77,11 +77,12 @@ pub(super) fn ask_boxed(
         status: None,
         torn_down: true,
     };
-    // Nothing new starts while a process of an earlier question is not confirmed gone.
-    if !reap_held() {
+    // Nothing new starts while a process of an earlier question is not confirmed gone, nor
+    // after a box whose PID 1 was never known (for the rest of this process).
+    if let Err(why) = reap_held() {
         return Run {
             torn_down: false,
-            ..unavailable(Unavailable::CleanupPending)
+            ..unavailable(why)
         };
     }
     let plan = match plan(profile) {
@@ -356,10 +357,16 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable
             Err(refused(Unavailable::Namespaces))
         }
         Bounded::Ended(..) => Err(refused(Unavailable::Confinement)),
-        Bounded::Killed => Err(refused(Unavailable::CheckTimedOut)),
+        // The check's box has no known PID 1 (it has no --info-fd): once bubblewrap is
+        // killed, nothing proves that box gone, so it is held for good
+        // ([`BoxInit::Unknown`]).
+        Bounded::Killed(child) => {
+            hold(child, BoxInit::Unknown);
+            Err(refused(Unavailable::CheckTimedOut))
+        }
         Bounded::Unreaped(child) => {
             let pid = child.id();
-            hold(child, None);
+            hold(child, BoxInit::Unknown);
             Err((Unavailable::CleanupPending, Some(pid)))
         }
     }
@@ -388,10 +395,11 @@ fn version(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailab
                 found => Err(refused(Unavailable::BubblewrapTooOld { found })),
             }
         }
-        Bounded::Killed => Err(refused(Unavailable::CheckTimedOut)),
+        // `--version` makes no box: a plain process, gone once reaped.
+        Bounded::Killed(_) => Err(refused(Unavailable::CheckTimedOut)),
         Bounded::Unreaped(child) => {
             let pid = child.id();
-            hold(child, None);
+            hold(child, BoxInit::None);
             Err((Unavailable::CleanupPending, Some(pid)))
         }
     }
@@ -420,7 +428,7 @@ enum Bounded {
     /// By itself, with what it wrote before it ended (up to [`DIAGNOSTIC_CAP`]).
     Ended(ExitStatus, Vec<u8>),
     /// It was killed at its deadline (or could not be waited on), and reaped.
-    Killed,
+    Killed(Child),
     /// It was killed, but could not be reaped by the deadline: the caller holds it.
     Unreaped(Child),
 }
@@ -450,7 +458,7 @@ fn run_bounded(mut child: Child, output: Option<OwnedFd>, by: Instant) -> Bounde
         None => {
             let _ = child.kill();
             if wait_for(&mut child, by).is_some() {
-                Bounded::Killed
+                Bounded::Killed(child)
             } else {
                 Bounded::Unreaped(child)
             }
@@ -890,7 +898,7 @@ impl Probes {
         }
         let _ = child.kill();
         if wait_for(&mut child, Instant::now() + REAP).is_none() {
-            hold(child, None);
+            hold(child, BoxInit::None);
         }
         false
     }
@@ -1017,6 +1025,10 @@ fn box_init(info: OwnedFd, bwrap: u32, by: Instant) -> Option<OwnedFd> {
 /// reaped and the box's PID 1 gone (it is reaped only once every process of its namespace
 /// is gone, and with them its mount namespace and scratch folder). Every wait has a
 /// deadline; what is not confirmed gone by then is killed again and held ([`hold`]).
+///
+/// Without the box's PID 1 (`None`), teardown is never confirmed, and the box is held for
+/// the rest of this process ([`BoxInit::Unknown`]) even once bubblewrap is reaped: a
+/// reaped bubblewrap is not proof that the processes of its box are gone.
 fn teardown(mut child: Child, pid1: Option<OwnedFd>) -> (Option<ExitStatus>, bool) {
     let mut status = wait_for(&mut child, Instant::now() + GRACE);
     if status.is_none() {
@@ -1030,15 +1042,14 @@ fn teardown(mut child: Child, pid1: Option<OwnedFd>) -> (Option<ExitStatus>, boo
         let _ = child.kill();
         status = wait_for(&mut child, Instant::now() + REAP);
     }
-    let gone = match &pid1 {
-        Some(fd) => readable(fd.as_raw_fd(), Instant::now() + TEARDOWN),
-        None => false,
+    let Some(pid1) = pid1 else {
+        hold(child, BoxInit::Unknown);
+        return (status, false);
     };
-    if status.is_none() || (pid1.is_some() && !gone) {
-        if let Some(fd) = &pid1 {
-            kill_by_pidfd(fd);
-        }
-        hold(child, pid1);
+    let gone = readable(pid1.as_raw_fd(), Instant::now() + TEARDOWN);
+    if status.is_none() || !gone {
+        kill_by_pidfd(&pid1);
+        hold(child, BoxInit::Known(pid1));
     }
     (status, status.is_some() && gone)
 }
@@ -1057,11 +1068,26 @@ fn kill_by_pidfd(fd: &OwnedFd) {
     };
 }
 
-/// A process the inbox started that was not confirmed gone by its deadline, with the box's
-/// PID 1 if it was known: held, killed, to be reaped later.
+/// What is known of the box a held process started.
+enum BoxInit {
+    /// It started no box (`bwrap --version`, the exec probe's control): gone once reaped.
+    None,
+    /// The box's PID 1, by pidfd: the box is gone once its PID 1 is (every process of a
+    /// PID namespace ends with its PID 1).
+    Known(OwnedFd),
+    /// A box whose PID 1 was never identified (bubblewrap's report missing or not
+    /// verified; the check, which has none). Its processes cannot be proven absent
+    /// without an identity: a reaped bubblewrap, or `--die-with-parent`, is not proof. It
+    /// is never treated as gone; it stays held for the rest of this process, and every
+    /// later boxed question is refused ([`Unavailable::LifecycleUnknown`]).
+    Unknown,
+}
+
+/// A process the inbox started that was not confirmed gone by its deadline, or whose box
+/// cannot be: held, killed, to be reaped later.
 struct Held {
     child: Child,
-    pid1: Option<OwnedFd>,
+    init: BoxInit,
 }
 
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -1070,32 +1096,54 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn hold(child: Child, pid1: Option<OwnedFd>) {
-    held().push(Held { child, pid1 });
+fn hold(child: Child, init: BoxInit) {
+    held().push(Held { child, init });
 }
 
-/// Reaps, without waiting, what was held, and kills again what is still there; true when
-/// nothing is held any more.
-fn reap_held() -> bool {
+/// Reaps, without waiting, what was held, and kills again what is still there. `Ok` when
+/// nothing is held any more; [`Unavailable::LifecycleUnknown`] while a box of unknown
+/// PID 1 is held (for good); otherwise [`Unavailable::CleanupPending`].
+fn reap_held() -> Result<(), Unavailable> {
     let mut held = held();
     held.retain_mut(|h| {
         let reaped = matches!(h.child.try_wait(), Ok(Some(_)));
         if !reaped {
             let _ = h.child.kill();
         }
-        let gone = match &h.pid1 {
-            Some(fd) => {
+        let gone = match &h.init {
+            BoxInit::None => true,
+            BoxInit::Known(fd) => {
                 let gone = readable(fd.as_raw_fd(), Instant::now());
                 if !gone {
                     kill_by_pidfd(fd);
                 }
                 gone
             }
-            None => true,
+            BoxInit::Unknown => false,
         };
         !(reaped && gone)
     });
-    held.is_empty()
+    if held.iter().any(|h| matches!(h.init, BoxInit::Unknown)) {
+        Err(Unavailable::LifecycleUnknown)
+    } else if held.is_empty() {
+        Ok(())
+    } else {
+        Err(Unavailable::CleanupPending)
+    }
+}
+
+/// For the tests only: forgets the held boxes of unknown PID 1 whose bubblewrap is
+/// reaped, after the test has seen for itself that none of their processes is left.
+/// Returns how many were forgotten. Never in a normal build: there, only a new process
+/// ends the refusal.
+#[cfg(feature = "test-support")]
+pub fn forget_unknown_boxes() -> usize {
+    let mut held = held();
+    let before = held.len();
+    held.retain_mut(|h| {
+        !(matches!(h.init, BoxInit::Unknown) && matches!(h.child.try_wait(), Ok(Some(_))))
+    });
+    before - held.len()
 }
 
 fn wait_for(child: &mut Child, by: Instant) -> Option<ExitStatus> {

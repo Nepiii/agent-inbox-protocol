@@ -33,6 +33,8 @@ pub mod wire;
 pub use child::{ask, run_answerer, Run, ANSWERER_ARG};
 #[cfg(feature = "test-support")]
 pub use child::{ask_unboxed, ask_with_hooks, BoundaryStep};
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub use launch::forget_unknown_boxes;
 pub use serve::{serve, ModelFailure, ModelRequest, ModelRoute, Passage, INSTRUCTIONS};
 pub use snapshot::{Snapshot, SnapshotError};
 
@@ -301,6 +303,10 @@ pub enum Unavailable {
     /// A process an earlier box or check left could not be confirmed gone; it is held to
     /// be reaped, and nothing more is started until it is.
     CleanupPending,
+    /// An earlier box's PID 1 was never identified (or a check was killed at its
+    /// deadline), so its processes cannot be proven gone: nothing more is started by this
+    /// process. Only a new process (a restart) ends it.
+    LifecycleUnknown,
 }
 
 impl Unavailable {
@@ -317,6 +323,7 @@ impl Unavailable {
             Unavailable::Confinement => "confinement-failed",
             Unavailable::CheckTimedOut => "check-timed-out",
             Unavailable::CleanupPending => "cleanup-pending",
+            Unavailable::LifecycleUnknown => "lifecycle-unknown",
             Unavailable::ProgramNotSelf => "program-not-self",
         }
     }
@@ -352,7 +359,8 @@ impl Unavailable {
             | Unavailable::ProgramNotSelf
             | Unavailable::Confinement
             | Unavailable::CheckTimedOut
-            | Unavailable::CleanupPending => {
+            | Unavailable::CleanupPending
+            | Unavailable::LifecycleUnknown => {
                 "Automatic answering is not available here: this system cannot run the \
                  closed box. No reply is written for you; each question waits and you choose \
                  the lines."

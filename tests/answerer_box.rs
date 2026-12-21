@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry};
 use agent_inbox::answerer::{
-    ask, BoundaryStep, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, NotHolding, Outcome,
-    Probe, Profile, Run, Snapshot, Unavailable,
+    ask, forget_unknown_boxes, BoundaryStep, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute,
+    NotHolding, Outcome, Probe, Profile, Run, Snapshot, Unavailable,
 };
 use sha2::{Digest, Sha256};
 
@@ -1088,6 +1088,33 @@ exec {real} "$@""#
     fake_bwrap(name, &script).0
 }
 
+/// After a box whose PID 1 was never known: every later question of this process is
+/// refused, with nothing started (not even bubblewrap's `--version`). Only a new process
+/// ends that; this test process uses the test-only hook instead, once it has seen for itself
+/// that no process of that box is left.
+fn refused_until_forgotten(name: &str) {
+    for _ in 0..2 {
+        let (p, log) = fake_bwrap(name, "exit 1");
+        let asked = run_unconfirmed(&p, &Bounds::default(), &Fake::default());
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::BoxUnavailable {
+                why: Unavailable::LifecycleUnknown
+            },
+            "{name}"
+        );
+        assert_eq!(asked.run.pid, None, "{name}");
+        assert!(asked.calls.is_empty(), "{name}");
+        assert!(!log.exists(), "{name}: nothing started");
+        assert!(
+            !log.with_file_name("versions").exists(),
+            "{name}: nothing started"
+        );
+    }
+    // run_unconfirmed has just checked that no process of a box is left.
+    assert_eq!(forget_unknown_boxes(), 1, "{name}");
+}
+
 #[test]
 fn without_the_boxs_pid_1_nothing_is_sent() {
     if !require_box() {
@@ -1128,6 +1155,8 @@ fn without_the_boxs_pid_1_nothing_is_sent() {
             "{name}: {:?}",
             asked.took
         );
+        // Its box cannot be proven gone: nothing more starts in this process.
+        refused_until_forgotten(name);
     }
 }
 
@@ -1208,9 +1237,12 @@ fn a_check_whose_error_stays_open_ends_by_its_deadline() {
             why: Unavailable::CheckTimedOut
         }
     );
-    // The check's own process was reaped: nothing is held.
+    // The check's own process was reaped: no pid is held.
     assert_eq!(asked.run.pid, None);
     assert!(asked.took < bounds.ready_time, "{:?}", asked.took);
+    // But the check's box has no known PID 1: once bubblewrap was killed, nothing proves it
+    // gone, so nothing more starts in this process.
+    refused_until_forgotten("check-hangs-after");
 
     // The stand-in fails at once, and leaves the same process: its error is read as far
     // as it was written, without waiting for its end.
