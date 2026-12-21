@@ -6,7 +6,9 @@
 //! Each negative test makes the answerer try the forbidden thing (test-only `--test` acts,
 //! compiled only with the `test-support` feature) and checks that it fails; each check
 //! would fail if its control were removed. These tests need a host where the full profile
-//! runs; elsewhere they fail, on purpose, at [`require_box`].
+//! runs; elsewhere they fail, on purpose, at [`require_box`]. A host where the profile is
+//! known not to run says so in `AIP_BOX_EXPECT` (see [`expected`]): there each such test
+//! asserts that exact refusal instead, and passes or fails on it.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
@@ -217,15 +219,60 @@ fn the_answerer() -> u32 {
     inside[0]
 }
 
-/// Fails, with the reason, where the full profile cannot run.
-fn require_box() {
+/// What this host is expected to do with the full profile.
+enum Expect {
+    /// The box runs; any refusal fails the test.
+    Runs,
+    /// The box is refused with exactly this [`Unavailable`] code.
+    Unavailable(String),
+}
+
+/// `AIP_BOX_EXPECT`: unset or `runs` (the default) for [`Expect::Runs`];
+/// `unavailable:<code>` for a host where the profile is known not to run (a CI job sets it,
+/// and says why). Anything else fails the test.
+fn expected() -> Expect {
+    match std::env::var("AIP_BOX_EXPECT") {
+        Err(std::env::VarError::NotPresent) => Expect::Runs,
+        Ok(v) if v == "runs" => Expect::Runs,
+        Ok(v) => match v.strip_prefix("unavailable:") {
+            Some(code) if !code.is_empty() => Expect::Unavailable(code.to_owned()),
+            _ => panic!("AIP_BOX_EXPECT={v:?} is neither `runs` nor `unavailable:<code>`"),
+        },
+        Err(e) => panic!("AIP_BOX_EXPECT: {e}"),
+    }
+}
+
+/// Whether the test goes on to use the box. Where the box is expected to run, it must
+/// run: otherwise the test fails, with the reason. Where `AIP_BOX_EXPECT` names a refusal,
+/// this asserts exactly that refusal, with no pid, no model call and nothing left behind
+/// ([`run`] checks the last two), and returns false: the test then returns, passed.
+#[must_use]
+fn require_box() -> bool {
     let _one = one_at_a_time();
+    let expect = expected();
     let asked = run(&profile("require"));
-    assert!(
-        matches!(asked.run.outcome, Outcome::Answer(_)),
-        "the full profile must run on this host to prove it: {:?}",
-        asked.run.outcome
-    );
+    match expect {
+        Expect::Runs => {
+            assert!(
+                matches!(asked.run.outcome, Outcome::Answer(_)),
+                "the full profile must run on this host to prove it: {:?}",
+                asked.run.outcome
+            );
+            true
+        }
+        Expect::Unavailable(code) => {
+            let Outcome::BoxUnavailable { why } = asked.run.outcome else {
+                panic!(
+                    "AIP_BOX_EXPECT expects the box refused ({code}), got {:?}",
+                    asked.run.outcome
+                )
+            };
+            assert_eq!(why.code(), code, "{why:?}");
+            assert_eq!(asked.run.pid, None, "nothing started");
+            assert!(asked.calls.is_empty(), "no model call");
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -233,7 +280,9 @@ fn require_box() {
 
 #[test]
 fn a_cited_answer_comes_through_the_box() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let asked = run(&profile("positive"));
     let Outcome::Answer(c) = &asked.run.outcome else {
@@ -257,7 +306,9 @@ fn a_cited_answer_comes_through_the_box() {
 
 #[test]
 fn the_answerer_holds_only_standard_descriptors_and_its_socket_and_no_environment() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // A descriptor of this process that is not close-on-exec: neither bubblewrap nor the
     // answerer may keep it.
@@ -375,7 +426,9 @@ impl Drop for SoftLimit {
 #[test]
 fn no_descriptor_but_the_socket_crosses_exec_into_the_box() {
     use std::os::fd::{AsRawFd, RawFd};
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let file = std::fs::File::open(PROGRAM).unwrap();
     // A descriptor of this process that is not close-on-exec, at the lowest free number.
@@ -416,7 +469,9 @@ fn no_descriptor_but_the_socket_crosses_exec_into_the_box() {
 
 #[test]
 fn a_failed_descriptor_boundary_starts_no_box() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     for step in [BoundaryStep::MarkAll, BoundaryStep::ClearSocket] {
         let mut p = profile("boundary-fails");
@@ -436,7 +491,9 @@ fn a_failed_descriptor_boundary_starts_no_box() {
 
 #[test]
 fn no_home_and_no_host_path_is_visible() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let mut p = profile("visible");
     let (rev, _s) = snapshot("visible-rev");
@@ -483,7 +540,9 @@ fn no_home_and_no_host_path_is_visible() {
 
 #[test]
 fn writes_succeed_only_in_the_scratch() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let targets = "/scratch/a,/x,/lib/x,/answerer.x,/scratch/../y";
     let expect = |r: &str| {
@@ -524,7 +583,9 @@ fn writes_succeed_only_in_the_scratch() {
 
 #[test]
 fn nothing_is_left_from_one_question_in_the_next() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let p = acting("marker", &["marker"]);
     let first = report(&run(&p));
@@ -550,21 +611,27 @@ fn killed_by_the_filter(act: &str) {
 
 #[test]
 fn no_socket_can_be_created() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     killed_by_the_filter("socket");
 }
 
 #[test]
 fn no_program_can_be_started() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     killed_by_the_filter("exec");
 }
 
 #[test]
 fn no_thread_or_process_can_be_created() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     killed_by_the_filter("thread");
     killed_by_the_filter("fork");
@@ -572,7 +639,9 @@ fn no_thread_or_process_can_be_created() {
 
 #[test]
 fn no_file_can_be_opened_after_the_filter() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     killed_by_the_filter("open");
 }
@@ -582,7 +651,9 @@ fn no_file_can_be_opened_after_the_filter() {
 
 #[test]
 fn each_probe_that_gets_through_stops_the_question() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     for (name, probe) in [
         ("canary", Probe::Canary),
@@ -604,7 +675,9 @@ fn each_probe_that_gets_through_stops_the_question() {
 
 #[test]
 fn each_failed_control_stops_the_question() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     for probe in [Probe::Canary, Probe::Loopback, Probe::Exec, Probe::Write] {
         let mut p = profile(probe.code());
@@ -621,7 +694,9 @@ fn each_failed_control_stops_the_question() {
 
 #[test]
 fn an_exec_control_that_hangs_fails_by_its_deadline() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // A stand-in for /bin/true that becomes a sleep: the control is killed at its 2 s
     // deadline, and fails.
@@ -646,7 +721,9 @@ fn an_exec_control_that_hangs_fails_by_its_deadline() {
 
 #[test]
 fn the_probes_hold_without_landlock_too() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // Namespaces, binds and the filter alone deny every probe.
     let asked = run(&acting("probes-no-landlock", &["skip-landlock"]));
@@ -659,7 +736,9 @@ fn the_probes_hold_without_landlock_too() {
 
 #[test]
 fn a_probe_that_gets_through_for_real_is_caught() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // The canary's folder bound into the box, and Landlock off: the canary probe reads it.
     let mut p = acting("real-canary", &["skip-landlock"]);
@@ -682,7 +761,9 @@ fn a_probe_that_gets_through_for_real_is_caught() {
 
 #[test]
 fn a_network_that_gets_through_for_real_is_caught() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // The computer's own network namespace, by a test hook, and Landlock off: the loopback
     // probe reaches the inbox's listener.
@@ -705,7 +786,9 @@ fn a_network_that_gets_through_for_real_is_caught() {
 
 #[test]
 fn a_program_that_starts_for_real_is_caught() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // /bin/true bound into the box (its libraries are the answerer's), and Landlock off:
     // the exec probe starts it.
@@ -731,7 +814,9 @@ fn a_program_that_starts_for_real_is_caught() {
 
 #[test]
 fn readiness_that_is_missing_malformed_crashed_or_late_ends_the_question() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let asked = run(&acting("no-ready", &["no-ready"]));
     assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyMissing));
@@ -758,14 +843,26 @@ fn readiness_that_is_missing_malformed_crashed_or_late_ends_the_question() {
 // ---------------------------------------------------------------------------------------
 // Unavailability
 
-/// A stand-in for bubblewrap that logs its arguments, then runs `script`.
+/// A stand-in for bubblewrap that logs its arguments, then runs `script`. Asked
+/// `--version`, it names a version new enough for the profile, and logs nothing.
 fn fake_bwrap(name: &str, script: &str) -> (Profile, PathBuf) {
+    fake_bwrap_version(name, "bubblewrap 0.11.1", script)
+}
+
+/// [`fake_bwrap`], whose `--version` prints `version` (and logs to `versions`, beside
+/// `calls`).
+fn fake_bwrap_version(name: &str, version: &str, script: &str) -> (Profile, PathBuf) {
     let dir = scratch(name);
     let log = dir.join("calls");
+    let versions = dir.join("versions");
     let program = dir.join("bwrap");
     std::fs::write(
         &program,
-        format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", log.display()),
+        format!(
+            "#!/bin/sh\nif [ \"$#\" = 1 ] && [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo '{version}'\n  exit 0\nfi\necho \"$*\" >> '{}'\n{script}\n",
+            versions.display(),
+            log.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(
@@ -832,6 +929,57 @@ fn where_user_namespaces_are_blocked_nothing_is_started() {
 }
 
 #[test]
+fn a_bubblewrap_too_old_for_the_profile_is_named_and_nothing_is_started() {
+    let _one = one_at_a_time();
+    // Ubuntu 22.04's bubblewrap: older than 0.8, so it has no --disable-userns.
+    let (p, log) = fake_bwrap_version("too-old", "bubblewrap 0.6.1", "exit 0");
+    let asked = run(&p);
+    let why = Unavailable::BubblewrapTooOld {
+        found: Some([0, 6, 1]),
+    };
+    assert_eq!(asked.run.outcome, Outcome::BoxUnavailable { why });
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.calls.is_empty());
+    assert!(!log.exists(), "nothing but bwrap --version ran");
+    let versions = log.with_file_name("versions");
+    assert_eq!(
+        std::fs::read_to_string(&versions).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(why.code(), "bubblewrap-too-old");
+    let line = why.line();
+    assert!(line.contains("bubblewrap 0.6.1"), "{line}");
+    assert!(line.contains("0.8 or newer"), "{line}");
+
+    // A version that cannot be read: refused the same way, with none named.
+    let (p, log) = fake_bwrap_version("no-version", "bubblewrap", "exit 0");
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::BubblewrapTooOld { found: None }
+        }
+    );
+    assert!(!log.exists(), "nothing but bwrap --version ran");
+
+    // The control: 0.8.0 goes on to the check (here, one that bubblewrap refuses).
+    let (p, log) = fake_bwrap_version(
+        "version-0-8",
+        "bubblewrap 0.8.0",
+        "echo 'bwrap: setting up uid map: Permission denied' >&2\nexit 1",
+    );
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::Namespaces
+        }
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("__answerer --check"), "{calls}");
+}
+
+#[test]
 fn a_program_that_cannot_be_resolved_is_refused() {
     let _one = one_at_a_time();
     let dir = scratch("not-elf");
@@ -858,7 +1006,9 @@ fn a_program_that_cannot_be_resolved_is_refused() {
 
 #[test]
 fn an_answerer_that_allocates_too_much_is_stopped() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let mut p = acting("alloc", &["alloc"]);
     p.limits.memory = 256 * 1024 * 1024;
@@ -873,7 +1023,9 @@ fn an_answerer_that_allocates_too_much_is_stopped() {
 
 #[test]
 fn an_answerer_that_spins_is_stopped_by_its_cpu_limit() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let mut p = acting("spin", &["spin"]);
     p.limits.cpu_seconds = 1;
@@ -893,7 +1045,9 @@ fn an_answerer_that_spins_is_stopped_by_its_cpu_limit() {
 
 #[test]
 fn an_answerer_that_spins_is_stopped_at_the_wall_clock() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let p = acting("spin-wall", &["spin"]);
     let bounds = Bounds {
@@ -936,7 +1090,9 @@ exec {real} "$@""#
 
 #[test]
 fn without_the_boxs_pid_1_nothing_is_sent() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     // The control: the same stand-in, passing bubblewrap's own report, answers.
     let (p, _) = fake_bwrap("info-control", "exec /usr/bin/bwrap \"$@\"");
@@ -977,7 +1133,9 @@ fn without_the_boxs_pid_1_nothing_is_sent() {
 
 #[test]
 fn a_candidate_from_a_box_not_confirmed_gone_is_discarded() {
-    require_box();
+    if !require_box() {
+        return;
+    }
     let _one = one_at_a_time();
     let mut p = profile("teardown-unconfirmed");
     p.test.teardown_unconfirmed = true;

@@ -44,8 +44,12 @@ const REAP: Duration = Duration::from_secs(1);
 const CHECK_REAP: Duration = Duration::from_millis(500);
 /// How long the exec probe's control may take; then it is killed and has failed.
 const EXEC_CONTROL: Duration = Duration::from_secs(2);
-/// The most of the check's standard error that is kept.
+/// The most of the check's standard error (or of `bwrap --version`'s output) that is kept.
 const DIAGNOSTIC_CAP: usize = 4096;
+/// How long `bwrap --version` may take, reaping included; then it is killed.
+const VERSION_TIME: Duration = Duration::from_secs(2);
+/// The oldest bubblewrap the profile runs with: 0.8.0 added `--disable-userns`.
+const MIN_BWRAP: [u32; 3] = [0, 8, 0];
 
 /// What the full profile needs on this computer: bubblewrap, and the files to bind.
 struct Plan {
@@ -84,7 +88,12 @@ pub(super) fn ask_boxed(
         Ok(plan) => plan,
         Err(why) => return unavailable(why),
     };
-    if let Err((why, held)) = check(&plan, profile, deadline.min(started + bounds.ready_time)) {
+    let check_by = deadline.min(started + bounds.ready_time);
+    // First bubblewrap's version, then the check: a bubblewrap too old for the profile is
+    // named as such, not reported as a namespace it could not set up.
+    if let Err((why, held)) =
+        version(&plan, profile, check_by).and_then(|()| check(&plan, profile, check_by))
+    {
         // A check that could not be reaped by its deadline is held, and reported.
         return Run {
             pid: held,
@@ -340,7 +349,87 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable
     let mut child = command
         .spawn()
         .map_err(|_| refused(Unavailable::Bubblewrap))?;
-    let mut said = Diagnostic::new(child.stderr.take());
+    let said = child.stderr.take().map(OwnedFd::from);
+    match run_bounded(child, said, by) {
+        Bounded::Ended(s, _) if s.success() => Ok(()),
+        Bounded::Ended(_, said) if said.starts_with(b"bwrap:") => {
+            Err(refused(Unavailable::Namespaces))
+        }
+        Bounded::Ended(..) => Err(refused(Unavailable::Confinement)),
+        Bounded::Killed => Err(refused(Unavailable::CheckTimedOut)),
+        Bounded::Unreaped(child) => {
+            let pid = child.id();
+            hold(child, None);
+            Err((Unavailable::CleanupPending, Some(pid)))
+        }
+    }
+}
+
+/// Runs `bwrap --version` under the check's contract (an empty environment, the resource
+/// limits, no descriptor but the standard ones, its output read only as it comes and
+/// capped, killed and reaped by its deadline: [`VERSION_TIME`], within `by`), and refuses a
+/// bubblewrap older than [`MIN_BWRAP`], or one whose version cannot be read
+/// ([`bwrap_version`]).
+fn version(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable, Option<u32>)> {
+    let refused = |why| (why, None);
+    let boundary = Boundary::new(None, None).map_err(|_| refused(Unavailable::Bubblewrap))?;
+    let mut command = Command::new(&plan.bwrap);
+    command.arg("--version");
+    prepare(&mut command, &profile.limits, boundary);
+    command.stdout(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|_| refused(Unavailable::Bubblewrap))?;
+    let said = child.stdout.take().map(OwnedFd::from);
+    match run_bounded(child, said, by.min(Instant::now() + VERSION_TIME)) {
+        Bounded::Ended(status, said) => {
+            match status.success().then(|| bwrap_version(&said)).flatten() {
+                Some(found) if found >= MIN_BWRAP => Ok(()),
+                found => Err(refused(Unavailable::BubblewrapTooOld { found })),
+            }
+        }
+        Bounded::Killed => Err(refused(Unavailable::CheckTimedOut)),
+        Bounded::Unreaped(child) => {
+            let pid = child.id();
+            hold(child, None);
+            Err((Unavailable::CleanupPending, Some(pid)))
+        }
+    }
+}
+
+/// bubblewrap's version from what `bwrap --version` printed: exactly one line,
+/// `bubblewrap X.Y.Z` (three decimal numbers), with or without its newline. Anything else
+/// is `None`.
+fn bwrap_version(said: &[u8]) -> Option<[u32; 3]> {
+    let text = std::str::from_utf8(said).ok()?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let mut parts = line.strip_prefix("bubblewrap ")?.split('.');
+    let mut version = [0u32; 3];
+    for slot in &mut version {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
+/// How a process run by [`run_bounded`] ended.
+enum Bounded {
+    /// By itself, with what it wrote before it ended (up to [`DIAGNOSTIC_CAP`]).
+    Ended(ExitStatus, Vec<u8>),
+    /// It was killed at its deadline (or could not be waited on), and reaped.
+    Killed,
+    /// It was killed, but could not be reaped by the deadline: the caller holds it.
+    Unreaped(Child),
+}
+
+/// Waits for `child` until `by`, reading `output` (one of its pipes) only as it comes:
+/// never waiting for its end, which a process the child left may hold back. The child is
+/// killed at [`CHECK_REAP`] before `by`, and must be reaped by `by`.
+fn run_bounded(mut child: Child, output: Option<OwnedFd>, by: Instant) -> Bounded {
+    let mut said = Diagnostic::new(output);
     let kill_by = by.checked_sub(CHECK_REAP).unwrap_or(by);
     let status = loop {
         match child.try_wait() {
@@ -354,33 +443,31 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable
         }
         said.read_until((now + Duration::from_millis(10)).min(kill_by));
     };
-    // What the check wrote before it ended is in the pipe already: no waiting for more.
+    // What it wrote before it ended is in the pipe already: no waiting for more.
     said.drain();
     match status {
-        Some(s) if s.success() => Ok(()),
-        Some(_) if said.text.starts_with(b"bwrap:") => Err(refused(Unavailable::Namespaces)),
-        Some(_) => Err(refused(Unavailable::Confinement)),
+        Some(status) => Bounded::Ended(status, said.text),
         None => {
             let _ = child.kill();
             if wait_for(&mut child, by).is_some() {
-                return Err(refused(Unavailable::CheckTimedOut));
+                Bounded::Killed
+            } else {
+                Bounded::Unreaped(child)
             }
-            let pid = child.id();
-            hold(child, None);
-            Err((Unavailable::CleanupPending, Some(pid)))
         }
     }
 }
 
-/// A process's standard error, read without blocking up to [`DIAGNOSTIC_CAP`].
+/// A process's standard error or output, read without blocking up to [`DIAGNOSTIC_CAP`].
 struct Diagnostic {
     /// `None` once it ended, failed, or filled the cap.
-    from: Option<std::process::ChildStderr>,
+    from: Option<File>,
     text: Vec<u8>,
 }
 
 impl Diagnostic {
-    fn new(from: Option<std::process::ChildStderr>) -> Diagnostic {
+    fn new(from: Option<OwnedFd>) -> Diagnostic {
+        let from = from.map(File::from);
         // Nonblocking, or not read at all.
         let from = from.filter(|err| {
             // SAFETY: fcntl on a descriptor this value owns.
@@ -1041,6 +1128,45 @@ mod tests {
         assert!(is_self(&me));
         let other = std::fs::canonicalize("/bin/true").unwrap();
         assert!(!is_self(&other));
+    }
+
+    #[test]
+    fn bubblewrap_versions() {
+        for (said, version) in [
+            (&b"bubblewrap 0.6.1\n"[..], [0, 6, 1]),
+            (b"bubblewrap 0.8.0\n", [0, 8, 0]),
+            (b"bubblewrap 0.11.1", [0, 11, 1]),
+            (b"bubblewrap 1.0.0\n", [1, 0, 0]),
+        ] {
+            assert_eq!(bwrap_version(said), Some(version), "{said:?}");
+        }
+        for old in [[0, 6, 1], [0, 7, 99]] {
+            assert!(old < MIN_BWRAP, "{old:?}");
+        }
+        for new in [[0, 8, 0], [0, 11, 1], [1, 0, 0]] {
+            assert!(new >= MIN_BWRAP, "{new:?}");
+        }
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"bubblewrap\n",
+            b"bubblewrap 0.8\n",
+            b"bubblewrap 0.8.0.1\n",
+            b"bubblewrap 0.8.x\n",
+            b"bubblewrap 0.8.\n",
+            b"bubblewrap -0.8.0\n",
+            b"bubblewrap +0.8.0\n",
+            b"bubblewrap  0.8.0\n",
+            b"bubblewrap 0.8.0 \n",
+            b"bubblewrap 0.8.0\n\n",
+            b"bubblewrap 0.8.0\nbubblewrap 0.6.1\n",
+            b"Bubblewrap 0.8.0\n",
+            b"bwrap 0.8.0\n",
+            b"bubblewrap 0.9999999.0\n",
+            b"bubblewrap 0.\xff.0\n",
+        ] {
+            assert_eq!(bwrap_version(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

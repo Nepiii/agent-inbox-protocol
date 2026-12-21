@@ -280,6 +280,9 @@ pub enum Unavailable {
     Architecture,
     /// bubblewrap is not installed.
     Bubblewrap,
+    /// bubblewrap is older than 0.8 (it has no `--disable-userns`), or its version could
+    /// not be read: `found` is the version `bwrap --version` named, if it named one.
+    BubblewrapTooOld { found: Option<[u32; 3]> },
     /// bubblewrap could not set up the box: unprivileged user namespaces are restricted
     /// here (stock Ubuntu 24.04 and later), or another namespace failed.
     Namespaces,
@@ -306,6 +309,7 @@ impl Unavailable {
             Unavailable::System => "unsupported-system",
             Unavailable::Architecture => "unsupported-architecture",
             Unavailable::Bubblewrap => "no-bubblewrap",
+            Unavailable::BubblewrapTooOld { .. } => "bubblewrap-too-old",
             Unavailable::Namespaces => "namespaces-restricted",
             Unavailable::Landlock => "no-landlock",
             Unavailable::Seccomp => "no-seccomp",
@@ -319,8 +323,8 @@ impl Unavailable {
 
     /// The one line the link screen shows before any link is made. It never recommends
     /// changing the host's security policy.
-    pub fn line(self) -> &'static str {
-        match self {
+    pub fn line(self) -> String {
+        let line = match self {
             Unavailable::System | Unavailable::Architecture => {
                 "Automatic answering is not available on this system: no reply is written \
                  for you; each question waits and you choose the lines."
@@ -329,6 +333,17 @@ impl Unavailable {
                 "Automatic answering needs bubblewrap (install the bubblewrap package): until \
                  then no reply is written for you; each question waits and you choose the \
                  lines."
+            }
+            Unavailable::BubblewrapTooOld { found } => {
+                let found = match found {
+                    Some([x, y, z]) => format!("this system has bubblewrap {x}.{y}.{z}"),
+                    None => "the version of this system's bubblewrap could not be read".into(),
+                };
+                return format!(
+                    "Automatic answering needs bubblewrap 0.8 or newer, and {found}: until \
+                     then no reply is written for you; each question waits and you choose \
+                     the lines."
+                );
             }
             Unavailable::Namespaces
             | Unavailable::Landlock
@@ -342,7 +357,8 @@ impl Unavailable {
                  closed box. No reply is written for you; each question waits and you choose \
                  the lines."
             }
-        }
+        };
+        line.to_owned()
     }
 }
 
