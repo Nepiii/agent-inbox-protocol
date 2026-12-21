@@ -35,8 +35,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::child::{
-    await_ready, hold, hold_leftover, reap_held, wait_for, Boundary, GoneCheck, Run, ANSWERER_ARG,
-    REAP,
+    await_ready, hold, hold_leftover, reap_held, wait_for, Boundary, BoxInit, GoneCheck, Run,
+    ANSWERER_ARG, REAP,
 };
 use super::probe::Probes;
 use super::serve::{serve, ModelRoute};
@@ -104,10 +104,10 @@ pub(super) fn ask_boxed(
         torn_down: true,
     };
     // Nothing new starts while a process of an earlier question is not confirmed gone.
-    if !reap_held() {
+    if let Err(why) = reap_held() {
         return Run {
             torn_down: false,
-            ..unavailable(Unavailable::CleanupPending)
+            ..unavailable(why)
         };
     }
     let program = match supported(profile) {
@@ -891,7 +891,10 @@ fn end_group(
             return Some(status);
         }
     }
-    hold(child, Some(held_check(pid, scratch.take(), faults.clone())));
+    hold(
+        child,
+        BoxInit::Known(held_check(pid, scratch.take(), faults.clone())),
+    );
     None
 }
 

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::child::{hold, wait_for, REAP};
+use super::child::{hold, wait_for, BoxInit, REAP};
 
 use super::wire::{ProbeReport, Probed};
 use super::{NotHolding, Probe, Profile};
@@ -456,7 +456,7 @@ impl Probes {
         }
         let _ = child.kill();
         if wait_for(&mut child, Instant::now() + REAP).is_none() {
-            hold(child, None);
+            hold(child, BoxInit::None);
         }
         false
     }

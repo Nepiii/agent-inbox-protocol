@@ -450,13 +450,32 @@ pub(super) const REAP: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) type GoneCheck = Box<dyn FnMut() -> bool + Send>;
 
-/// A process the inbox started that was not confirmed gone by its deadline, with what
-/// else must be gone with it: held, killed, to be reaped later.
+/// What is known of the box a held process started.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) enum BoxInit {
+    /// It started no box (`bwrap --version`, the exec probe's control): gone once reaped.
+    None,
+    /// What else must be gone with it, checked by its own [`GoneCheck`]: on Linux the
+    /// box's PID 1, by pidfd (every process of a PID namespace ends with its PID 1); on
+    /// macOS the answerer's process group, and what the question left. Held until that
+    /// check confirms it gone; one never confirmed stays held.
+    Known(GoneCheck),
+    /// A box whose PID 1 was never identified (on Linux, bubblewrap's report missing or not
+    /// verified; the check, which has none). Its processes cannot be proven absent
+    /// without an identity: a reaped bubblewrap, or `--die-with-parent`, is not proof. It
+    /// is never treated as gone; it stays held for the rest of this process, and every
+    /// later boxed question is refused ([`super::Unavailable::LifecycleUnknown`]).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Unknown,
+}
+
+/// A process the inbox started that was not confirmed gone by its deadline, or whose box
+/// cannot be, with what is known of its box: held, killed, to be reaped later.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Held {
     /// `None` for a leftover held without a process of its own ([`hold_leftover`]).
     child: Option<std::process::Child>,
-    also: Option<GoneCheck>,
+    init: BoxInit,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -468,12 +487,13 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
 }
 
 /// Holds `child`, unreaped (so its number, and on macOS its process group, cannot be
-/// anyone else's), until it and `also` are confirmed gone ([`reap_held`]).
+/// anyone else's), until it and its box (`init`) are confirmed gone ([`reap_held`]):
+/// never, for a box of unknown PID 1.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn hold(child: std::process::Child, also: Option<GoneCheck>) {
+pub(super) fn hold(child: std::process::Child, init: BoxInit) {
     held().push(Held {
         child: Some(child),
-        also,
+        init,
     });
 }
 
@@ -484,18 +504,23 @@ pub(super) fn hold(child: std::process::Child, also: Option<GoneCheck>) {
 pub(super) fn hold_leftover(gone: GoneCheck) {
     held().push(Held {
         child: None,
-        also: Some(gone),
+        init: BoxInit::Known(gone),
     });
 }
 
-/// Checks, without waiting, what was held: what else must be gone first, then the process
-/// itself, reaped only once the rest is gone; kills again what is still there. True when
-/// nothing is held any more.
+/// Checks, without waiting, what was held: its box first, then the process itself, reaped
+/// only once its box is gone; kills again what is still there. `Ok` when nothing is held
+/// any more; [`super::Unavailable::LifecycleUnknown`] while a box of unknown PID 1 is held
+/// (for good); otherwise [`super::Unavailable::CleanupPending`].
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn reap_held() -> bool {
+pub(super) fn reap_held() -> Result<(), super::Unavailable> {
     let mut held = held();
     held.retain_mut(|h| {
-        let gone = h.also.as_mut().is_none_or(|also| also());
+        let gone = match &mut h.init {
+            BoxInit::None => true,
+            BoxInit::Known(gone) => gone(),
+            BoxInit::Unknown => false,
+        };
         let Some(child) = h.child.as_mut() else {
             return !gone;
         };
@@ -505,7 +530,31 @@ pub(super) fn reap_held() -> bool {
         }
         !reaped
     });
-    held.is_empty()
+    if held.iter().any(|h| matches!(h.init, BoxInit::Unknown)) {
+        Err(super::Unavailable::LifecycleUnknown)
+    } else if held.is_empty() {
+        Ok(())
+    } else {
+        Err(super::Unavailable::CleanupPending)
+    }
+}
+
+/// For the tests only: forgets the held boxes of unknown PID 1 whose bubblewrap is
+/// reaped, after the test has seen for itself that none of their processes is left.
+/// Returns how many were forgotten. Never in a normal build: there, only a new process
+/// ends the refusal.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub fn forget_unknown_boxes() -> usize {
+    let mut held = held();
+    let before = held.len();
+    held.retain_mut(|h| {
+        let reaped = h
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+        !(matches!(h.init, BoxInit::Unknown) && reaped)
+    });
+    before - held.len()
 }
 
 /// Waits for `child` until `by`; its status if it ended by then.

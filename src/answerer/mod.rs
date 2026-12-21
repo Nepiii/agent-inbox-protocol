@@ -40,6 +40,8 @@ pub mod snapshot;
 mod testacts;
 pub mod wire;
 
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub use child::forget_unknown_boxes;
 pub use child::{ask, run_answerer, Run, ANSWERER_ARG};
 #[cfg(feature = "test-support")]
 pub use child::{ask_unboxed, ask_with_hooks, BoundaryStep};
@@ -321,6 +323,9 @@ pub enum Unavailable {
     WorkFolder,
     /// bubblewrap is not installed.
     Bubblewrap,
+    /// bubblewrap is older than 0.8 (it has no `--disable-userns`), or its version could
+    /// not be read: `found` is the version `bwrap --version` named, if it named one.
+    BubblewrapTooOld { found: Option<[u32; 3]> },
     /// bubblewrap could not set up the box: unprivileged user namespaces are restricted
     /// here (stock Ubuntu 24.04 and later), or another namespace failed.
     Namespaces,
@@ -339,6 +344,10 @@ pub enum Unavailable {
     /// A process an earlier box or check left could not be confirmed gone; it is held to
     /// be reaped, and nothing more is started until it is.
     CleanupPending,
+    /// An earlier box's PID 1 was never identified (or a check was killed at its
+    /// deadline), so its processes cannot be proven gone: nothing more is started by this
+    /// process. Only a new process (a restart) ends it.
+    LifecycleUnknown,
 }
 
 impl Unavailable {
@@ -348,6 +357,7 @@ impl Unavailable {
             Unavailable::Architecture => "unsupported-architecture",
             Unavailable::MacosVersion => "macos-version-not-validated",
             Unavailable::Bubblewrap => "no-bubblewrap",
+            Unavailable::BubblewrapTooOld { .. } => "bubblewrap-too-old",
             Unavailable::Namespaces => "namespaces-restricted",
             Unavailable::Landlock => "no-landlock",
             Unavailable::Seccomp => "no-seccomp",
@@ -355,6 +365,7 @@ impl Unavailable {
             Unavailable::Confinement => "confinement-failed",
             Unavailable::CheckTimedOut => "check-timed-out",
             Unavailable::CleanupPending => "cleanup-pending",
+            Unavailable::LifecycleUnknown => "lifecycle-unknown",
             Unavailable::ProgramNotSelf => "program-not-self",
             Unavailable::MacosNotCleared => "macos-not-cleared",
             Unavailable::WorkFolder => "work-folder-not-private",
@@ -363,8 +374,8 @@ impl Unavailable {
 
     /// The one line the link screen shows before any link is made. It never recommends
     /// changing the host's security policy.
-    pub fn line(self) -> &'static str {
-        match self {
+    pub fn line(self) -> String {
+        let line = match self {
             Unavailable::System | Unavailable::Architecture => {
                 "Automatic answering is not available on this system: no reply is written \
                  for you; each question waits and you choose the lines."
@@ -378,6 +389,17 @@ impl Unavailable {
                  then no reply is written for you; each question waits and you choose the \
                  lines."
             }
+            Unavailable::BubblewrapTooOld { found } => {
+                let found = match found {
+                    Some([x, y, z]) => format!("this system has bubblewrap {x}.{y}.{z}"),
+                    None => "the version of this system's bubblewrap could not be read".into(),
+                };
+                return format!(
+                    "Automatic answering needs bubblewrap 0.8 or newer, and {found}: until \
+                     then no reply is written for you; each question waits and you choose \
+                     the lines."
+                );
+            }
             Unavailable::Namespaces
             | Unavailable::Landlock
             | Unavailable::Seccomp
@@ -386,12 +408,14 @@ impl Unavailable {
             | Unavailable::Confinement
             | Unavailable::CheckTimedOut
             | Unavailable::CleanupPending
+            | Unavailable::LifecycleUnknown
             | Unavailable::WorkFolder => {
                 "Automatic answering is not available here: this system cannot run the \
                  closed box. No reply is written for you; each question waits and you choose \
                  the lines."
             }
-        }
+        };
+        line.to_owned()
     }
 }
 
