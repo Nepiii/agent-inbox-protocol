@@ -4207,7 +4207,14 @@ fn unchanged(
 
 /// Said when the owner's terminal could not be confirmed in a safe state (its mode, or the
 /// discarding of its waiting input, failed). Placeholder words.
-pub const TTY_UNSAFE: &str = "Your terminal could not be set safely, so your inbox stopped here and nothing more was read. Nothing was sent. Open it again to go on.";
+pub const TTY_UNSAFE: &str = "Your inbox could not make this terminal safe to type in, so it stopped. Nothing more was read, and nothing was sent.";
+/// Said after [`TTY_UNSAFE`] when the session before stopped the same way (design-ux).
+pub const TTY_UNSAFE_AGAIN: &str =
+    "If this keeps happening, open your inbox in another terminal window.";
+/// The file in the inbox's folder that records a session stopped by [`TTY_UNSAFE`], so
+/// that the next session can say [`TTY_UNSAFE_AGAIN`] if it stops the same way. Removed
+/// when the next session starts.
+pub const TTY_UNSAFE_MARK: &str = "terminal-unsafe.mark";
 
 /// The notice of a reply waiting for the owner.
 pub const NOTICE: &str = "* A reply is waiting for you. Type:  review";
@@ -4654,6 +4661,13 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     }
     if let Some(fd) = extras.paste_terminal {
         terminal = terminal.with_paste_terminal(fd);
+        // Whether the session before stopped on an unsafe terminal: read, then forgotten.
+        let mark = dir.join(TTY_UNSAFE_MARK);
+        let before = std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file());
+        if before {
+            let _ = std::fs::remove_file(&mark);
+        }
+        terminal = terminal.with_unsafe_mark(mark, before);
     }
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
@@ -4712,7 +4726,8 @@ impl<R, W> Terminal<R, W> {
     /// The line editor gives the owner's terminal back: a read under way is cancelled and
     /// waited for, the line and anything typed ahead are forgotten, and the terminal is in
     /// its own mode again, with its waiting input discarded. `false` if that could not be
-    /// confirmed: then nothing may read the terminal ([`Terminal::tty_unsafe`]).
+    /// confirmed: then nothing may read the terminal, and the caller stops the session
+    /// ([`Terminal::begin_unsafe_stop`]).
     #[must_use]
     fn leave_editor_now(&mut self) -> bool {
         let Some(tty) = self.owner_tty.clone() else {
@@ -4729,11 +4744,7 @@ impl<R, W> Terminal<R, W> {
         self.edit_deadline = None;
         self.tty_line.clear();
         self.prompted.set(false);
-        if tty.to_lines() {
-            return true;
-        }
-        self.tty_unsafe = true;
-        false
+        tty.to_lines()
     }
 }
 
@@ -4824,6 +4835,12 @@ pub struct Terminal<R, W> {
     /// The owner's terminal could not be confirmed in a safe state: nothing more is read
     /// from it, and the session stops.
     tty_unsafe: bool,
+    /// That stop waits for the held list, to say which replies were dropped.
+    stopping_unsafe: bool,
+    /// Where such a stop is recorded ([`TTY_UNSAFE_MARK`]), and whether the session before
+    /// was stopped that way.
+    unsafe_mark: Option<PathBuf>,
+    unsafe_before: bool,
     /// The pairings and the owner's names for them, as the owner loop last told
     /// ([`Console::names`]).
     contacts: Vec<Peer>,
@@ -5193,6 +5210,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             edit_deadline: None,
             tty_line: Vec::new(),
             tty_unsafe: false,
+            stopping_unsafe: false,
+            unsafe_mark: None,
+            unsafe_before: false,
             contacts: Vec::new(),
             contacts_known: false,
             setup_hints: false,
@@ -6014,6 +6034,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
+    /// Records a stop on an unsafe terminal at `mark` ([`TTY_UNSAFE_MARK`]); `before`:
+    /// the session before stopped that way.
+    pub fn with_unsafe_mark(mut self, mark: PathBuf, before: bool) -> Self {
+        self.unsafe_mark = Some(mark);
+        self.unsafe_before = before;
+        self
+    }
+
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
         // The owner's own terminal: the inbox shows its prompt there.
@@ -6038,7 +6066,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         // The line editor gives the terminal back first, with nothing typed ahead; if that
         // cannot be confirmed, now or before, no block is read (the session stops).
         if self.tty_unsafe || !self.leave_editor_now() {
-            self.say(TTY_UNSAFE);
+            self.begin_unsafe_stop();
             return;
         }
         // Marking pastes from before the prompt until the answer (Decision 011 A).
@@ -6221,12 +6249,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// `quit`, once the held list is known: with no reply waiting for review, the inbox
     /// closes; otherwise the owner is asked first, as the replies would be dropped and the
     /// contacts not told.
-    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
+    /// The replies in `held` still waiting for the owner, if any: how many, and to whom
+    /// (each contact once, in the list's order).
+    fn waiting_replies(
+        &self,
+        held: &[crate::release::HeldSummary],
+    ) -> Option<(usize, Vec<String>)> {
         let waiting: Vec<&crate::release::HeldSummary> =
             held.iter().filter(|h| !h.decided).collect();
         if waiting.is_empty() {
-            self.pending.push_back(Command::Stop);
-            return;
+            return None;
         }
         let mut whos: Vec<String> = Vec::new();
         for h in &waiting {
@@ -6235,7 +6267,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 whos.push(who);
             }
         }
-        let first = match (waiting.len(), whos.as_slice()) {
+        Some((waiting.len(), whos))
+    }
+
+    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
+        let Some((n, whos)) = self.waiting_replies(held) else {
+            self.pending.push_back(Command::Stop);
+            return;
+        };
+        let first = match (n, whos.as_slice()) {
             (1, [who]) => format!(
                 "A reply to {who} is waiting and will be dropped; {who} will not be told.\n  Review it first"
             ),
@@ -6436,6 +6476,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// The console stops reading the owner's terminal itself: lines are read as before.
     fn leave_tty(&mut self) {
         if !self.leave_editor_now() {
+            self.begin_unsafe_stop();
             return;
         }
         self.owner_tty = None;
@@ -6449,11 +6490,63 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// discard of its input failed): nothing more is read from it, and the session stops,
     /// saying so.
     fn fail_closed(&mut self) -> Edited {
+        self.begin_unsafe_stop();
+        Edited::Again
+    }
+
+    /// The session stops because the owner's terminal is not safe to read (see
+    /// [`Terminal::tty_unsafe`]): said at once, recorded in the inbox's folder, and the
+    /// held list asked for, to say which replies were dropped. Once.
+    fn begin_unsafe_stop(&mut self) {
+        if self.tty_unsafe {
+            return;
+        }
         self.tty_unsafe = true;
+        self.waiting = None;
+        if self.prompted.get() {
+            let _ = self.show("\r\n");
+        }
         self.prompted.set(false);
-        let _ = self.show("\r\n");
         self.say(TTY_UNSAFE);
-        Edited::Given(Some(Command::Stop))
+        if let Some(mark) = &self.unsafe_mark {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(mark);
+        }
+        self.stopping_unsafe = true;
+        self.reply_to_machine = false;
+        self.pending.push_back(Command::Summary);
+    }
+
+    /// The rest of that stop, with the held list if it came: the replies dropped, as
+    /// `quit` would have said, and the advice if the session before stopped the same way.
+    fn end_unsafe_stop(&mut self, held: Option<&[crate::release::HeldSummary]>) {
+        self.stopping_unsafe = false;
+        if let Some((n, whos)) = held.and_then(|held| self.waiting_replies(held)) {
+            self.say(match (n, whos.as_slice()) {
+                (1, [who]) => {
+                    format!("1 reply to {who} was waiting and was dropped; {who} was not told.")
+                }
+                (n, [who]) => format!(
+                    "{n} replies to {who} were waiting and were dropped; {who} was not told."
+                ),
+                (n, _) => {
+                    let (last, rest) = whos.split_last().expect("not empty");
+                    format!(
+                        "{n} replies, to {} and {last}, were waiting and were dropped; they were not told.",
+                        rest.join(", ")
+                    )
+                }
+            });
+        }
+        if self.unsafe_before {
+            self.say(TTY_UNSAFE_AGAIN);
+        }
     }
 
     /// Writes `text` to the owner's screen; `false` if not all of it arrived.
@@ -6526,8 +6619,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.cancel_tty_read(&tty).await;
                 if !self.leave_editor_now() {
                     // Not confirmed: the question is not read; the session stops.
-                    self.say(TTY_UNSAFE);
-                    return Some(Some(Command::Stop));
+                    self.begin_unsafe_stop();
+                    return None;
                 }
             }
         } else if !tty.editing() && self.tty_read.is_some() {
@@ -6838,7 +6931,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 )),
             },
             Outcome::Summary(held) => {
-                if std::mem::take(&mut self.machine_listing) {
+                if self.stopping_unsafe {
+                    self.end_unsafe_stop(Some(&held));
+                    self.pending.push_back(Command::Stop);
+                } else if std::mem::take(&mut self.machine_listing) {
                     // Shown, but the owner's numbering stays the owner's last listing.
                     let listed = std::mem::take(&mut self.listed);
                     self.list(held);
@@ -7393,6 +7489,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             // The owner's terminal is in a state that could not be confirmed: nothing is
             // read from it again.
             if self.tty_unsafe {
+                // The held list it asked for first, to say which replies were dropped.
+                if let Some(command) = self.pending.pop_front() {
+                    return Some(command);
+                }
+                if self.stopping_unsafe {
+                    self.end_unsafe_stop(None);
+                }
                 return Some(Command::Stop);
             }
             // accept or confirm under way: nothing else reads the terminal until its step
@@ -9682,10 +9785,7 @@ mod tests {
             terminal.waiting = Some(Waiting::QuitConfirm);
             master.write_all(b"y\r").unwrap();
             tty.fail(fault);
-            assert!(matches!(
-                next_soon(&mut terminal).await,
-                Some(Some(Command::Stop))
-            ));
+            stops_unsafely(&mut terminal, Vec::new()).await;
             assert!(terminal.tty_read.is_none(), "no reader was opened");
             assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
             assert!(matches!(
@@ -9710,10 +9810,7 @@ mod tests {
         master
             .write_all(b"\x1b[200~held\n\x1b[201~\rheld\r")
             .unwrap();
-        assert!(matches!(
-            next_soon(&mut terminal).await,
-            Some(Some(Command::Stop))
-        ));
+        stops_unsafely(&mut terminal, Vec::new()).await;
         assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
         // The terminal is still in the editor's mode as far as it knows; dropping the
         // console tries to put it back.
@@ -9730,12 +9827,70 @@ mod tests {
     async fn an_unconfirmed_editor_mode_stops_before_reading() {
         let (mut terminal, tty, _master, screen) = console_on_pty();
         tty.fail(FAIL_SET_MODE);
-        assert!(matches!(
-            next_soon(&mut terminal).await,
-            Some(Some(Command::Stop))
-        ));
+        stops_unsafely(&mut terminal, Vec::new()).await;
         assert!(terminal.tty_read.is_none());
         assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+    }
+
+    /// The stop on an unsafe terminal: the held list is asked for first, then the session
+    /// stops; nothing is read meanwhile.
+    #[cfg(target_os = "linux")]
+    async fn stops_unsafely(terminal: &mut PtyConsole, held: Vec<HeldSummary>) {
+        assert!(matches!(
+            next_soon(terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        assert!(terminal.tty_read.is_none());
+        terminal.answer(Outcome::Summary(held));
+        assert!(matches!(
+            next_soon(terminal).await,
+            Some(Some(Command::Stop))
+        ));
+    }
+
+    /// design-ux's stop on an unsafe terminal: what stopped and why it is safe, the
+    /// replies that were waiting and were dropped (as quit would have said), and, when the
+    /// session before stopped the same way, where to open the inbox instead. The record of
+    /// it is a file of the owner's alone, forgotten when the next session starts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsafe_stop_says_what_was_dropped_and_what_to_do_if_it_repeats() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aip-unsafe-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(TTY_UNSAFE_MARK);
+        for (before, held, dropped) in [
+            (false, vec![], None),
+            (
+                false,
+                vec![summary("req-1")],
+                Some("1 reply to pairing-0001 was waiting and was dropped; pairing-0001 was not told."),
+            ),
+            (
+                true,
+                vec![summary("req-1"), summary("req-2")],
+                Some("2 replies to pairing-0001 were waiting and were dropped; pairing-0001 was not told."),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&mark);
+            let (terminal, tty, _master, screen) = console_on_pty();
+            let mut terminal = terminal.with_unsafe_mark(mark.clone(), before);
+            tty.fail(FAIL_SET_MODE);
+            stops_unsafely(&mut terminal, held).await;
+            let text = screen.text();
+            let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+            let at = lines.iter().position(|l| *l == TTY_UNSAFE).expect(&text);
+            let mut expected = vec![TTY_UNSAFE];
+            expected.extend(dropped);
+            if before {
+                expected.push(TTY_UNSAFE_AGAIN);
+            }
+            assert_eq!(lines[at..], expected[..], "{text}");
+            let meta = std::fs::symlink_metadata(&mark).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Decision 015, 1: the kept password's record round-trips for its own account and
