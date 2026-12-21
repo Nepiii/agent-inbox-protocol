@@ -799,7 +799,7 @@ impl LineEditor {
 
     /// The line cannot be attested here: dropped, with the input not handled yet, and
     /// handed to the terminal's own line mode, to be typed again there.
-    fn to_line_mode(&mut self, why: Legacy, out: &mut Output) {
+    fn switch_to_line_mode(&mut self, why: Legacy, out: &mut Output) {
         out.display.push_str(self.below());
         self.clear_line();
         self.input.clear();
@@ -816,7 +816,7 @@ impl LineEditor {
     pub fn timeout(&mut self, window: Window) -> Output {
         let mut out = Output::default();
         if !window.known {
-            self.to_line_mode(Legacy::WindowSize, &mut out);
+            self.switch_to_line_mode(Legacy::WindowSize, &mut out);
             return out;
         }
         if self.resize(window, &mut out) {
@@ -844,7 +844,7 @@ impl LineEditor {
         let mut out = Output::default();
         if !window.known {
             // Without the window's size, nothing the editor shows can be attested.
-            self.to_line_mode(Legacy::WindowSize, &mut out);
+            self.switch_to_line_mode(Legacy::WindowSize, &mut out);
             return out;
         }
         if self.resize(window, &mut out) {
@@ -984,7 +984,7 @@ impl LineEditor {
                     if refused(c, self.line.chars().next_back()) {
                         self.refuse(NOT_TYPABLE, out);
                     } else if !supported(c) {
-                        self.to_line_mode(Legacy::Characters, out);
+                        self.switch_to_line_mode(Legacy::Characters, out);
                     } else if self.line.len() + n > MAX_COMMAND {
                         self.refuse(TOO_LONG, out);
                     } else {
@@ -1053,7 +1053,7 @@ impl LineEditor {
             return;
         };
         if !text.chars().all(supported) {
-            self.to_line_mode(Legacy::Characters, out);
+            self.switch_to_line_mode(Legacy::Characters, out);
             return;
         }
         if self.append(&text, out) {
