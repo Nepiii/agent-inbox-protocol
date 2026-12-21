@@ -4504,6 +4504,10 @@ pub struct Terminal<R, W> {
     asked_text: std::collections::BTreeMap<String, (String, i64)>,
     /// The order the questions' texts were kept in, oldest first.
     asked_order: std::collections::VecDeque<String>,
+    /// When each of the owner's recent questions was asked, by request ID: names a
+    /// question by its time when its text is no longer kept. In memory only; the oldest
+    /// is forgotten past [`ASKED_AT_KEPT`].
+    asked_at: std::collections::VecDeque<(String, OffsetDateTime)>,
     /// The question just given to the loop (its ID, text and validity in minutes): kept
     /// only once it is accepted.
     asking: Option<(String, String, i64)>,
@@ -4800,6 +4804,25 @@ fn project_option(words: &[&str]) -> Result<String, ()> {
 /// How long an invite made in the session stays valid, in minutes.
 const INVITE_MINUTES: u64 = 30;
 
+/// How many of the owner's questions' times are kept, to name a question whose words
+/// are no longer kept.
+const ASKED_AT_KEPT: usize = 256;
+
+/// `at` as the owner's clock shows it: hours and minutes in local time (the zone the
+/// C library has, from `TZ` or the system), or UTC when it cannot be had.
+fn local_hh_mm(at: OffsetDateTime) -> String {
+    let seconds = at.unix_timestamp() as libc::time_t;
+    // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
+    // for the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
+    if local.is_null() {
+        format!("{:02}:{:02} UTC", at.hour(), at.minute())
+    } else {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
     let mut text = String::from("Commands:");
@@ -4847,6 +4870,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             pending: std::collections::VecDeque::new(),
             asked_text: std::collections::BTreeMap::new(),
             asked_order: std::collections::VecDeque::new(),
+            asked_at: std::collections::VecDeque::new(),
             asking: None,
             quiet_done: false,
             prompt: false,
@@ -5861,6 +5885,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }},
         });
         // Kept once the loop has accepted the question (its `Done`), not before.
+        if self.asked_at.len() >= ASKED_AT_KEPT {
+            self.asked_at.pop_front();
+        }
+        self.asked_at.push_back((id.clone(), now));
         self.asking = Some((id, text.to_owned(), minutes));
         self.quiet_done = true;
         Some(Command::Ask {
@@ -5905,6 +5933,42 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             "{first}, or quit anyway? [y = quit / Return = stay]"
         )) {
             self.waiting = Some(Waiting::QuitConfirm);
+        }
+    }
+
+    /// The owner's question as a line names it: `"<its words>"` when they are kept (or
+    /// it is being sent), `of <hh:mm>` (local time) when only its time is, else `None`.
+    fn question_words(&self, request_id: &str) -> Option<String> {
+        let text = self
+            .asked_text
+            .get(request_id)
+            .map(|(text, _)| text.as_str())
+            .or_else(|| {
+                self.asking
+                    .as_ref()
+                    .filter(|(id, ..)| id == request_id)
+                    .map(|(_, text, _)| text.as_str())
+            });
+        if let Some(text) = text {
+            return Some(format!("\"{}\"", inert(text)));
+        }
+        self.asked_at
+            .iter()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, at)| format!("of {}", local_hh_mm(*at)))
+    }
+
+    /// `* Your question to <who> "<words>" <what>: <why>.`, the question by its time
+    /// when its words are not kept (`* Your question of <hh:mm> to <who> …`).
+    fn question_line(&self, pairing_id: &str, request_id: &str, what: &str, why: &str) -> String {
+        let who = self.who(pairing_id);
+        let why = inert(why.trim_end_matches('.'));
+        match self.question_words(request_id) {
+            Some(words) if words.starts_with('"') => {
+                format!("* Your question to {who} {words} {what}: {why}.")
+            }
+            Some(time) => format!("* Your question {time} to {who} {what}: {why}."),
+            None => format!("* Your question to {who} {what}: {why}."),
         }
     }
 
@@ -6921,31 +6985,39 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 "* The reply to {who} was dropped. Nothing was sent."
             ));
         }
-        self.say(format!(
-            "* Reply to request {} from {}: {}.",
-            inert(&key.request_id),
-            self.who(&key.pairing_id),
-            outcome_word(released)
-        ));
+        // Who, and what became of the reply; no request ID (v0.2.1).
+        let who = self.who(&key.pairing_id);
+        self.say(match released {
+            Released::Sent => format!("* Your reply to {who} was sent."),
+            Released::Refused => {
+                format!("* {who} was told their question was refused, and not why.")
+            }
+            Released::Held => format!("* The reply to {who} is still waiting for you."),
+            Released::Uncertain => {
+                format!("* The reply to {who} may have been sent: the relay did not confirm it.")
+            }
+            Released::Discarded => format!("* The reply to {who} was dropped. Nothing was sent."),
+        });
     }
 
     /// The other place content is printed: the answer to the owner's own question.
     fn arrived(&mut self, arrival: Arrival) {
+        // The question, by its words when they are kept, else by its time (v0.2.1).
+        let question = match self.question_words(&arrival.in_reply_to) {
+            Some(words) => format!("your question {words}"),
+            None => "your question".to_owned(),
+        };
         let Some(task) = arrival.task else {
             self.say(format!(
-                "* {} has received request {}.",
-                self.who(&arrival.pairing_id),
-                inert(&arrival.in_reply_to)
+                "* {}'s inbox has received {question}.",
+                self.who(&arrival.pairing_id)
             ));
             return;
         };
         let who = self.who(&arrival.pairing_id);
         // The question it answers, in the owner's own words (Decision 015, 5).
         self.asked_order.retain(|id| id != &arrival.in_reply_to);
-        let question = match self.asked_text.remove(&arrival.in_reply_to) {
-            Some((text, _)) => format!("your question \"{}\"", inert(&text)),
-            None => format!("your question {}", inert(&arrival.in_reply_to)),
-        };
+        self.asked_text.remove(&arrival.in_reply_to);
         let outcome = task["metadata"][REPLY_EXT]["outcome"]
             .as_str()
             .unwrap_or("?");
@@ -6990,18 +7062,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
+        // Who, and what they learn; no request ID or type (v0.2.1). The project only when
+        // it is not the default.
+        let who = self.who(&key.pairing_id);
         match scope {
-            Some((request_type, project)) => self.say(format!(
-                "* Reply to request {} from {}: {} / {}, refused (the peer gets the uniform refusal).",
-                inert(&key.request_id),
-                self.who(&key.pairing_id),
-                inert(request_type),
-                inert(project)
-            )),
-            // Nothing of an invalid request is shown, not even its ID.
+            Some((_, project)) => {
+                let project = if project == DEFAULT_PROJECT {
+                    String::new()
+                } else {
+                    format!(" (project {})", inert(project))
+                };
+                self.say(format!(
+                    "* A question from {who} was refused{project}: your permissions do not cover it. {who} is told only that it was refused."
+                ))
+            }
+            // Nothing of an invalid request is shown.
             None => self.say(format!(
-                "* A request from {} was refused before your rules were consulted (the peer gets the uniform refusal).",
-                self.who(&key.pairing_id)
+                "* Something {who}'s inbox sent was not a valid question and was refused. {who} is told only that it was refused."
             )),
         }
     }
@@ -7029,17 +7106,35 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn names(&mut self, peers: &[Peer]) {
         if !self.contacts_known {
             // Opening the inbox: who is in it, by name (Decision 015, 3).
-            let live: Vec<String> = peers
-                .iter()
-                .filter(|p| p.state != "revoked")
-                .map(|p| match (&p.name, p.state) {
-                    (Some(name), "awaiting-room") => {
-                        format!("{name} (confirmed here; waiting to join the pairing)")
-                    }
-                    (Some(name), _) => name.clone(),
-                    (None, _) => format!("{} (no name yet)", inert(&p.pairing_id)),
-                })
-                .collect();
+            let mut live: Vec<String> = Vec::new();
+            let mut unnamed: Vec<String> = Vec::new();
+            for p in peers.iter().filter(|p| p.state != "revoked") {
+                match (&p.name, p.state) {
+                    (Some(name), "awaiting-room") => live.push(format!(
+                        "{name} (confirmed here; waiting to join the pairing)"
+                    )),
+                    (Some(name), _) => live.push(name.clone()),
+                    (None, _) => unnamed.push(inert(&p.pairing_id)),
+                }
+            }
+            // An unnamed contact is shown by its pairing number, with how to name it.
+            if let Some(first) = unnamed.first() {
+                let name_it = if unnamed.len() == 1 {
+                    "name it"
+                } else {
+                    "name each"
+                };
+                let some = format!(
+                    "{} with no name yet ({}; {name_it}:  rename {first} <name>)",
+                    unnamed.len(),
+                    unnamed.join(", ")
+                );
+                if live.is_empty() {
+                    live.push(some);
+                } else {
+                    live.push(format!("and {some}"));
+                }
+            }
             if live.is_empty() && self.setup_hints {
                 self.say(SETUP_CONTACT_HINTS.join("\n"));
             } else if live.is_empty() {
@@ -7088,7 +7183,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
-            "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
+            "* Your connection with {} is paused: {}.\n  To use it again: revoke it, retire it, and pair again.",
             self.who(pairing_id),
             inert(reason)
         ));
@@ -7161,13 +7256,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.asks_pending.remove(request_id);
+        let line = self.question_line(pairing_id, request_id, "may not have been sent", why);
         self.forget_question(request_id);
-        self.say(format!(
-            "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
-            inert(request_id),
-            self.who(pairing_id),
-            inert(why)
-        ));
+        self.say(format!("{line}\n  Ask again if you still need it."));
     }
 
     fn question_closed(&mut self, pairing_id: &str, request_id: &str, timed_out: bool) {
@@ -7195,13 +7286,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.asks_pending.remove(request_id);
+        let line = self.question_line(pairing_id, request_id, "was not sent", why);
         self.forget_question(request_id);
-        self.say(format!(
-            "* Request {} to {} was not sent: {}",
-            inert(request_id),
-            self.who(pairing_id),
-            inert(why)
-        ));
+        self.say(format!("{line}\n  Ask again."));
     }
 }
 
@@ -8666,20 +8753,21 @@ mod tests {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
-    /// #146: a suspension is one line with the pairing, the agent's reason and the way
-    /// back; a reason with a line break or a control character stays on that one line.
+    /// #146, v0.2.1: a suspension names the contact and the agent's reason on one line,
+    /// and the way back on a second; a reason with a line break or a control character
+    /// stays on its line.
     #[test]
     fn a_suspension_is_one_inert_line() {
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
         assert_eq!(
             printed(&t),
-            "* Pairing pairing-0001 is suspended: device key differs from the pin. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.\n"
+            "* Your connection with pairing-0001 is paused: device key differs from the pin.\n  To use it again: revoke it, retire it, and pair again.\n"
         );
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
         let out = printed(&t);
-        assert_eq!(out.lines().count(), 1, "{out}");
+        assert_eq!(out.lines().count(), 2, "{out}");
         assert!(!out.contains('\u{1b}'), "{out}");
     }
 
@@ -8820,7 +8908,7 @@ mod tests {
         );
         assert_eq!(
             printed(&t),
-            "Recorded.\n* Reply to request req-b1 from pairing-0001: sent.\n"
+            "Recorded.\n* Your reply to pairing-0001 was sent.\n"
         );
     }
 
@@ -11146,7 +11234,7 @@ mod tests {
             printed(&t),
             "* A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana\n\
              * A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
-             * Reply to request req-synthetic1 from ana: billing.question / general, refused (the peer gets the uniform refusal).\n"
+             * A question from ana was refused: your permissions do not cover it. ana is told only that it was refused.\n"
         );
     }
 
@@ -11821,19 +11909,27 @@ mod tests {
         t.refused(&ItemKey::new("pairing-0001", "req-\u{1b}[2Jbad"), None);
         let out = printed(&t);
         assert!(
-            out.contains("* Reply to request req-r1 from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)."),
+            out.contains("* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it. pairing-0001 is told only that it was refused."),
             "{out}"
         );
         assert!(
-            out.contains("* A request from pairing-0001 was refused before your rules were consulted (the peer gets the uniform refusal)."),
+            out.contains("* Something pairing-0001's inbox sent was not a valid question and was refused. pairing-0001 is told only that it was refused."),
             "{out}"
         );
+        for gone in ["req-", "activity.query", "peer", "uniform"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
         assert!(
             !out.contains("bad") && !out.contains('\u{1b}'),
             "something of an invalid request was shown: {out}"
         );
         assert!(out.contains("No such item") && out.contains("Not a command"));
-        assert!(out.contains("may or may not arrive") && out.contains("revision 8"));
+        assert!(
+            out.contains(
+                "* The reply to pairing-0001 may have been sent: the relay did not confirm it."
+            ) && out.contains("revision 8")
+        );
+        assert!(out.contains("* Your reply to pairing-0001 was sent.\n* pairing-0001 was told their question was refused, and not why.\n"), "{out}");
         assert!(!out.contains("password=x"), "a typed line was echoed");
     }
 
@@ -11991,12 +12087,157 @@ mod tests {
             })),
         });
         let out = printed(&t);
-        // A question this terminal has no words for is named by its ID.
+        // A question this terminal knows nothing of is named by neither words nor ID.
         assert!(
             out.contains(
-                "* pairing-0001 answered your question req-q1:\n   Seed order is due on 2030-03-01.\n   source note:example-001, dated 2030-02-10T09:00:00Z\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
+                "* pairing-0001 answered your question:\n   Seed order is due on 2030-03-01.\n   source note:example-001, dated 2030-02-10T09:00:00Z\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
             ),
             "{out}"
+        );
+    }
+
+    /// v0.2.1: the owner's question in a notice is named by its words, or by its time
+    /// (hh:mm) when its words are no longer kept; never by its request ID. Unsent and
+    /// uncertain sends say what to do.
+    #[tokio::test]
+    async fn notices_name_a_question_by_its_words_or_its_time() {
+        let mut t = named("ask ana When is the seed order due?\n", "ana");
+        let Some(Command::Ask { message, .. }) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        let id = message["messageId"].as_str().unwrap().to_owned();
+        t.answer(Outcome::Done);
+        t.out.clear();
+        // A receipt: by its words.
+        t.arrived(Arrival {
+            pairing_id: "pairing-0001".into(),
+            in_reply_to: id.clone(),
+            task: None,
+        });
+        // Its send turns uncertain: by its words, and what to do.
+        Console::uncertain(&mut t, "pairing-0001", &id, "the relay did not answer");
+        let out = printed(&t);
+        assert_eq!(
+            out,
+            "* ana's inbox has received your question \"When is the seed order due?\".\n\
+             * Your question to ana \"When is the seed order due?\" may not have been sent: the relay did not answer.\n  Ask again if you still need it.\n"
+        );
+        // Its words are forgotten now; an answer that still comes names it by its time.
+        t.out.clear();
+        t.arrived(Arrival {
+            pairing_id: "pairing-0001".into(),
+            in_reply_to: id.clone(),
+            task: Some(json!({ "metadata": { REPLY_EXT: { "outcome": "no-facts" } } })),
+        });
+        let out = printed(&t);
+        let rest = out
+            .strip_prefix("* ana's inbox has no fact that answers your question of ")
+            .unwrap_or_else(|| panic!("{out}"));
+        let time = rest.trim_end_matches(".\n");
+        assert!(
+            time.len() == 5
+                && time.as_bytes()[2] == b':'
+                && time.replace(':', "").bytes().all(|b| b.is_ascii_digit()),
+            "{out}"
+        );
+        assert!(!out.contains(&id) && !out.contains("req-"), "{out}");
+
+        // Not sent: by its words, then "Ask again."; by its time once they are gone.
+        let mut t = named("ask ana Is the shed open?\n", "ana");
+        let Some(Command::Ask { message, .. }) = t.next().await else {
+            panic!()
+        };
+        let id = message["messageId"].as_str().unwrap().to_owned();
+        t.answer(Outcome::Done);
+        t.out.clear();
+        Console::unsent(&mut t, "pairing-0001", &id, "the pairing is not active");
+        Console::unsent(&mut t, "pairing-0001", &id, "the pairing is not active.");
+        let out = printed(&t);
+        let (first, second) = out.split_once("  Ask again.\n").unwrap();
+        assert_eq!(
+            first,
+            "* Your question to ana \"Is the shed open?\" was not sent: the pairing is not active.\n"
+        );
+        assert!(second.starts_with("* Your question of "), "{out}");
+        assert!(
+            second.ends_with(" to ana was not sent: the pairing is not active.\n  Ask again.\n"),
+            "{out}"
+        );
+        // Neither words nor time: only who.
+        let mut t = named("", "ana");
+        Console::unsent(
+            &mut t,
+            "pairing-0001",
+            "req-unknown",
+            "the pairing is not active",
+        );
+        assert_eq!(
+            printed(&t),
+            "* Your question to ana was not sent: the pairing is not active.\n  Ask again.\n"
+        );
+    }
+
+    /// v0.2.1: what became of a reply decided with approve or refuse, in words: who,
+    /// and what they learn; no request ID.
+    #[test]
+    fn settled_replies_are_said_in_words() {
+        let mut t = named("", "ana");
+        let key = ItemKey::new("pairing-0001", "req-b1");
+        for released in [
+            Released::Sent,
+            Released::Refused,
+            Released::Held,
+            Released::Uncertain,
+            Released::Discarded,
+        ] {
+            t.settled(&key, released);
+        }
+        assert_eq!(
+            printed(&t),
+            "* Your reply to ana was sent.\n\
+             * ana was told their question was refused, and not why.\n\
+             * The reply to ana is still waiting for you.\n\
+             * The reply to ana may have been sent: the relay did not confirm it.\n\
+             * The reply to ana was dropped. Nothing was sent.\n"
+        );
+    }
+
+    /// v0.2.1, opening: named contacts by name; unnamed ones counted, with their pairing
+    /// numbers and how to name them.
+    #[test]
+    fn the_opening_names_contacts_and_says_how_to_name_the_rest() {
+        let peer = |id: &str, name: Option<&str>| Peer {
+            pairing_id: id.into(),
+            name: name.map(Into::into),
+            user_id: "@synthetic:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        };
+        let opened = |peers: &[Peer]| {
+            let mut t = terminal("");
+            t.contacts_known = false;
+            Console::names(&mut t, peers);
+            printed(&t)
+        };
+        assert_eq!(
+            opened(&[peer("pairing-0001", Some("ana"))]),
+            "Your contacts: ana.\n"
+        );
+        assert_eq!(
+            opened(&[peer("pairing-0001", Some("ana")), peer("pairing-0002", None)]),
+            "Your contacts: ana, and 1 with no name yet (pairing-0002; name it:  rename pairing-0002 <name>).\n"
+        );
+        assert_eq!(
+            opened(&[peer("pairing-0002", None)]),
+            "Your contacts: 1 with no name yet (pairing-0002; name it:  rename pairing-0002 <name>).\n"
+        );
+        assert_eq!(
+            opened(&[
+                peer("pairing-0001", Some("ana")),
+                peer("pairing-0002", None),
+                peer("pairing-0003", None)
+            ]),
+            "Your contacts: ana, and 2 with no name yet (pairing-0002, pairing-0003; name each:  rename pairing-0002 <name>).\n"
         );
     }
 

@@ -297,7 +297,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             .await
             .unwrap();
         screen_b
-            .wait_for(&format!("* Reply to request {second} from {pb}: sent."), 30)
+            .wait_for(&format!("* Your reply to {pb} was sent."), 30)
             .await;
         // Exactly the edited text arrives.
         screen_a

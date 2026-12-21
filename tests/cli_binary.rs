@@ -144,7 +144,9 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
         .1;
     bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
     b.type_terminal(&format!("approve 1 {}", revision(&header)));
-    bt = b.wait_for(bt, ": sent.").1;
+    bt = b
+        .wait_for(bt, "T| * Your reply to pairing-0001 was sent.")
+        .1;
     at = a
         .wait_for(
             at,
@@ -389,12 +391,10 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     assert_eq!(revision(&header), edited);
     bt = b.wait_for(next, &format!("1. {EDITED}")).1;
     b.type_line(&format!("approve 1 {edited}"));
-    bt = b
-        .wait_for(
-            bt,
-            &format!("Reply to request {billing} from pairing-0001: sent."),
-        )
-        .1;
+    // Said in words, with no request ID.
+    let (sent, next) = b.wait_for(bt, "* Your reply to pairing-0001 was sent.");
+    assert!(!sent.contains(&billing), "{sent}");
+    bt = next;
     let (lines, next) = answer_lines(
         &a,
         at,
@@ -422,12 +422,15 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         "pairing-0001",
         "What did the owner work on for the seed order?",
     );
-    // Bob's screen says so, with identifiers only.
+    // Bob's screen says so, in words: who, and what they learn; no request ID or type.
     let (denied, next) = b.wait_for(
         bt,
-        " from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)",
+        "* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it. pairing-0001 is told only that it was refused.",
     );
-    assert!(denied.starts_with("* Reply to request req-"), "{denied}");
+    assert!(
+        !denied.contains("req-") && !denied.contains("activity.query"),
+        "{denied}"
+    );
     bt = next;
 
     // 4. Bob refuses a held reply: Alice gets the same uniform refusal.
@@ -443,7 +446,6 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         listed.contains(" from pairing-0001: billing.question"),
         "{listed}"
     );
-    let refused = held_request_id(&listed);
     bt = next;
     b.type_line("show 1");
     let (header, next) = b.wait_for(bt, "Revision ");
@@ -451,7 +453,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     b.type_line(&format!("refuse 1 {}", revision(&header)));
     b.wait_for(
         bt,
-        &format!("Reply to request {refused} from pairing-0001: refused (the peer gets the uniform refusal)."),
+        "* pairing-0001 was told their question was refused, and not why.",
     );
     at = refusal(&a, at, "pairing-0001", "Is invoice 7 paid?");
 
@@ -930,7 +932,9 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     assert_eq!(revision(&header), held_revision);
     let bt = b.wait_for(next, "T| To send exactly this").1;
     b.type_terminal(&format!("approve 1 {held_revision}"));
-    let bt = b.wait_for(bt, ": sent.").1;
+    let bt = b
+        .wait_for(bt, "T| * Your reply to pairing-0001 was sent.")
+        .1;
     a.wait_for(
         at,
         "T| * pairing-0001 answered your question \"What is the synthetic run-json invoice amount?\":",
