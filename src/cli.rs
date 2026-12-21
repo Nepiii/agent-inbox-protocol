@@ -5355,6 +5355,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// One typed line to a command, or to nothing (help, a mistake, the first half of
     /// a two-line command).
     fn read(&mut self, line: &str) -> Option<Command> {
+        self.read_with_pastes(line, &[])
+    }
+
+    /// [`Self::read`] for a line from the editor: `pasted` are the byte ranges of `line`
+    /// that came from a paste (only ever question text, `editor::paste_allowed`). A pair
+    /// of enclosing quotes is dropped only if both were typed.
+    fn read_with_pastes(&mut self, line: &str, pasted: &[(usize, usize)]) -> Option<Command> {
         match self.waiting.take() {
             Some(Waiting::EditText { key, index }) => {
                 // Whatever was shown of this reply no longer counts.
@@ -5953,10 +5960,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
-                if let Some(question) = crate::askline::Question::of(line, &parts) {
+                if let Some(question) = crate::askline::Question::of(line, &parts, pasted) {
                     // The question as typed after the contact (`askline`): kept as it is
                     // between its first word and its last, parts that an option interrupts
-                    // joined with one space, a pair of enclosing quotes dropped.
+                    // joined with one space, a pair of enclosing quotes dropped if both
+                    // were typed.
                     let question = question.text(line);
                     return self.question(pairing_id, &request_type, &project, minutes, &question);
                 }
@@ -6670,7 +6678,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
         match out.submitted {
             // A line whose own screen did not arrive in full is never sent: it is cleared.
-            Some(crate::editor::Submitted::Line(_)) if !shown => {
+            Some(crate::editor::Submitted::Line(..)) if !shown => {
                 let cleared = self.editor.display_failed();
                 if !self.show(&cleared.display) {
                     self.editor.set_uncertain();
@@ -6686,9 +6694,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.prompted.set(false);
                 Edited::Given(None)
             }
-            Some(crate::editor::Submitted::Line(line)) => {
+            Some(crate::editor::Submitted::Line(line, pasted)) => {
                 self.prompted.set(false);
-                match self.read(&line) {
+                match self.read_with_pastes(&line, &pasted) {
                     Some(command) => {
                         self.reply_to_machine = false;
                         Edited::Given(Some(command))
@@ -9884,7 +9892,7 @@ mod tests {
         terminal.contacts_known = true;
         assert!(next_soon(&mut terminal).await.is_none());
         assert!(tty.editing());
-        for pasted in ["--project x When?", "When? --project x", "\"When?\""] {
+        for pasted in ["--project x When?", "When? --project x"] {
             master.write_all(b"ask pairing-0001 ").unwrap();
             assert!(next_soon(&mut terminal).await.is_none());
             master
@@ -9897,7 +9905,7 @@ mod tests {
         }
         assert_eq!(
             screen.text().matches(crate::editor::PASTE_REFUSED).count(),
-            3,
+            2,
             "{}",
             screen.text()
         );
@@ -9914,6 +9922,43 @@ mod tests {
         assert_eq!(
             (&meta["type"], &meta["project"]),
             (&json!("t.x"), &json!("farm"))
+        );
+        // review-security, 12-19Z: a pair of enclosing quotes is dropped only when both
+        // were typed; either one pasted keeps both as text. (typed before, pasted, typed
+        // after) and the question sent.
+        for (before, pasted, after, sent) in [
+            ("", "\"When  is it?\"", "", "\"When  is it?\""),
+            ("\"", "When  is it?", "\"", "When  is it?"),
+            ("\"", "When  is it?\"", "", "\"When  is it?\""),
+            ("", "\"When  is it?", "\"", "\"When  is it?\""),
+            ("\"", "When  \"is\" it?", "\"", "When  \"is\" it?"),
+        ] {
+            terminal.asking = None;
+            master
+                .write_all(
+                    format!("ask pairing-0001 {before}\x1b[200~{pasted}\x1b[201~").as_bytes(),
+                )
+                .unwrap();
+            assert!(next_soon(&mut terminal).await.is_none());
+            master.write_all(format!("{after}\r").as_bytes()).unwrap();
+            let Some(Some(Command::Ask { message, .. })) = next_soon(&mut terminal).await else {
+                panic!("{before:?} {pasted:?} {after:?}: {}", screen.text())
+            };
+            assert_eq!(
+                message["parts"][0]["text"], sent,
+                "{before:?} {pasted:?} {after:?}"
+            );
+            let meta = &message["metadata"][REQUEST_EXT];
+            assert_eq!(
+                (&meta["type"], &meta["project"]),
+                (&json!(DEFAULT_TYPE), &json!(DEFAULT_PROJECT))
+            );
+        }
+        assert_eq!(
+            screen.text().matches(crate::editor::PASTE_REFUSED).count(),
+            2,
+            "{}",
+            screen.text()
         );
     }
 

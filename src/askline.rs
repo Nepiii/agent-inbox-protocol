@@ -14,8 +14,9 @@
 //!   the first word and after the last is left out, as are the options, their values
 //!   and the whitespace around them. Runs that an option interrupts are joined with one
 //!   space.
-//! - Then a pair of `"` that opens and closes the whole question is dropped; a `"`
-//!   anywhere else, or one alone, stays.
+//! - Then a pair of `"` that opens and closes the whole question is dropped, when both
+//!   were typed; a `"` anywhere else, one alone, or either of the pair pasted (then
+//!   both stay), is text.
 
 /// A byte range of the line.
 pub(crate) type Span = (usize, usize);
@@ -82,13 +83,15 @@ pub(crate) fn parts(line: &str, after: &[Span]) -> Vec<Part> {
 pub(crate) struct Question {
     /// Each run of consecutive question words, from its first byte to its last.
     pub runs: Vec<Span>,
-    /// The byte offsets of the opening and closing `"` that are dropped.
+    /// The byte offsets of the opening and closing `"` that are dropped (both typed).
     pub quotes: Option<(usize, usize)>,
 }
 
 impl Question {
-    /// The question in `parts` of `line`, or `None` if it has no words.
-    pub(crate) fn of(line: &str, parts: &[Part]) -> Option<Question> {
+    /// The question in `parts` of `line`, or `None` if it has no words. `pasted` are
+    /// the byte ranges of `line` that came from a paste: an enclosing `"` among them
+    /// keeps both quotes as text.
+    pub(crate) fn of(line: &str, parts: &[Part], pasted: &[Span]) -> Option<Question> {
         let mut runs: Vec<Span> = Vec::new();
         let mut joined = false;
         for part in parts {
@@ -103,7 +106,12 @@ impl Question {
         }
         let (first, last) = (runs.first()?.0, runs.last()?.1);
         let length: usize = runs.iter().map(|r| r.1 - r.0).sum::<usize>() + runs.len() - 1;
-        let quoted = length >= 2 && line[first..].starts_with('"') && line[..last].ends_with('"');
+        let typed = |at: usize| !pasted.iter().any(|&(s, e)| s <= at && at < e);
+        let quoted = length >= 2
+            && line[first..].starts_with('"')
+            && line[..last].ends_with('"')
+            && typed(first)
+            && typed(last - 1);
         Some(Question {
             runs,
             quotes: quoted.then_some((first, last - 1)),
@@ -132,7 +140,7 @@ mod tests {
     fn question(line: &str) -> Option<String> {
         let words = words(line);
         let parts = parts(line, &words[2..]);
-        Question::of(line, &parts).map(|q| q.text(line))
+        Question::of(line, &parts, &[]).map(|q| q.text(line))
     }
 
     /// The same words as `split_whitespace`, U+3000 and tabs included.
@@ -246,10 +254,38 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, Part::Unknown(_) | Part::Option { value: None, .. }));
             let ours = (!usage)
-                .then(|| Question::of(&line, &parts).map(|q| q.text(&line)))
+                .then(|| Question::of(&line, &parts, &[]).map(|q| q.text(&line)))
                 .flatten();
             assert_eq!(ours, before(&line), "{line:?}");
         }
+    }
+
+    /// The enclosing pair is dropped only when both of its `"` were typed.
+    #[test]
+    fn pasted_quotes_stay_text() {
+        let quoted = |line: &str, pasted: &[Span]| {
+            let words = words(line);
+            let parts = parts(line, &words[2..]);
+            Question::of(line, &parts, pasted).unwrap().text(line)
+        };
+        let line = "ask sam \"a  b\"";
+        assert_eq!(quoted(line, &[]), "a  b");
+        assert_eq!(quoted(line, &[(9, 13)]), "a  b", "typed around a paste");
+        assert_eq!(quoted(line, &[(8, 14)]), "\"a  b\"", "both pasted");
+        assert_eq!(
+            quoted(line, &[(8, 9)]),
+            "\"a  b\"",
+            "the opening one pasted"
+        );
+        assert_eq!(
+            quoted(line, &[(13, 14)]),
+            "\"a  b\"",
+            "the closing one pasted"
+        );
+        // Across an option: the outer quotes of the question, after option handling.
+        let line = "ask sam \"a --type t b\"";
+        assert_eq!(quoted(line, &[]), "a b");
+        assert_eq!(quoted(line, &[(20, 22)]), "\"a b\"");
     }
 
     #[test]
