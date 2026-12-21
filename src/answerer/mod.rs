@@ -429,4 +429,7 @@ pub struct TestHooks {
     pub trust_program: bool,
     /// Teardown is reported unconfirmed, whatever happened.
     pub teardown_unconfirmed: bool,
+    /// Another program for the exec probe's control to start, in place of `/bin/true`
+    /// (the probe inside the box still tries `/bin/true`).
+    pub exec_control: Option<PathBuf>,
 }

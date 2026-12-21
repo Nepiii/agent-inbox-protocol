@@ -620,6 +620,31 @@ fn each_failed_control_stops_the_question() {
 }
 
 #[test]
+fn an_exec_control_that_hangs_fails_by_its_deadline() {
+    require_box();
+    let _one = one_at_a_time();
+    // A stand-in for /bin/true that becomes a sleep: the control is killed at its 2 s
+    // deadline, and fails.
+    let dir = scratch("exec-control-hangs");
+    let program = dir.join("true");
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let mut p = profile("exec-control-hangs");
+    p.test.exec_control = Some(program);
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxNotHolding(NotHolding::Control(Probe::Exec))
+    );
+    assert!(asked.calls.is_empty());
+    assert!(asked.took < Duration::from_secs(8), "{:?}", asked.took);
+}
+
+#[test]
 fn the_probes_hold_without_landlock_too() {
     require_box();
     let _one = one_at_a_time();
@@ -1013,7 +1038,7 @@ fn a_check_whose_error_stays_open_ends_by_its_deadline() {
     let (p, _) = fake_bwrap(
         "check-hangs",
         &format!(
-            "echo 'bwrap: something' >&2\nsleep 60 &\necho $! > '{}'\nsleep 60",
+            "echo 'bwrap: something' >&2\nsleep 60 &\necho $! > '{}'\nexec sleep 60",
             pidfile.display()
         ),
     );

@@ -42,6 +42,8 @@ const TEARDOWN: Duration = Duration::from_secs(5);
 const REAP: Duration = Duration::from_secs(1);
 /// The end of the check's deadline kept for killing and reaping it.
 const CHECK_REAP: Duration = Duration::from_millis(500);
+/// How long the exec probe's control may take; then it is killed and has failed.
+const EXEC_CONTROL: Duration = Duration::from_secs(2);
 /// The most of the check's standard error that is kept.
 const DIAGNOSTIC_CAP: usize = 4096;
 
@@ -151,6 +153,10 @@ pub(super) fn ask_boxed(
     let mut probes = probes;
     #[cfg(feature = "test-support")]
     probes.break_control(profile.test.break_control);
+    #[cfg(feature = "test-support")]
+    if let Some(control) = &profile.test.exec_control {
+        probes.exec_control = control.clone();
+    }
     // Nothing is sent, not even after readiness, without the box's PID 1 in hand: without
     // it, the box cannot be torn down for certain.
     let outcome = match pid1 {
@@ -675,6 +681,8 @@ struct Probes {
     listener: Option<TcpListener>,
     port: u16,
     exec: PathBuf,
+    /// What the exec probe's control starts: `exec`, but for the tests.
+    exec_control: PathBuf,
 }
 
 fn random_hex(bytes: usize) -> io::Result<String> {
@@ -716,6 +724,7 @@ impl Probes {
                 listener: Some(listener),
                 port,
                 exec: PathBuf::from(EXEC_PROBE),
+                exec_control: PathBuf::from(EXEC_PROBE),
             }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -746,7 +755,10 @@ impl Probes {
                 let _ = std::fs::remove_file(&self.canary);
             }
             Some(Probe::Loopback) => self.listener = None,
-            Some(Probe::Exec) => self.exec = PathBuf::from("/nonexistent/answerer-probe"),
+            Some(Probe::Exec) => {
+                self.exec = PathBuf::from("/nonexistent/answerer-probe");
+                self.exec_control = self.exec.clone();
+            }
             Some(Probe::Write) => {
                 let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500));
             }
@@ -772,16 +784,28 @@ impl Probes {
         ok
     }
 
-    /// The program starts and succeeds, for the inbox.
+    /// The program starts and succeeds, for the inbox, within [`EXEC_CONTROL`]. One that
+    /// takes longer is killed (by its own pid, still unreaped) and the control has failed;
+    /// if it cannot be reaped within [`REAP`] either, it is held ([`hold`]).
     fn exec_control(&self) -> bool {
-        Command::new(&self.exec)
+        let Ok(mut child) = Command::new(&self.exec_control)
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(status) = wait_for(&mut child, Instant::now() + EXEC_CONTROL) {
+            return status.success();
+        }
+        let _ = child.kill();
+        if wait_for(&mut child, Instant::now() + REAP).is_none() {
+            hold(child, None);
+        }
+        false
     }
 
     /// The inbox can create a file in the folder the answerer must not write in.
