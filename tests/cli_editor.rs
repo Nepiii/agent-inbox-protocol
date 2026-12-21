@@ -29,7 +29,11 @@ const NOT_TYPABLE: &str = "That key or character cannot be used here. Your line 
 const KEYS_HINT: &str =
     "Arrow keys are not used here. Backspace corrects; Ctrl-U or Escape clears the line.";
 const CJK_FACT: &str = "請求書は月末に届きます 🧾";
-const CJK_QUESTION: &str = "請求書 はいつ届きますか？😀";
+const CJK_QUESTION: &str = "請求書\u{3000}はいつ届きますか？😀";
+/// It, as the review screen writes it (an ideographic space as its escape).
+const CJK_QUESTION_SHOWN: &str = "請求書\\u{3000}はいつ届きますか？😀";
+const LEGACY_CHARACTERS: &str = "This line has characters this window may not show exactly, so it was not sent. Type it again here, then press Return:";
+const TOO_WIDE: &str = "This line has reached the longest this window can show whole. Press Return to send it, or Backspace to shorten it.";
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 
@@ -460,9 +464,8 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.typed("\x7f");
     b.wait_rows(&[&format!("inbox> {full}"), ""]);
     b.typed("\x15");
-    b.resize(80);
-    b.typed("\x7f");
     b.wait_rows(&["inbox>"]);
+    b.resize(80);
 
     // Marked pastes: refused whole at the empty prompt and in the command, its lines
     // never run, and the empty prompt follows design-ux's line.
@@ -557,42 +560,66 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.wait("the notice under the line, then the line", |_, out| {
         plain(out).ends_with(&format!("日\n{WAITING}\ninbox> ask pairing-0001 aaaaa日"))
     });
-    // A combining mark: Backspace takes it alone.
-    b.typed("e\u{301}");
-    b.wait("the mark appended", |_, out| {
-        plain(out).ends_with("e\u{301}")
-    });
-    b.typed("\x7f");
-    b.wait("the mark taken off", |_, out| {
-        plain(out).ends_with("e\u{301}\ninbox> ask pairing-0001 aaaaa日e")
-    });
-    // An emoji sequence with a joiner, then a resize: the line again on a fresh row.
-    b.typed("👩\u{200d}💻");
-    b.wait("the sequence appended", |_, out| {
-        plain(out).ends_with("e👩\u{200d}💻")
-    });
+    // A resize: the line again on a fresh row; a Return typed with it does not send it.
+    b.typed("😀");
+    b.wait("the emoji appended", |_, out| plain(out).ends_with("日😀"));
     b.resize(80);
-    b.typed("?");
+    b.typed("?\r");
     b.wait("a fresh row after the resize", |_, out| {
-        plain(out).ends_with("💻\ninbox> ask pairing-0001 aaaaa日e👩\u{200d}💻?")
+        plain(out).ends_with("😀\ninbox> ask pairing-0001 aaaaa日😀")
     });
+    settle();
+    assert!(
+        plain(&b.output()).ends_with("inbox> ask pairing-0001 aaaaa日😀"),
+        "nothing sent, nothing added"
+    );
     let since = b.output()[mark..].to_owned();
     assert!(!since.contains('\x1b'), "erased or moved: {since:?}");
     // Back in place once the line is narrow again.
     b.typed("\x15");
     b.wait("cleared on a fresh row", |_, out| {
-        plain(out).ends_with("?\ninbox> ")
+        plain(out).ends_with("😀\ninbox> ")
     });
     b.typed("helx\x7f");
     b.wait("edited in place", |_, out| {
         out.ends_with("helx\r\x1b[Kinbox> hel")
     });
     b.typed("\x15");
-    // A question in other scripts is sent exactly as typed and shown.
-    let question = "明日は晴れ？😀";
+
+    // A character the editor has no profile for (a combining mark): the line is not
+    // sent; the terminal's own line mode takes it, typed again, then the editor is back.
+    b.typed("held e\u{301}\r");
+    b.wait_count(LEGACY_CHARACTERS, 1);
+    b.wait("the terminal's own line mode", |_, out| {
+        plain(out).ends_with(&format!("{LEGACY_CHARACTERS}\n\x1b[?2004linbox> "))
+            || plain(out).ends_with(&format!("\x1b[?2004l{LEGACY_CHARACTERS}\ninbox> "))
+    });
+    let listings = b.count("1. request");
+    b.typed("held\r");
+    b.wait_count("1. request", listings + 1);
+    b.wait("the editor again", |_, out| {
+        out.ends_with("\x1b[?2004hinbox> ")
+    });
+
+    // At the window's bound, said once, however many keys follow.
+    b.typed(&format!("ask pairing-0001 {}", "a".repeat(4000)));
+    b.wait_count(TOO_WIDE, 1);
+    settle();
+    assert_eq!(b.count(TOO_WIDE), 1);
+    b.typed("\x15");
+
+    // A question in other scripts, an ideographic space among them: the editor sends the
+    // line exactly as shown (U+3000 included). `ask` then joins the words of a question
+    // given on its own line with single spaces, as it always has: U+3000 is whitespace
+    // to it, so the question goes out with U+0020 there (reported separately; not the
+    // editor's doing).
+    let question = "明日\u{3000}晴れ？😀";
     b.typed(&format!("ask pairing-0001 {question}\r"));
+    b.wait("the line as typed", |_, out| {
+        plain(out).contains(&format!("inbox> ask pairing-0001 {question}\n"))
+    });
     b.wait_count("Asked pairing-0001", 2);
-    b.wait_count(&format!("your question \"{question}\""), 1);
+    b.wait_count("your question \"明日 晴れ？😀\"", 1);
 
     // The Escape key alone clears the line; help says how a line is corrected.
     b.typed("revoke pairing-0001\x1b");
@@ -627,7 +654,7 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     let notices = b.count(WAITING);
     ask_bob(&mut a, at, CJK_QUESTION);
     b.wait_count(WAITING, notices + 1);
-    let quoted = format!("| \"{CJK_QUESTION}\"");
+    let quoted = format!("| \"{CJK_QUESTION_SHOWN}\"");
     for round in 1..=10 {
         b.typed("review\r");
         b.wait_count(

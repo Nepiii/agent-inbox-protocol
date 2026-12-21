@@ -70,10 +70,34 @@ pub const NO_LONGER_SHOWN: &str = "This line is too long to show whole in this w
 /// keeps the line, with [`KEY_IGNORED`]; `false` refuses the line, as a malformed
 /// sequence does.
 pub const IGNORE_SINGLE_KEYS: bool = true;
-/// The one switch for combining marks and joiners (ZWJ, variation selectors, tags):
-/// `true` takes them as text, drawn append only; `false` refuses them as [`refused`]
-/// characters are.
-pub const CLUSTERS_APPEND_ONLY: bool = true;
+/// The one switch for combining marks and joiners (ZWJ, variation selectors, tags) after
+/// a visible character, which the editor has no rendering profile for: `true` hands the
+/// line to the terminal's own line mode, to be typed again there ([`Output::legacy`]);
+/// `false` refuses them as [`refused`] characters are.
+pub const CLUSTERS_TO_LINE_MODE: bool = true;
+/// design-ux's line when a line is handed to the terminal's own line mode for its
+/// characters (outside the editor's profile, or a cluster it has none for).
+pub const LEGACY_CHARACTERS: &str = "This line has characters this window may not show exactly, so it was not sent. Type it again here, then press Return:";
+/// design-ux's line when a line is handed to it because the window's size could not be
+/// read.
+pub const LEGACY_WINDOW: &str = "This window's size could not be read, so your line was not sent. Type it again here, then press Return:";
+
+/// Why a line was handed to the terminal's own line mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Legacy {
+    Characters,
+    WindowSize,
+}
+
+impl Legacy {
+    /// design-ux's line for it.
+    pub fn said(self) -> &'static str {
+        match self {
+            Legacy::Characters => LEGACY_CHARACTERS,
+            Legacy::WindowSize => LEGACY_WINDOW,
+        }
+    }
+}
 
 /// The marks a terminal puts around pasted text once bracketed paste is on.
 pub const PASTE_START: &[u8] = b"\x1b[200~";
@@ -134,6 +158,10 @@ pub struct Output {
     /// Discard the terminal's waiting input once `display` is written: nothing that
     /// arrived before the fresh prompt may count as typed at it.
     pub discard_input: bool,
+    /// The editor cannot attest how this line would be shown (a character outside its
+    /// profile, or a window that does not say its size): the line was dropped, and is to
+    /// be typed again in the terminal's own line mode, for this reason.
+    pub legacy: Option<Legacy>,
 }
 
 enum Mode {
@@ -180,6 +208,8 @@ pub struct LineEditor {
     uncertain: bool,
     /// [`KEYS_HINT`] was shown this session.
     hinted: bool,
+    /// [`TOO_WIDE`] was said for this line, and it has not got shorter since.
+    at_bound: bool,
     /// The terminal was found to draw [`ambiguous`] characters one column wide: they are
     /// then edited in place too. Never set yet: pending review-security's ruling on how
     /// that may be found out.
@@ -199,6 +229,7 @@ impl Default for LineEditor {
             forced: true,
             uncertain: false,
             hinted: false,
+            at_bound: false,
             ambiguous_is_narrow: false,
         }
     }
@@ -241,10 +272,23 @@ fn joiner(c: char) -> bool {
         | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// A combining mark (general category Mn, Mc or Me, Unicode 15.0.0).
-fn mark(c: char) -> bool {
+/// A character two columns wide on every terminal: East Asian Wide or Fullwidth (Unicode
+/// 15.0.0, as Python's unicodedata 15.0.0 gives it), not a mark, format, control,
+/// private-use or unassigned code point, and not an emoji modifier (which joins the emoji
+/// before it).
+pub fn wide(c: char) -> bool {
+    in_table(WIDE, c)
+}
+
+/// The editor's rendering profile: [`narrow`] (one column), [`ambiguous`] (one or two)
+/// and [`wide`] (two). Anything else visible is handed to the terminal's own line mode.
+pub fn supported(c: char) -> bool {
+    narrow(c) || ambiguous(c) || wide(c)
+}
+
+fn in_table(table: &[(u32, u32)], c: char) -> bool {
     let n = c as u32;
-    MARKS
+    table
         .binary_search_by(|&(lo, hi)| {
             if hi < n {
                 std::cmp::Ordering::Less
@@ -257,6 +301,11 @@ fn mark(c: char) -> bool {
         .is_ok()
 }
 
+/// A combining mark (general category Mn, Mc or Me, Unicode 15.0.0).
+fn mark(c: char) -> bool {
+    in_table(MARKS, c)
+}
+
 /// Whether `c` is refused, as invisible or misleading, after `previous` (the line's last
 /// character, if any): every control character (C0, DEL, C1); the bidirectional controls;
 /// the invisible format characters (soft hyphen, zero width space and non-joiner, word
@@ -265,11 +314,11 @@ fn mark(c: char) -> bool {
 /// musical format controls, the language tag), the invisible fillers (Hangul fillers,
 /// combining grapheme joiner, Khmer inherent vowels, Mongolian free variation selectors);
 /// the line and paragraph separators; noncharacters; a [`joiner`] with no visible
-/// character before it; and, without [`CLUSTERS_APPEND_ONLY`], every combining mark and
+/// character before it; and, without [`CLUSTERS_TO_LINE_MODE`], every combining mark and
 /// joiner. Everything else is visible text.
 pub fn refused(c: char, previous: Option<char>) -> bool {
     if joiner(c) {
-        return !CLUSTERS_APPEND_ONLY
+        return !CLUSTERS_TO_LINE_MODE
             || !previous.is_some_and(|p| !p.is_whitespace() && !joiner(p));
     }
     let n = c as u32;
@@ -290,7 +339,7 @@ pub fn refused(c: char, previous: Option<char>) -> bool {
             | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{3164}' | '\u{FFA0}'
             // Line and paragraph separators.
             | '\u{2028}' | '\u{2029}');
-    invisible || (!CLUSTERS_APPEND_ONLY && mark(c))
+    invisible || (!CLUSTERS_TO_LINE_MODE && mark(c))
 }
 
 /// Words of `line` with their byte ranges, split as the command parser splits them.
@@ -494,20 +543,38 @@ impl LineEditor {
         self.wide == 0 && !self.forced
     }
 
-    /// Rows `inbox> ` and a line of `columns` take at most, with the cursor's row after
-    /// them (a line that fills its last row exactly puts the cursor on the next).
-    fn rows_for(&self, columns: usize) -> usize {
-        (PROMPT.len() + columns) / self.window.cols + 1
+    /// Rows `inbox> ` and `line` take at most, with the cursor's row after them, as a
+    /// terminal wraps them: a character that does not fit the columns left in a row
+    /// starts the next one (a wide character with one column left leaves that column
+    /// empty), and a line that fills its last row exactly puts the cursor on the next.
+    /// Each character counts as many columns as it can take: one if
+    /// [`LineEditor::narrow_here`], two otherwise.
+    fn rows_for(&self, line: &str) -> usize {
+        let cols = self.window.cols.max(2);
+        let mut rows = 1 + PROMPT.len() / cols;
+        let mut col = PROMPT.len() % cols;
+        for c in line.chars() {
+            let width = if self.narrow_here(c) { 1 } else { 2 };
+            if col + width > cols {
+                rows += 1;
+                col = 0;
+            }
+            col += width;
+        }
+        if col == cols {
+            rows += 1;
+        }
+        rows
     }
 
-    /// The line, `columns` wide at most, stays within the window.
-    fn visible(&self, columns: usize) -> bool {
-        self.rows_for(columns) <= self.window.rows.saturating_sub(1).max(1)
+    /// `line` stays within the window, its size known.
+    fn visible(&self, line: &str) -> bool {
+        self.window.known && self.rows_for(line) <= self.window.rows.saturating_sub(1).max(1)
     }
 
-    /// The line, `columns` wide, may be edited in place.
-    fn fits_in_place(&self, columns: usize) -> bool {
-        self.window.known && self.rows_for(columns) + IN_PLACE_MARGIN <= self.window.rows
+    /// `line` may be edited in place.
+    fn fits_in_place(&self, line: &str) -> bool {
+        self.window.known && self.rows_for(line) + IN_PLACE_MARGIN <= self.window.rows
     }
 
     /// One column on this terminal, for sure: [`narrow`], or [`ambiguous`] once that was
@@ -516,20 +583,13 @@ impl LineEditor {
         narrow(c) || (self.ambiguous_is_narrow && ambiguous(c))
     }
 
-    /// Columns `text` may take at most: one for each character [`LineEditor::narrow_here`],
-    /// two for any other.
-    fn columns_at_most(&self, text: &str) -> usize {
-        text.chars()
-            .map(|c| if self.narrow_here(c) { 1 } else { 2 })
-            .sum()
-    }
-
     fn push(&mut self, text: &str) {
         self.wide += text.chars().filter(|c| !self.narrow_here(*c)).count();
         self.line.push_str(text);
     }
 
     fn pop(&mut self) {
+        self.at_bound = false;
         if let Some(c) = self.line.pop() {
             if !self.narrow_here(c) {
                 self.wide -= 1;
@@ -543,6 +603,7 @@ impl LineEditor {
     }
 
     fn clear_line(&mut self) {
+        self.at_bound = false;
         self.line.clear();
         self.wide = 0;
         self.pasted.clear();
@@ -575,7 +636,7 @@ impl LineEditor {
     pub fn draw(&mut self, window: Window) -> String {
         self.window = window;
         self.drawn = true;
-        self.forced = !self.fits_in_place(self.line.chars().count());
+        self.forced = !self.fits_in_place(&self.line.clone());
         format!("{PROMPT}{}{}", self.line, self.edge())
     }
 
@@ -707,8 +768,8 @@ impl LineEditor {
     }
 
     /// The window now. A change of size is a change: the line is drawn again on a fresh
-    /// row, or cleared if it no longer fits (`true`: then the input that came with it is
-    /// dropped too).
+    /// row, or cleared if it no longer fits. `true` if anything was done: then the input
+    /// that came with it is dropped too.
     fn resize(&mut self, window: Window, out: &mut Output) -> bool {
         if window == self.window {
             return false;
@@ -723,13 +784,30 @@ impl LineEditor {
         if self.line.is_empty() {
             return false;
         }
-        if !self.visible(self.columns_at_most(&self.line)) {
+        if !self.visible(&self.line.clone()) {
             self.refuse(NO_LONGER_SHOWN, out);
             return true;
         }
         out.display.push_str("\r\n");
         out.display.push_str(&self.draw(window));
-        false
+        // A Return that came with this input was typed before the line was drawn again:
+        // it does not count, and a fresh one is needed.
+        self.input.clear();
+        out.discard_input = true;
+        true
+    }
+
+    /// The line cannot be attested here: dropped, with the input not handled yet, and
+    /// handed to the terminal's own line mode, to be typed again there.
+    fn to_line_mode(&mut self, why: Legacy, out: &mut Output) {
+        out.display.push_str(self.below());
+        self.clear_line();
+        self.input.clear();
+        self.mode = Mode::Typing;
+        self.drawn = false;
+        self.uncertain = false;
+        out.legacy = Some(why);
+        out.discard_input = true;
     }
 
     /// The input stopped in the middle of something: the Escape key alone clears the
@@ -737,6 +815,10 @@ impl LineEditor {
     /// did not end is refused.
     pub fn timeout(&mut self, window: Window) -> Output {
         let mut out = Output::default();
+        if !window.known {
+            self.to_line_mode(Legacy::WindowSize, &mut out);
+            return out;
+        }
         if self.resize(window, &mut out) {
             return out;
         }
@@ -760,6 +842,11 @@ impl LineEditor {
     /// Takes `bytes` from the terminal; `window` is its size now.
     pub fn feed(&mut self, bytes: &[u8], window: Window) -> Output {
         let mut out = Output::default();
+        if !window.known {
+            // Without the window's size, nothing the editor shows can be attested.
+            self.to_line_mode(Legacy::WindowSize, &mut out);
+            return out;
+        }
         if self.resize(window, &mut out) {
             return out;
         }
@@ -896,6 +983,8 @@ impl LineEditor {
                     let text: &str = c.encode_utf8(&mut text);
                     if refused(c, self.line.chars().next_back()) {
                         self.refuse(NOT_TYPABLE, out);
+                    } else if !supported(c) {
+                        self.to_line_mode(Legacy::Characters, out);
                     } else if self.line.len() + n > MAX_COMMAND {
                         self.refuse(TOO_LONG, out);
                     } else {
@@ -912,13 +1001,16 @@ impl LineEditor {
     /// fitting there), the text and then the edge; otherwise the text at the cursor and
     /// nothing else, and the line is append only from here.
     fn append(&mut self, text: &str, out: &mut Output) -> bool {
-        let columns = self.columns_at_most(&self.line) + self.columns_at_most(text);
-        if !self.visible(columns) {
-            self.say_below(TOO_WIDE, out);
+        let next = format!("{}{text}", self.line);
+        if !self.visible(&next) {
+            // Said once; nothing more is shown or added until the line is shorter.
+            if !std::mem::replace(&mut self.at_bound, true) {
+                self.say_below(TOO_WIDE, out);
+            }
             return false;
         }
         let was_in_place = self.in_place();
-        if was_in_place && !self.fits_in_place(columns) {
+        if was_in_place && !self.fits_in_place(&next) {
             self.forced = true;
         }
         self.push(text);
@@ -960,6 +1052,10 @@ impl LineEditor {
             self.refuse(PASTE_REFUSED, out);
             return;
         };
+        if !text.chars().all(supported) {
+            self.to_line_mode(Legacy::Characters, out);
+            return;
+        }
         if self.append(&text, out) {
             self.pasted.push((start, start + text.len()));
         }
@@ -1032,6 +1128,38 @@ const MARKS: &[(u32, u32)] = &[
     (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006), (0x1E008, 0x1E018), (0x1E01B, 0x1E021),
     (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE),
     (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+];
+
+/// The wide characters of [`wide`], as ranges of code points, generated from Python's
+/// unicodedata 15.0.0.
+#[rustfmt::skip]
+const WIDE: &[(u32, u32)] = &[
+    (0x1100, 0x115F), (0x231A, 0x231B), (0x2329, 0x232A), (0x23E9, 0x23EC), (0x23F0, 0x23F0),
+    (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615), (0x2648, 0x2653), (0x267F, 0x267F),
+    (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE), (0x26C4, 0x26C5),
+    (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA), (0x26F2, 0x26F3), (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA), (0x26FD, 0x26FD), (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728),
+    (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797),
+    (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
+    (0x2E80, 0x2E99), (0x2E9B, 0x2EF3), (0x2F00, 0x2FD5), (0x2FF0, 0x2FFB), (0x3000, 0x3029),
+    (0x3030, 0x303E), (0x3041, 0x3096), (0x309B, 0x30FF), (0x3105, 0x312F), (0x3131, 0x318E),
+    (0x3190, 0x31E3), (0x31F0, 0x321E), (0x3220, 0x3247), (0x3250, 0x4DBF), (0x4E00, 0xA48C),
+    (0xA490, 0xA4C6), (0xA960, 0xA97C), (0xAC00, 0xD7A3), (0xF900, 0xFA6D), (0xFA70, 0xFAD9),
+    (0xFE10, 0xFE19), (0xFE30, 0xFE52), (0xFE54, 0xFE66), (0xFE68, 0xFE6B), (0xFF01, 0xFF60),
+    (0xFFE0, 0xFFE6), (0x16FE0, 0x16FE3), (0x17000, 0x187F7), (0x18800, 0x18CD5), (0x18D00, 0x18D08),
+    (0x1AFF0, 0x1AFF3), (0x1AFF5, 0x1AFFB), (0x1AFFD, 0x1AFFE), (0x1B000, 0x1B122), (0x1B132, 0x1B132),
+    (0x1B150, 0x1B152), (0x1B155, 0x1B155), (0x1B164, 0x1B167), (0x1B170, 0x1B2FB), (0x1F004, 0x1F004),
+    (0x1F0CF, 0x1F0CF), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F200, 0x1F202), (0x1F210, 0x1F23B),
+    (0x1F240, 0x1F248), (0x1F250, 0x1F251), (0x1F260, 0x1F265), (0x1F300, 0x1F320), (0x1F32D, 0x1F335),
+    (0x1F337, 0x1F37C), (0x1F37E, 0x1F393), (0x1F3A0, 0x1F3CA), (0x1F3CF, 0x1F3D3), (0x1F3E0, 0x1F3F0),
+    (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F3FA), (0x1F400, 0x1F43E), (0x1F440, 0x1F440), (0x1F442, 0x1F4FC),
+    (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E), (0x1F550, 0x1F567), (0x1F57A, 0x1F57A), (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5), (0x1F6CC, 0x1F6CC), (0x1F6D0, 0x1F6D2),
+    (0x1F6D5, 0x1F6D7), (0x1F6DC, 0x1F6DF), (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC), (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF), (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA88), (0x1FA90, 0x1FABD), (0x1FABF, 0x1FAC5), (0x1FACE, 0x1FADB), (0x1FAE0, 0x1FAE8),
+    (0x1FAF0, 0x1FAF8), (0x20000, 0x2A6DF), (0x2A700, 0x2B739), (0x2B740, 0x2B81D), (0x2B820, 0x2CEA1),
+    (0x2CEB0, 0x2EBE0), (0x2F800, 0x2FA1D), (0x30000, 0x3134A), (0x31350, 0x323AF),
 ];
 
 #[cfg(test)]
@@ -1293,21 +1421,8 @@ mod tests {
         let mut editor = drawn();
         typed(&mut editor, "ask Ana Ä Ğ ô ç ñ ў".as_bytes());
         assert_eq!(editor.line_mode(), LineMode::InPlace);
-        for text in [
-            "明日は晴れ？",
-            "😀",
-            "👩\u{200d}💻",
-            "e\u{301}",
-            "❤\u{fe0f}",
-            "👍🏽",
-            "🇯🇵",
-            "\u{a0}",
-            "\u{3000}",
-            "\u{e000}",
-            "é",
-            "α",
-            "б",
-        ] {
+        // The profile: wide and ambiguous characters, append only.
+        for text in ["明日は晴れ？", "😀", "\u{3000}", "é", "α", "б", "한국어"] {
             let mut editor = drawn();
             typed(&mut editor, b"ask sam ");
             let out = typed(&mut editor, text.as_bytes());
@@ -1315,12 +1430,60 @@ mod tests {
             assert_eq!(editor.line_mode(), LineMode::AppendOnly, "{text:?}");
             let out = typed(&mut editor, b"\r");
             assert_eq!(out.display, "\r\n");
-            assert_eq!(out.submitted, line(&format!("ask sam {text}")));
+            assert_eq!(
+                out.submitted,
+                line(&format!("ask sam {text}")),
+                "kept as typed"
+            );
         }
         let mut editor = drawn();
         let e = "日".as_bytes();
         assert_eq!(typed(&mut editor, &e[..2]).display, "");
         assert_eq!(typed(&mut editor, &e[2..]).display, "日");
+    }
+
+    /// #271: a line with a character outside the editor's profile (a cluster, another
+    /// script, private use, a modifier) is not shown or sent by the editor: dropped, with
+    /// the input after it, and handed to the terminal's own line mode, to be typed again.
+    #[test]
+    fn outside_the_profile_the_line_goes_to_the_terminal_s_line_mode() {
+        for text in [
+            "e\u{301}",
+            "👩\u{200d}💻",
+            "❤\u{fe0f}",
+            "👍🏽",
+            "🇯🇵",
+            "\u{a0}",
+            "\u{e000}",
+            "ภาษาไทย",
+            "שלום",
+        ] {
+            let mut editor = drawn();
+            typed(&mut editor, b"ask sam ");
+            let out = typed(&mut editor, &[text.as_bytes(), b"\r"].concat());
+            assert_eq!(out.legacy, Some(Legacy::Characters), "{text:?}");
+            assert_eq!(out.submitted, None, "{text:?}");
+            assert!(out.discard_input);
+            assert!(
+                out.display.ends_with("\r\n") && !out.display.contains(PROMPT),
+                "{text:?}: the old line is not shown again as pending"
+            );
+            assert_eq!(editor.line(), "");
+            // A paste with it: the same.
+            let mut editor = drawn();
+            typed(&mut editor, b"ask sam ");
+            let out = typed(&mut editor, &paste(text));
+            assert_eq!(out.legacy, Some(Legacy::Characters), "{text:?}");
+        }
+        // A window that does not say its size: the same, for that cause.
+        let mut editor = drawn();
+        typed(&mut editor, b"held");
+        let out = editor.feed(b"\r", Window::UNKNOWN);
+        assert_eq!(out.legacy, Some(Legacy::WindowSize));
+        assert_eq!(out.submitted, None);
+        assert_eq!(editor.line(), "");
+        assert_eq!(Legacy::WindowSize.said(), LEGACY_WINDOW);
+        assert_eq!(Legacy::Characters.said(), LEGACY_CHARACTERS);
     }
 
     #[test]
@@ -1331,24 +1494,18 @@ mod tests {
         let out = typed(&mut editor, b"\x7f");
         assert_eq!(out.display, "\r\ninbox> ask sam 明日");
         assert!(!out.display.contains('\x1b'), "nothing erased");
-        typed(&mut editor, "e\u{301}".as_bytes());
-        let out = typed(&mut editor, b"\x7f");
-        assert_eq!(out.display, "\r\ninbox> ask sam 明日e");
         assert_eq!(editor.lead(), "\r\n");
         editor.left();
-        assert_eq!(editor.draw(W), "inbox> ask sam 明日e");
+        assert_eq!(editor.draw(W), "inbox> ask sam 明日");
         let out = editor.feed(b"", Window::known(40, 24));
-        assert_eq!(out.display, "\r\ninbox> ask sam 明日e");
+        assert_eq!(out.display, "\r\ninbox> ask sam 明日");
         let out = editor.feed(b"\x01", Window::known(40, 24));
         assert_eq!(
             out.display,
-            format!("\r\n{KEY_IGNORED}\r\ninbox> ask sam 明日e")
+            format!("\r\n{KEY_IGNORED}\r\ninbox> ask sam 明日")
         );
-        let out = editor.feed(b"\x7f\x7f\x7f", Window::known(40, 24));
-        assert_eq!(
-            out.display,
-            "\r\ninbox> ask sam 明日\r\ninbox> ask sam 明\r\ninbox> ask sam "
-        );
+        let out = editor.feed(b"\x7f\x7f", Window::known(40, 24));
+        assert_eq!(out.display, "\r\ninbox> ask sam 明\r\ninbox> ask sam ");
         assert_eq!(editor.line_mode(), LineMode::InPlace);
         let out = editor.feed(b"x\x7f", Window::known(40, 24));
         assert_eq!(out.display, "x\r\x1b[Kinbox> ask sam ");
@@ -1358,20 +1515,26 @@ mod tests {
         assert_eq!(editor.line_mode(), LineMode::InPlace);
     }
 
+    /// #271: a resize draws the line again on a fresh row, and a Return that came with it
+    /// does not send it: a fresh one is needed.
+    #[test]
+    fn after_a_resize_only_a_fresh_return_sends() {
+        for first in ["held", "ask sam 明日"] {
+            let mut editor = drawn();
+            typed(&mut editor, first.as_bytes());
+            let out = editor.feed(b"\r", Window::known(60, 24));
+            assert_eq!(out.display, format!("\r\ninbox> {first}"));
+            assert_eq!(out.submitted, None, "{first}");
+            assert!(out.discard_input);
+            let out = editor.feed(b"\r", Window::known(60, 24));
+            assert_eq!(out.submitted, line(first));
+        }
+    }
+
     /// #271: in place only with the window's size known, after a fresh draw, and with
     /// rows to spare.
     #[test]
     fn in_place_only_where_the_line_s_start_is_surely_on_the_screen() {
-        // Size not known: append only, from the first key.
-        let mut editor = LineEditor::default();
-        editor.draw(Window::UNKNOWN);
-        assert_eq!(editor.line_mode(), LineMode::AppendOnly);
-        editor.feed(b"helx", Window::UNKNOWN);
-        assert_eq!(
-            editor.feed(b"\x7f", Window::UNKNOWN).display,
-            "\r\ninbox> hel"
-        );
-        // Resized: append only until the line is drawn again; that draw decides again.
         let mut editor = drawn();
         typed(&mut editor, b"held");
         let out = editor.feed(b"", Window::known(60, 24));
@@ -1403,10 +1566,15 @@ mod tests {
             out.display,
             format!("\r\ninbox> abcdefghijklm{}", "n".repeat(19))
         );
+        // Without the window's size, nothing is edited at all (see the line mode test).
+        let mut editor = LineEditor::default();
+        editor.draw(Window::UNKNOWN);
+        assert_eq!(editor.line_mode(), LineMode::AppendOnly);
     }
 
-    /// #271: the line never grows past the window, counting each character outside the
-    /// narrow set as two columns; an addition past it is refused and the line kept.
+    /// #271: the line never grows past the window, rows counted as a terminal wraps them
+    /// (a wide character with one column left starts the next row); an addition past it
+    /// is refused once, said once, and the line kept.
     #[test]
     fn the_line_stays_within_the_window() {
         let small = Window::known(20, 4);
@@ -1421,14 +1589,27 @@ mod tests {
             format!("\r\n{TOO_WIDE}\r\ninbox> {}", "a".repeat(52))
         );
         assert_eq!(editor.line().len(), 52);
-        assert_eq!(editor.feed(b"\r", small).submitted, line(&"a".repeat(52)));
-        // Wide text counts two.
+        // Said once: more keys there show nothing, until the line is shorter.
+        let out = editor.feed(&[b'b'; 1000], small);
+        assert_eq!(out.display, "");
+        assert_eq!(editor.line().len(), 52);
+        let out = editor.feed(b"\x7fcd", small);
+        assert_eq!(
+            out.display.matches(TOO_WIDE).count(),
+            1,
+            "again, after Backspace"
+        );
+        assert_eq!(
+            editor.feed(b"\r", small).submitted,
+            line(&format!("{}c", "a".repeat(51)))
+        );
+        // Wide text: 6 on the prompt's row (its last column left empty), then 10 a row;
+        // the 26th would put the cursor on a fourth row.
         let mut editor = LineEditor::default();
         editor.draw(small);
-        editor.feed("日".repeat(26).as_bytes(), small);
-        assert_eq!(editor.line().chars().count(), 26);
-        let out = editor.feed("a".as_bytes(), small);
-        assert!(out.display.contains(TOO_WIDE));
+        let out = editor.feed("日".repeat(30).as_bytes(), small);
+        assert_eq!(editor.line().chars().count(), 25);
+        assert_eq!(out.display.matches(TOO_WIDE).count(), 1);
         // A window that shrinks below the line: cleared, nothing sent.
         let mut editor = drawn();
         typed(&mut editor, "明日".repeat(20).as_bytes());
@@ -1436,15 +1617,6 @@ mod tests {
         assert_eq!(out.submitted, None);
         assert!(out.display.contains(NO_LONGER_SHOWN));
         assert_eq!(editor.line(), "");
-        // Size not known: 80 by 24 is assumed for the bound.
-        let mut editor = LineEditor::default();
-        editor.draw(Window::UNKNOWN);
-        let out = editor.feed(&vec![b'a'; 22 * 80 + 79 - 7], Window::UNKNOWN);
-        assert!(!out.display.contains(TOO_WIDE));
-        assert!(editor
-            .feed(b"a", Window::UNKNOWN)
-            .display
-            .contains(TOO_WIDE));
     }
 
     #[test]
@@ -1628,8 +1800,8 @@ mod tests {
         }
         let mut editor = drawn();
         typed(&mut editor, b"ask sam ");
-        let out = typed(&mut editor, &paste("明日は\n晴れ？👩\u{200d}💻"));
-        assert_eq!(out.display, "明日は 晴れ？👩\u{200d}💻");
+        let out = typed(&mut editor, &paste("明日は\n晴れ？😀"));
+        assert_eq!(out.display, "明日は 晴れ？😀");
         assert_eq!(editor.line_mode(), LineMode::AppendOnly);
     }
 
@@ -1808,6 +1980,6 @@ mod tests {
         for c in ['a', '日', '\u{200d}'] {
             assert!(!mark(c), "{c:?}");
         }
-        const { assert!(CLUSTERS_APPEND_ONLY) };
+        const { assert!(CLUSTERS_TO_LINE_MODE) };
     }
 }

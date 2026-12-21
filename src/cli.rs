@@ -695,27 +695,42 @@ pub fn discard_pending_input(fd: std::os::fd::RawFd) {
     }
 }
 
-/// The owner's terminal and the mode it had before the line editor changed it, while
-/// the editor has it: [`restore_owner_terminal`] puts it back from any thread.
+/// Each owner's terminal whose mode the line editor changed and that is not confirmed
+/// back yet, by its [`OwnerTty`]'s number: a descriptor of its own (a duplicate, owned
+/// here, so it stays open and the same terminal whatever happens to the `OwnerTty`) and
+/// the mode to put back. [`restore_owner_terminal`] puts them back from any thread.
 #[cfg(unix)]
-static EDITOR_SAVED: std::sync::Mutex<Option<(std::os::fd::RawFd, libc::termios)>> =
-    std::sync::Mutex::new(None);
+static EDITOR_SAVED: std::sync::Mutex<Vec<(u64, std::os::fd::OwnedFd, libc::termios)>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// Puts the owner's terminal back as it was if the line editor at `inbox> ` has it now:
-/// for an exit that does not wait for the console to end (a second stop signal).
+#[cfg(unix)]
+static OWNER_TTY_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Puts every owner's terminal the line editor still holds back as it was (marked pastes
+/// off, its mode): for an exit that does not wait for the console to end (a second stop
+/// signal).
 #[cfg(unix)]
 pub fn restore_owner_terminal() {
-    let saved = EDITOR_SAVED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some((fd, saved)) = saved {
+    restore_registered(|_| true);
+}
+
+/// [`restore_owner_terminal`] for the terminals whose number `which` accepts.
+#[cfg(unix)]
+fn restore_registered(which: impl Fn(u64) -> bool) {
+    use std::os::fd::AsRawFd;
+    let mut saved = EDITOR_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (restore, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *saved)
+        .into_iter()
+        .partition(|(number, ..)| which(*number));
+    *saved = keep;
+    drop(saved);
+    for (_, fd, mode) in restore {
         let off = b"\x1b[?2004l";
-        // SAFETY: writes to and sets the mode of a descriptor that stays open while it is
-        // registered; the mode is the one tcgetattr gave for it.
+        // SAFETY: writes to and sets the mode of a descriptor owned here; the mode is the
+        // one tcgetattr gave for that terminal.
         unsafe {
-            libc::write(fd, off.as_ptr().cast(), off.len());
-            libc::tcsetattr(fd, libc::TCSANOW, &saved);
+            libc::write(fd.as_raw_fd(), off.as_ptr().cast(), off.len());
+            libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &mode);
         }
     }
 }
@@ -736,10 +751,18 @@ pub(crate) struct OwnerTty {
     cancel: std::fs::File,
     cancel_write: std::fs::File,
     saved: libc::termios,
+    /// In the editor's mode, or not confirmed back from it yet.
     editing: std::sync::atomic::AtomicBool,
-    /// Failures made on purpose, for the tests: [`FAIL_SET_MODE`], [`FAIL_DISCARD`].
+    /// Its number in [`EDITOR_SAVED`].
+    number: u64,
+    /// Failures made on purpose, for the tests: [`FAIL_SET_MODE`], [`FAIL_DISCARD`],
+    /// [`FAIL_WRITE`].
     faults: std::sync::atomic::AtomicU8,
 }
+
+/// Writing to the owner's terminal fails (tests only).
+#[cfg(unix)]
+const FAIL_WRITE: u8 = 4;
 
 /// A mode change of the owner's terminal fails (tests only).
 #[cfg(unix)]
@@ -790,6 +813,7 @@ impl OwnerTty {
             cancel_write,
             saved,
             editing: std::sync::atomic::AtomicBool::new(false),
+            number: OWNER_TTY_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             faults: std::sync::atomic::AtomicU8::new(0),
         })
     }
@@ -800,6 +824,9 @@ impl OwnerTty {
     }
 
     fn say(&self, text: &str) -> bool {
+        if self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_WRITE != 0 {
+            return false;
+        }
         (&self.tty)
             .write_all(text.as_bytes())
             .and_then(|()| (&self.tty).flush())
@@ -811,13 +838,40 @@ impl OwnerTty {
         self.editing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Sets the terminal's mode; `false` unless it was confirmed.
-    fn set_mode(&self, mode: &libc::termios) -> bool {
+    /// Sets the terminal's mode: `Ok` once confirmed, or the error.
+    fn set_mode(&self, mode: &libc::termios) -> std::io::Result<()> {
         if self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_SET_MODE != 0 {
-            return false;
+            return Err(std::io::Error::from_raw_os_error(libc::EINTR));
         }
         // SAFETY: a valid termios for a descriptor tcgetattr accepted.
-        unsafe { libc::tcsetattr(self.fd(), libc::TCSANOW, mode) == 0 }
+        if unsafe { libc::tcsetattr(self.fd(), libc::TCSANOW, mode) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Kept in [`EDITOR_SAVED`] until its mode is confirmed back, with a descriptor of its
+    /// own. `false` if none could be made: then the editor's mode is not entered.
+    fn register(&self) -> bool {
+        let mut saved = EDITOR_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.iter().any(|(number, ..)| *number == self.number) {
+            return true;
+        }
+        match self.tty.try_clone() {
+            Ok(own) => {
+                saved.push((self.number, own.into(), self.saved));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn unregister(&self) {
+        EDITOR_SAVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(number, ..)| *number != self.number);
     }
 
     /// Discards the input waiting; `false` unless it was confirmed.
@@ -848,35 +902,42 @@ impl OwnerTty {
         {
             raw.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
         }
-        *EDITOR_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.fd(), self.saved));
+        if !self.register() {
+            return Ok(false);
+        }
         self.editing
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        if !self.set_mode(&raw) || !self.say("\x1b[?2004h") {
+        if self.set_mode(&raw).is_err() || !self.say("\x1b[?2004h") {
             return if self.to_lines() { Ok(false) } else { Err(()) };
         }
         Ok(true)
     }
 
-    /// The terminal's own mode again (lines, echo, unmarked pastes), with the input
-    /// waiting discarded: nothing read as typed may become a line. `false` unless both
-    /// were confirmed: then nothing may read the terminal.
+    /// The terminal's own mode again (marked pastes off, lines, echo), with the input
+    /// waiting discarded: nothing read as typed may become a line. `false` unless all
+    /// three were confirmed: then nothing may read the terminal. Until the marking and the
+    /// mode are confirmed back, the restoration stays pending (here, for the next call
+    /// and the drop, and in [`EDITOR_SAVED`], for a second stop signal), unless the
+    /// terminal is gone.
     fn to_lines(&self) -> bool {
-        if !self
-            .editing
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.editing() {
             return true;
         }
-        self.say("\x1b[?2004l");
-        let restored = self.set_mode(&self.saved);
-        let discarded = self.discard_input();
-        if restored {
-            EDITOR_SAVED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+        let marking_off = self.say("\x1b[?2004l");
+        let mode = self.set_mode(&self.saved);
+        let gone = mode.as_ref().is_err_and(|e| {
+            matches!(
+                e.raw_os_error(),
+                Some(libc::EIO | libc::ENXIO | libc::EBADF | libc::ENOTTY)
+            )
+        });
+        if (marking_off && mode.is_ok()) || gone {
+            self.editing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.unregister();
         }
-        restored && discarded
+        let discarded = mode.is_ok() && self.discard_input();
+        marking_off && mode.is_ok() && discarded
     }
 
     /// The window's size, as the terminal says it; [`Window::UNKNOWN`] if it does not.
@@ -931,6 +992,18 @@ impl OwnerTty {
             assert_eq!(libc::unlockpt(fd), 0);
             std::fs::File::from_raw_fd(fd)
         };
+        // 80 columns by 24 rows, as a terminal says.
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ reads one winsize.
+        assert_eq!(
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
         let mut name = [0 as libc::c_char; 128];
         // SAFETY: a buffer of its length for the name.
         assert_eq!(
@@ -965,6 +1038,7 @@ impl OwnerTty {
             cancel_write,
             saved,
             editing: std::sync::atomic::AtomicBool::new(false),
+            number: OWNER_TTY_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             faults: std::sync::atomic::AtomicU8::new(0),
         };
         (owner, master)
@@ -4662,8 +4736,10 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if let Some(fd) = extras.paste_terminal {
         terminal = terminal.with_paste_terminal(fd);
         // Whether the session before stopped on an unsafe terminal: read, then forgotten.
+        // Only an empty regular file in the inbox's own folder counts, and only that is
+        // removed.
         let mark = dir.join(TTY_UNSAFE_MARK);
-        let before = std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file());
+        let before = std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file() && m.len() == 0);
         if before {
             let _ = std::fs::remove_file(&mark);
         }
@@ -4837,6 +4913,11 @@ pub struct Terminal<R, W> {
     tty_unsafe: bool,
     /// That stop waits for the held list, to say which replies were dropped.
     stopping_unsafe: bool,
+    /// The next line at `inbox> ` is read in the terminal's own line mode: the editor
+    /// could not attest the one before ([`crate::editor::Legacy`]).
+    legacy_line: bool,
+    /// Every line is, while the window does not say its size.
+    legacy_session: bool,
     /// Where such a stop is recorded ([`TTY_UNSAFE_MARK`]), and whether the session before
     /// was stopped that way.
     unsafe_mark: Option<PathBuf>,
@@ -5211,6 +5292,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             tty_line: Vec::new(),
             tty_unsafe: false,
             stopping_unsafe: false,
+            legacy_line: false,
+            legacy_session: false,
             unsafe_mark: None,
             unsafe_before: false,
             contacts: Vec::new(),
@@ -6509,11 +6592,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.prompted.set(false);
         self.say(TTY_UNSAFE);
         if let Some(mark) = &self.unsafe_mark {
+            // A new, empty file of the owner's, or nothing: whatever is already at that
+            // name (a file, a link) is never opened for writing.
             use std::os::unix::fs::OpenOptionsExt;
             let _ = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(mark);
@@ -6575,6 +6659,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if out.discard_input && !tty.discard_input() {
             return self.fail_closed();
         }
+        // A line the editor cannot attest: dropped, and typed again in the terminal's own
+        // line mode, once the terminal is confirmed back in it with nothing typed ahead.
+        if let Some(why) = out.legacy {
+            self.prompted.set(false);
+            if !tty.to_lines() {
+                return self.fail_closed();
+            }
+            self.legacy_line = true;
+            self.say(why.said());
+            return Edited::Again;
+        }
         match out.submitted {
             // A line whose own screen did not arrive in full is never sent: it is cleared.
             Some(crate::editor::Submitted::Line(_)) if !shown => {
@@ -6611,7 +6706,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// terminal; at a question, the terminal is in its own mode and read by lines.
     async fn next_on_tty(&mut self, tty: std::sync::Arc<OwnerTty>) -> Option<Option<Command>> {
         use crate::editor::Output;
-        let question = self.waiting.is_some();
+        let window = tty.window();
+        // A window that does not say its size: every line in the terminal's own line mode,
+        // until it does again. Nothing was dropped, so nothing is said.
+        if self.waiting.is_none() && self.prompted.state() == PROMPT_NONE {
+            self.legacy_session = !window.known;
+        }
+        // A question, or a line in the terminal's own line mode: read by lines.
+        let question = self.waiting.is_some() || self.legacy_line || self.legacy_session;
         if question {
             if tty.editing() {
                 // A question is asked: the editor gives the terminal back, and nothing
@@ -6631,7 +6733,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         // The prompt waits for the last command's own result line.
         let held =
             !question && holding && self.prompted.state() == PROMPT_NONE && self.tty_read.is_none();
-        let window = tty.window();
+        // In line mode at `inbox> `: the prompt as before, nothing redrawn below it.
+        if self.waiting.is_none()
+            && (self.legacy_line || self.legacy_session)
+            && self.prompted.state() == PROMPT_NONE
+        {
+            let mut text = String::new();
+            for _ in 0..self.prompted.take_deferred() {
+                text.push_str(NOTICE);
+                text.push('\n');
+            }
+            text.push_str(PROMPT);
+            let shown = self.show(&text);
+            self.prompted.shown_by_editor("\n".to_owned());
+            if !shown {
+                self.prompted.set(false);
+            }
+        }
         if !question && !held {
             if !tty.editing() {
                 self.tty_line.clear();
@@ -6789,6 +6907,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     return Some(None);
                 };
                 self.prompted.set(false);
+                if self.waiting.is_none() {
+                    // That line was the one typed again: the editor has the next.
+                    self.legacy_line = false;
+                }
                 let command = self.read(&line)?;
                 self.reply_to_machine = false;
                 Some(Some(command))
@@ -9830,6 +9952,158 @@ mod tests {
         stops_unsafely(&mut terminal, Vec::new()).await;
         assert!(terminal.tty_read.is_none());
         assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+    }
+
+    /// #271: a restoration that cannot be confirmed (here, the write that turns marked
+    /// pastes off fails) stays pending: the terminal still counts as in the editor's mode,
+    /// no reader may follow, a later call or the drop tries again, and a second stop
+    /// signal still holds a live descriptor of its own to put the terminal back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restoration_not_confirmed_stays_pending_until_it_is() {
+        use std::os::fd::AsRawFd;
+        let registered = |number: u64| {
+            EDITOR_SAVED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, ..)| *n == number)
+                .map(|(_, fd, _)| {
+                    // SAFETY: F_GETFD only queries the descriptor.
+                    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) >= 0 }
+                })
+                .collect::<Vec<bool>>()
+        };
+        let canonical = |probe: &std::fs::File| {
+            // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+            let mut now: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(probe.as_raw_fd(), &mut now) }, 0);
+            now.c_lflag & libc::ICANON != 0
+        };
+        // Recovered by a later call.
+        let (tty, _master) = OwnerTty::on_pty();
+        let probe = tty.tty.try_clone().unwrap();
+        assert_eq!(tty.to_editor(), Ok(true));
+        assert!(!canonical(&probe));
+        tty.fail(FAIL_WRITE);
+        assert!(!tty.to_lines(), "not confirmed");
+        assert!(tty.editing(), "still pending");
+        assert_eq!(registered(tty.number), [true]);
+        tty.fail(0);
+        assert!(tty.to_lines());
+        assert!(!tty.editing() && canonical(&probe));
+        assert!(registered(tty.number).is_empty());
+        // Still failing when the terminal is dropped: the second stop puts it back, through
+        // a descriptor that outlived the terminal's own.
+        let (tty, _master) = OwnerTty::on_pty();
+        let probe = tty.tty.try_clone().unwrap();
+        let number = tty.number;
+        assert_eq!(tty.to_editor(), Ok(true));
+        tty.fail(FAIL_WRITE | FAIL_SET_MODE);
+        drop(tty);
+        assert!(!canonical(&probe));
+        assert_eq!(registered(number), [true], "kept, and open");
+        restore_registered(|n| n == number);
+        assert!(canonical(&probe));
+        assert!(registered(number).is_empty());
+        // A mode change that cannot be confirmed: the same.
+        let (tty, _master) = OwnerTty::on_pty();
+        assert_eq!(tty.to_editor(), Ok(true));
+        tty.fail(FAIL_SET_MODE);
+        assert!(!tty.to_lines());
+        assert!(tty.editing());
+        tty.fail(0);
+        assert!(tty.to_lines());
+    }
+
+    /// #271: a line the editor cannot attest goes to the terminal's own line mode, the
+    /// terminal confirmed back in it first: the person types it again there, it is read
+    /// as a line, and the editor has the next one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_outside_the_profile_is_typed_again_in_line_mode() {
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing());
+        master.write_all("held e\u{301}\r".as_bytes()).unwrap();
+        assert!(next_soon(&mut terminal).await.is_none(), "nothing sent");
+        assert!(!tty.editing(), "the terminal's own mode");
+        assert_ne!(tty.lflag() & libc::ICANON, 0);
+        let text = screen.text();
+        assert!(text.contains(crate::editor::LEGACY_CHARACTERS), "{text}");
+        assert!(
+            text.ends_with(&format!("{}\n{PROMPT}", crate::editor::LEGACY_CHARACTERS)),
+            "{text:?}"
+        );
+        master.write_all(b"held\n").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing(), "the editor has the next line");
+    }
+
+    /// #271: a window that does not say its size: no line is drawn by the editor; each is
+    /// read in the terminal's own line mode, until the size is known again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_the_window_s_size_lines_are_read_in_line_mode() {
+        use std::os::fd::AsRawFd;
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        let side = master.as_raw_fd();
+        let size = |cols: u16, rows: u16| {
+            let size = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCSWINSZ reads one winsize.
+            unsafe { libc::ioctl(side, libc::TIOCSWINSZ, &size) };
+        };
+        size(0, 0);
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(!tty.editing());
+        assert_eq!(screen.text(), PROMPT);
+        master.write_all(b"held\n").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        size(80, 24);
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing());
+    }
+
+    /// #271: the record of an unsafe stop is a new, empty file of the owner's: whatever is
+    /// already at its name (a file with content, a link) is left as it is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsafe_stop_never_writes_to_what_is_already_there() {
+        let dir = std::env::temp_dir().join(format!("aip-unsafe-there-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(TTY_UNSAFE_MARK);
+        let target = dir.join("elsewhere");
+        for link in [false, true] {
+            let _ = std::fs::remove_file(&mark);
+            std::fs::write(&target, b"synthetic content").unwrap();
+            if link {
+                std::os::unix::fs::symlink(&target, &mark).unwrap();
+            } else {
+                std::fs::write(&mark, b"synthetic content").unwrap();
+            }
+            let (terminal, tty, _master, _screen) = console_on_pty();
+            let mut terminal = terminal.with_unsafe_mark(mark.clone(), false);
+            tty.fail(FAIL_SET_MODE);
+            stops_unsafely(&mut terminal, Vec::new()).await;
+            let meta = std::fs::symlink_metadata(&mark).unwrap();
+            assert_eq!(meta.file_type().is_symlink(), link);
+            assert_eq!(std::fs::read(&mark).unwrap(), b"synthetic content");
+            assert_eq!(std::fs::read(&target).unwrap(), b"synthetic content");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The stop on an unsafe terminal: the held list is asked for first, then the session
