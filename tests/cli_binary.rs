@@ -1636,7 +1636,14 @@ fn setup_makes_an_inbox_by_asking() {
         .unwrap_or_else(|| panic!("no last lines in {screen}"))
         + at;
     assert_eq!(&lines[first..first + last.len()], last, "{screen}");
-    assert!(lines[first + last.len()].starts_with("inbox> "), "{screen}");
+    // The prompt, after the mark that turns on marked pastes for the line editor (v0.2.1).
+    let prompt = lines[first + last.len()];
+    assert!(
+        prompt
+            .trim_start_matches("\x1b[?2004h")
+            .starts_with("inbox> "),
+        "{screen}"
+    );
     for gone in [
         "setup: done",
         "agent-inbox is running.",

@@ -1,0 +1,496 @@
+//! `run`'s line editor at `inbox> ` (v0.2.1), with the built program on a pseudo-terminal
+//! that shows typing, as a person's terminal does (tests/support/pty_editor.py), against a
+//! real relay: what a notice does to the screen mid-line and at the edge of the window,
+//! edited and non-ASCII input, marked pastes, type-ahead around a question, and the
+//! terminal's mode after the session. The screen is checked as a terminal would show it
+//! (a small emulator below), and what the program wrote is checked byte for byte where
+//! that matters. Synthetic data only. Input written to the terminal shows that it arrived
+//! there, not that a person typed it.
+
+mod common;
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use common::process::{repo, DevRelay, Running};
+
+#[path = "support/owners.rs"]
+#[allow(dead_code)]
+mod owners;
+use owners::*;
+
+const WAITING: &str = "* A reply is waiting for you. Type:  review";
+const PASTE_REFUSED: &str = "Pasting is not accepted here. Type your command.";
+const NOT_TYPABLE: &str = "That key or character cannot be used here, so the line was cleared.";
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+/// A terminal screen, as much of one as the program's output needs: printable text with
+/// wrapping at the right edge (the cursor waits there until the next character), carriage
+/// return, line feed, backspace, and the sequences for erasing (`K`, `J`) and moving up
+/// (`A`). Other sequences change nothing on it. No scrolling limit: every row is kept.
+struct Screen {
+    cols: usize,
+    rows: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+    /// The cursor is past the last column: the next character starts a new row.
+    wrap: bool,
+}
+
+impl Screen {
+    fn new(cols: usize) -> Self {
+        Self {
+            cols,
+            rows: vec![Vec::new()],
+            row: 0,
+            col: 0,
+            wrap: false,
+        }
+    }
+
+    fn at(&mut self, row: usize) -> &mut Vec<char> {
+        while self.rows.len() <= row {
+            self.rows.push(Vec::new());
+        }
+        &mut self.rows[row]
+    }
+
+    fn feed(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    self.col = 0;
+                    self.wrap = false;
+                }
+                '\n' => {
+                    self.row += 1;
+                    self.wrap = false;
+                    self.at(self.row);
+                }
+                '\x08' => {
+                    self.col = self.col.saturating_sub(1);
+                    self.wrap = false;
+                }
+                '\x1b' => {
+                    if chars.peek() != Some(&'[') {
+                        chars.next();
+                        continue;
+                    }
+                    chars.next();
+                    let mut params = String::new();
+                    let mut last = '\0';
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            last = c;
+                            break;
+                        }
+                        params.push(c);
+                    }
+                    let n: usize = params.parse().unwrap_or(1).max(1);
+                    let (row, col) = (self.row, self.col);
+                    match last {
+                        'K' => self.at(row).truncate(col),
+                        'J' => {
+                            self.at(row).truncate(col);
+                            self.rows.truncate(row + 1);
+                        }
+                        'A' => self.row = self.row.saturating_sub(n),
+                        _ => {}
+                    }
+                    self.wrap = false;
+                }
+                c if c < ' ' => {}
+                c => {
+                    if self.wrap {
+                        self.row += 1;
+                        self.col = 0;
+                        self.wrap = false;
+                    }
+                    let (row, col) = (self.row, self.col);
+                    let line = self.at(row);
+                    while line.len() < col {
+                        line.push(' ');
+                    }
+                    if line.len() == col {
+                        line.push(c);
+                    } else {
+                        line[col] = c;
+                    }
+                    if self.col + 1 == self.cols {
+                        self.wrap = true;
+                    } else {
+                        self.col += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .map(|r| r.iter().collect::<String>().trim_end().to_owned())
+            .collect()
+    }
+
+    /// The last rows, up to the cursor's.
+    fn last(&self, n: usize) -> Vec<String> {
+        let lines = self.lines();
+        let end = (self.row + 1).min(lines.len());
+        lines[end.saturating_sub(n)..end].to_vec()
+    }
+}
+
+/// The program on pty_editor.py: what it wrote, and the helper's own lines.
+struct OnTerminal {
+    child: Child,
+    stdin: ChildStdin,
+    raw: Arc<Mutex<Vec<u8>>>,
+    meta: Arc<Mutex<Vec<String>>>,
+    cols: usize,
+}
+
+impl OnTerminal {
+    fn start(command: &Command, cols: usize) -> Self {
+        let mut helper = Command::new("python3");
+        helper
+            .arg("-I")
+            .arg(repo().join("tests/support/pty_editor.py"))
+            .arg(cols.to_string())
+            .arg(command.get_program())
+            .args(command.get_args())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                helper.env(key, value);
+            }
+        }
+        let mut child = helper
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (raw, meta) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let (r, m) = (raw.clone(), meta.clone());
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                match line.strip_prefix("R ") {
+                    Some(hex) => r.lock().unwrap().extend(unhex(hex)),
+                    None => m.lock().unwrap().push(line),
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            raw,
+            meta,
+            cols,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        writeln!(self.stdin, "W {}", hex(bytes)).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn typed(&mut self, text: &str) {
+        self.write(text.as_bytes());
+    }
+
+    fn resize(&mut self, cols: usize) {
+        writeln!(self.stdin, "C {cols}").unwrap();
+        self.stdin.flush().unwrap();
+        self.cols = cols;
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.raw.lock().unwrap()).into_owned()
+    }
+
+    fn screen(&self) -> Screen {
+        let mut screen = Screen::new(self.cols);
+        screen.feed(&self.output());
+        screen
+    }
+
+    /// Waits until `ready` holds for the screen and what was written since `from`.
+    fn wait(&self, what: &str, ready: impl Fn(&Screen, &str) -> bool) {
+        let start = Instant::now();
+        loop {
+            let (screen, out) = (self.screen(), self.output());
+            if ready(&screen, &out) {
+                return;
+            }
+            assert!(
+                start.elapsed() < common::process::WAIT,
+                "{what}: not on the screen after {:?}:\n{}\n--- written:\n{out:?}",
+                start.elapsed(),
+                screen.lines().join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until the last rows of the screen, up to the cursor, are `rows`.
+    fn wait_rows(&self, rows: &[&str]) {
+        self.wait(&format!("{rows:?}"), |screen, _| {
+            screen.last(rows.len()) == rows
+        });
+    }
+
+    /// Waits until the program wrote `text` `n` times in all.
+    fn wait_count(&self, text: &str, n: usize) {
+        self.wait(&format!("{text:?} x{n}"), |_, out| {
+            out.matches(text).count() >= n
+        });
+    }
+
+    fn count(&self, text: &str) -> usize {
+        self.output().matches(text).count()
+    }
+
+    /// Waits for the program to end; returns the helper's lines (its mode and status).
+    fn ended(mut self) -> Vec<String> {
+        let start = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < common::process::WAIT, "it did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let meta = self.meta.lock().unwrap().clone();
+        meta
+    }
+}
+
+/// A test that fails stops the helper: its terminal closes, and the program with it.
+impl Drop for OnTerminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+fn paste(text: &str) -> String {
+    format!("{PASTE_START}{text}{PASTE_END}")
+}
+
+/// Alice asks bob a question his rules hold for his review: bob gets a notice.
+fn ask_bob(a: &mut Running, at: usize, question: &str) -> usize {
+    a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
+    a.wait_for(at, "T| Your question (one line):");
+    a.type_terminal(question);
+    a.wait_for(at, "T| Asked pairing-0001.").1
+}
+
+/// Quiet for a moment: what was typed had its time to act.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
+/// The screens of design-ux and the boundary of review-security, at a real terminal.
+#[test]
+fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
+    let root = common::scratch("cli-editor");
+    let relay = DevRelay::start(&format!("t-{}-editor", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    pair_by_code(&alice, &bob);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let mut b = OnTerminal::start(&bob.command(&["run"]), 80);
+    b.wait_rows(&["Your contacts: pairing-0001 (no name yet).", "inbox>"]);
+    assert!(
+        b.output().contains("\x1b[?2004hinbox> "),
+        "pastes are marked at the prompt"
+    );
+    let mut a = Running::start_separate(alice.command(&["run"]));
+    let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    at = until_active(&mut a, at, true);
+
+    // Edited input: Backspace and Ctrl-U redraw; what is shown is what is sent.
+    b.typed("helx\x7fp");
+    b.wait_rows(&["inbox> help"]);
+    b.typed("\x15ñandú €");
+    b.wait_rows(&["inbox> ñandú €"]);
+    b.typed("\r");
+    b.wait_rows(&["inbox> ñandú €", "Not a command. Type: help", "inbox>"]);
+    // Arrow keys and Tab do nothing, visibly.
+    b.typed("he\x1b[A\x1b[D\tld");
+    b.wait_rows(&["Not a command. Type: help", "inbox> held"]);
+    b.typed("\x15");
+    // A character that cannot be shown faithfully refuses the line, visibly.
+    b.typed("peers\u{200b}\r");
+    b.wait_rows(&["inbox> peers", NOT_TYPABLE, "inbox>"]);
+    assert!(!b.output().contains("\u{200b}"));
+
+    // A notice with nothing typed replaces the empty prompt.
+    at = ask_bob(&mut a, at, "What is the invoice amount for the seed order?");
+    b.wait_rows(&[NOT_TYPABLE, WAITING, "inbox>"]);
+
+    // A notice mid-line: the typed line stays, the notice goes under it, and the prompt
+    // comes back with exactly what was typed, the cursor after it.
+    b.typed("ask pairing-0001 When is the se");
+    b.wait_rows(&["inbox> ask pairing-0001 When is the se"]);
+    at = ask_bob(&mut a, at, "What colour is the synthetic barn?");
+    b.wait_rows(&[
+        "inbox> ask pairing-0001 When is the se",
+        WAITING,
+        "inbox> ask pairing-0001 When is the se",
+    ]);
+    let screen = b.screen();
+    assert_eq!(screen.col, "inbox> ask pairing-0001 When is the se".len());
+    b.typed("\x15");
+    b.wait_rows(&[WAITING, "inbox>"]);
+
+    // At the edge of a narrower window: the line fills its row exactly, the notice
+    // starts on the next row, with no blank row, and the line is shown again in full.
+    b.resize(50);
+    let full = "ask pairing-0001 abcdefghijklmnopqrstuvwxyz";
+    assert_eq!("inbox> ".len() + full.len(), 50);
+    b.typed(full);
+    b.wait_rows(&[&format!("inbox> {full}"), ""]);
+    at = ask_bob(&mut a, at, "Is the synthetic gate green?");
+    b.wait_rows(&[
+        &format!("inbox> {full}"),
+        WAITING,
+        &format!("inbox> {full}"),
+        "",
+    ]);
+    // One more character wraps; Backspace takes it back across the edge.
+    b.typed("Q");
+    b.wait_rows(&[&format!("inbox> {full}"), "Q"]);
+    b.typed("\x7f");
+    b.wait_rows(&[&format!("inbox> {full}"), ""]);
+    b.typed("\x15");
+    b.resize(80);
+    b.typed("\x7f");
+    b.wait_rows(&["inbox>"]);
+
+    // Marked pastes: refused whole at the empty prompt and in the command, its lines
+    // never run, and the empty prompt follows design-ux's line.
+    let listed = b.count("1. request");
+    b.typed(&paste("held\ny\nquit\n"));
+    b.wait_rows(&[PASTE_REFUSED, "inbox>"]);
+    b.typed(&format!(
+        "ask pairing-0001 {}",
+        paste("--project x When?\n")
+    ));
+    b.wait_count(PASTE_REFUSED, 2);
+    b.wait_rows(&[PASTE_REFUSED, "inbox>"]);
+    // A multiline question after `ask <contact> `: shown as words on the line, and not
+    // sent by the Return that came with it.
+    b.typed(&format!(
+        "ask pairing-0001 {}\r",
+        paste("Is the barn\r\nred?\nyes\nquit\n")
+    ));
+    b.wait_rows(&["inbox> ask pairing-0001 Is the barn red? yes quit"]);
+    settle();
+    assert_eq!(b.count("Asked pairing-0001"), 0, "{}", b.output());
+    b.typed("\x15");
+    // A paste whose end never comes is refused once it pauses; what follows it is not
+    // typed into a later prompt.
+    b.typed(&format!("{PASTE_START}held\ny\n"));
+    b.wait_count(PASTE_REFUSED, 3);
+    b.typed(&format!("y\n{PASTE_END}"));
+    // An oversized one is refused whole.
+    b.typed(&format!("ask pairing-0001 {}", paste(&"a".repeat(20_000))));
+    b.wait_count(PASTE_REFUSED, 4);
+    b.wait_rows(&[PASTE_REFUSED, "inbox>"]);
+    settle();
+    assert_eq!(b.count("1. request"), listed, "{}", b.output());
+    b.typed("held\r");
+    b.wait_count("3. request", 1);
+
+    // Type-ahead around a command that opens a question: the yes typed (or pasted) with
+    // it is not the answer.
+    b.typed(&format!("review\ry\r{}", paste("y\n")));
+    b.wait_count("[y = send / n = refuse it / Return = keep it waiting]", 1);
+    settle();
+    assert_eq!(b.count("Sent to"), 0, "{}", b.output());
+    b.typed("\r");
+    b.wait_count("Nothing was decided: it is still waiting.", 1);
+    b.wait_rows(&["inbox>"]);
+    b.typed("quit\ry\r");
+    b.wait_count("or quit anyway? [y = quit / Return = stay]", 1);
+    settle();
+    assert!(
+        b.child.try_wait().unwrap().is_none(),
+        "it quit on type-ahead"
+    );
+    // The question reads lines in the terminal's own mode: echoed by the terminal.
+    b.typed("\r");
+    b.wait_rows(&["inbox>"]);
+
+    // A notice while a question is asked waits, and comes before the next prompt.
+    b.typed("review\r");
+    b.wait_count("[y = send / n = refuse it / Return = keep it waiting]", 2);
+    let notices = b.count(WAITING);
+    ask_bob(&mut a, at, "Is the synthetic shed blue?");
+    settle();
+    assert_eq!(b.count(WAITING), notices, "a notice landed in the question");
+    b.typed("\r");
+    b.wait_rows(&[
+        "Nothing was decided: it is still waiting. Type review to see it again.",
+        WAITING,
+        "inbox>",
+    ]);
+
+    // The fresh Return after a pasted question sends it.
+    b.typed(&format!("ask pairing-0001 {}", paste("Is the barn red?")));
+    b.wait_rows(&["inbox> ask pairing-0001 Is the barn red?"]);
+    b.typed("\r");
+    b.wait_count("Asked pairing-0001", 1);
+
+    // Ctrl-C mid-line stops the session; the terminal is as it was.
+    b.typed("hel\x03");
+    let meta = b.ended();
+    assert!(
+        meta.contains(&"MODE icanon=1 echo=1".to_owned()),
+        "{meta:?}"
+    );
+
+    // Ctrl-D on an empty line ends it too, with the terminal put back.
+    let b = OnTerminal::start(&bob.command(&["run"]), 80);
+    b.wait_rows(&["Your contacts: pairing-0001 (no name yet).", "inbox>"]);
+    let mut b = b;
+    b.typed("\x04");
+    let raw = b.raw.clone();
+    let meta = b.ended();
+    let out = String::from_utf8_lossy(&raw.lock().unwrap()).into_owned();
+    assert!(
+        meta.contains(&"MODE icanon=1 echo=1".to_owned()),
+        "{meta:?}"
+    );
+    assert!(
+        out.rfind("\x1b[?2004l") > out.rfind("\x1b[?2004h"),
+        "{out:?}"
+    );
+    drop(a);
+    drop(relay);
+}
