@@ -1283,10 +1283,10 @@ fn a_failed_descriptor_boundary_starts_nothing() {
 }
 
 /// The soft descriptor limit of this process, set for the life of the value.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct SoftLimit(libc::rlimit);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SoftLimit {
     fn get() -> libc::rlimit {
         // SAFETY: an all-zero rlimit is a valid value to be overwritten.
@@ -1308,7 +1308,7 @@ impl SoftLimit {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for SoftLimit {
     fn drop(&mut self) {
         // SAFETY: restoring the limit read before.
