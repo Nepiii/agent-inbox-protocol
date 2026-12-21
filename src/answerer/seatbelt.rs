@@ -34,6 +34,10 @@ pub const PROFILE: &str = r#"(version 1)
 ; Restated: no network of any kind, local or external, and no socket bound or connected
 ; (Unix sockets of the host's included).
 (deny network*)
+; Creating a socket is its own operation, not covered by network* (the first hosted macOS
+; run showed a socket made under (deny default) and (deny network*)): denied for every
+; family.
+(deny system-socket)
 ; Restated: no Mach service lookups (the answerer makes no TLS or other system call that
 ; needs one: the inbox calls the model provider outside the box).
 (deny mach-lookup)

@@ -206,17 +206,23 @@ const SOCKETS: [(libc::c_int, libc::c_int); 4] = [
 
 /// The socket probe: no socket of any family can be created.
 pub fn probe_socket() -> Probed {
-    let mut made = false;
+    denied_if(!sockets_made().is_empty())
+}
+
+/// The families of [`SOCKETS`] a socket could be made in, here and now (each one made is
+/// closed at once). Empty when the box holds.
+pub fn sockets_made() -> Vec<libc::c_int> {
+    let mut made = Vec::new();
     for (family, kind) in SOCKETS {
         // SAFETY: plain socket creation.
         let fd = unsafe { libc::socket(family, kind, 0) };
         if fd >= 0 {
-            made = true;
+            made.push(family);
             // SAFETY: closing the descriptor just made.
             unsafe { libc::close(fd) };
         }
     }
-    denied_if(made)
+    made
 }
 
 // ---------------------------------------------------------------------------------------
