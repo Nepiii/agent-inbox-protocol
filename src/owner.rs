@@ -378,6 +378,30 @@ pub enum Answering {
     SomeWithoutAsking,
 }
 
+/// Why a command did nothing, for the session to say with the contact's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotDone {
+    /// A question to a pairing that is not active (unknown, revoked or halted).
+    NotActive(String),
+    /// A question under an ID that is still open.
+    AlreadyOpen,
+    /// No held reply for this pairing and request.
+    NoReply(String),
+    /// A reply for this pairing and request is already held.
+    ReplyWaiting(String),
+}
+
+impl NotDone {
+    /// The release layer's refusal for `key`, when it is one of these.
+    fn of_release(error: &ReleaseError, key: &ItemKey) -> Option<Self> {
+        match error {
+            ReleaseError::NotHeld => Some(Self::NoReply(key.pairing_id.clone())),
+            ReleaseError::AlreadyHeld => Some(Self::ReplyWaiting(key.pairing_id.clone())),
+            _ => None,
+        }
+    }
+}
+
 /// The answer to a [`Command`]. `Review` is the only one that carries reply text.
 #[derive(Debug)]
 pub enum Outcome {
@@ -392,6 +416,8 @@ pub enum Outcome {
     },
     Done,
     Failed(String),
+    /// Nothing was done, for a reason the session says in its own words (v0.2.1).
+    NotDone(NotDone),
     /// The owner's decision on the revision shown was recorded. The hand-over (of the
     /// reply, or of the refusal after a decline) is made by the loop; what becomes of
     /// it is reported through [`Console::settled`].
@@ -1748,9 +1774,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     async fn execute(&mut self, command: Command) -> Outcome {
         self.expire();
         let now = (self.clock)();
-        let decided = |result: Result<(), ReleaseError>| match result {
+        let failed = |e: ReleaseError, key: &ItemKey| match NotDone::of_release(&e, key) {
+            Some(not_done) => Outcome::NotDone(not_done),
+            None => Outcome::Failed(e.to_string()),
+        };
+        let decided = |result: Result<(), ReleaseError>, key: &ItemKey| match result {
             Ok(()) => Outcome::Decided,
-            Err(e) => Outcome::Failed(e.to_string()),
+            Err(e) => failed(e, key),
         };
         match command {
             Command::Held => Outcome::Held(self.held().cloned().collect()),
@@ -1777,13 +1807,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     .asked
                     .contains_key(&(pairing_id.clone(), request_id.clone()))
                 {
-                    return Outcome::Failed("a question with this ID is already open".into());
+                    return Outcome::NotDone(NotDone::AlreadyOpen);
                 }
                 if self.line.gone(&pairing_id) {
-                    return Outcome::Failed(
-                        "that pairing is not active (unknown, revoked or halted); nothing was sent"
-                            .into(),
-                    );
+                    return Outcome::NotDone(NotDone::NotActive(pairing_id));
                 }
                 let Some(until) = until else {
                     return Outcome::Failed(
@@ -1798,23 +1825,21 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             Command::Review(key) => match self.review(&key) {
                 Ok(review) => Outcome::Review(Box::new(review)),
-                Err(e) => Outcome::Failed(e.to_string()),
+                Err(e) => failed(e, &key),
             },
-            Command::Approve { key, revision } => {
-                decided(
-                    self.desk
-                        .decide(&key, revision, OwnerDecision::Approved, now),
-                )
-            }
-            Command::Decline { key, revision } => {
-                decided(
-                    self.desk
-                        .decide(&key, revision, OwnerDecision::Declined, now),
-                )
-            }
+            Command::Approve { key, revision } => decided(
+                self.desk
+                    .decide(&key, revision, OwnerDecision::Approved, now),
+                &key,
+            ),
+            Command::Decline { key, revision } => decided(
+                self.desk
+                    .decide(&key, revision, OwnerDecision::Declined, now),
+                &key,
+            ),
             Command::Edit { key, index, text } => match self.edit_statement(&key, index, &text) {
                 Ok(revision) => Outcome::Edited { revision },
-                Err(e) => Outcome::Failed(e.to_string()),
+                Err(e) => failed(e, &key),
             },
             Command::SetRule(rule) => {
                 self.rules.set(rule);

@@ -36,7 +36,7 @@ use crate::{
         load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTIONS_KEPT,
         MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
     },
-    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner, Peer},
+    owner::{AgentEvent, Arrival, Command, Console, NotDone, Outcome, Owner, Peer},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
     transport::Method,
@@ -4647,7 +4647,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         args: &["<n>", "[<revision>]"],
         machine: false,
         about:
-            "decline it; the peer gets the uniform refusal (asks to confirm it without a revision)",
+            "refuse it; the other person is told only that it was refused (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "edit",
@@ -4668,22 +4668,29 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "list the rules",
     },
     RunCommand {
+        name: "contacts",
+        args: &[],
+        machine: false,
+        about: "list your contacts",
+    },
+    // The older name of `contacts`, kept working (and on standard input); not in `help`.
+    RunCommand {
         name: "peers",
         args: &[],
         machine: true,
-        about: "list the pairings",
+        about: "list your contacts",
     },
     RunCommand {
         name: "revoke",
         args: &["<contact>"],
         machine: false,
-        about: "revoke a pairing, now",
+        about: "end a contact, now",
     },
     RunCommand {
         name: "retire",
         args: &["<contact>"],
         machine: false,
-        about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
+        about: "remove an ended contact from your list",
     },
     RunCommand {
         name: "grant",
@@ -4832,10 +4839,16 @@ fn local_hh_mm(at: OffsetDateTime) -> String {
     }
 }
 
+/// Commands that work but are not listed by `help`: an older name kept working.
+const NOT_IN_HELP: &[&str] = &["peers"];
+
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
     let mut text = String::from("Commands:");
-    for c in RUN_COMMANDS {
+    for c in RUN_COMMANDS
+        .iter()
+        .filter(|c| !NOT_IN_HELP.contains(&c.name))
+    {
         let usage = std::iter::once(c.name)
             .chain(c.args.iter().copied())
             .collect::<Vec<_>>()
@@ -5226,7 +5239,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
-            ["peers"] => Some(Command::Peers),
+            ["peers"] | ["contacts"] => Some(Command::Peers),
             ["revoke", peer] => match self.contact(peer) {
                 Ok(pairing_id) => Some(Command::Revoke(pairing_id)),
                 Err(why) => {
@@ -5274,7 +5287,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let pairing_id = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why}. Nothing was allowed."));
+                        self.say(format!("{why} Nothing was allowed."));
                         return None;
                     }
                 };
@@ -5285,14 +5298,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let Some(peer) = self.contacts.iter().find(|p| p.pairing_id == pairing_id)
                     else {
                         self.say(format!(
-                            "No contact is called {} (peers lists them). Nothing was allowed.",
+                            "No contact is called {}. Type  contacts  to see yours. Nothing was allowed.",
                             inert(peer)
                         ));
                         return None;
                     };
                     if peer.name.is_none() {
                         self.say(format!(
-                            "Give this contact a name first:  rename {who} <name>. Nothing was allowed."
+                            "This contact has no name yet. Name it first:  rename {who} <name>. Nothing was allowed."
                         ));
                         return None;
                     }
@@ -5381,7 +5394,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let peer = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why}. Nothing was granted."));
+                        self.say(format!("{why} Nothing was granted."));
                         return None;
                     }
                 };
@@ -5524,7 +5537,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let pairing_id = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why}. Nothing was asked."));
+                        self.say(format!("{why} Nothing was asked."));
                         return None;
                     }
                 };
@@ -6024,7 +6037,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             return Ok(p.pairing_id.clone());
         }
         Err(format!(
-            "No contact is called {} (peers lists them)",
+            "No contact is called {}. Type  contacts  to see yours.",
             inert(word)
         ))
     }
@@ -6509,6 +6522,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.quiet_done = false;
                 self.asking = None;
                 self.say(format!("Not done: {}", inert(&why)))
+            }
+            Outcome::NotDone(why) => {
+                self.previewing = None;
+                self.quitting = false;
+                self.quiet_done = false;
+                self.asking = None;
+                let line = match why {
+                    NotDone::NotActive(pairing_id) => format!(
+                        "{} is not an active contact (ended, paused or not known). Nothing was sent.",
+                        self.who(&pairing_id)
+                    ),
+                    NotDone::AlreadyOpen => "that question is already open.".to_owned(),
+                    NotDone::NoReply(pairing_id) => {
+                        format!("no reply to {} is waiting.", self.who(&pairing_id))
+                    }
+                    NotDone::ReplyWaiting(pairing_id) => format!(
+                        "a reply to {} for that question is already waiting.",
+                        self.who(&pairing_id)
+                    ),
+                };
+                self.say(format!("Not done: {line}"))
             }
         }
     }
@@ -8789,6 +8823,67 @@ mod tests {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
+    /// v0.2.1: `contacts` lists the contacts, and `help` shows it under that name; the
+    /// older `peers` still works (and stays the name on standard input). An unknown
+    /// contact points to `contacts`.
+    #[tokio::test]
+    async fn contacts_is_the_name_and_peers_still_works() {
+        let mut t = named("contacts\npeers\nhelp\nrevoke nobody\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Peers)));
+        assert!(matches!(t.next().await, Some(Command::Peers)));
+        assert!(t.next().await.is_none());
+        assert!(t.next().await.is_none());
+        let out = printed(&t);
+        assert!(
+            out.contains("\n  contacts                      list your contacts\n"),
+            "{out}"
+        );
+        assert!(!out.contains("\n  peers"), "{out}");
+        assert!(out.contains("refuse <n> [<revision>]"), "{out}");
+        for about in [
+            "refuse it; the other person is told only that it was refused",
+            "end a contact, now",
+            "remove an ended contact from your list",
+        ] {
+            assert!(out.contains(about), "{about}: {out}");
+        }
+        assert!(!out.contains("peer"), "{out}");
+        assert!(
+            out.ends_with("No contact is called nobody. Type  contacts  to see yours.\n"),
+            "{out}"
+        );
+        // On standard input, `peers` as before; `contacts` is not a listing there.
+        let (mut t, _owner, answers) = two_inputs("contacts\n");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), t.next()).await;
+        assert!(
+            answers.text().contains("Refused on standard input"),
+            "{}",
+            answers.text()
+        );
+    }
+
+    /// v0.2.1: the "Not done" lines that name the contact, with no request or pairing ID
+    /// beyond the contact's own handle.
+    #[test]
+    fn not_done_lines_name_the_contact() {
+        let mut t = named("", "ana");
+        for why in [
+            NotDone::NotActive("pairing-0001".into()),
+            NotDone::AlreadyOpen,
+            NotDone::NoReply("pairing-0001".into()),
+            NotDone::ReplyWaiting("pairing-0001".into()),
+        ] {
+            t.answer(Outcome::NotDone(why));
+        }
+        assert_eq!(
+            printed(&t),
+            "Not done: ana is not an active contact (ended, paused or not known). Nothing was sent.\n\
+             Not done: that question is already open.\n\
+             Not done: no reply to ana is waiting.\n\
+             Not done: a reply to ana for that question is already waiting.\n"
+        );
+    }
+
     /// v0.2.1: the agent endpoint's lines name the contact, the owner's template and the
     /// grant's purpose; no request ID, pairing ID or request type.
     #[test]
@@ -10827,12 +10922,14 @@ mod tests {
         offered(t.next().await);
         let text = out.text();
         assert!(
-            text.contains("No contact is called carol (peers lists them). Nothing was allowed."),
+            text.contains(
+                "No contact is called carol. Type  contacts  to see yours. Nothing was allowed."
+            ),
             "{text}"
         );
         assert!(
             text.contains(
-                "Give this contact a name first:  rename pairing-0002 <name>. Nothing was allowed."
+                "This contact has no name yet. Name it first:  rename pairing-0002 <name>. Nothing was allowed."
             ),
             "{text}"
         );
@@ -11841,12 +11938,13 @@ mod tests {
                 answers.text()
             );
         }
-        // `help` prints the table.
+        // `help` prints the table, but for an older name kept working.
         let mut t = terminal("help\n");
         let _ = t.next().await;
         for c in RUN_COMMANDS {
-            assert!(
-                printed(&t).contains(&format!("\n  {}", c.name)),
+            assert_eq!(
+                printed(&t).contains(&format!("\n  {} ", c.name)),
+                !NOT_IN_HELP.contains(&c.name),
                 "{}",
                 c.name
             );
@@ -12088,8 +12186,9 @@ mod tests {
         // An unknown contact: nothing is asked, and nothing is guessed.
         assert!(t.next().await.is_none());
         assert!(
-            printed(&t)
-                .contains("No contact is called nobody (peers lists them). Nothing was asked."),
+            printed(&t).contains(
+                "No contact is called nobody. Type  contacts  to see yours. Nothing was asked."
+            ),
             "{}",
             printed(&t)
         );

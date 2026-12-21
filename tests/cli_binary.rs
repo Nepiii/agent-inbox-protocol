@@ -469,7 +469,10 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
-    a.wait_for(at, "Not done: that pairing is not active");
+    a.wait_for(
+        at,
+        "Not done: pairing-0001 is not an active contact (ended, paused or not known). Nothing was sent.",
+    );
 
     // Both stop cleanly.
     for (owner, mut running) in [("alice", a), ("bob", b)] {
