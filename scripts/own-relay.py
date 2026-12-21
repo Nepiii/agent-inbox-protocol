@@ -969,9 +969,9 @@ def guard_state() -> str:
             return "not initialized"
         if not activated():
             return "not activated"
-        if at(f"{GUARD}/quarantine").exists():
+        if os.path.lexists(at(f"{GUARD}/quarantine")):
             return "quarantine"
-        if at(f"{GUARD}/inflight").exists():
+        if os.path.lexists(at(f"{GUARD}/inflight")):
             return "inflight"
         return "open"
     except OSError:
@@ -1808,7 +1808,19 @@ def invitations_blocked() -> str | None:
         return ("this server has no readable record of its install: whether registration is "
                 "guarded is unknown, so nothing was issued and nothing was changed")
     if not manifest.get("guard_initialized"):
-        return None  # positively a relay from before the guard: unchanged
+        committed, units = manifest["committed"], manifest.get("units") or []
+        guard_signs = (GUARD_SCRIPT in committed or "aip-relay-guard.service" in units
+                       or "aip-relay-guard" in (manifest.get("users") or [])
+                       or GUARD in (manifest.get("paths") or []) or os.path.lexists(at(GUARD)))
+        if guard_signs:
+            return ("this server's install record and its guard disagree: whether registration is "
+                    "guarded is unknown, so nothing was issued and nothing was changed")
+        legacy = ({f"{ETC}/relay.toml", f"{ETC}/Caddyfile"} <= set(committed)
+                  and {"aip-relay.service", "aip-relay-front.service"} <= set(units))
+        if not legacy:
+            return ("this server's install record is incomplete: whether registration is guarded "
+                    "is unknown, so nothing was issued and nothing was changed")
+        return None  # positively a complete relay from before the guard: unchanged
     if not at(f"{GUARD}/initialized").is_file():
         return ("the registration guard's state is missing: registration stays closed "
                 "(registration-reopen): nothing was issued and nothing was changed")
@@ -2091,17 +2103,22 @@ def unsettled_records() -> tuple[set, list[str]]:
     the problems: a record that cannot be read, or is not one the guard writes for the relay
     unit's own group, is a problem (the guard has never written one without a group)."""
     invocations, problems = set(), []
+    import stat as _stat
     for name in ("quarantine", "inflight"):
         path = at(f"{GUARD}/{name}")
-        if not path.exists():
+        if not os.path.lexists(path):  # as the guard itself judges presence
             continue
         try:
+            if not _stat.S_ISREG(os.lstat(path).st_mode):
+                problems.append(f"{name}: not a regular file")
+                continue
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             problems.append(f"{name}: unreadable")
             continue
         record = data.get("inflight") if name == "quarantine" and isinstance(data, dict) else data
         if not (isinstance(record, dict) and isinstance(record.get("invocation"), str)
+                and re.fullmatch(r"[0-9a-f]{32}", record["invocation"])
                 and record.get("cgroup") == RELAY_CGROUP):
             problems.append(f"{name}: not a record of the relay unit's own group")
             continue
@@ -2147,7 +2164,7 @@ def cmd_registration_reopen(host: Host) -> None:
         state = guard_state()
         if state == "unreadable":
             raise Stop(f"{GUARD} is unreadable: registration stays closed")
-        needed = [n for n in ("quarantine", "inflight") if at(f"{GUARD}/{n}").exists()]
+        needed = [n for n in ("quarantine", "inflight") if os.path.lexists(at(f"{GUARD}/{n}"))]
         if not at(f"{GUARD}/initialized").is_file():
             needed.append("not initialized")
         if not needed:
@@ -2193,7 +2210,7 @@ def cmd_registration_reopen(host: Host) -> None:
             if not ok:
                 raise Stop(f"the restarted relay is not proven ({why}): registration stays closed")
             for name in ("inflight", "quarantine"):
-                if at(f"{GUARD}/{name}").exists():
+                if os.path.lexists(at(f"{GUARD}/{name}")):
                     os.unlink(at(f"{GUARD}/{name}"))
             if not at(f"{GUARD}/initialized").is_file():
                 write_guard_file("initialized", b"1\n")

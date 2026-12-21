@@ -272,6 +272,7 @@ class GuardWiring(unittest.TestCase):
             fd = os.open(r.at(f"{r.GUARD}/boundary.lock"), os.O_RDWR | os.O_CREAT, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.addCleanup(os.close, fd)
+        self.calls = calls
         r.cmd_registration_reopen(host)
         self.seen = seen
         return calls
@@ -281,7 +282,7 @@ class GuardWiring(unittest.TestCase):
         os.chmod(r.at(r.ACTIVATION), 0o644)
 
     @staticmethod
-    def record(invocation="inv-0", cgroup=None):
+    def record(invocation="0000000000000000000000000000000a", cgroup=None):
         return {"invocation": invocation, "pid": 9, "cgroup": cgroup or r.RELAY_CGROUP, "since": 0}
 
     def quarantine(self, inflight="default"):
@@ -310,7 +311,7 @@ class GuardWiring(unittest.TestCase):
 
     def test_reopen_clears_only_after_both_proofs(self):
         self.quarantine()
-        r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record("inv-0")) + "\n")
+        r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record()) + "\n")
         calls = self.reopen()
         self.assertEqual(r.guard_state(), "open")
         self.assertIn(("stop", "aip-relay.service"), calls)
@@ -377,7 +378,7 @@ class GuardWiring(unittest.TestCase):
                          "ControlGroup": r.RELAY_CGROUP, "KillMode": "control-group", **before}
                 with self.assertRaisesRegex(r.Stop, why):
                     self.reopen(before=props)
-        self.quarantine(self.record("inv-0", "/x.slice/y"))
+        self.quarantine(self.record(cgroup="/x.slice/y"))
         with self.assertRaisesRegex(r.Stop, "cannot be verified.*own group"):
             self.reopen()
         self.assertEqual(r.guard_state(), "quarantine")
@@ -409,9 +410,9 @@ class GuardWiring(unittest.TestCase):
         self.quarantine()
         with self.assertRaisesRegex(r.Stop, "not a new one"):
             self.reopen(live=(True, "proven", "inv-1"))
-        self.quarantine(self.record("inv-0"))
+        self.quarantine(self.record())
         with self.assertRaisesRegex(r.Stop, "not a new one"):
-            self.reopen(live=(True, "proven", "inv-0"))
+            self.reopen(live=(True, "proven", "0000000000000000000000000000000a"))
         self.assertEqual(r.guard_state(), "quarantine")
 
     def test_reopen_needs_the_relay_stable_across_the_check(self):
@@ -430,9 +431,9 @@ class GuardWiring(unittest.TestCase):
     def test_reopen_handles_a_standalone_in_flight_record(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
         self.activate()
-        r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record("inv-0")) + "\n")
+        r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record()) + "\n")
         with self.assertRaisesRegex(r.Stop, "not a new one"):
-            self.reopen(live=(True, "proven", "inv-0"))
+            self.reopen(live=(True, "proven", "0000000000000000000000000000000a"))
         self.reopen()
         self.assertEqual(r.guard_state(), "open")
 
@@ -453,13 +454,48 @@ class GuardWiring(unittest.TestCase):
                 for name, text in files.items():
                     self.assertEqual(r.at(f"{r.GUARD}/{name}").read_text(), text, "a record was changed")
 
+    def test_reopen_refuses_odd_or_empty_records_before_any_stop(self):
+        import shutil
+        for label, make in {
+                "dangling link": lambda p: os.symlink("/nonexistent", p),
+                "a folder": lambda p: p.mkdir(),
+                "empty invocation": lambda p: p.write_text(json.dumps(self.record(invocation=""))),
+                "not systemd's form": lambda p: p.write_text(json.dumps(self.record(invocation="inv-0")))}.items():
+            with self.subTest(label):
+                self.setUp()
+                r.at(f"{r.GUARD}/initialized").write_text("1\n")
+                self.activate()
+                path = r.at(f"{r.GUARD}/inflight")
+                make(path)
+                with self.assertRaisesRegex(r.Stop, "cannot be verified"):
+                    self.reopen()
+                self.assertNotIn(("stop", "aip-relay.service"), self.calls, "the relay was stopped first")
+                self.assertTrue(os.path.lexists(path), "the record was removed")
+                self.assertNotEqual(r.guard_state(), "open")
+
     def test_invitations_need_positive_evidence_of_the_install(self):
+        import shutil
+        shutil.rmtree(r.at(r.GUARD))  # the guard's folder alone would be contradicting evidence
+        def manifest(**data):
+            r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": [], **data}), 0o600)
+        legacy = {"committed": {f"{r.ETC}/relay.toml": "x", f"{r.ETC}/Caddyfile": "y"},
+                  "units": ["aip-relay.service", "aip-relay-front.service", "aip-relay-firewall.service"]}
         r.at(r.MANIFEST).unlink()
         self.assertRegex(r.invitations_blocked(), "no readable record of its install")
         r.write_file(r.MANIFEST, "not json", 0o600)
         self.assertRegex(r.invitations_blocked(), "no readable record")
-        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": []}), 0o600)
-        self.assertIsNone(r.invitations_blocked(), "a relay from before the guard is unchanged")
+        manifest()
+        self.assertRegex(r.invitations_blocked(), "incomplete", "an empty record is not a legacy install")
+        manifest(committed=legacy["committed"])
+        self.assertRegex(r.invitations_blocked(), "incomplete", "no relay units recorded")
+        manifest(**legacy, users=["aip-relay-guard"])
+        self.assertRegex(r.invitations_blocked(), "disagree", "a guard user without the guard's flag")
+        manifest(committed={**legacy["committed"], r.GUARD_SCRIPT: "z"}, units=legacy["units"])
+        self.assertRegex(r.invitations_blocked(), "disagree", "a committed guard without its flag")
+        manifest(**legacy)
+        self.assertIsNone(r.invitations_blocked(), "a complete relay from before the guard is unchanged")
+        r.at(r.GUARD).mkdir()
+        self.assertRegex(r.invitations_blocked(), "disagree", "a guard folder on disk without the flag")
 
     def test_reopen_on_an_open_guard_changes_nothing(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
