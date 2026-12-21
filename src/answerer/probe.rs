@@ -292,8 +292,15 @@ pub fn can_reach_unix<P: AsRef<std::path::Path>>(paths: &[P]) -> bool {
 // ---------------------------------------------------------------------------------------
 // The inbox's side: the probes' targets and controls
 
-/// The program the exec probe tries to start, and the inbox starts as its control.
+/// The program the exec probe tries to start, and the inbox starts as its control. It must
+/// exist on the host, or the probe's denial proves nothing: on macOS `true` is in /usr/bin
+/// (there is no /bin/true; the first native run that reached the controls failed the exec
+/// control on exactly that).
+#[cfg(target_os = "linux")]
 pub const EXEC_PROBE: &str = "/bin/true";
+/// See the Linux definition.
+#[cfg(not(target_os = "linux"))]
+pub const EXEC_PROBE: &str = "/usr/bin/true";
 
 /// How long the exec probe's control may take; then it is killed and has failed.
 const EXEC_CONTROL: Duration = Duration::from_secs(2);

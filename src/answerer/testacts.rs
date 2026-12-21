@@ -283,7 +283,7 @@ impl Acts {
                     #[cfg(target_os = "linux")]
                     let program = c"/answerer";
                     #[cfg(not(target_os = "linux"))]
-                    let program = c"/bin/true";
+                    let program = c"/usr/bin/true";
                     let argv = [program.as_ptr(), std::ptr::null()];
                     let envp = [std::ptr::null()];
                     // SAFETY: NUL-terminated arguments; on success this process is gone.

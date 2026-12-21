@@ -561,8 +561,8 @@ pub struct TestHooks {
     /// The outside check before the question cannot observe whether the answerer and the
     /// box's PID 1 still run, as when its poll fails: the program is then not proved.
     pub liveness_unobservable: bool,
-    /// Another program for the exec probe's control to start, in place of `/bin/true`
-    /// (the probe inside the box still tries `/bin/true`).
+    /// Another program for the exec probe's control to start, in place of the exec probe's program
+    /// (the probe inside the box still tries that program).
     pub exec_control: Option<PathBuf>,
     /// macOS: make the question a scratch folder the answerer may read and write (the
     /// tests' acts write there); a normal build has none.
