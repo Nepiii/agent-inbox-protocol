@@ -1369,14 +1369,15 @@ fn no_descriptor_but_the_socket_crosses_exec() {
         run.outcome
     );
     assert!(took < Duration::from_secs(10), "{took:?}");
-    // What the answerer held at its first instruction, before it closed anything, less
-    // the listing's own descriptor (of /proc/<pid>/fd on Linux; a directory of /dev/fd on
-    // macOS, where the report says what each descriptor is by fstat).
+    // What the answerer held at its first instruction, before it closed anything. On
+    // Linux the listing of /proc/self/fd holds one descriptor of its own, identified by its
+    // target, and only that one is left out. On macOS the kernel lists them (proc_pidinfo)
+    // without opening any, so nothing is left out.
     let pid = run.pid.unwrap();
     let listing = if cfg!(target_os = "linux") {
         format!("/proc/{pid}/fd")
     } else {
-        "dir".to_owned()
+        "\u{0}none".to_owned()
     };
     let report = std::fs::read_to_string(&report).unwrap();
     let held: Vec<(RawFd, &str)> = report

@@ -372,32 +372,34 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
 /// Test-only: writes the descriptors this process holds, before it closes any.
 #[cfg(feature = "test-support")]
 fn report_fds(to: &Path) -> Result<(), String> {
-    let folder = if cfg!(target_os = "linux") {
-        "/proc/self/fd"
-    } else {
-        "/dev/fd"
-    };
     let mut out = String::new();
-    for e in std::fs::read_dir(folder)
+    #[cfg(target_os = "linux")]
+    for e in std::fs::read_dir("/proc/self/fd")
         .map_err(|_| "could not list the descriptors")?
         .flatten()
     {
         let name = e.file_name().to_string_lossy().into_owned();
-        let target = if cfg!(target_os = "linux") {
-            std::fs::read_link(e.path())
-                .map(|t| t.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else {
-            // /dev/fd entries are not links off Linux: say what each one is, by fstat.
-            name.parse::<i32>().map(described).unwrap_or_default()
-        };
+        let target = std::fs::read_link(e.path())
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_default();
         out.push_str(&format!("{name}\t{target}\n"));
+    }
+    // macOS: the kernel's own list (proc_pidinfo), which opens no descriptor to list them,
+    // so every descriptor in it was there before; each is described by fstat, since there
+    // are no links to read.
+    #[cfg(target_os = "macos")]
+    {
+        let mut room = fd_list_room().map_err(|_| "could not list the descriptors")?;
+        let held = open_fds(&mut room).map_err(|_| "could not list the descriptors")?;
+        for info in held {
+            out.push_str(&format!("{}\t{}\n", info.proc_fd, described(info.proc_fd)));
+        }
     }
     std::fs::write(to, out).map_err(|_| "could not write the descriptor report".into())
 }
 
 /// Test-only, off Linux: what descriptor `fd` is, in the words the Linux report uses
-/// ("socket:", "/dev/null"), or "dir" (the listing's own) or "other".
+/// ("socket:", "/dev/null"), or "dir" or "other".
 #[cfg(all(feature = "test-support", not(target_os = "linux")))]
 fn described(fd: i32) -> String {
     // SAFETY: all-zero stat values are valid to be overwritten.
@@ -415,12 +417,6 @@ fn described(fd: i32) -> String {
         libc::S_IFCHR if null_ok && st.st_rdev == null.st_rdev => "/dev/null".into(),
         _ => "other".into(),
     }
-}
-
-/// Linux reads link targets instead.
-#[cfg(all(feature = "test-support", target_os = "linux"))]
-fn described(_fd: i32) -> String {
-    String::new()
 }
 
 /// Closes every descriptor above 2 except `keep`.
