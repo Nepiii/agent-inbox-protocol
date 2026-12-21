@@ -60,7 +60,7 @@ pub const TOO_LONG: &str =
 pub const NOT_SHOWN: &str = "Your terminal did not show the whole line, so it was cleared and nothing was sent. Type it again.";
 /// A line whose pasted parts cannot be told from its typed ones (fail closed; the
 /// failed-display style, words to be confirmed by design-ux).
-pub const PASTE_UNKNOWN: &str = "Which parts of your line were pasted is not known, so it was cleared and nothing was sent. Type it again.";
+pub const PASTE_UNKNOWN: &str = "Your inbox lost track of which parts of this line were pasted, so it was cleared and nothing was sent.\r\n  Type or paste it again.";
 /// design-ux's line for an addition that would take the line past what the window shows
 /// whole: nothing is added, and the line is kept.
 pub const TOO_WIDE: &str = "This line has reached the longest this window can show whole. Press Return to send it, or Backspace to shorten it.";
