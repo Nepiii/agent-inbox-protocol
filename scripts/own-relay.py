@@ -18,11 +18,13 @@ import argparse
 import calendar
 import errno
 import fcntl
+import grp
 import hashlib
 import ipaddress
 import json
 import os
 import pty
+import pwd
 import re
 import secrets
 import select
@@ -74,11 +76,15 @@ UNITS = {
     "aip-relay.service": "/etc/systemd/system/aip-relay.service",
     "aip-relay-front.service": "/etc/systemd/system/aip-relay-front.service",
     "aip-relay-firewall.service": "/etc/systemd/system/aip-relay-firewall.service",
+    "aip-relay-guard.service": "/etc/systemd/system/aip-relay-guard.service",
 }
 JOURNAL_CONF = "/etc/systemd/journald@aip-relay.conf"
-USERS = ("aip-relay", "aip-relay-front")
+USERS = ("aip-relay", "aip-relay-front", "aip-relay-guard")
 NFT_TABLE = "aip_relay"
 BACKEND_PORT = 6167
+GUARD_PORT = 6168                       # the registration guard (scripts/relay-guard.py), loopback
+GUARD = "/var/lib/aip-relay/guard"      # the guard's state, its user only
+GUARD_SCRIPT = f"{LIB}/relay-guard.py"
 MARK_STOPPED = f"{STATE}/stopped"
 MARK_INCOMPLETE = f"{STATE}/incomplete"
 MANIFEST = f"{STATE}/owned.json"
@@ -184,11 +190,17 @@ def render_caddyfile(name: str, access: dict, internal_tls: bool = False) -> str
         f"{matcher}"
         "\t@media path /_matrix/media/* /_matrix/client/v1/media/*\n"
         "\t@client path /_matrix/client/*\n"
+        "\t@register path /_matrix/client/r0/register /_matrix/client/v3/register\n"
+        "\t@registerlike path_regexp registerlike (?i)^/_matrix/client/.*register\n"
         "\t# route keeps this order (outside a route, Caddy sorts respond before reverse_proxy)\n"
         "\troute {\n"
         f"{gate}"
         "\t\trequest_body {\n\t\t\tmax_size 1MB\n\t\t}\n"
         "\t\trespond @media 404\n"
+        "\t\t# registration only through the guard (Decision 017): the relay's two exact routes,\n"
+        "\t\t# and anything else that looks like one, which the guard refuses\n"
+        f"\t\treverse_proxy @register 127.0.0.1:{GUARD_PORT}\n"
+        f"\t\treverse_proxy @registerlike 127.0.0.1:{GUARD_PORT}\n"
         f"\t\treverse_proxy @client 127.0.0.1:{BACKEND_PORT}\n"
         "\t\trespond 404\n"
         "\t}\n"
@@ -277,6 +289,16 @@ def render_units(nft_bin: str) -> dict[str, str]:
             f"Environment=HOME={FRONT}\n"
             f"ReadWritePaths={FRONT}\n"
             "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n"
+            "Restart=on-failure\nRestartSec=5\n" + sandbox +
+            "\n[Install]\nWantedBy=multi-user.target\n"),
+        "aip-relay-guard.service": head + (
+            "[Unit]\nDescription=Agent Inbox relay's registration guard (Decision 017)\n"
+            "After=aip-relay.service aip-relay-firewall.service\n"
+            "Requires=aip-relay-firewall.service\n" + guard +
+            "\n[Service]\nUser=aip-relay-guard\nGroup=aip-relay-guard\n"
+            f"ExecStart=/usr/bin/python3 -I {GUARD_SCRIPT} --listen 127.0.0.1:{GUARD_PORT} "
+            f"--backend 127.0.0.1:{BACKEND_PORT} --state {GUARD} --unit aip-relay.service\n"
+            f"ReadWritePaths={GUARD}\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
             "Restart=on-failure\nRestartSec=5\n" + sandbox +
             "\n[Install]\nWantedBy=multi-user.target\n"),
         "aip-relay-firewall.service": head + (
@@ -424,7 +446,7 @@ class Host:
             os.close(fd)
 
 
-SERVICES = ("aip-relay-front.service", "aip-relay.service")
+SERVICES = ("aip-relay-front.service", "aip-relay-guard.service", "aip-relay.service")
 
 
 def console_argv() -> list[str]:
@@ -826,7 +848,7 @@ def status(host: Host, quiet: bool = False) -> bool:
           else f"an unfinished change: the relay stays down until install or rollback ({MARK_INCOMPLETE})")
     if stopped():
         check(True, "stopped (by stop): only start brings it back")
-    for unit in ("aip-relay.service", "aip-relay-front.service"):
+    for unit in ("aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service"):
         active = host.systemctl("is-active", unit, check=False).stdout.strip()
         want = "inactive" if stopped() or incomplete() else "active"
         check(active == want, f"{unit}: {active}" + ("" if active == want else f" (expected {want})"))
@@ -850,6 +872,13 @@ def status(host: Host, quiet: bool = False) -> bool:
     for path, digest in sorted(m.items()):
         got = sha256_file(at(path)) if at(path).exists() else "missing"
         check(got == digest, f"{path}: {'as committed' if got == digest else 'changed since install'}")
+    gstate = guard_state()
+    check(gstate == "open", "registration guard: " + {
+        "open": "open (one registration at a time)",
+        "quarantine": "QUARANTINED: an exchange's outcome is unknown; run registration-reopen",
+        "inflight": "an exchange is in flight (or was, when it stopped)",
+        "not initialized": "its state is missing: registration stays closed; run registration-reopen",
+    }.get(gstate, gstate))
     mode = a["mode"]
     check(True, f"access: {mode}" + (f" ({', '.join(a['allow'])})" if mode == "restricted" else
                                      " (any address can reach the relay over HTTPS)"))
@@ -876,6 +905,9 @@ def status(host: Host, quiet: bool = False) -> bool:
                                               " (normal while restricted, until Let's Encrypt can reach 443)"))
         else:
             check(state == "valid", line + ("" if state == "valid" else " (the relay is open: FAIL)"))
+        ident_ok, ident_lines = live_identity(host)
+        check(True, "live identity (for links): " + ("proven" if ident_ok else "NOT proven, links stay closed")
+              + "; " + "; ".join(ident_lines))
         live = at(f"{ETC}/Caddyfile").read_text() if at(f"{ETC}/Caddyfile").exists() else ""
         check(live == render_caddyfile(a["name"], a),
               "front enforces the stored access mode" if live == render_caddyfile(a["name"], a)
@@ -910,6 +942,18 @@ def dir_size(p: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def guard_state() -> str:
+    """'open', 'quarantine', 'inflight' or 'not initialized': the guard's own reading."""
+    try:
+        if at(f"{GUARD}/quarantine").exists():
+            return "quarantine"
+        if at(f"{GUARD}/inflight").exists():
+            return "inflight"
+        return "open" if at(f"{GUARD}/initialized").is_file() else "not initialized"
+    except OSError:
+        return "unreadable"
 
 
 def backend(path: str, body: bytes | None = None, timeout: float = 5) -> tuple[int, dict]:
@@ -1003,9 +1047,9 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
     problems = []
     if at(STATE).exists() and not at(MANIFEST).exists():
         problems.append(f"{STATE} exists without this command's manifest")
-    for path in (DATA, FRONT, LIB, ETC, JOURNAL_CONF, *UNITS.values(),
+    for path in (DATA, FRONT, GUARD, LIB, ETC, JOURNAL_CONF, *UNITS.values(),
                  f"{ETC}/relay.toml", f"{ETC}/Caddyfile", f"{ETC}/firewall.nft",
-                 f"{LIB}/tuwunel", f"{LIB}/caddy"):
+                 f"{LIB}/tuwunel", f"{LIB}/caddy", GUARD_SCRIPT):
         if (at(path).exists() or at(path).is_symlink()) and not manifest.owns("paths", path):
             problems.append(f"{path} exists and is not this command's")
     for user in USERS:
@@ -1023,7 +1067,7 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
         raise Stop("refused, nothing changed:\n  " + "\n  ".join(problems))
 
 
-PREREQUISITES = {"nft": "nftables", "zstd": "zstd", "curl": "curl", "git": "git"}
+PREREQUISITES = {"nft": "nftables", "zstd": "zstd", "curl": "curl", "git": "git", "python3": "python3"}
 
 
 def check_prerequisites() -> None:
@@ -1146,8 +1190,8 @@ def ensure_state(manifest: Manifest) -> None:
 
 def ensure_dirs(manifest: Manifest) -> None:
     for path, mode, owner in ((STATE, 0o711, "root"), (DATA, 0o700, "aip-relay"),
-                              (FRONT, 0o700, "aip-relay-front"), (LIB, 0o755, "root"),
-                              (ETC, 0o755, "root")):
+                              (FRONT, 0o700, "aip-relay-front"), (GUARD, 0o700, "aip-relay-guard"),
+                              (LIB, 0o755, "root"), (ETC, 0o755, "root")):
         p = at(path)
         if p.exists() or p.is_symlink():
             if not manifest.owns("paths", path):
@@ -1159,6 +1203,41 @@ def ensure_dirs(manifest: Manifest) -> None:
         os.chmod(p, mode)
         if os.geteuid() == 0:
             shutil.chown(p, owner, owner if owner != "root" else "root")
+    init_guard_state(manifest)
+
+
+def init_guard_state(manifest: Manifest) -> None:
+    """The guard's state is initialized once, when this command first makes it. Afterwards a
+    missing 'initialized' is missing expected state: registration stays closed until
+    registration-reopen proves the relay quiet (never recreated here)."""
+    if manifest.data.get("guard_initialized"):
+        return
+    write_guard_file("initialized", b"1\n")
+    manifest.data["guard_initialized"] = True
+    manifest.save()
+
+
+def write_guard_file(name: str, data: bytes) -> None:
+    path = at(f"{GUARD}/{name}")
+    tmp = path.with_name(name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.geteuid() == 0:
+        shutil.chown(tmp, "aip-relay-guard", "aip-relay-guard")
+    os.replace(tmp, path)
+    sync_dir(at(GUARD))
+
+
+def sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 FILE_MODES = {  # path -> (mode, owner, group): what install writes, and what rollback restores
@@ -1166,8 +1245,14 @@ FILE_MODES = {  # path -> (mode, owner, group): what install writes, and what ro
     f"{ETC}/Caddyfile": (0o644, "root", "root"),
     f"{ETC}/firewall.nft": (0o600, "root", "root"),
     JOURNAL_CONF: (0o644, "root", "root"),
+    GUARD_SCRIPT: (0o644, "root", "root"),
     **{path: (0o644, "root", "root") for path in UNITS.values()},
 }
+
+
+def guard_program() -> str:
+    """The guard, as this clone holds it (checked by the clone's own check, check_clone)."""
+    return (Path(__file__).resolve().parent / "relay-guard.py").read_text()
 
 
 def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], nft_bin: str) -> dict:
@@ -1177,6 +1262,7 @@ def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], 
         f"{ETC}/Caddyfile": (render_caddyfile(name, access), 0o644, "root", "root"),
         f"{ETC}/firewall.nft": (render_nft(ssh_from), 0o600, "root", "root"),
         JOURNAL_CONF: (render_journal_conf(), 0o644, "root", "root"),
+        GUARD_SCRIPT: (guard_program(), 0o644, "root", "root"),
     }
     for unit, content in render_units(nft_bin).items():
         files[UNITS[unit]] = (content, 0o644, "root", "root")
@@ -1418,6 +1504,44 @@ def commit_and_start(host: Host) -> None:
                    "until install or rollback")
 
 
+SERVER_NAME_RE = re.compile(r'^server_name = "([^"\\]*)"$', re.M)
+
+
+def installed_identity() -> dict:
+    """The relay's name as the installed files hold it, read only: relay.toml's server_name
+    (the name the relay's data was made under), the Caddyfile's site address and access.json.
+    Missing files are None; a relay.toml whose server_name line is not ours is a stop."""
+    found = {"data": at(DATA).is_dir() and any(at(DATA).iterdir()), "relay": None, "front": None,
+             "access": (read_json(ACCESS, None) or {}).get("name")}
+    conf = at(f"{ETC}/relay.toml")
+    if conf.exists():
+        names = SERVER_NAME_RE.findall(conf.read_text())
+        if len(names) != 1:
+            raise Stop(f"{ETC}/relay.toml has no single server_name line as install writes it: "
+                       "nothing was changed; check it by hand")
+        found["relay"] = names[0]
+    front = at(f"{ETC}/Caddyfile")
+    if front.exists():
+        sites = re.findall(r"^(\S+):443 \{$", front.read_text(), re.M)
+        found["front"] = sites[0] if len(sites) == 1 else "?"
+    return found
+
+
+def check_identity(name: str) -> None:
+    """Refuse, before any change, to install over relay data made under another name, or over
+    installed files that disagree on the name: the store is never renamed or wiped to fit."""
+    found = installed_identity()
+    named = {k: v for k, v in found.items() if k != "data" and v is not None}
+    if found["data"] and "relay" not in named:
+        raise Stop(f"relay data is in {DATA} but no {ETC}/relay.toml names it: nothing was changed. "
+                   "Restore relay.toml, or teardown first if the data is not wanted")
+    other = sorted({f"{k} {v!r}" for k, v in named.items() if v != name})
+    if other:
+        raise Stop(f"this server's relay is installed under another name ({', '.join(other)}), "
+                   f"not {name!r}: nothing was changed. Its data stays under its own name; "
+                   "teardown first to change it")
+
+
 def install(host: Host, args) -> None:
     head = check_clone()
     arch = check_system(host)
@@ -1437,6 +1561,7 @@ def install(host: Host, args) -> None:
             if access["mode"] == "open":
                 raise Stop("the relay is open: use restrict --allow-from to restrict it")
             access["allow"] = parse_addresses(args.allow_from, "--allow-from")
+    check_identity(name)
     check_prerequisites()
     check_conflicts(host, manifest)
     addresses = check_name_resolves(name)
@@ -1724,10 +1849,185 @@ def cmd_disable(host: Host, account: str) -> None:
 
 # ---------------------------------------------------------------- teardown
 
-WHOLE_DIRS = (DATA, FRONT)  # the only folders removed with everything in them
+WHOLE_DIRS = (DATA, FRONT, GUARD)  # the only folders removed with everything in them
 
 STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE,
                f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
+
+
+def unit_props(host: Host, unit: str) -> dict:
+    out = host.systemctl("show", "-p", "ActiveState", "-p", "InvocationID", "-p", "MainPID",
+                         "-p", "ControlGroup", unit, check=False).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def relay_gone(host: Host) -> tuple[bool, str]:
+    """The relay's unit is inactive and its control group holds no process: the invocation
+    that may still have been working, and every worker of it, is gone."""
+    props = unit_props(host, "aip-relay.service")
+    if props.get("ActiveState") not in ("inactive", "failed"):
+        return False, f"aip-relay.service is {props.get('ActiveState') or 'unreadable'}"
+    cg = props.get("ControlGroup", "")
+    if cg:
+        procs = at(f"/sys/fs/cgroup{cg}/cgroup.procs")
+        try:
+            if procs.exists() and procs.read_text().strip():
+                return False, f"processes remain in {cg}"
+        except OSError as exc:
+            return False, f"{cg} unreadable ({exc.__class__.__name__})"
+    return True, "stopped, no process left"
+
+
+def relay_live_identity(host: Host) -> tuple[bool, str, str | None]:
+    """The running relay is the pinned binary, started by its unit with the committed
+    configuration, migrations on (so its database refuses another server name), and healthy.
+    Returns (ok, why, invocation ID). Read from the live process, not only from files."""
+    props = unit_props(host, "aip-relay.service")
+    if props.get("ActiveState") != "active" or not props.get("InvocationID"):
+        return False, f"aip-relay.service is {props.get('ActiveState') or 'unreadable'}", None
+    try:
+        pid = int(props.get("MainPID", "0"))
+        exe = os.readlink(at(f"/proc/{pid}/exe"))
+        cmdline = at(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except (ValueError, OSError) as exc:
+        return False, f"the relay's process is unreadable ({exc.__class__.__name__})", None
+    arch = os.uname().machine
+    if exe != str(at(f"{LIB}/tuwunel")) or sha256_file(at(f"{LIB}/tuwunel")) != RELAY_PINS[arch][2]:
+        return False, "the running relay is not the pinned build", None
+    if cmdline != [f"{LIB}/tuwunel".encode(), b"-c", f"{ETC}/relay.toml".encode()]:
+        return False, "the running relay was not started with the installed configuration", None
+    conf = at(f"{ETC}/relay.toml")
+    committed = Manifest().data.get("committed", {}).get(f"{ETC}/relay.toml")
+    if not conf.exists() or sha256_file(conf) != committed:
+        return False, "relay.toml is not as committed", None
+    if re.search(r"^\s*database_migrations\s*=", conf.read_text(), re.M):
+        return False, "relay.toml sets database_migrations: the database's name check may be off", None
+    try:
+        code, _ = backend("/_matrix/client/versions")
+    except OSError:
+        code = 0
+    if code != 200:
+        return False, f"the relay does not answer ({code})", None
+    return True, "the pinned relay, as committed, answering", props["InvocationID"]
+
+
+def front_live_identity(host: Host, name: str) -> tuple[bool, str]:
+    """The running front is the pinned Caddy, started by its unit with the committed Caddyfile,
+    serving exactly this name, with a certificate valid for it. Read from the live process and
+    the live TLS answer, not only from files."""
+    props = unit_props(host, "aip-relay-front.service")
+    if props.get("ActiveState") != "active":
+        return False, f"aip-relay-front.service is {props.get('ActiveState') or 'unreadable'}"
+    try:
+        pid = int(props.get("MainPID", "0"))
+        exe = os.readlink(at(f"/proc/{pid}/exe"))
+        cmdline = at(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except (ValueError, OSError) as exc:
+        return False, f"the front's process is unreadable ({exc.__class__.__name__})"
+    arch = os.uname().machine
+    if exe != str(at(f"{LIB}/caddy")) or sha256_file(at(f"{LIB}/caddy")) != CADDY_PINS[arch][2]:
+        return False, "the running front is not the pinned build"
+    want = [f"{LIB}/caddy", "run", "--config", f"{ETC}/Caddyfile", "--adapter", "caddyfile"]
+    if cmdline != [w.encode() for w in want]:
+        return False, "the running front was not started with the installed Caddyfile"
+    front = at(f"{ETC}/Caddyfile")
+    committed = Manifest().data.get("committed", {}).get(f"{ETC}/Caddyfile")
+    if not front.exists() or sha256_file(front) != committed:
+        return False, "the Caddyfile is not as committed"
+    sites = re.findall(r"^(\S+):443 \{$", front.read_text(), re.M)
+    if sites != [name]:
+        return False, f"the front serves {sites or 'no site'}, not {name}"
+    state, line = certificate(name)
+    if state != "valid":
+        return False, line
+    return True, f"the pinned front, as committed, serving https://{name} ({line})"
+
+
+def live_identity(host: Host) -> tuple[bool, list[str]]:
+    """The relay's identity as running, for anything that depends on it (links, 017): the
+    recorded name, the relay's server_name (enforced by its database at start, migrations on),
+    and the front's served host agree, each read live. Any doubt is a 'no'."""
+    try:
+        name = access_state()["name"]
+    except (Stop, KeyError) as exc:
+        return False, [f"no recorded name ({exc})"]
+    lines, ok = [], True
+    found = installed_identity()
+    if found["relay"] != name:
+        ok = False
+        lines.append(f"relay.toml names {found['relay']!r}, not {name!r}")
+    relay_ok, why, _inv = relay_live_identity(host)
+    ok &= relay_ok
+    lines.append(("relay: " if relay_ok else "relay NOT proven: ") + why)
+    front_ok, why = front_live_identity(host, name)
+    ok &= front_ok
+    lines.append(("front: " if front_ok else "front NOT proven: ") + why)
+    return ok, lines
+
+
+class GuardBoundary:
+    """The guard's own serialization boundary (relay-guard.py takes the same flock for each
+    registration): while held, no registration reaches the relay."""
+
+    def __enter__(self):
+        self.fd = os.open(at(f"{GUARD}/boundary.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        if os.geteuid() == 0:
+            os.fchown(self.fd, pwd.getpwnam("aip-relay-guard").pw_uid, grp.getgrnam("aip-relay-guard").gr_gid)
+        deadline = time.monotonic() + GUARD_WAIT
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(self.fd)
+                    raise Stop("a registration exchange is still in progress: try again shortly")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+GUARD_WAIT = 300  # above the guard's absolute exchange bound (250 s)
+RELAY_PROOF_SECONDS = 30  # for the restarted relay to be proven
+
+
+def cmd_registration_reopen(host: Host) -> None:
+    """Reopen registration after a quarantine, or when the guard's state is missing: only when
+    the relay invocation that may still be working is shown gone and a new one is shown to be
+    the pinned relay as committed. Nothing is replayed: a settled request may already have made
+    its account."""
+    with Lock():
+        if incomplete() or stopped():
+            raise Stop("the relay is not running as installed: run install, rollback or start first")
+        state = guard_state()
+        if state == "open":
+            say("registration-reopen: the guard is open; nothing to do")
+            return
+        if state == "unreadable":
+            raise Stop(f"{GUARD} is unreadable: registration stays closed")
+        with GuardBoundary():
+            say(f"registration-reopen: the guard is {state}; restarting the relay to end any exchange")
+            host.systemctl("stop", "aip-relay.service", check=False)
+            gone, why = relay_gone(host)
+            if not gone:
+                raise Stop(f"could not prove the relay stopped ({why}): registration stays closed")
+            host.systemctl("start", "aip-relay.service", check=False)
+            for _ in range(RELAY_PROOF_SECONDS):
+                ok, why, _inv = relay_live_identity(host)
+                if ok:
+                    break
+                time.sleep(1)
+            if not ok:
+                raise Stop(f"the restarted relay is not proven ({why}): registration stays closed")
+            for name in ("inflight", "quarantine"):
+                if at(f"{GUARD}/{name}").exists():
+                    os.unlink(at(f"{GUARD}/{name}"))
+            if not at(f"{GUARD}/initialized").is_file():
+                write_guard_file("initialized", b"1\n")
+            sync_dir(at(GUARD))
+        say("registration-reopen: done; the relay was restarted and registration is open again "
+            "(nothing was replayed: check accounts for any made before the stop)")
 
 
 def teardown(host: Host, confirm=input) -> bool:
@@ -1861,7 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("accounts")
     d = sub.add_parser("disable")
     d.add_argument("account")
-    for name in ("stop", "start", "rollback", "status", "teardown"):
+    for name in ("stop", "start", "rollback", "status", "teardown", "registration-reopen"):
         sub.add_parser(name)
     c = sub.add_parser("confirm-firewall")
     c.add_argument("nonce")
@@ -1896,6 +2196,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if status(host) else 1
         elif args.cmd == "teardown":
             return 0 if teardown(host) else 1
+        elif args.cmd == "registration-reopen":
+            cmd_registration_reopen(host)
         elif args.cmd == "confirm-firewall":
             confirm_firewall(args.nonce)
     except Stop as exc:

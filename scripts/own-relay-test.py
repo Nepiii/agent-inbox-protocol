@@ -144,6 +144,220 @@ class Checks(unittest.TestCase):
         self.assertFalse(r.usable(entries[0], now=4102444800 + 10**9), "past its time, read as UTC")
 
 
+class Identity(unittest.TestCase):
+    """install refuses, before any change, relay data made under another name (017)."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.at("/"), ignore_errors=True)
+
+    def lay(self, relay=None, front=None, access=None, data=True):
+        if data:
+            r.at(r.DATA).mkdir(parents=True)
+            (r.at(r.DATA) / "000001.sst").write_bytes(b"synthetic relay data")
+        r.at(r.ETC).mkdir(parents=True, exist_ok=True)
+        if relay:
+            r.at(f"{r.ETC}/relay.toml").write_text(r.render_relay_toml(relay, "synthetic-static", False))
+        if front:
+            r.at(f"{r.ETC}/Caddyfile").write_text(
+                r.render_caddyfile(front, {"name": front, "mode": "restricted", "allow": ["192.0.2.7/32"]}))
+        if access:
+            r.at(r.STATE).mkdir(parents=True, exist_ok=True)
+            r.at(r.ACCESS).write_text(json.dumps({"name": access, "mode": "restricted", "allow": []}))
+
+    def snapshot(self):
+        return {str(q): q.read_bytes() for q in sorted(r.at("/").rglob("*")) if q.is_file()}
+
+    def test_a_first_install_has_nothing_to_compare(self):
+        r.check_identity("relay.example.org")
+
+    def test_an_existing_matching_setup_proceeds(self):
+        self.lay("relay.example.org", "relay.example.org", "relay.example.org")
+        r.check_identity("relay.example.org")
+        self.assertEqual(r.installed_identity()["relay"], "relay.example.org")
+        self.assertEqual(r.installed_identity()["front"], "relay.example.org")
+
+    def test_a_mismatched_setup_is_refused_and_nothing_changes(self):
+        for relay, front, access in (("old.example.org",) * 3,
+                                     ("old.example.org", "relay.example.org", "relay.example.org"),
+                                     ("relay.example.org", "old.example.org", "relay.example.org"),
+                                     ("relay.example.org", "relay.example.org", "old.example.org")):
+            with self.subTest(relay=relay, front=front, access=access):
+                self.setUp()
+                self.lay(relay, front, access)
+                before = self.snapshot()
+                with self.assertRaisesRegex(r.Stop, "another name.*old.example.org.*nothing was changed"):
+                    r.check_identity("relay.example.org")
+                self.assertEqual(self.snapshot(), before)
+
+    def test_data_without_its_configuration_is_refused(self):
+        self.lay(relay=None, front=None, access=None)
+        before = self.snapshot()
+        with self.assertRaisesRegex(r.Stop, "no .*relay.toml names it"):
+            r.check_identity("relay.example.org")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_relay_toml_not_as_install_writes_it_is_refused(self):
+        self.lay("relay.example.org")
+        conf = r.at(f"{r.ETC}/relay.toml")
+        conf.write_text(conf.read_text().replace('server_name = "relay.example.org"', "server_name='relay.example.org'"))
+        with self.assertRaisesRegex(r.Stop, "no single server_name line"):
+            r.check_identity("relay.example.org")
+
+
+class GuardWiring(unittest.TestCase):
+    """The registration guard as own-relay installs it (Decision 017)."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.at("/"), ignore_errors=True)
+        r.at(r.GUARD).mkdir(parents=True)
+        r.at(r.STATE).mkdir(parents=True, exist_ok=True)
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": []}), 0o600)
+
+    def test_registration_reaches_the_relay_only_through_the_guard(self):
+        c = r.render_caddyfile("relay.example.org", {"name": "relay.example.org", "mode": "open", "allow": []})
+        guard, backend = f"127.0.0.1:{r.GUARD_PORT}", f"127.0.0.1:{r.BACKEND_PORT}"
+        self.assertIn("@register path /_matrix/client/r0/register /_matrix/client/v3/register\n", c)
+        self.assertIn("@registerlike path_regexp registerlike (?i)^/_matrix/client/.*register\n", c)
+        lines = [l.strip() for l in c.splitlines()]
+        order = [l for l in lines if l.startswith("reverse_proxy")]
+        self.assertEqual(order, [f"reverse_proxy @register {guard}", f"reverse_proxy @registerlike {guard}",
+                                 f"reverse_proxy @client {backend}"], "the guard's routes come first")
+        self.assertNotIn("/_tuwunel", c)
+        self.assertNotIn("/_synapse", c)
+
+    def test_the_guard_unit(self):
+        u = r.render_units("/usr/sbin/nft")["aip-relay-guard.service"]
+        self.assertIn("User=aip-relay-guard\n", u)
+        self.assertIn(f"--listen 127.0.0.1:{r.GUARD_PORT} --backend 127.0.0.1:{r.BACKEND_PORT} "
+                      f"--state {r.GUARD} --unit aip-relay.service", u)
+        self.assertIn(f"ReadWritePaths={r.GUARD}\n", u)
+        self.assertIn("NoNewPrivileges=yes", u)
+        self.assertIn(f"ConditionPathExists=!{r.MARK_INCOMPLETE}", u)
+        self.assertEqual(r.files_for("relay.example.org", {"name": "relay.example.org", "mode": "open", "allow": []},
+                                     False, ["192.0.2.0/24"], "/usr/sbin/nft")[r.GUARD_SCRIPT][0],
+                         (HERE / "relay-guard.py").read_text())
+
+    def test_initialized_once_then_missing_is_closed(self):
+        m = r.Manifest()
+        r.init_guard_state(m)
+        self.assertEqual(r.guard_state(), "open")
+        self.assertTrue(m.data["guard_initialized"])
+        r.at(f"{r.GUARD}/initialized").unlink()
+        r.init_guard_state(r.Manifest())
+        self.assertEqual(r.guard_state(), "not initialized", "missing expected state was recreated")
+
+    def reopen(self, gone=(True, "stopped"), live=(True, "proven", "inv-2"), boundary_held=False):
+        calls = []
+        host = FakeHost({})
+        host.systemctl = lambda *a, check=True: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")
+        self.addCleanup(setattr, r, "relay_gone", r.relay_gone)
+        self.addCleanup(setattr, r, "relay_live_identity", r.relay_live_identity)
+        self.addCleanup(setattr, r, "GUARD_WAIT", r.GUARD_WAIT)
+        r.relay_gone = lambda h: gone
+        r.relay_live_identity = lambda h: live
+        r.GUARD_WAIT = 0.5
+        self.addCleanup(setattr, r, "RELAY_PROOF_SECONDS", r.RELAY_PROOF_SECONDS)
+        r.RELAY_PROOF_SECONDS = 1
+        if boundary_held:
+            import fcntl
+            fd = os.open(r.at(f"{r.GUARD}/boundary.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.addCleanup(os.close, fd)
+        r.cmd_registration_reopen(host)
+        return calls
+
+    def quarantine(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.at(f"{r.GUARD}/quarantine").write_text('{"why": "synthetic"}\n')
+
+    def test_reopen_needs_the_old_relay_gone(self):
+        self.quarantine()
+        with self.assertRaisesRegex(r.Stop, "could not prove the relay stopped.*stays closed"):
+            self.reopen(gone=(False, "processes remain"))
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_needs_the_new_relay_proven(self):
+        self.quarantine()
+        with self.assertRaisesRegex(r.Stop, "not proven.*stays closed"):
+            self.reopen(live=(False, "not the pinned build", None))
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_waits_for_an_exchange_in_progress(self):
+        self.quarantine()
+        with self.assertRaisesRegex(r.Stop, "still in progress"):
+            self.reopen(boundary_held=True)
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_clears_only_after_both_proofs(self):
+        self.quarantine()
+        r.at(f"{r.GUARD}/inflight").write_text("{}\n")
+        calls = self.reopen()
+        self.assertEqual(r.guard_state(), "open")
+        self.assertIn(("stop", "aip-relay.service"), calls)
+        self.assertIn(("start", "aip-relay.service"), calls)
+        self.assertLess(calls.index(("stop", "aip-relay.service")), calls.index(("start", "aip-relay.service")))
+
+    def test_reopen_restores_missing_state_only_after_the_proofs(self):
+        with self.assertRaisesRegex(r.Stop, "not proven"):
+            self.reopen(live=(False, "no answer", None))
+        self.assertEqual(r.guard_state(), "not initialized")
+        self.reopen()
+        self.assertEqual(r.guard_state(), "open")
+
+    def test_reopen_on_an_open_guard_changes_nothing(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        self.assertEqual(self.reopen(), [])
+
+
+class LiveIdentity(unittest.TestCase):
+    """The front's identity is read from the live process and its TLS answer (017)."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.at("/"), ignore_errors=True)
+        for d in (r.LIB, r.ETC, r.STATE, "/proc/4242"):
+            r.at(d).mkdir(parents=True, exist_ok=True)
+        r.at(f"{r.LIB}/caddy").write_bytes(b"synthetic front program")
+        caddyfile = r.render_caddyfile("relay.example.org", {"name": "relay.example.org", "mode": "open", "allow": []})
+        r.at(f"{r.ETC}/Caddyfile").write_text(caddyfile)
+        r.write_file(r.MANIFEST, json.dumps({"committed": {f"{r.ETC}/Caddyfile": r.sha256_file(r.at(f"{r.ETC}/Caddyfile"))},
+                                             "paths": [], "units": [], "users": []}), 0o600)
+        os.symlink(str(r.at(f"{r.LIB}/caddy")), r.at("/proc/4242/exe"))
+        r.at("/proc/4242/cmdline").write_bytes(
+            b"\0".join(x.encode() for x in (f"{r.LIB}/caddy", "run", "--config", f"{r.ETC}/Caddyfile",
+                                             "--adapter", "caddyfile")) + b"\0")
+        arch = os.uname().machine
+        pins = dict(r.CADDY_PINS)
+        pins[arch] = (pins[arch][0], pins[arch][1], r.sha256_file(r.at(f"{r.LIB}/caddy")))
+        for name, value in (("CADDY_PINS", pins), ("certificate", lambda n: ("valid", f"certificate for {n}: valid")),
+                            ("unit_props", lambda h, u: {"ActiveState": "active", "MainPID": "4242"})):
+            self.addCleanup(setattr, r, name, getattr(r, name))
+            setattr(r, name, value)
+
+    def test_the_pinned_front_as_committed_serving_the_name(self):
+        ok, why = r.front_live_identity(None, "relay.example.org")
+        self.assertTrue(ok, why)
+
+    def test_each_doubt_is_a_no(self):
+        cases = {
+            "another name": lambda: None,
+            "not the pinned build": lambda: r.at(f"{r.LIB}/caddy").write_bytes(b"something else"),
+            "not started with the installed Caddyfile": lambda: r.at("/proc/4242/cmdline").write_bytes(b"caddy\0run\0"),
+            "not as committed": lambda: r.at(f"{r.ETC}/Caddyfile").write_text("changed\n"),
+            "not valid": lambda: setattr(r, "certificate", lambda n: ("invalid", f"certificate for {n}: not valid")),
+            "unreadable": lambda: os.unlink(r.at("/proc/4242/exe")),
+            "inactive": lambda: setattr(r, "unit_props", lambda h, u: {"ActiveState": "inactive"}),
+        }
+        for label, spoil in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                spoil()
+                ok, why = r.front_live_identity(None, "other.example.org" if label == "another name" else "relay.example.org")
+                self.assertFalse(ok, f"{label}: {why}")
+
+
 class FakeHost:
     """Records every command; answers by the first matching rule (a tuple prefix -> result)."""
 
@@ -588,6 +802,7 @@ class Faults(unittest.TestCase):
             return 0, ""
         host = FakeHost({("id", "-u", "aip-relay"): lambda: (0 if "aip-relay" in users else 1, ""),
                          ("id", "-u", "aip-relay-front"): lambda: (0 if "aip-relay-front" in users else 1, ""),
+                         ("id", "-u", "aip-relay-guard"): lambda: (0 if "aip-relay-guard" in users else 1, ""),
                          ("nft",): (0, json.dumps({"nftables": []}))})
         orig = host.run
 
@@ -608,7 +823,7 @@ class Faults(unittest.TestCase):
         self.assertIn("stop after the folders", str(cm.exception), "it got past the folders")
         m = json.loads(r.at(r.MANIFEST).read_text())
         self.assertIn(r.STATE, m["paths"])
-        self.assertEqual(sorted(m["users"]), ["aip-relay", "aip-relay-front"])
+        self.assertEqual(sorted(m["users"]), ["aip-relay", "aip-relay-front", "aip-relay-guard"])
         # A rerun after that partial run is recovery, not a refusal.
         with self.assertRaises(r.Stop) as cm:
             r.install(host, args)
@@ -1114,6 +1329,70 @@ class RealFront(unittest.TestCase):
             c.close()
             return out
         return get
+
+    def guard_listener(self):
+        """A stand-in guard on the guard's port, recording the raw paths it is sent."""
+        seen = []
+
+        class G(_Echo):
+            def _answer(self):
+                seen.append(self.path)
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                body = b'{"guard": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST = do_PUT = _answer
+        try:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", r.GUARD_PORT), G)
+        except OSError:
+            self.skipTest(f"port {r.GUARD_PORT} is in use here")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, seen
+
+    def test_registration_reaches_the_relay_only_through_the_guard(self):
+        guard, seen = self.guard_listener()
+        get = self.run_front({"mode": "restricted", "allow": ["127.0.0.1/32"]})
+        exact = ("/_matrix/client/v3/register", "/_matrix/client/r0/register",
+                 "/_matrix/client/v3/register?kind=user")
+        looks = ("/_matrix/client/v3/Register", "/_matrix/client/v3/register/", "/_matrix/client/unstable/register",
+                 "/_matrix/client/v3/register/email/requestToken",
+                 "/_matrix/client/v1/register/m.login.registration_token/validity?token=synthetic",
+                 "/_matrix/client/v3/regist%65r", "/_matrix/client/v3/REGISTER")
+        for path in exact + looks:
+            with self.subTest(path):
+                code, body = get(path, data=b"{}")
+                if code == 200:
+                    self.assertTrue(json.loads(body).get("guard"), f"{path} reached the relay, not the guard")
+        for path in exact:
+            self.assertIn(path, seen, "an exact registration route did not reach the guard")
+        # Every other client path still goes straight to the relay.
+        code, body = get("/_matrix/client/versions")
+        self.assertEqual(json.loads(body)["path"], "/_matrix/client/versions")
+
+    def test_with_the_guard_down_registration_fails_and_never_reaches_the_relay(self):
+        get = self.run_front({"mode": "restricted", "allow": ["127.0.0.1/32"]})
+        for path in ("/_matrix/client/v3/register", "/_matrix/client/r0/register"):
+            with self.subTest(path):
+                code, body = get(path, data=b"{}")
+                self.assertNotEqual(code, 200)
+                self.assertNotIn(b'"path"', body, "a registration reached the relay with the guard down")
+
+    def test_other_servers_routes_stay_unreachable(self):
+        guard, seen = self.guard_listener()
+        get = self.run_front({"mode": "restricted", "allow": ["127.0.0.1/32"]})
+        for path in ("/_tuwunel/oidc/native", "/_synapse/admin/v1/register", "/_synapse/mas/provision_user",
+                     "/_tuwunel/sso/callback/x"):
+            with self.subTest(path):
+                code, body = get(path, data=b"{}")
+                self.assertEqual(code, 404)
+                self.assertNotIn(b'"path"', body)
+        self.assertEqual(seen, [])
 
     def test_restricted_refuses_an_unlisted_peer_whatever_its_headers(self):
         get = self.run_front({"mode": "restricted", "allow": ["192.0.2.7/32"]})
