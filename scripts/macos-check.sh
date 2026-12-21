@@ -34,6 +34,24 @@ head="$(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=all)" ] || fail "the checkout is not clean"
 echo "HEAD $head, clean; macOS $(sw_vers -productVersion) $(uname -m)"
 
+# The answerer's box runs only on the macOS major versions validated natively
+# (VALIDATED_MAJORS in src/answerer/launch_macos.rs, Decision 017); its tests fail on purpose
+# on any other. A runner image that moves to another major stops here, with the cause,
+# rather than as a bare test failure further on.
+echo "== macOS version for the answerer's box"
+found="$(sw_vers -productVersion)"
+list_file=src/answerer/launch_macos.rs
+[ -f "$list_file" ] || fail "$list_file is missing, so the validated macOS versions cannot be read"
+validated="$(sed -n 's/^pub const VALIDATED_MAJORS: \[u32; [0-9]*\] = \[\(.*\)\];$/\1/p' \
+  "$list_file" | tr -d ' ' || true)"
+printf '%s' "$validated" | grep -Eq '^[0-9]+(,[0-9]+)*$' \
+  || fail "VALIDATED_MAJORS in $list_file could not be read as a list of major versions ('$validated')"
+echo "macOS $found; validated majors: $validated"
+case ",$validated," in
+  *",${found%%.*},"*) ;;
+  *) fail "answerer box: macOS $found is not validated (validated: $validated); validate it natively and add it, see Decision 017" ;;
+esac
+
 # The advertised deployment target: the oldest macOS the program is built for. The tests
 # here run on the runner's own macOS (printed above), not on that oldest version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
