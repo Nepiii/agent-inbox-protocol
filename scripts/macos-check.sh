@@ -41,7 +41,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 echo "== toolchain"
 scripts/dev-toolchain.sh
 
-# Every suite listed runs, and runs tests: eight suites (the library and seven test files),
+# Every suite listed runs, and runs tests: nine suites (the library and eight test files),
 # each with tests passed and none ignored or filtered out. The test-only seams they use
 # are checked absent from the release program below.
 echo "== the release installer, with synthetic releases, on macOS's own tools"
@@ -52,12 +52,12 @@ mkdir -p target
 # self_install runs the real install under $HOME (its folders from / down are checked as
 # the program checks them; the temporary folder is under /var, a link, which it refuses).
 export AIP_SELF_INSTALL_PARENT="$HOME" AIP_SELF_INSTALL_REQUIRED=1
-scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt --test self_install --test answerer_box 2>&1 \
+scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt --test self_install --test answerer --test answerer_box 2>&1 \
   | tee "$suites"
 results="$(grep -E '^test result: ' "$suites" || true)"
-[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 8 ] \
-  && [ "$(printf '%s\n' "$results" | grep -c .)" = 8 ] \
-  || fail "not all eight suites ran tests with none ignored or filtered out"
+[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 9 ] \
+  && [ "$(printf '%s\n' "$results" | grep -c .)" = 9 ] \
+  || fail "not all nine suites ran tests with none ignored or filtered out"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
 

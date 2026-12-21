@@ -152,14 +152,15 @@ pub fn ask_with_hooks(
 /// The descriptor boundary of every process the inbox starts for an answerer, applied in
 /// the child between fork and exec: the only descriptors that cross exec are 0, 1, 2 (set
 /// up by `Command`) and the ones it keeps: the answerer's socket and, for bubblewrap, its
-/// `--info-fd` pipe. Any error fails the spawn.
+/// `--info-fd` pipe and the verified program it binds (`--ro-bind-fd`, [`Boundary::binding`]).
+/// Any error fails the spawn.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", feature = "test-support")),
     allow(dead_code)
 )]
 pub(super) struct Boundary {
     /// The descriptors made inheritable again, the socket first; -1 for none.
-    keep: [RawFd; 2],
+    keep: [RawFd; 3],
     /// Room for the list of the child's open descriptors, allocated before the fork.
     #[cfg(target_os = "macos")]
     list: Vec<libc::proc_fdinfo>,
@@ -175,12 +176,21 @@ impl Boundary {
     /// A boundary that keeps `socket` (if any) and `extra` (if any).
     pub(super) fn new(socket: Option<RawFd>, extra: Option<RawFd>) -> io::Result<Boundary> {
         Ok(Boundary {
-            keep: [socket.unwrap_or(-1), extra.unwrap_or(-1)],
+            keep: [socket.unwrap_or(-1), extra.unwrap_or(-1), -1],
             #[cfg(target_os = "macos")]
             list: fd_list_room()?,
             #[cfg(feature = "test-support")]
             fail: None,
         })
+    }
+
+    /// The boundary also keeps `program`: the descriptor of the verified program, which
+    /// bubblewrap binds into the box (`--ro-bind-fd`) and closes before it starts the
+    /// answerer.
+    #[cfg(target_os = "linux")]
+    pub(super) fn binding(mut self, program: RawFd) -> Boundary {
+        self.keep[2] = program;
+        self
     }
 
     /// Test-only: `step` fails, as its system call would.
@@ -816,22 +826,51 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
 /// Test-only: writes the descriptors this process holds, before it closes any.
 #[cfg(feature = "test-support")]
 fn report_fds(to: &Path) -> Result<(), String> {
-    let folder = if cfg!(target_os = "linux") {
-        "/proc/self/fd"
-    } else {
-        "/dev/fd"
-    };
     let mut out = String::new();
-    for e in std::fs::read_dir(folder)
+    #[cfg(target_os = "linux")]
+    for e in std::fs::read_dir("/proc/self/fd")
         .map_err(|_| "could not list the descriptors")?
         .flatten()
     {
+        let name = e.file_name().to_string_lossy().into_owned();
         let target = std::fs::read_link(e.path())
             .map(|t| t.to_string_lossy().into_owned())
             .unwrap_or_default();
-        out.push_str(&format!("{}\t{target}\n", e.file_name().to_string_lossy()));
+        out.push_str(&format!("{name}\t{target}\n"));
+    }
+    // macOS: the kernel's own list (proc_pidinfo), which opens no descriptor to list them,
+    // so every descriptor in it was there before; each is described by fstat, since there
+    // are no links to read.
+    #[cfg(target_os = "macos")]
+    {
+        let mut room = fd_list_room().map_err(|_| "could not list the descriptors")?;
+        let held = open_fds(&mut room).map_err(|_| "could not list the descriptors")?;
+        for info in held {
+            out.push_str(&format!("{}\t{}\n", info.proc_fd, described(info.proc_fd)));
+        }
     }
     std::fs::write(to, out).map_err(|_| "could not write the descriptor report".into())
+}
+
+/// Test-only, off Linux: what descriptor `fd` is, in the words the Linux report uses
+/// ("socket:", "/dev/null"), or "dir" or "other".
+#[cfg(all(feature = "test-support", not(target_os = "linux")))]
+fn described(fd: i32) -> String {
+    // SAFETY: all-zero stat values are valid to be overwritten.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut null: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` and `null` are writable; the path is NUL-terminated.
+    let ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+    let null_ok = unsafe { libc::stat(c"/dev/null".as_ptr(), &mut null) } == 0;
+    if !ok {
+        return "other".into();
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFSOCK => "socket:".into(),
+        libc::S_IFDIR => "dir".into(),
+        libc::S_IFCHR if null_ok && st.st_rdev == null.st_rdev => "/dev/null".into(),
+        _ => "other".into(),
+    }
 }
 
 /// Closes every descriptor above 2 except `keep`.
