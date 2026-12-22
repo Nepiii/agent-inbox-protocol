@@ -5,9 +5,9 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const NAMES = ['sharp', 'svgo', 'css-select', 'css-what'];
+const NAMES = ['sharp', 'svgo', 'css-select', 'css-what', 'domutils'];
 
-/** A package name the build must not run: those four, and every @img/sharp* package. */
+/** A package name the build must not run: those five, and every @img/sharp* package. */
 export const forbiddenName = name =>
   typeof name === 'string' && (NAMES.includes(name) || name.startsWith('@img/sharp'));
 

@@ -5,7 +5,7 @@
 // scripts/dependency-policy.json), so the build has nothing to load. This guard
 // is a second line: if anything asks for sharp by name, the build fails.
 //
-// svgo (with css-select and css-what) is in the lock because astro depends on it, but astro
+// svgo (with css-select, css-what and domutils) is in the lock because astro depends on it, but astro
 // loads it only for the opt-in SVG optimiser (svgoOptimizer), which this site never
 // configures: the SVGs are read raw. The same guard fails the build if anything loads them.
 //

@@ -212,7 +212,7 @@ still fails. The audit fails again:
 
 The run names each accepted advisory, its expiry and its tracking issue.
 
-### css-what 7.0.0 (until 2027-01-09)
+### css-what 7.0.0 (until 2027-01-21, renewed 2026-12-22)
 
 GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4 and GHSA-9j36-46c5-8qff match css-what
 7.0.0, fixed in 8.1.0. It is locked only through astro → svgo 4.1.0 (svgo's
@@ -220,11 +220,21 @@ newest release), which requires css-what ^7.0.0 and css-select ^6.0.0, so the lo
 cannot move. The site's build never loads it: astro imports svgo only for its
 opt-in SVG optimiser, which the site does not configure, and the site's SVGs are
 read raw. `site/scripts/forbid-sharp.mjs` fails the build before any module of svgo,
-css-select or css-what runs, through `require` or `import`: one asked for by that name, or
+css-select, css-what or domutils runs, through `require` or `import`: one asked for by that name, or
 one whose resolved file belongs to them (by its real path's `node_modules` folders, or its
 nearest `package.json`'s name), so a link or an alias is refused too. Its tests use inert
 fixture packages. Tracking:
 [#185](https://github.com/Nepiii/agent-inbox-protocol/issues/185).
+
+### domutils 3.2.2 (until 2027-01-21)
+
+GHSA-42h4-gpjh-8xhf, GHSA-5pwf-qwq7-cwxj, GHSA-f3vc-4w2g-4762, GHSA-pvqx-4ghw-x6gp and
+GHSA-qx47-vpjg-465w match domutils 3.2.2, fixed in 4.1.0. It is on the same chain: only
+css-select 6.0.0 needs it (^3.2.2), and css-select is locked only through astro → svgo
+4.1.0. The same reason holds, and the same guard refuses it by name and by resolved file.
+Neither the built site nor the program holds any of it. The exception ends when svgo's
+newest release asks for another css-select, or astro's for another svgo (css-select's own
+range is not watched: its newest release, 7.0.0, already asks for another domutils).
 
 ## Tools
 
