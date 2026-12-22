@@ -242,6 +242,55 @@ async fn relay_substituting_keys_is_refused() {
     assert!(to_device_recipients(&bob.tap.calls()).is_empty());
 }
 
+/// Rewrites a key answer so that `user`'s key in `section` holds the wrong number of
+/// public keys: none, or one more, filed so that it sorts before or after the real one.
+fn wrong_key_count(response: &mut Value, section: &str, user: &str, variant: &str, extra: &Value) {
+    let Some(key) = response[section].get_mut(user) else {
+        return;
+    };
+    let keys = key["keys"].as_object_mut().unwrap();
+    match variant {
+        "none" => keys.clear(),
+        "extra-first" => drop(keys.insert("ed25519:!".into(), extra.clone())),
+        "extra-last" => drop(keys.insert("ed25519:~".into(), extra.clone())),
+        other => panic!("no such variant: {other}"),
+    }
+}
+
+/// A master or self-signing key must hold exactly one public key. With none, or with one
+/// more than the real one, nobody is paired: no room is created and no key is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signing_key_without_exactly_one_public_key_pairs_nobody() {
+    let mut alice = party("keycount", "alice").await;
+    let mut bob = party("keycount", "bob").await;
+    let mallory = party("keycount", "mallory").await;
+    let extra = json!(mallory.agent.pin().await.unwrap().master_key);
+    for section in ["master_keys", "self_signing_keys"] {
+        for variant in ["none", "extra-first", "extra-last"] {
+            let invite = alice
+                .agent
+                .create_invite(Duration::from_secs(600))
+                .await
+                .unwrap();
+            let (user, extra) = (alice.account.user_id.clone(), extra.clone());
+            bob.tap.rewrite(move |path, response| {
+                if path.contains("/keys/query") {
+                    wrong_key_count(response, section, user.as_str(), variant, &extra);
+                }
+            });
+            assert_eq!(
+                binding_failure(bob.agent.accept_invite(&invite).await),
+                BindFailure::RejectedKeyAnswer,
+                "{section} {variant}"
+            );
+            bob.tap.clear_rewrite();
+        }
+    }
+    let calls = bob.tap.calls();
+    assert!(!calls.iter().any(|c| c.path.contains("/createRoom")));
+    assert!(to_device_recipients(&calls).is_empty());
+}
+
 /// An account with a device but no cross-signing identity cannot be paired, whatever
 /// the pin claims.
 #[tokio::test(flavor = "multi_thread")]
@@ -1965,6 +2014,9 @@ async fn rejected_current_key_answer_halts_pairing() {
         "foreign-self-signing-key",
         "foreign-device-keys",
         "bad-master-signature",
+        "master-key-none",
+        "master-key-extra-first",
+        "master-key-extra-last",
     ] {
         let test = format!("rejected-{variant}");
         let mut alice = party(&test, "alice").await;
@@ -2034,6 +2086,15 @@ async fn rejected_current_key_answer_halts_pairing() {
                 "foreign-self-signing-key" => {
                     response["self_signing_keys"][&a.user_id] =
                         published["self_signing_keys"][&m.user_id].clone();
+                }
+                // Not exactly one public key in Alice's master key.
+                v if v.starts_with("master-key-") => {
+                    let extra = published["master_keys"][&m.user_id]["keys"]
+                        .as_object()
+                        .and_then(|k| k.values().next())
+                        .unwrap();
+                    let count = v.trim_start_matches("master-key-");
+                    wrong_key_count(response, "master_keys", a.user_id.as_str(), count, extra);
                 }
                 // Another account's genuine device keys filed under Alice's device ID.
                 _ => {
