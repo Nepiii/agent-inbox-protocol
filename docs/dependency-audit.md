@@ -228,8 +228,8 @@ fixture packages. Tracking:
 
 ### domutils 3.2.2 (until 2027-01-21)
 
-GHSA-42h4-gpjh-8xhf, GHSA-5pwf-qwq7-cwxj, GHSA-f3vc-4w2g-4762, GHSA-pvqx-4ghw-x6gp and
-GHSA-qx47-vpjg-465w match domutils 3.2.2, fixed in 4.1.0. It is on the same chain: only
+GHSA-42h4-gpjh-8xhf, GHSA-5pwf-qwq7-cwxj, GHSA-67qx-9g9r-35qr, GHSA-f3vc-4w2g-4762,
+GHSA-pvqx-4ghw-x6gp and GHSA-qx47-vpjg-465w match domutils 3.2.2, all fixed in 4.1.0. It is on the same chain: only
 css-select 6.0.0 needs it (^3.2.2), and css-select is locked only through astro → svgo
 4.1.0. The same reason holds, and the same guard refuses it by name and by resolved file.
 Neither the built site nor the program holds any of it. The exception ends when svgo's
