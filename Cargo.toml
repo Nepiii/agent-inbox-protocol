@@ -1,6 +1,6 @@
 [package]
 name = "agent-inbox"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -42,8 +42,8 @@ required-features = ["test-support", "soak"]
 [dependencies]
 # Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
 # limits are in docs/decisions/001-transport.md.
-matrix-sdk-crypto = { version = "=0.20.0", default-features = false }
-matrix-sdk-common = { version = "=0.20.0", default-features = false }
+matrix-sdk-crypto = { version = "=0.20.1", default-features = false }
+matrix-sdk-common = { version = "=0.20.1", default-features = false }
 matrix-sdk-sqlite = { version = "=0.20.0", default-features = false, features = ["crypto-store", "bundled"] }
 ruma = { version = "0.18", default-features = false, features = ["client-api-c", "events"] }
 http = "1"
