@@ -60,7 +60,7 @@ class Step1(unittest.TestCase):
         self.assertEqual(len(set(pins)), 3, "two platforms with one SHA-256")
         for block, check in ((mac, "shasum -a 256 --check"), (linux, "sha256sum --check")):
             order = [block.index(x) for x in ('[ ! -e "$HOME/aip" ]', "curl -q --proto '=https' --proto-redir '=https' -fsSL", check, "mkdir -m 700 aip", "tar -xf",
-                                              "--help", 'mv aip "$HOME/"', "export PATH=", "printf '%s\\n' \"$HOME/aip")]
+                                              "--help", 'mv -n aip "$HOME/"; [ ! -e aip ] ||', "export PATH=", "printf '%s\\n' \"$HOME/aip")]
             self.assertEqual(order, sorted(order))
         self.assertNotIn("SHA256SUMS", short_way())
         self.assertNotIn("--ignore-missing", short_way())
@@ -108,9 +108,30 @@ class Step1(unittest.TestCase):
     def test_a_folder_made_meanwhile_is_left_as_it_is(self):
         out, home, _ = self.run_block(blocks(short_way())[1], "Linux", "aarch64",
                                       during='mkdir "$HOME/aip" && echo mine > "$HOME/aip/mine"')
-        self.assertNotIn("/Users/sam/aip/agent-inbox", out)
+        self.assertEqual(out[-1], "Not put in place: /Users/sam/aip")
         self.assertEqual([x.name for x in (home / "aip").iterdir()], ["mine"])
         self.no_leftovers(home)
+
+    def test_an_empty_folder_made_meanwhile_is_left_as_it_is(self):
+        for system, machine, n in self.CASES:
+            with self.subTest(machine):
+                out, home, _ = self.run_block(blocks(short_way())[n], system, machine,
+                                              during='mkdir -m 751 "$HOME/aip" && ls -di "$HOME/aip" > "$HOME/before"')
+                self.assertEqual(out[-1], "Not put in place: /Users/sam/aip")
+                self.assertEqual(int((home / "before").read_text().split()[0]), (home / "aip").stat().st_ino)
+                self.assertEqual((home / "aip").stat().st_mode & 0o777, 0o751)
+                self.assertEqual(list((home / "aip").iterdir()), [])
+                self.no_leftovers(home)
+
+    def test_a_link_to_nowhere_is_left_as_it_is(self):
+        for label, how in {"before": {"before": lambda home: (home / "aip").symlink_to(home / "gone")},
+                           "meanwhile": {"during": 'ln -s "$HOME/gone" "$HOME/aip"'}}.items():
+            with self.subTest(label):
+                out, home, _ = self.run_block(blocks(short_way())[1], "Linux", "aarch64", **how)
+                self.assertEqual(out[-1], ("File exists" if label == "before" else "Not put in place") + ": /Users/sam/aip")
+                self.assertTrue((home / "aip").is_symlink())
+                self.assertFalse((home / "gone").exists())
+                self.no_leftovers(home)
 
     CASES = (("Darwin", "arm64", 0), ("Linux", "x86_64", 1), ("Linux", "aarch64", 1))
 
@@ -127,7 +148,8 @@ class Step1(unittest.TestCase):
         for system, machine, n in self.CASES:
             for label, how in {"another file's SHA-256": {"pin": "0" * 64}, "no such file": {"serve": False},
                                "the program does not run": {"program": "#!/bin/sh\nexit 1\n"},
-                               "the last step, putting it in place": {"mv": "#!/bin/sh\nexit 1\n"}}.items():
+                               "the last step, putting it in place": {"mv": "#!/bin/sh\nexit 1\n"},
+                               "the last step skipped, though it says it worked": {"mv": "#!/bin/sh\nexit 0\n"}}.items():
                 with self.subTest(machine=machine, case=label):
                     out, home, _ = self.run_block(blocks(short_way())[n], system, machine, **how)
                     self.assertFalse((home / "aip").exists())

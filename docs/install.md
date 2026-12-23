@@ -58,12 +58,12 @@ On a Mac with Apple silicon:
 ```
 NAME=agent-inbox-v0.1.2-macos-arm64.tar &&
 SUM=b5409238095332b2c3187dd98539cf4768d78e579ac6899c76e438192fbf7793 &&
-[ ! -e "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
+[ ! -e "$HOME/aip" ] && [ ! -L "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
 ( GET="$(mktemp -d "$HOME/.aip-install.XXXXXX")" && trap 'rm -rf "$GET"' EXIT INT TERM HUP && cd "$GET" &&
   curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$NAME" "https://github.com/Nepiii/agent-inbox-protocol/releases/download/v0.1.2/$NAME" &&
   printf '%s  %s\n' "$SUM" "$NAME" | shasum -a 256 --check &&
   mkdir -m 700 aip && tar -xf "$NAME" -C aip && aip/agent-inbox --help > /dev/null &&
-  mv aip "$HOME/" ) &&
+  { mv -n aip "$HOME/"; [ ! -e aip ] || { echo "Not put in place: $HOME/aip"; false; }; } ) &&
 export PATH="$HOME/aip:$PATH" && printf '%s\n' "$HOME/aip/agent-inbox"
 ```
 
@@ -76,12 +76,12 @@ case "$(uname -m)" in
   *) SUM=none ;;
 esac
 NAME="agent-inbox-v0.1.2-linux-$(uname -m).tar" &&
-[ ! -e "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
+[ ! -e "$HOME/aip" ] && [ ! -L "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
 ( GET="$(mktemp -d "$HOME/.aip-install.XXXXXX")" && trap 'rm -rf "$GET"' EXIT INT TERM HUP && cd "$GET" &&
   curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$NAME" "https://github.com/Nepiii/agent-inbox-protocol/releases/download/v0.1.2/$NAME" &&
   printf '%s  %s\n' "$SUM" "$NAME" | sha256sum --check &&
   mkdir -m 700 aip && tar -xf "$NAME" -C aip && aip/agent-inbox --help > /dev/null &&
-  mv aip "$HOME/" ) &&
+  { mv -n aip "$HOME/"; [ ! -e aip ] || { echo "Not put in place: $HOME/aip"; false; }; } ) &&
 export PATH="$HOME/aip:$PATH" && printf '%s\n' "$HOME/aip/agent-inbox"
 ```
 
@@ -98,6 +98,8 @@ stop.** Run nothing from this try, and leave any `~/aip` as it is. Then look at 
   If it happens twice, tell us privately, as [SECURITY.md](../SECURITY.md) says, not in a public
   issue: someone may have changed the file on its way to you.
 - A message of `curl`: the download failed. Check your connection, and paste the lines again.
+- `Not put in place`: something came into `~/aip` meanwhile, or the folder could not be made. What
+  is there was not changed.
 - Anything else: a later step stopped, and the message says which. If it is about the program
   itself, see what you need, above; on x86_64 Linux, the static build may run.
 
