@@ -1,12 +1,16 @@
 name: macos-no-runner
 
-# Decision 012 (#217): when a run of the standalone macOS workflow (.github/workflows/macos.yml)
-# completes because its job got no runner from GitHub, say so, and, only when switched on,
-# ask GitHub to run its failed jobs again, at most twice per run.
+# Decision 012 (#217): when a run of the standalone macOS workflow (.github/workflows/macos.yml),
+# or a release dry run on main (.github/workflows/release.yml), completes because its macOS job
+# got no runner from GitHub, say so, and, only when switched on, ask GitHub to run its failed
+# jobs again, at most twice per run.
 #
-# - It acts on runs of macos.yml only (checked by path and workflow ID, not by name), for pull
-#   requests from branches of this repository and for pushes to main. Not forks, not the
-#   release workflow, never a tag.
+# - It acts on runs of these two files only (checked by path and workflow ID, not by name):
+#   - macos.yml: pull requests from branches of this repository, and pushes to main;
+#   - release.yml: pushes to main only, whose release job, the one that can create a draft
+#     release, was skipped, as in every dry run.
+#   Not forks, and never a tag: a tag's run can attest and create a draft release, so only a
+#   person runs it again. For a tag's run it says so, and does nothing.
 # - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, no name) and no
 #   steps. That shows that no runner was given; it does not show who cancelled it: a person
 #   who cancels a job still waiting for a runner leaves the same signs. The Product Lead
@@ -26,7 +30,7 @@ name: macos-no-runner
 
 on:
   workflow_run:
-    workflows: [macos]
+    workflows: [macos, release]
     types: [completed]
 
 permissions: {}
@@ -62,8 +66,12 @@ jobs:
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["REPO"]
           RUN_ID = os.environ["RUN_ID"]
-          WORKFLOW_FILE = ".github/workflows/macos.yml"
-          JOB_PREFIX = "macos ("
+          # Per workflow file: its macOS job's name, the pull requests it takes, and the job
+          # that must have been skipped (the release job: skipped in every dry run).
+          WORKFLOWS = {
+              ".github/workflows/macos.yml": {"job": "macos (", "pull_request": True, "skipped": None},
+              ".github/workflows/release.yml": {"job": "macos arm64 (", "pull_request": False, "skipped": "release ("},
+          }
           MAX_ATTEMPT = 2  # attempts 1 and 2 may be retried: at most two retries per run
 
           def get(path):
@@ -82,8 +90,8 @@ jobs:
               except (KeyError, TypeError, ValueError, AttributeError):
                   return None
 
-          def no_runner(job):
-              return (str(job.get("name", "")).startswith(JOB_PREFIX)
+          def no_runner(job, prefix):
+              return (str(job.get("name", "")).startswith(prefix)
                       and job.get("status") == "completed"
                       and job.get("conclusion") == "cancelled"
                       and job.get("runner_id") in (0, None)
@@ -93,21 +101,27 @@ jobs:
           def decide():
               if not RUN_ID.isdigit():
                   return False, None, "the run ID is not a number"
-              workflow = get(f"/repos/{REPO}/actions/workflows/macos.yml")
               run = get(f"/repos/{REPO}/actions/runs/{RUN_ID}")
               attempt = run.get("run_attempt")
               if (run.get("repository") or {}).get("full_name") != REPO:
                   return False, attempt, "the run is not this repository's"
               if (run.get("head_repository") or {}).get("full_name") != REPO:
                   return False, attempt, "the run's code is not from a branch of this repository"
-              if str(run.get("path", "")).split("@")[0] != WORKFLOW_FILE or run.get("workflow_id") != workflow.get("id"):
-                  return False, attempt, "the run is not of " + WORKFLOW_FILE
+              path = str(run.get("path", "")).split("@")[0]
+              rules = WORKFLOWS.get(path)
+              if rules is None:
+                  return False, attempt, "the run is not of a workflow this one acts on"
+              workflow = get(f"/repos/{REPO}/actions/workflows/{path.rsplit('/', 1)[1]}")
+              if workflow.get("path") != path or run.get("workflow_id") != workflow.get("id"):
+                  return False, attempt, "the run is not of " + path
               event = run.get("event")
               if event == "push":
                   if run.get("head_branch") != "main":
+                      if rules["skipped"]:
+                          return False, attempt, "not a push to main; a release run is run again only by a person"
                       return False, attempt, "a push to a branch other than main"
-              elif event != "pull_request":
-                  return False, attempt, "an event other than a pull request or a push to main"
+              elif not (event == "pull_request" and rules["pull_request"]):
+                  return False, attempt, "an event this workflow does not act on"
               if run.get("status") != "completed" or run.get("conclusion") == "success":
                   return False, attempt, "the run did not end without success"
               if not isinstance(attempt, int) or not 1 <= attempt <= MAX_ATTEMPT:
@@ -132,7 +146,11 @@ jobs:
                   page += 1
                   if page > 10:
                       return False, attempt, "too many jobs"
-              lost = [j for j in jobs if no_runner(j)]
+              if rules["skipped"]:
+                  held = [j for j in jobs if str(j.get("name", "")).startswith(rules["skipped"])]
+                  if len(held) != 1 or held[0].get("conclusion") != "skipped":
+                      return False, attempt, "the release job was not skipped: not a dry run"
+              lost = [j for j in jobs if no_runner(j, rules["job"])]
               other = [j for j in jobs if j not in lost and j.get("conclusion") not in ("success", "skipped")]
               if not lost:
                   return False, attempt, "no macOS job without a runner"
