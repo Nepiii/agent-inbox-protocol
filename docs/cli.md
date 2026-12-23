@@ -399,7 +399,7 @@ request ID: `* ana's inbox has received your question "…".`; a question not se
 `* Your question to ana "…" was not sent: <reason>.` then `  Ask again.`; one whose send the
 relay did not confirm, `* You tried to ask ana "…". The relay did not confirm whether the question was sent.`
 then `  Your inbox will not send it again by itself. If you ask again, ana may get it twice.`
-(`You asked ana a question at 10:42.` when its words are no longer kept). For a question
+(`You tried to ask ana a question at 10:42.` when its words are no longer kept). For a question
 of your AI agent's: `* Your agent tried to ask ana. The relay did not confirm whether the question was sent.`
 then `  Your inbox will not send it again by itself. If your agent asks again, ana may get the question twice.`
 A contact you have not named yet is shown by its
