@@ -1,6 +1,6 @@
 # Install from a release
 
-> **The current release is [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1)**, the 0.1 draft for a local pilot,
+> **The current release is [v0.1.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.2)**, the 0.1 draft for a local pilot,
 > not for real data. To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
@@ -28,12 +28,94 @@ licence notices of the software built into it. All four builds are made by the r
 release workflow (`.github/workflows/release.yml`) on GitHub's hosted runners, from the
 commit the release tag points at, after that commit's tests have passed there.
 
+## The short way, for the step-by-step guide
+
+There are two ways to install, and you need only one:
+- **this short way**, which [your inbox, step by step](guide/start.md) expects. It checks that the
+  file is exactly the one whose SHA-256 is written on this page. It does **not** check the build
+  provenance attestation, which says where the file was built;
+- **steps 1 to 4 below**, with the GitHub CLI, which check the attestation too, before anything is
+  unpacked. Choose them from the start if you want that check.
+
+**Do you have an earlier 0.1.x?** First read "Before you upgrade" in the
+[notes of v0.1.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.2): check your
+`auto` rules while your inbox is still closed, and note that `ask` is typed another way. The new
+program goes into a folder of its own; your inbox's folder is not touched.
+
+You need a Mac with Apple silicon (macOS 14 or later), or Linux on x86_64 or 64-bit Arm with glibc
+2.35 or newer (Ubuntu 22.04, Debian 12, or later). On Alpine, or an older Linux on x86_64, these
+lines are not for you: take the static build, `agent-inbox-v0.1.2-linux-x86_64-musl.tar`, with
+steps 1 to 4 below. The lines use `curl`, `tar` and `mktemp`, and `shasum` on a
+Mac or `sha256sum` on Linux. They download into a temporary folder in your home
+folder, check the file there, unpack it, run the program once with `--help`, and only then put it
+in place as a new folder, `~/aip`.
+
+Copy all the lines for your computer, paste them into a terminal, and press Return. Nothing shows
+while it downloads (about 30 MB); it can take a minute or more.
+
+On a Mac with Apple silicon:
+
+```
+NAME=agent-inbox-v0.1.2-macos-arm64.tar &&
+SUM=b5409238095332b2c3187dd98539cf4768d78e579ac6899c76e438192fbf7793 &&
+[ ! -e "$HOME/aip" ] && [ ! -L "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
+( GET="$(mktemp -d "$HOME/.aip-install.XXXXXX")" && trap 'rm -rf "$GET"' EXIT INT TERM HUP && cd "$GET" &&
+  curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$NAME" "https://github.com/Nepiii/agent-inbox-protocol/releases/download/v0.1.2/$NAME" &&
+  printf '%s  %s\n' "$SUM" "$NAME" | shasum -a 256 --check &&
+  mkdir -m 700 aip && tar -xf "$NAME" -C aip && aip/agent-inbox --help > /dev/null &&
+  { mv -n aip "$HOME/"; [ ! -e aip ] || { echo "Not put in place: $HOME/aip"; false; }; } ) &&
+export PATH="$HOME/aip:$PATH" && printf '%s\n' "$HOME/aip/agent-inbox"
+```
+
+On Linux:
+
+```
+case "$(uname -m)" in
+  x86_64) SUM=d6d374dc5066201b7e601da7d1dba944d728fb2dcd89ac356aa9efd5067e2e17 ;;
+  aarch64) SUM=996c33b587f8a5b30437ff39c67851ffaab9106539b7056221ab9ef327169713 ;;
+  *) SUM=none ;;
+esac
+NAME="agent-inbox-v0.1.2-linux-$(uname -m).tar" &&
+[ ! -e "$HOME/aip" ] && [ ! -L "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
+( GET="$(mktemp -d "$HOME/.aip-install.XXXXXX")" && trap 'rm -rf "$GET"' EXIT INT TERM HUP && cd "$GET" &&
+  curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$NAME" "https://github.com/Nepiii/agent-inbox-protocol/releases/download/v0.1.2/$NAME" &&
+  printf '%s  %s\n' "$SUM" "$NAME" | sha256sum --check &&
+  mkdir -m 700 aip && tar -xf "$NAME" -C aip && aip/agent-inbox --help > /dev/null &&
+  { mv -n aip "$HOME/"; [ ! -e aip ] || { echo "Not put in place: $HOME/aip"; false; }; } ) &&
+export PATH="$HOME/aip:$PATH" && printf '%s\n' "$HOME/aip/agent-inbox"
+```
+
+It worked if the last two lines are the file's name with `OK`, and the program's full path. The
+short name `agent-inbox` works in that window; the full path works in any window. Nothing on your
+computer is changed but the new folder.
+
+Each step runs only if the one before it worked. **If the last line is not the program's path,
+stop.** Run nothing from this try, and leave any `~/aip` as it is. Then look at the last message:
+
+- `File exists`: there is a `~/aip` already, and it was not changed. Look at what it holds before
+  you decide anything about it.
+- `FAILED`: the file is not the one this page names, and it was not unpacked. Paste the lines again.
+  If it happens twice, tell us privately, as [SECURITY.md](../SECURITY.md) says, not in a public
+  issue: someone may have changed the file on its way to you.
+- A message of `curl`: the download failed. Check your connection, and paste the lines again.
+- `Not put in place`: something came into `~/aip` meanwhile, or the folder could not be made. What
+  is there was not changed.
+- Anything else: a later step stopped, and the message says which. If it is about the program
+  itself, see what you need, above; on x86_64 Linux, the static build may run.
+
+The new folder is put in place whole, or not at all. The lines remove their temporary folder, a
+hidden one in your home folder whose name starts with `.aip-install.`, also when a step fails, or
+when you stop them or close the window. If one ever stays, nothing uses it.
+
+The checksum shows that the file is the one this page names. To check also where it was built, use
+steps 1 to 4 instead; they need the GitHub CLI.
+
 ## 1. Download
 
 With the [GitHub CLI](https://cli.github.com/), for example for Linux:
 
 ```
-TAG=v0.1.1   # the release you are installing
+TAG=v0.1.2   # the release you are installing
 gh release download "$TAG" --repo Nepiii/agent-inbox-protocol \
   --pattern "agent-inbox-$TAG-linux-x86_64.tar" --pattern SHA256SUMS
 ```
@@ -83,8 +165,8 @@ third step on (the program is already built).
 
 **On macOS**, the program is not signed or notarized. A tar downloaded with a web browser
 is marked as downloaded, and macOS will refuse to open the program it holds; one
-downloaded with `gh` or `curl` is not marked. Check the checksum and the attestation
-first, whatever the download path.
+downloaded with `gh` or `curl` is not marked. With steps 1 to 4, check the checksum and the
+attestation before you unpack; the short way checks the SHA-256 written on this page instead.
 
 ## What a release is, and is not
 
