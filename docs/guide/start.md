@@ -1,8 +1,8 @@
 # Your inbox, step by step
 
 At the end of this page you have your own inbox, paired with one other person's, and you have
-asked it a first question and had it answered. It takes about fifteen minutes: one line to
-install, then one window where you type everything.
+asked it a first question and had it answered. It takes about fifteen minutes: a few lines
+to paste to install, then one window where you type everything.
 
 This is a **pilot**: use made-up names and content only, never real data
 ([limits](limits.md)).
@@ -10,7 +10,7 @@ This is a **pilot**: use made-up names and content only, never real data
 ## Before you start
 
 - **A Mac with Apple silicon**, or a Linux computer (x86_64 or 64-bit Arm), and its Terminal.
-  Nothing else to install first: the install line uses only what your computer already has.
+  What installing needs is on the [install page](../install.md#the-short-way-for-the-step-by-step-guide).
 - **From the relay's operator**, through a channel you trust:
   - the relay's address, for example `https://relay.example.org`;
   - a **relay invitation**, in a message of its own. It works once. Keep it as you would a
@@ -45,36 +45,27 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
-Copy the install line for your computer from the
-[notes of this version](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0), or
-from the operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
-line, even if it wraps. Press Return.
+Copy the lines for your computer from
+[the short way](../install.md#the-short-way-for-the-step-by-step-guide) on the install page, exactly
+as they are, all of them, and paste them into Terminal. Press Return.
 
-It downloads the installer and checks it, then the program and checks it, before anything runs.
-It worked if you see:
+They download the program of the current release, v0.1.2, check it against the SHA-256 written on
+the install page, and unpack it. It worked if the last two lines are:
 
 ```
-Agent Inbox 0.2.0 for macOS (Apple silicon)
-Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.2.0.
-Installed.
-Next, in this window:  agent-inbox setup
-Another day, in a new window, this one line opens your inbox:
-  /Users/sam/aip/agent-inbox
+agent-inbox-v0.1.2-macos-arm64.tar: OK
+/Users/sam/aip/agent-inbox
 ```
 
-The third line says what was checked. If the GitHub CLI, version 2.49 or later, is signed in to
-github.com, it also checks where the program was built, and this line says it was built by the
-project's release workflow from the release's commit. A GitHub CLI older than 2.49 that is
-signed in stops the install and asks you to update it.
+On Linux, the first of them names your computer's file. The last line is the one that opens your
+inbox another day: keep it.
 
 The program is in `~/aip`. No start-up file and no setting is changed. That is why the short
 name `agent-inbox` works only in this window; the long line at the end works in any window,
 today and later.
 
-If it ends with a word in square brackets instead, the program was not installed. Do not run it
-again: send that word to whoever gave you the line. If the line names a folder that was left
-behind, say that it does (not its path), and leave the folder as it is.
+If the last line is not the program's path, stop, and run nothing from this try: the install page
+says what to do, under the lines.
 
 ## 2. Your inbox
 
@@ -468,7 +459,7 @@ real model.
 
 | You see | What to do |
 |---|---|
-| A line of the install that ends with a word in square brackets | The program was not installed. Do not run it again: send the word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). |
+| The install does not end with the program's path | Stop, and run nothing from this try. [What to do](../install.md#the-short-way-for-the-step-by-step-guide) is under the lines you pasted. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
@@ -496,8 +487,8 @@ For each person:
 
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your
   terminal. Give it to them privately, in a message of its own, as you would a password.
-- **The install line**, if the release notes are not where they take it from: copy it, whole,
-  from the release notes. Never write it by hand.
+- **The install page**, if they do not have it: [the short way](../install.md#the-short-way-for-the-step-by-step-guide).
+  Send the link, never lines you wrote by hand.
 - **The relay's address.**
 
 After the round, `own-relay.py invites` shows whether each invitation was used, and
