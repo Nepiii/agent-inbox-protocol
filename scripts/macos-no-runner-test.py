@@ -54,6 +54,7 @@ def release_jobs(macos=None, release=None):
     skipped = {"conclusion": "skipped", "runner_id": None, "runner_name": None}
     return [macos_job(name="plan (exact commit; tag checks)", **ran),
             macos_job(name="linux x86_64 (tests, release build, checks, tar)", **ran),
+            macos_job(name="linux x86_64 static musl (tests, release build, checks, tar)", **ran),
             macos_job(name="linux aarch64 (tests, release build, checks, tar)", **ran),
             macos_job(name="macos arm64 (tests, release build, checks, tar)", **(macos or {})),
             macos_job(name="release (checksums, provenance attestation, draft release)", **(release or skipped)),
@@ -119,7 +120,7 @@ class Api:
                 return self.answer(404, {"message": "Not Found"})
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def close(self):
@@ -247,9 +248,9 @@ class Decide(unittest.TestCase):
             "the release job ran": (release_run(), release_jobs(release=real)),
             "the release job was cancelled": (release_run(), release_jobs(release={"conclusion": "cancelled"})),
             "no release job in the list": (release_run(), [j for j in release_jobs() if not j["name"].startswith("release (")]),
-            "two release jobs": (release_run(), release_jobs() + [release_jobs()[4]]),
+            "two release jobs": (release_run(), release_jobs() + [release_jobs()[5]]),
             "the macOS job ran and failed": (release_run(conclusion="failure"), release_jobs(macos={**real, "conclusion": "failure"})),
-            "a Linux job failed too": (release_run(conclusion="failure"), release_jobs() + [macos_job(name="linux x86_64 static musl (tests)", conclusion="failure", runner_id=8)]),
+            "a Linux job failed too": (release_run(conclusion="failure"), release_jobs() + [macos_job(name="another linux job", conclusion="failure", runner_id=8)]),
             "only the other workflow's job name": (release_run(), [j for j in release_jobs() if not j["name"].startswith("macos")] + [macos_job()]),
         }
         for case, (run, jobs) in cases.items():
@@ -257,6 +258,38 @@ class Decide(unittest.TestCase):
             self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
         _, text = self.decide(release_run(head_branch="v0.1.2"), release_jobs(), switch="on")
         self.assertIn("a release run is run again only by a person", text)
+
+    def test_missing_or_doubled_data_is_never_evidence_of_no_runner(self):
+        """Each field must be there with exactly the value GitHub gives; one macOS job only."""
+        def without(field):
+            job = macos_job()
+            del job[field]
+            return job
+
+        broken = {f"no {f}": without(f) for f in ("status", "conclusion", "runner_id", "runner_name", "steps")}
+        for field, values in {"runner_id": (None, "0", False, 0.5), "runner_name": (None, 0), "steps": (None, {}, "")}.items():
+            for value in values:
+                broken[f"{field} {value!r}"] = macos_job(**{field: value})
+        mac = "macos arm64 (tests, release build, checks, tar)"
+        for case, job in broken.items():
+            others = [j for j in release_jobs() if j["name"] != mac]
+            for run, jobs in ((run_record(), [job]), (release_run(), others + [{**job, "name": mac}])):
+                outputs, text = self.decide(run, jobs, switch="on")
+                self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
+        for case, run, jobs in [
+            ("two macOS jobs", run_record(), [macos_job(), macos_job()]),
+            ("two release macOS jobs", release_run(), release_jobs() + [macos_job(name=mac)]),
+            ("a macOS job that ran beside it", run_record(), [macos_job(), macos_job(conclusion="success", runner_id=7, runner_name="r")]),
+            ("no workflow ID", run_record(workflow_id=None), [macos_job()]),
+            ("a workflow ID as text", run_record(workflow_id=str(WORKFLOW_ID)), [macos_job()]),
+            ("a release job not completed", release_run(), release_jobs(release={"conclusion": "skipped", "status": "queued"})),
+        ]:
+            outputs, text = self.decide(run, jobs, switch="on")
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
+        # The control: the same shapes, whole and single.
+        for run, jobs in ((run_record(), [macos_job()]), (release_run(), release_jobs())):
+            outputs, _ = self.decide(run, jobs, switch="on")
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("true", "true"))
 
     def test_the_names_it_looks_for_are_the_workflows_own(self):
         """A renamed job or workflow would silently stop the retry, or its release check."""

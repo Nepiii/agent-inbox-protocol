@@ -11,8 +11,8 @@ name: macos-no-runner
 #     release, was skipped, as in every dry run.
 #   Not forks, and never a tag: a tag's run can attest and create a draft release, so only a
 #   person runs it again. For a tag's run it says so, and does nothing.
-# - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, no name) and no
-#   steps. That shows that no runner was given; it does not show who cancelled it: a person
+# - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, an empty name) and
+#   an empty list of steps, each present in GitHub's answer: missing data shows nothing. That shows that no runner was given; it does not show who cancelled it: a person
 #   who cancels a job still waiting for a runner leaves the same signs. The Product Lead
 #   accepted that a retry may undo such a cancel, bounded at two (Decision 012).
 # - The decide job reads only (actions: read). It authorizes a retry only if the run is
@@ -90,13 +90,20 @@ jobs:
               except (KeyError, TypeError, ValueError, AttributeError):
                   return None
 
-          def no_runner(job, prefix):
-              return (str(job.get("name", "")).startswith(prefix)
-                      and job.get("status") == "completed"
+          def named(jobs, prefix):
+              return [j for j in jobs if isinstance(j, dict) and str(j.get("name", "")).startswith(prefix)]
+
+          def number(value):
+              return isinstance(value, int) and not isinstance(value, bool)
+
+          # Exactly what GitHub gives for a job that got no runner (seen 2026-12-10 and
+          # 2026-12-22). A field that is absent, null or of another type shows nothing.
+          def no_runner(job):
+              return (job.get("status") == "completed"
                       and job.get("conclusion") == "cancelled"
-                      and job.get("runner_id") in (0, None)
-                      and not job.get("runner_name")
-                      and not job.get("steps"))
+                      and number(job.get("runner_id")) and job["runner_id"] == 0
+                      and job.get("runner_name") == ""
+                      and job.get("steps") == [])
 
           def decide():
               if not RUN_ID.isdigit():
@@ -112,7 +119,8 @@ jobs:
               if rules is None:
                   return False, attempt, "the run is not of a workflow this one acts on"
               workflow = get(f"/repos/{REPO}/actions/workflows/{path.rsplit('/', 1)[1]}")
-              if workflow.get("path") != path or run.get("workflow_id") != workflow.get("id"):
+              ids = (run.get("workflow_id"), workflow.get("id"))
+              if workflow.get("path") != path or not (number(ids[0]) and ids[0] > 0 and number(ids[1]) and ids[0] == ids[1]):
                   return False, attempt, "the run is not of " + path
               event = run.get("event")
               if event == "push":
@@ -147,13 +155,19 @@ jobs:
                   if page > 10:
                       return False, attempt, "too many jobs"
               if rules["skipped"]:
-                  held = [j for j in jobs if str(j.get("name", "")).startswith(rules["skipped"])]
-                  if len(held) != 1 or held[0].get("conclusion") != "skipped":
+                  held = named(jobs, rules["skipped"])
+                  if len(held) != 1 or held[0].get("status") != "completed" or held[0].get("conclusion") != "skipped":
                       return False, attempt, "the release job was not skipped: not a dry run"
-              lost = [j for j in jobs if no_runner(j, rules["job"])]
-              other = [j for j in jobs if j not in lost and j.get("conclusion") not in ("success", "skipped")]
+              macs = named(jobs, rules["job"])
+              if len(macs) != 1:
+                  return False, attempt, f"{len(macs)} macOS jobs where one is expected"
+              lost = [j for j in macs if no_runner(j)]
               if not lost:
                   return False, attempt, "no macOS job without a runner"
+              rest = [j for j in jobs if j is not lost[0]]
+              if not all(isinstance(j, dict) for j in rest):
+                  return False, attempt, "the list of jobs is malformed"
+              other = [j for j in rest if j.get("status") != "completed" or j.get("conclusion") not in ("success", "skipped")]
               if other:
                   return False, attempt, "another job did not succeed: " + ", ".join(sorted(str(j.get("conclusion")) for j in other))
               took = ", ".join(f"{seconds(j)} s" for j in lost)
