@@ -18,6 +18,7 @@ on:
       - "rust-toolchain.toml"
       - "scripts/rust-check.sh"
       - "scripts/linux-release-check.sh"
+      - "scripts/ubuntu-archive-install.sh"
       - "THIRD-PARTY-NOTICES"
       - "scripts/third-party-notices.py"
       - "scripts/notices/**"
