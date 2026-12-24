@@ -39,6 +39,9 @@ left registering the account without making an inbox, is fixed in v0.1.1.
 
 ## What 0.1 is limited to
 
+- **Who typed an approval is not known.** An agent with access to a shared terminal can read
+  what is shown and type an approval; the inbox cannot tell who typed it. Review and approve
+  in an inbox window an agent cannot read or type into.
 - **Local pilot only.** 0.1 is designed for a pilot in which the relay is a local server
   run by the pilot itself. A relay hosted by someone else would be a new recipient of
   metadata and is an owner decision that has not been taken (protocol section 12, Q3).
@@ -185,7 +188,8 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   (`a_billing_answer_is_held_until_the_owner_approves_exactly_it`,
   `an_approval_does_not_survive_an_edit`,
   `stale_consent_is_refused_also_after_the_text_is_changed_back`,
-  `the_committed_bytes_are_the_approved_bytes`).
+  `the_committed_bytes_are_the_approved_bytes`). That is about which reply is
+  approved, not about who typed the approval (see the limit above).
 - **The release gate re-checks.** A declined reply is refused; a withdrawn or tightened
   rule stops or holds the reply; a reply whose fact was replaced or lost eligibility is
   refused despite approval; expiry or revocation before release sends nothing at all
