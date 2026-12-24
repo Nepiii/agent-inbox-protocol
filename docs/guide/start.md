@@ -42,13 +42,13 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
-Copy the install line for your computer from the
-[install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), or
-from the operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
-line, even if it wraps. Press Return.
-
-From that page, take only the line labelled v0.2.0. If the page still gives v0.1.2, there is no
+The install line is in the operator's message, or on the
+[install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
+On that page, take only the line labelled v0.2.0. If the page still gives v0.1.2, there is no
 install line for v0.2.0 yet: wait, and do not use another version's line.
+
+Copy the line for your computer exactly as it is, all of it, and paste it into Terminal. It is one
+long line, even if it wraps. Press Return.
 
 It downloads the installer and checks it, then the program and checks it, before anything runs.
 It worked if you see:

@@ -59,7 +59,11 @@ class Step1(unittest.TestCase):
         # the link is GitHub's in full; a relative one opens the site's copy.
         self.assertIn("(https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md)", body)
         self.assertNotIn("../install.md", body)
-        self.assertRegex(body, r"take only the line labelled v\d+\.\d+\.\d+\.")
+        # Which version, and when to wait, come before anything is copied or run.
+        version = re.search(r"take only the line labelled v\d+\.\d+\.\d+\.", body)
+        self.assertIsNotNone(version)
+        self.assertLess(version.start(), body.index("Copy the line"))
+        self.assertLess(body.index("do not use another version's line"), body.index("Copy the line"))
         self.assertIn("exactly as it is, all of it", body)
 
     def test_the_success_screen_is_the_installers(self):
