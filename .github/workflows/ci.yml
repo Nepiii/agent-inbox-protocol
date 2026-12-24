@@ -119,9 +119,7 @@ jobs:
       # are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
@@ -270,9 +268,7 @@ jobs:
       # are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
@@ -316,9 +312,7 @@ jobs:
       # are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
@@ -378,9 +372,7 @@ jobs:
       # As in the acceptance job: the test relay runs in a bubblewrap sandbox (#47).
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: see the acceptance job.

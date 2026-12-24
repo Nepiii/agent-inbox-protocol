@@ -140,9 +140,7 @@ jobs:
       # As in ci.yml: the test relay runs in a bubblewrap sandbox with no network (#47).
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -208,9 +206,7 @@ jobs:
       # also from the runner's Ubuntu archive only.
       - name: Relay sandbox and musl-gcc (bubblewrap, musl-tools; the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap musl-tools
-          apt-cache policy bubblewrap musl-tools
+          scripts/ubuntu-archive-install.sh bubblewrap musl-tools
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -278,9 +274,7 @@ jobs:
       # As in ci.yml: the test relay runs in a bubblewrap sandbox with no network (#47).
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
