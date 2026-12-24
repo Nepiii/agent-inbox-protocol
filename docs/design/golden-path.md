@@ -264,7 +264,7 @@ Is it the same, every digit? [y/n] y
 (If any digit differs, or you are not sure who is on the call,
 answer n and stop.)
 What do you call this contact?
-A short name, no spaces: sam
+A short name without spaces, or /cancel to stop: sam
 You named this contact sam. Not paired yet: one more exchange.
 
 Send sam this block, and only this block:
@@ -292,7 +292,7 @@ Wait for the other person to read you their code on the call.
 Do not read yours first.
 Is it the same, every digit? [y/n] y
 What do you call this contact?
-A short name, no spaces: ana
+A short name without spaces, or /cancel to stop: ana
 Paired with ana. Pairing alone does not let ana get answers from your inbox.
 To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question

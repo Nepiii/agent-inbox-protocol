@@ -408,6 +408,10 @@ const ANSWER_PASTED_HOW: &str = ": type the answer yourself";
 const NO_CONTACTS: &str =
     "No contacts yet.\nTo add one, type:  invite  (or  accept  if you were sent a block)";
 
+/// Stops at the question for a contact's name. No name can be this one
+/// ([`crate::names::check`] refuses `/`); plain words such as `stop` are names.
+const NAME_CANCEL: &str = "/cancel";
+
 /// How a refused answer's one-line error ends.
 const NOTHING_DONE: &str = ", so nothing was done";
 
@@ -5079,8 +5083,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Some(Waiting::PairName { kind, bytes }) => {
                 let name = line.trim();
-                if name.is_empty() {
+                if name == NAME_CANCEL {
                     self.say("Nothing was done with this block.");
+                    return None;
+                }
+                // Return alone asks again: both people have compared a code on a call by
+                // now. The block kept is the one whose code was confirmed.
+                if name.is_empty() {
+                    if self.said(
+                        "A name is needed. Type a short name without spaces, or /cancel to stop.",
+                    ) {
+                        self.waiting = Some(Waiting::PairName { kind, bytes });
+                    }
                     return None;
                 }
                 let refused = crate::names::check(name)
@@ -5093,11 +5107,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                             .then(|| format!("{name} is already the name of another contact"))
                     });
                 if let Some(why) = refused {
-                    self.say(format!(
-                        "{}.\nWhat do you call this contact?\nA short name, no spaces (Return alone: stop)",
+                    if self.said(format!(
+                        "{}.\nType another short name without spaces, or /cancel to stop.",
                         capital(&why)
-                    ));
-                    self.waiting = Some(Waiting::PairName { kind, bytes });
+                    )) {
+                        self.waiting = Some(Waiting::PairName { kind, bytes });
+                    }
                     return None;
                 }
                 return match kind {
@@ -6201,7 +6216,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     ) -> Option<Command> {
         match answer {
             Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
-                if self.said("What do you call this contact?\nA short name, no spaces:") {
+                if self.said("What do you call this contact?\nA short name without spaces, or /cancel to stop:") {
                     self.waiting = Some(Waiting::PairName { kind, bytes });
                 }
                 None
@@ -12867,6 +12882,88 @@ mod tests {
                 return Err(std::io::Error::other("broken"));
             }
             Ok(())
+        }
+    }
+
+    /// A synthetic invite's file, for the question after its code.
+    fn invite_file() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "aip": "0.1",
+            "kind": "invite",
+            "inviteId": "0123456789abcdef0123456789abcdef",
+            "inviter": {
+                "userId": "@sam:relay.test",
+                "deviceId": "AGENTINBOX",
+                "masterKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "deviceKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            },
+            "expiresAt": "2026-12-11T16:18:08Z",
+        }))
+        .unwrap()
+    }
+
+    /// The question for a contact's name, after a confirmed code: Return alone and a name
+    /// that cannot be taken ask again and keep the block; `/cancel`, there or after either
+    /// of them, and the end of input do nothing. Plain words that sound like stopping are
+    /// names.
+    #[tokio::test]
+    async fn the_name_question_keeps_the_block_until_a_name_or_cancel() {
+        const NEEDED: &str =
+            "A name is needed. Type a short name without spaces, or /cancel to stop.\n";
+        const ANOTHER: &str = "\nType another short name without spaces, or /cancel to stop.\n";
+        for (input, taken, needed, another) in [
+            ("sam\n", Some("sam"), 0, 0),
+            ("\n  \n\nsam\n", Some("sam"), 3, 0),
+            ("Sam\n\nana\nsam\n", Some("sam"), 1, 2),
+            ("stop\n", Some("stop"), 0, 0),
+            ("cancel\n", Some("cancel"), 0, 0),
+            ("quit\n", Some("quit"), 0, 0),
+            ("/cancel\n", None, 0, 0),
+            ("\n /cancel \n", None, 1, 0),
+            ("Sam\n/cancel\n", None, 0, 1),
+            ("ana\n/cancel\n", None, 0, 1),
+            ("\n", None, 1, 0),
+            ("", None, 0, 0),
+        ] {
+            // `ana` is already a contact.
+            let mut t = named("", "ana");
+            t.lines = input.as_bytes().lines();
+            t.answered(crate::pairfile::Kind::Invite, invite_file(), Ok("y".into()));
+            let got = t.next().await;
+            match (taken, got) {
+                (Some(want), Some(Command::Accept(_, name))) => assert_eq!(name, want, "{input:?}"),
+                (None, None) => {}
+                (_, got) => panic!("{input:?}: accepted {}", got.is_some()),
+            }
+            let out = printed(&t);
+            assert!(out.starts_with("What do you call this contact?\nA short name without spaces, or /cancel to stop:\n"), "{out}");
+            assert_eq!(out.matches(NEEDED).count(), needed, "{input:?}: {out}");
+            assert_eq!(out.matches(ANOTHER).count(), another, "{input:?}: {out}");
+            assert_eq!(
+                out.contains("Nothing was done with this block.\n"),
+                input.contains("/cancel"),
+                "{input:?}: {out}"
+            );
+        }
+    }
+
+    /// A name typed after a question that did not reach the terminal in full names nobody:
+    /// the first question, and each of the two ways of asking again.
+    #[tokio::test]
+    async fn a_name_question_that_was_not_shown_takes_no_name() {
+        for (marker, input) in [
+            ("/cancel to stop:", "sam\n"),
+            ("A name is needed", "\nsam\n"),
+            ("Type another", "Sam\nsam\n"),
+        ] {
+            let out = BreaksAt {
+                marker,
+                taken: Vec::new(),
+                broken: false,
+            };
+            let mut t = Terminal::new(input.as_bytes(), out);
+            t.answered(crate::pairfile::Kind::Invite, invite_file(), Ok("y".into()));
+            assert!(t.next().await.is_none(), "{marker}: a name was taken");
         }
     }
 
