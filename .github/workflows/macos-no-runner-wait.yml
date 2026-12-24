@@ -1,0 +1,38 @@
+name: macos-no-runner-wait
+run-name: "release run ${{ github.event.workflow_run.id }}"
+
+# The wait before a release run that got no Mac is asked for again (Decision 012, #217).
+#
+# When a push's release run ends without success, this waits, and nothing else: it holds no
+# token, reads nothing and decides nothing. Its end starts macos-no-runner.yml, which reads the
+# retry switch as it is then, looks at everything afresh, and asks or does not.
+#
+# The run's name and the job's name carry two numbers, the release run's and its attempt's, both
+# from GitHub; macos-no-runner.yml reads them back through the API.
+#
+# A later attempt of the same release run, whoever asked for it, ends an older wait. Nothing
+# relies on that: a wait that went on would find another attempt, and nothing would be asked.
+#
+# To stop a retry that is waiting: cancel this workflow's run.
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: macos-no-runner-wait-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+jobs:
+  wait:
+    name: wait (after attempt ${{ github.event.workflow_run.run_attempt }})
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    permissions: {}
+    steps:
+      - name: Wait 40 minutes
+        run: sleep 2400
