@@ -49,7 +49,8 @@ agent-inbox first-start                                     # run by the install
 ```
 
 The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
-nothing is there; if something is there that is not a finished inbox, it stops and says to
+nothing is there, or only what a `setup` that stopped before it made any key left; if
+something else is there that is not a finished inbox, it stops and says to
 run `setup`. With `--dir <folder>` and no command, it opens that inbox, as `run` does. `setup`
 ends by opening the inbox it made, in the same terminal.
 
@@ -850,7 +851,8 @@ installed and the one line that opens the inbox. Then:
 
 - **It starts `setup`** only when all of this is so: standard input, output and error are this
   window's own terminal, and the program is in its foreground; none of the three secret variables
-  is set, not even to nothing; and nothing at all is at `~/agent-inbox`.
+  is set, not even to nothing; and nothing is at `~/agent-inbox`, or only what a `setup` that
+  stopped before it made any key left there.
 - **Otherwise it starts nothing** and exits 0. An inbox that is there is never opened: opening it
   makes it answer, and nobody asked for that yet.
 

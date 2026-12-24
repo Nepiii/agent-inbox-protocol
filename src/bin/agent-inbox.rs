@@ -237,9 +237,10 @@ fn pairing_input(
 }
 
 /// What the program alone does (Decision 015, 1): `run` on the inbox in the default folder
-/// when a finished one is there, `setup` only when nothing is there at all, and otherwise a
-/// refusal that says what to do, before any question is asked or the relay is contacted.
-/// Without a home folder, the usage as before.
+/// when a finished one is there, `setup` when nothing is there, or only what a setup that
+/// stopped before it made any key left (`cli::open_to_setup`), and otherwise a refusal
+/// that says what to do, before any question is asked or the relay is contacted. Without a
+/// home folder, the usage as before.
 fn bare_invocation() -> Result<Vec<String>, Failure> {
     let Some(dir) = cli::default_inbox_dir() else {
         return Ok(Vec::new());
@@ -254,11 +255,12 @@ fn bare_invocation() -> Result<Vec<String>, Failure> {
             "there is something at {shown}, but not a finished inbox. To finish it or start again, run: {program} setup"
         ))
     };
+    // Nothing there, or only what a setup that stopped left: there is no inbox to open.
+    if cli::open_to_setup(&dir) {
+        eprintln!("You have no inbox yet. Let's make one.");
+        return Ok(vec!["setup".into()]);
+    }
     match std::fs::symlink_metadata(&dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("You have no inbox yet. Let's make one.");
-            return Ok(vec!["setup".into()]);
-        }
         Err(e) => {
             return Err(Failure::refused(format!(
                 "{shown} could not be checked ({}): nothing was done",

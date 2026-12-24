@@ -8,7 +8,8 @@
 # 1. The platform: macOS on Apple silicon, Linux x86_64 or Linux aarch64 (--musl: the static
 #    build, Linux x86_64 only). Anything else stops before any download.
 # 2. The destination, ~/aip, must not exist (checked here for a clear message; the program's
-#    own exclusive publish is the check that counts).
+#    own exclusive publish is the check that counts). For a real folder there, it adds how an
+#    earlier install is opened; nothing in the folder is looked at.
 # 3. A private staging folder of its own, made in the person's home folder (never in TMPDIR) only
 #    after the home folder and every folder above it are shown to be real folders owned by root
 #    or the person, not writable by others unless sticky, with no access-control entry that
@@ -116,7 +117,13 @@ case "${HOME-}" in
 esac
 dest="$HOME/aip"
 if [ -e "$dest" ] || [ -L "$dest" ]; then
-    stop destination-exists "$dest already exists. Nothing in it was changed."
+    (stop destination-exists "$dest already exists. Nothing in it was changed.")
+    # Only for a real folder, as an install makes it: it names no path and vouches for nothing,
+    # because what is in it was not looked at.
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+        printf 'If you installed Agent Inbox here before,\nopen it with the line that install printed.\n' >&2
+    fi
+    exit 1
 fi
 
 if command -v shasum >/dev/null 2>&1; then

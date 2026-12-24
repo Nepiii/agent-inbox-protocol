@@ -147,6 +147,30 @@ fn a_person_without_an_inbox_gets_the_first_question() {
     assert!(!suggested.exists());
 }
 
+/// What a setup that stopped before it made any key leaves is no inbox: setup starts, and takes
+/// the same folder.
+#[test]
+fn what_a_stopped_setup_left_is_no_inbox() {
+    for what in ["empty", "claimed"] {
+        let home = home(&format!("first-start-left-{what}"));
+        let dir = home.join("agent-inbox");
+        std::fs::create_dir(&dir).unwrap();
+        if what == "claimed" {
+            std::fs::create_dir(dir.join("crypto")).unwrap();
+            std::fs::write(dir.join("agent.lock"), "").unwrap();
+        }
+        let (screen, _) = Case {
+            steps: &[("keep its files? [", "\n"), ("Relay address: ", CTRL_C)],
+            ..Default::default()
+        }
+        .run(&home, &["first-start"]);
+        assert!(
+            screen.contains("\nNow let's make your inbox.\n") && screen.contains("Relay address: "),
+            "{what}: {screen}"
+        );
+    }
+}
+
 /// A second line pasted after the install line waits on the terminal while the installer works.
 #[test]
 fn what_was_typed_before_a_question_answers_nothing() {
@@ -191,7 +215,7 @@ fn an_inbox_or_anything_else_that_is_there_is_not_opened() {
         "Installed. Nothing was started.\nTo open your inbox, paste this line:\n  {}\n",
         program()
     );
-    for what in ["finished", "unfinished", "empty", "file", "link"] {
+    for what in ["finished", "unfinished", "keys", "file", "link"] {
         let home = home(&format!("first-start-{what}"));
         let dir = home.join("agent-inbox");
         match what {
@@ -202,7 +226,11 @@ fn an_inbox_or_anything_else_that_is_there_is_not_opened() {
         if what == "finished" {
             std::fs::write(dir.join("config.json"), "{}").unwrap();
         } else if what == "unfinished" {
-            std::fs::write(dir.join("lock"), "").unwrap();
+            std::fs::write(dir.join("agent.lock"), "").unwrap();
+            std::fs::write(dir.join("markers.json"), "{}").unwrap();
+        } else if what == "keys" {
+            std::fs::create_dir(dir.join("crypto")).unwrap();
+            std::fs::write(dir.join("crypto/keys"), "x").unwrap();
         }
         let (screen, code) = Case::default().run(&home, &["first-start"]);
         assert_eq!((screen.as_str(), code), (expected.as_str(), 0), "{what}");

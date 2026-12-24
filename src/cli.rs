@@ -1956,7 +1956,7 @@ fn only_claimed(dir: &Path) -> bool {
 /// checks of the relay and the name, and the other questions, come after that and before the
 /// folder is claimed. The account is registered or logged in to, with those answers, only once
 /// the folder is claimed, and looked at again under its lock.
-fn open_to_setup(dir: &Path) -> bool {
+pub fn open_to_setup(dir: &Path) -> bool {
     new_or_empty(dir)
         || (std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) && only_claimed(dir))
 }
@@ -3658,7 +3658,7 @@ pub fn whole_foreground_terminal() -> bool {
 /// How the installer's last screen ends ([`first_start`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstStart {
-    /// Nothing is in the default folder: setup starts.
+    /// Nothing is in the default folder, or only what a stopped setup left: setup starts.
     Setup,
     /// Something is there already, or could not be looked at: nothing starts.
     AlreadyThere,
@@ -3667,14 +3667,16 @@ pub enum FirstStart {
 }
 
 /// What the installer's `first-start` does. An inbox that is there is never opened by it:
-/// opening makes it answer, and nobody asked for that.
+/// opening makes it answer, and nobody asked for that. What a stopped setup left is no inbox
+/// ([`open_to_setup`]).
 pub fn first_start(terminal: bool, secrets: bool, dir: Option<&Path>) -> FirstStart {
     let Some(dir) = dir.filter(|_| terminal && !secrets) else {
         return FirstStart::Unattended;
     };
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FirstStart::Setup,
-        _ => FirstStart::AlreadyThere,
+    if open_to_setup(dir) {
+        FirstStart::Setup
+    } else {
+        FirstStart::AlreadyThere
     }
 }
 

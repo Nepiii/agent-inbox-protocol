@@ -335,17 +335,38 @@ class Refuses(unittest.TestCase):
         (c.dest / "mine").write_text("keep")
         r = c.run()
         self.assertEqual(r.returncode, 1)
-        self.assertTrue(r.stderr.rstrip("\n").endswith(" [destination-exists]"), r.stderr)
+        first, *way_on = r.stderr.splitlines()
+        self.assertTrue(first.endswith(" Nothing was installed. [destination-exists]"), r.stderr)
+        self.assertEqual(way_on, ["If you installed Agent Inbox here before,",
+                                  "open it with the line that install printed."])
         self.assertEqual((c.dest / "mine").read_text(), "keep")
         self.assertFalse(c.log.exists())
         self.assertFalse(c.ran_program())
 
-    def test_a_link_as_destination(self):
-        c = Case()
-        (c.home / "aip").symlink_to(c.root / "elsewhere")
-        r = c.run()
-        self.assertTrue(r.stderr.rstrip("\n").endswith(" [destination-exists]"), r.stderr)
-        self.assertFalse((c.root / "elsewhere").exists())
+    def test_a_link_or_a_file_as_destination(self):
+        """Refused like a folder, but no install makes these: nothing is said about opening one."""
+        for what in ("link to nothing", "link to a folder", "link to a file", "file", "pipe"):
+            with self.subTest(what):
+                c = Case()
+                there = c.root / "elsewhere"
+                if what == "link to a folder":
+                    there.mkdir()
+                elif what == "link to a file":
+                    there.write_text("keep")
+                if what.startswith("link"):
+                    c.dest.symlink_to(there)
+                elif what == "file":
+                    c.dest.write_text("keep")
+                else:
+                    os.mkfifo(c.dest)
+                before = (c.dest.lstat(), there.exists())
+                r = c.run()
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr, f"agent-inbox install: {c.dest} already exists. Nothing in it was changed. "
+                                           "Nothing was installed. [destination-exists]\n")
+                self.assertEqual((c.dest.lstat(), there.exists()), before)
+                self.assertFalse(c.log.exists(), "something was downloaded")
+                self.assertFalse(c.ran_program())
 
     def test_a_failed_download(self):
         c = Case()
