@@ -127,8 +127,10 @@ Relay invitation (not shown as you paste it; press Return if you were given none
 Your name on the relay: sam
 A passphrase for your inbox (not shown; you will need it each time you open your inbox):
 Again, to check:
-Creating your account and your keys…
-Your passphrase also opens your relay account: there is no second password to remember.
+Creating your account on the relay and your inbox's private keys…
+Your inbox keeps its private keys on this computer.
+Your inbox saves the relay password here. Your passphrase unlocks it, so
+you need only your passphrase and this inbox folder.
 Your inbox is ready and open in this window.
 Closing this window stops your inbox. To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
@@ -165,9 +167,10 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
 - **new, one secret, for a new account only:** today a person makes two secrets, a
   passphrase and a relay password. Under Decision 015 as reviewed so far, when `setup` itself
   registers the account, the program makes the relay password and keeps it inside the
-  encrypted inbox, so the person remembers one passphrase; the screen says so in one line:
-  `Your passphrase also opens your relay account: there is no second password to remember.`
-  An inbox made from an existing account says `Logging in to your account and making your keys…`,
+  encrypted inbox, so the person remembers one passphrase; the screen says so:
+  `Your inbox saves the relay password here. Your passphrase unlocks it, so`
+  `you need only your passphrase and this inbox folder.`
+  An inbox made from an existing account says `Logging in to your account on the relay and making your inbox's private keys…`,
   has no such line, still asks for that account's password each time and never keeps it, and inboxes
   made before this are not changed. The requirement is one terminal and one authenticated
   owner session, not a particular number of secrets.
@@ -273,12 +276,12 @@ Paste the block you were sent:
 He pastes it, and sees:
 
 ```
-The code of this acceptance (a second code, for the block you were just sent):
+The second code, for the block you just received (each block has its own code):
    63310 20954 71188 04426 59017
 Wait for the other person to read you their code on the call. Do not read yours first.
 Is it the same, every digit? [y/n] y
 What do you call this contact? ana
-Paired with ana. They have no permission to receive an answer yet.
+Paired with ana. Pairing alone does not let ana get answers from your inbox.
 To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question
 ```
@@ -286,8 +289,9 @@ To ask ana something:  ask ana your question
 A little later, once Sam's inbox has joined (not at the same instant), Ana's inbox shows:
 
 ```
-* sam confirmed. You are paired with sam. They have no permission to receive an answer yet.
+* You are paired with sam.
   To ask sam something:  ask sam your question
+  Pairing alone does not let sam get answers from your inbox.
 ```
 
 - **exists on #229's branch:** the pasted blocks, in place of files, framed `AIP1-INVITE` or
@@ -322,11 +326,11 @@ The fact, in one line: The seed order is due on 2030-03-01.
 Where does it come from? A short label, like "order email". It is sent with every answer.
 Source: order email
 The date of that source (year-month-day, like 2029-12-01): 2029-12-01
-Have you checked the fact against that source? [y/N] y
+Have you checked the fact against that source? [y = yes / Return = no] y
 This is what an answer would send:
    The seed order is due on 2030-03-01.
    source order email, dated 2029-12-01
-Save this fact? [y/N] y
+Save this fact? [y = yes / Return = no] y
 Saved. A reply that includes this fact waits for your approval.
 Next:  allow ana
 ```
@@ -336,7 +340,7 @@ Sam types `allow ana`, and sees:
 ```
 Let ana receive answers from your facts?
 Each reply will wait for you: you see the exact reply before it is sent.
-Allow this? [y/N] y
+Allow this? [y = yes / Return = no] y
 ana may now ask you. Each reply waits for you: a line appears here when one does.
 Tell ana they can ask.
 ```
@@ -549,7 +553,7 @@ words as in step 5. Sam's open inbox shows one line, with no content:
 To go back, Sam types `allow ana`, and sees:
 
 ```
-Switch ana's inbox back to review-first for general? [y/N] y
+Switch ana's inbox back to review-first for general? [y = yes / Return = no] y
 Replies about general now wait for your review.
 ```
 

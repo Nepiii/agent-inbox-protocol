@@ -1528,7 +1528,7 @@ pub fn confirmed_ca(
             let question = format!(
                 "The relay CA's SHA-256: {shown}\n\
                  Is it the fingerprint the relay's operator gave you, over a channel you trust\n\
-                 (not the message that carried the file)? [y/N] "
+                 (not the message that carried the file)? [y = yes / Return = no] "
             );
             let answer = ask(&question)
                 .map_err(|_| Failure::refused("no terminal to ask on: give --relay-ca-sha256"))?;
@@ -3245,7 +3245,7 @@ pub async fn setup_questions(
             Some(false) => {
                 // Nothing is chosen from a taken name by itself: only a yes makes it a login.
                 let answer = io
-                    .ask("That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N] ")
+                    .ask("That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no] ")
                     .map_err(stopped)?;
                 if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
                     io.say("Then choose another name.");
@@ -3384,10 +3384,17 @@ fn minutes_said(minutes: i64) -> String {
     }
 }
 
+/// What `setup` says as it makes a new account, or logs in to one made for this inbox; then,
+/// for both, where the private keys are (the public ones do go to the relay).
+pub const CREATING_LINE: &str = "Creating your account on the relay and your inbox's private keys…";
+pub const LOGGING_IN_LINE: &str =
+    "Logging in to your account on the relay and making your inbox's private keys…";
+pub const KEYS_HERE_LINE: &str = "Your inbox keeps its private keys on this computer.";
+
 /// `setup`'s one line for a new account whose relay password it made and keeps in the
 /// inbox (Decision 015, 1).
 pub const ONE_SECRET_LINE: &str =
-    "Your passphrase also opens your relay account: there is no second password to remember.";
+    "Your inbox saves the relay password here. Your passphrase unlocks it, so\nyou need only your passphrase and this inbox folder.";
 
 /// The first line of the session `setup` opens (golden path, step 2).
 pub const SETUP_READY: &str = "Your inbox is ready and open in this window.";
@@ -5038,7 +5045,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Some(Waiting::PairName { kind, bytes }) => {
                 let name = line.trim();
                 if name.is_empty() {
-                    self.say(format!("Nothing was done with this {}.", kind.word()));
+                    self.say("Nothing was done with this block.");
                     return None;
                 }
                 let refused = crate::names::check(name)
@@ -5141,7 +5148,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     });
                     return None;
                 };
-                if !self.said("Have you checked the fact against that source? [y/N]") {
+                if !self
+                    .said("Have you checked the fact against that source? [y = yes / Return = no]")
+                {
                     return None;
                 }
                 self.waiting = Some(Waiting::FactChecked {
@@ -5178,7 +5187,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 // Only a preview shown in full arms the save (as for a reply's approval).
                 if !self.said(format!(
-                    "This is what an answer would send{about}:\n   {}\n   source {}, dated {date}\nSave this fact? [y/N]",
+                    "This is what an answer would send{about}:\n   {}\n   source {}, dated {date}\nSave this fact? [y = yes / Return = no]",
                     inert(&fact.statement),
                     inert(&fact.provenance.source)
                 )) {
@@ -5402,7 +5411,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     .any(|(p, j)| *p == pairing_id && *j == project)
                 {
                     if self.said(format!(
-                        "Switch {who}'s inbox back to review-first for {}? [y/N]",
+                        "Switch {who}'s inbox back to review-first for {}? [y = yes / Return = no]",
                         inert(&project)
                     )) {
                         self.waiting = Some(Waiting::BackToReviewConfirm {
@@ -5419,7 +5428,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 // Only a question shown in full arms the yes.
                 if !self.said(format!(
-                    "Let {who} receive answers from your facts{about}?\nEach reply will wait for you: you see the exact reply before it is sent.\nAllow this? [y/N]"
+                    "Let {who} receive answers from your facts{about}?\nEach reply will wait for you: you see the exact reply before it is sent.\nAllow this? [y = yes / Return = no]"
                 )) {
                     return None;
                 }
@@ -5515,7 +5524,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     return None;
                 }
                 let prompt = format!(
-                    "{} reply {n}, revision {revision}, as shown above? [y/N]",
+                    "{} reply {n}, revision {revision}, as shown above? [y = yes / Return = no]",
                     if approve { "Approve" } else { "Refuse" }
                 );
                 // Only a prompt that reached the owner's terminal can be answered.
@@ -5863,7 +5872,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let first = match kind {
             crate::pairfile::Kind::Invite => "The code of this invite:",
             crate::pairfile::Kind::Acceptance => {
-                "The code of this acceptance (a second code, for the block you were just sent):"
+                "The second code, for the block you just received (each block has its own code):"
             }
         };
         let question = format!(
@@ -6154,16 +6163,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             Ok(answer) => {
-                self.say(format!(
-                    "The codes were not confirmed, so nothing was done with this {}.",
-                    kind.word()
-                ));
+                self.say("The codes were not confirmed, so nothing was done with this block.");
                 // Empty only when the question was asked twice and Return was the answer
                 // both times (`PasteTerminal::answer`): every refused answer is an error.
                 // Never after an n or another word: there the codes may really differ.
                 if answer.is_empty() {
                     self.say(format!(
-                        "If you pressed Return by mistake, type {}, paste the same block and compare every digit again on the call.",
+                        "If you pressed Return by mistake, type {}, paste the same block\nand compare every digit again on the call.",
                         match kind {
                             crate::pairfile::Kind::Invite => "accept",
                             crate::pairfile::Kind::Acceptance => "confirm",
@@ -6391,7 +6397,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Outcome::Confirmed(pairing_id, name) => match name {
                 Some(name) => self.say(format!(
-                    "Paired with {name}. They have no permission to receive an answer yet.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
+                    "Paired with {name}. Pairing alone does not let {name} get answers from your inbox.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
                 )),
                 None => self.say(format!(
                     "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\nQuit, then open your inbox again and name this contact:  rename {pairing_id} <name>"
@@ -7347,7 +7353,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn joined(&mut self, pairing_id: &str) {
         let who = self.who(pairing_id);
         self.say(format!(
-            "* {who}'s inbox joined the pairing. You are paired with {who}.\n  They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
+            "* You are paired with {who}.\n  To ask {who} something:  ask {who} your question\n  Pairing alone does not let {who} get answers from your inbox."
         ));
     }
 
@@ -10492,7 +10498,7 @@ mod tests {
         }
         assert!(person.asked[0].contains(&home.join("agent-inbox").display().to_string()));
         assert!(person.asked.iter().any(|q| q.contains(
-            "That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]"
+            "That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no]"
         )));
         assert!(
             answers.existing_account.is_none(),
@@ -10752,7 +10758,7 @@ mod tests {
             "{:?}",
             person.said
         );
-        let question = "That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N] ";
+        let question = "That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no] ";
         assert_eq!(
             person.asked.iter().filter(|q| *q == question).count(),
             3,
@@ -10955,9 +10961,9 @@ mod tests {
             Some(Command::BackToReview { project, .. }) => assert_eq!(project, "garden"),
             other => panic!("not back to review: {:?}", other.is_some()),
         }
-        assert!(out
-            .text()
-            .contains("Switch ana's inbox back to review-first for garden? [y/N]"));
+        assert!(out.text().contains(
+            "Switch ana's inbox back to review-first for garden? [y = yes / Return = no]"
+        ));
     }
 
     #[tokio::test]
@@ -11277,8 +11283,10 @@ mod tests {
         }
         let text = out.text();
         assert_eq!(
-            text.matches("Switch ana's inbox back to review-first for general? [y/N]")
-                .count(),
+            text.matches(
+                "Switch ana's inbox back to review-first for general? [y = yes / Return = no]"
+            )
+            .count(),
             2,
             "{text}"
         );
@@ -11363,7 +11371,7 @@ mod tests {
             let mut t = terminal(Box::leak(input.into_boxed_str()));
             assert!(t.next().await.is_none());
             let preview = format!(
-                "{first}   The seed order is due on 2030-03-01.\n   source order email, dated 2029-12-01\nSave this fact? [y/N]\n"
+                "{first}   The seed order is due on 2030-03-01.\n   source order email, dated 2029-12-01\nSave this fact? [y = yes / Return = no]\n"
             );
             assert!(printed(&t).ends_with(&preview), "{}", printed(&t));
         }
@@ -12823,7 +12831,8 @@ mod tests {
             panic!("not approved: {}", printed(&t));
         };
         assert_eq!((key, revision), (ItemKey::new("pairing-0001", "req-b1"), 7));
-        assert!(printed(&t).contains("Approve reply 1, revision 7, as shown above? [y/N]"));
+        assert!(printed(&t)
+            .contains("Approve reply 1, revision 7, as shown above? [y = yes / Return = no]"));
         assert!(t.next().await.is_none());
 
         // The same for refuse.
@@ -12836,7 +12845,8 @@ mod tests {
             t.next().await,
             Some(Command::Decline { revision: 7, .. })
         ));
-        assert!(printed(&t).contains("Refuse reply 1, revision 7, as shown above? [y/N]"));
+        assert!(printed(&t)
+            .contains("Refuse reply 1, revision 7, as shown above? [y = yes / Return = no]"));
     }
 
     /// Anything but `y` or `yes` decides nothing: `n`, an empty line, another command,
@@ -12862,7 +12872,7 @@ mod tests {
         t.answer(Outcome::Summary(vec![summary("req-b1")]));
         assert!(t.next().await.is_none());
         assert!(printed(&t).contains("Show it first: show 1"));
-        assert!(!printed(&t).contains("[y/N]"));
+        assert!(!printed(&t).contains("[y = yes / Return = no]"));
     }
 
     /// The question captures the reply itself, not its listing number: a new listing
@@ -12887,7 +12897,7 @@ approve 1
         assert!(matches!(t.next().await, Some(Command::Review(_))));
         t.answer(Outcome::Review(Box::new(review())));
         assert!(tokio::time::timeout(quiet, t.next()).await.is_err());
-        assert!(String::from_utf8_lossy(&t.out).contains("[y/N]"));
+        assert!(String::from_utf8_lossy(&t.out).contains("[y = yes / Return = no]"));
         // Between the prompt and the yes, a new listing puts another reply first.
         t.answer(Outcome::Summary(vec![summary("req-b2"), summary("req-b1")]));
         owner
@@ -12952,7 +12962,7 @@ approve 1
         let mut t = Terminal::new(
             "held\nshow 1\napprove 1\ny\n".as_bytes(),
             BreaksAt {
-                marker: "[y/N]",
+                marker: "[y = yes / Return = no]",
                 taken: Vec::new(),
                 broken: false,
             },

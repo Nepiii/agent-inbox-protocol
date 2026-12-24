@@ -1640,8 +1640,10 @@ fn setup_makes_an_inbox_by_asking() {
         at += found + 1;
     }
     let last = [
-        "Creating your account and your keys…",
-        "Your passphrase also opens your relay account: there is no second password to remember.",
+        "Creating your account on the relay and your inbox's private keys…",
+        "Your inbox keeps its private keys on this computer.",
+        "Your inbox saves the relay password here. Your passphrase unlocks it, so",
+        "you need only your passphrase and this inbox folder.",
         "Your inbox is ready and open in this window.",
         "Closing this window stops your inbox. To open it again, in any window, paste this line:",
         reopen.as_str(),
@@ -1821,9 +1823,7 @@ fn setup_keeps_one_secret_for_a_new_account() {
     assert!(!screen.contains("Password"), "{screen}");
     assert_eq!(
         screen
-            .matches(
-                "Your passphrase also opens your relay account: there is no second password to remember."
-            )
+            .matches("you need only your passphrase and this inbox folder.")
             .count(),
         1,
         "{screen}"
@@ -2098,17 +2098,21 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         "{screen}"
     );
     assert!(
-        screen.contains("Logging in to your account and making your keys"),
+        screen.contains(
+            "Logging in to your account on the relay and making your inbox's private keys…"
+        ),
         "{screen}"
     );
     assert!(
         !screen.contains("a new one, for this relay only")
-            && !screen.contains("Creating your account"),
+            && !screen.contains("Creating your account")
+            && screen.contains("Your inbox keeps its private keys on this computer."),
         "{screen}"
     );
     assert!(
-        screen.contains("Logging in to your account and making your keys…")
-            && screen.contains("Your inbox is ready and open in this window."),
+        screen.contains(
+            "Logging in to your account on the relay and making your inbox's private keys…"
+        ) && screen.contains("Your inbox is ready and open in this window."),
         "{screen}"
     );
     assert!(
@@ -2121,7 +2125,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         serde_json::from_slice(&std::fs::read(inbox.join("config.json")).unwrap()).unwrap();
     assert_eq!(config["userId"], user_id.as_str(), "{config}");
     // Decision 015, 1: an existing account's password is never kept, and still asked.
-    assert!(!screen.contains("there is no second password"), "{screen}");
+    assert!(!screen.contains("saves the relay password"), "{screen}");
     assert!(config.get("accountPasswordKept").is_none(), "{config}");
     assert!(kept_record(&inbox, "synthetic setup passphrase").is_none());
     assert!(files_holding(&inbox, password.as_bytes()).is_empty());
@@ -2731,7 +2735,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             bt,
-            "If you pressed Return by mistake, type accept, paste the same block and compare every digit again on the call.",
+            "If you pressed Return by mistake, type accept, paste the same block",
         )
         .1;
     // After a typed n that is never offered: the codes may really differ. Nor was it after
@@ -2798,7 +2802,13 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     at = a.wait_for(at, "Paste the block you were sent").1;
     paste(&mut a, &acceptance);
     at = a.wait_for(at, "Is it the same, every digit?").1;
-    assert!(a.text().contains("a second code"), "{}", a.text());
+    assert!(
+        a.text().contains(
+            "The second code, for the block you just received (each block has its own code):"
+        ),
+        "{}",
+        a.text()
+    );
     assert!(a.text().contains(&acceptance_code), "{}", a.text());
     a.type_line("y");
     at = a.wait_for(at, "What do you call this contact?").1;
@@ -2806,10 +2816,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     at = a.wait_for(at, "Paired with bob.").1;
     // Bob, who accepted, is told once Alice's side has confirmed; Alice is not told that
     // Bob "confirmed" (he accepted; she confirmed).
-    b.wait_for(
-        bt,
-        "* alice's inbox joined the pairing. You are paired with alice.",
-    );
+    b.wait_for(bt, "* You are paired with alice.");
 
     // The same sessions: Alice asks by name and gets Bob's answer, shown by name.
     at = until_active(&mut a, at, false);
@@ -2835,7 +2842,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("bank statement");
     bt = b.wait_for(bt, "The date of that source").1;
     b.type_line("2029-11-02");
-    bt = b.wait_for(bt, "[y/N]").1;
+    bt = b.wait_for(bt, "[y = yes / Return = no]").1;
     b.type_line("y");
     bt = b.wait_for(bt, "about the project example-garden-app:").1;
     b.type_line("y");
@@ -2854,7 +2861,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "The date of that source").1;
     b.type_line("2029-12-01");
     bt = b
-        .wait_for(bt, "Have you checked the fact against that source? [y/N]")
+        .wait_for(
+            bt,
+            "Have you checked the fact against that source? [y = yes / Return = no]",
+        )
         .1;
     b.type_line("y");
     bt = b.wait_for(bt, "source order email, dated 2029-12-01").1;
@@ -3002,9 +3012,9 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("order email");
     bt = b.wait_for(bt, "The date of that source").1;
     b.type_line("2029-12-05");
-    bt = b.wait_for(bt, "[y/N]").1;
+    bt = b.wait_for(bt, "[y = yes / Return = no]").1;
     b.type_line("y");
-    bt = b.wait_for(bt, "Save this fact? [y/N]").1;
+    bt = b.wait_for(bt, "Save this fact? [y = yes / Return = no]").1;
     b.type_line("y");
     bt = b
         .wait_for(
@@ -3020,7 +3030,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             bt,
-            "Switch alice's inbox back to review-first for general? [y/N]",
+            "Switch alice's inbox back to review-first for general? [y = yes / Return = no]",
         )
         .1;
     b.type_line("y");
