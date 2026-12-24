@@ -36,7 +36,7 @@ use crate::{
         load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTIONS_KEPT,
         MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
     },
-    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner, Peer},
+    owner::{AgentEvent, Arrival, Command, Console, NotDone, Outcome, Owner, Peer},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
     transport::Method,
@@ -708,9 +708,17 @@ impl Secret {
             Self::RegistrationToken => REGISTRATION_TOKEN,
         }
     }
+    /// What a refusal calls it when nothing was typed: `nothing was typed for <this>`.
+    fn named(self) -> &'static str {
+        match self {
+            Self::StorePassphrase => "your inbox's passphrase",
+            Self::AccountPassword => "the password for your relay account (not shown)",
+            Self::RegistrationToken => "the invitation from the relay's operator (not shown)",
+        }
+    }
     fn prompt(self) -> &'static str {
         match self {
-            Self::StorePassphrase => "Passphrase for your inbox's keys: ",
+            Self::StorePassphrase => "Your inbox's passphrase (not shown): ",
             Self::AccountPassword => "Password for your relay account (not shown): ",
             Self::RegistrationToken => "Invitation from the relay's operator (not shown): ",
         }
@@ -807,10 +815,7 @@ impl Secrets for EnvOrTerminal {
         }
         let typed = prompt_without_echo(secret.prompt()).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Failure::secret(format!(
-                    "nothing was typed for the {}",
-                    secret.prompt().trim_end_matches(": ").to_lowercase()
-                ))
+                Failure::secret(format!("nothing was typed for {}", secret.named()))
             } else {
                 Failure::secret(format!(
                     "no terminal to ask on, and {} is not set",
@@ -820,8 +825,8 @@ impl Secrets for EnvOrTerminal {
         })?;
         if typed.is_empty() {
             return Err(Failure::secret(format!(
-                "nothing was typed for the {}",
-                secret.prompt().trim_end_matches(": ").to_lowercase()
+                "nothing was typed for {}",
+                secret.named()
             )));
         }
         Ok(typed)
@@ -840,11 +845,13 @@ fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
         .write(true)
         .open("/dev/tty")?;
     let stty = |args: &[&str]| -> std::io::Result<std::process::Output> {
-        std::process::Command::new("stty")
-            .args(args)
-            .stdin(tty.try_clone()?)
-            .stderr(std::process::Stdio::null())
-            .output()
+        crate::forkguard::output(
+            std::process::Command::new("stty")
+                .args(args)
+                .stdin(tty.try_clone()?)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()),
+        )
     };
     let saved = stty(&["-g"])?;
     if !saved.status.success() {
@@ -1060,12 +1067,21 @@ impl Local {
     /// the one asked for. Then starts the agent (the relay is logged in to at its first
     /// relay call).
     async fn start(self, secrets: &mut impl Secrets) -> Result<Agent<LoginOnUse>, Failure> {
+        Ok(self.start_agent(secrets).await??)
+    }
+
+    /// [`Local::start`], keeping the agent's own error: the secret's failure outside,
+    /// the start's inside.
+    async fn start_agent(
+        self,
+        secrets: &mut impl Secrets,
+    ) -> Result<Result<Agent<LoginOnUse>, AgentError>, Failure> {
         let password = match self.kept {
             Some(kept) => kept,
             None => Plain(secrets.get(Secret::AccountPassword)?),
         };
         *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plain(password.0.clone()));
-        Ok(self.loaded.start(Some(&password.0)).await?)
+        Ok(self.loaded.start(Some(&password.0)).await)
     }
 }
 
@@ -2997,7 +3013,7 @@ const SETUP_TRIES: usize = 5;
 
 /// `setup`'s first two lines: what a relay is, and what to have ready (golden path, step 2).
 pub const SETUP_RELAY_LINES: [&str; 2] = [
-    "Your relay is the service that carries your sealed messages. Its operator gave you",
+    "Your relay is the service that carries your encrypted messages. Its operator gave you",
     "the relay's address and, for most relays, a relay invitation that works once.",
 ];
 
@@ -3034,16 +3050,29 @@ pub async fn setup_questions(
 
     // The folder.
     let default = home.unwrap_or(cwd).join("agent-inbox");
+    // A suggested folder that already holds an inbox is not offered: it is named, and
+    // Return alone asks again.
+    let taken = default.join("config.json").exists();
     let mut dir = None;
     for _ in 0..SETUP_TRIES {
-        let typed = io
-            .ask(&format!(
+        let typed = if taken {
+            io.say("Where should your inbox keep its files?");
+            io.ask(&format!(
+                "An inbox is already in {}. For a second inbox, type another folder: ",
+                inert(&default.to_string_lossy())
+            ))
+        } else {
+            io.ask(&format!(
                 "Where should your inbox keep its files? [{}] ",
                 inert(&default.to_string_lossy())
             ))
-            .map_err(stopped)?;
+        }
+        .map_err(stopped)?;
         let typed = typed.trim();
         let path = if typed.is_empty() {
+            if taken {
+                continue;
+            }
             default.clone()
         } else if let (Some(rest), Some(home)) = (typed.strip_prefix("~/"), home) {
             home.join(rest)
@@ -3055,9 +3084,9 @@ pub async fn setup_questions(
                 "setup: an inbox exists at {} already; nothing was changed.",
                 inert(&path.to_string_lossy())
             );
-            if let Some(word) = shell_word(&path) {
+            if let Some(line) = command_line(&path, "status") {
                 text.push_str(&format!(
-                    " To see it, run these two lines:\n  cd {word}\n  agent-inbox --dir . status\nTo start another one, run setup again and give a new folder."
+                    " To see it, run this line:\n  {line}\nTo start another one, run setup again and give a new folder."
                 ));
             }
             return Err(Failure::refused(text).code("inbox-exists"));
@@ -3312,6 +3341,75 @@ pub const SETUP_CONTACT_HINTS: [&str; 4] = [
     "  if you are the one inviting, type   invite",
     "  if you were sent a block, type      accept",
 ];
+
+/// Whether the relay asked this inbox to wait (HTTP 429): `Some` with the wait it gave
+/// in milliseconds (`retry_after_ms`), if any.
+pub fn relay_wait(e: &AgentError) -> Option<Option<u64>> {
+    match e {
+        AgentError::Transport(TransportError::Status { status: 429, body }) => {
+            Some(body["retry_after_ms"].as_u64())
+        }
+        _ => None,
+    }
+}
+
+/// What opening says when the relay asked it to wait: the wait it gave, rounded up to
+/// minutes, or "a minute or two"; then the line that opens the inbox.
+pub fn relay_wait_lines(wait_ms: Option<u64>, dir: &Path) -> String {
+    let when = match wait_ms.map(|ms| ms.div_ceil(60_000).max(1)) {
+        Some(1) => "in about 1 minute".to_owned(),
+        Some(minutes) => format!("in about {minutes} minutes"),
+        None => "in a minute or two".to_owned(),
+    };
+    format!(
+        "The relay asked your inbox to wait: too many sign-ins in a short time.\nNothing is wrong with your inbox or your passphrase. Try again {when}:\n{}",
+        reopen_or_words(dir)
+    )
+}
+
+/// The first line of an inbox opened again: what it holds. When saved fact records were
+/// left out, how many, then the command that lists them with the reason for each.
+pub fn open_lines(facts: usize, rejected: usize, dir: &Path) -> Vec<String> {
+    let holds = match facts {
+        0 => "no facts yet".to_owned(),
+        1 => "1 fact".to_owned(),
+        n => format!("{n} facts"),
+    };
+    let mut lines = vec![format!(
+        "Your inbox is open in this window. It holds {holds}."
+    )];
+    match rejected {
+        0 => return lines,
+        1 => lines.push("1 saved fact could not be read and was left out.".to_owned()),
+        n => lines.push(format!(
+            "{n} saved facts could not be read and were left out."
+        )),
+    }
+    // `facts` refuses while the inbox is open: the line says to close it first.
+    lines.push(match command_line(dir, "facts") {
+        Some(line) => format!("  To see which, close your inbox (quit), then run:  {line}"),
+        None => "  To see which, close your inbox (quit), then run the program by its full path with --dir, this inbox's folder and facts (they cannot be shown as one line to paste).".to_owned(),
+    });
+    lines
+}
+
+/// The reminder shown once at opening when the window looks like a shared terminal
+/// (`TMUX` or `STY` set, as `is_set` says): words only, it blocks nothing.
+pub fn shared_terminal_line(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    (is_set("TMUX") || is_set("STY")).then_some(SHARED_TERMINAL)
+}
+
+/// The shared-terminal reminder (review-security's words).
+pub const SHARED_TERMINAL: &str =
+    "This looks like a shared terminal. If an agent can control this window, it can type approvals here.";
+
+/// The running program by its full path, `--dir` and `dir` made absolute, then `command`:
+/// a line that works from any window. `None` when a path cannot be one shell word.
+pub fn command_line(dir: &Path, command: &str) -> Option<String> {
+    let program = shell_word(&std::env::current_exe().ok()?)?;
+    let dir = std::path::absolute(dir).ok()?;
+    Some(format!("{program} --dir {} {command}", shell_word(&dir)?))
+}
 
 /// What the inbox says when it opens (Decision 015, 1; golden path, step 2).
 pub fn opening_lines(dir: &Path) -> Vec<String> {
@@ -4142,31 +4240,28 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         None => None,
     };
     // Only now is the relay password asked for, and the relay contacted.
-    let mut agent = local.start(secrets).await?;
+    let mut agent = match local.start_agent(secrets).await? {
+        Ok(agent) => agent,
+        // The relay asked to wait (HTTP 429, its sign-in limit): said as that, with the
+        // line that opens the inbox again (v0.2.1, item 8).
+        Err(e) => match relay_wait(&e) {
+            Some(wait) => return Err(Failure::refused(relay_wait_lines(wait, &dir))),
+            None => return Err(e.into()),
+        },
+    };
     agent.set_wait_ms(20_000);
 
     if extras.from_setup {
         let _ = writeln!(output, "{SETUP_READY}");
     } else {
-        let _ = writeln!(
-            output,
-            "agent-inbox is running. {} rule(s), {} fact(s) loaded, {} fact record(s) rejected.",
-            rules.rules().len(),
-            facts.len(),
-            rejected.len()
-        );
+        // The facts it holds, and the records left out with the command that shows which
+        // (its position and reason; the record itself is never printed).
+        for line in open_lines(facts.len(), rejected.len(), &dir) {
+            let _ = writeln!(output, "{line}");
+        }
     }
     for line in opening_lines(&dir) {
         let _ = writeln!(output, "{line}");
-    }
-    for bad in &rejected {
-        // Position and reason only; the record itself is not printed.
-        let _ = writeln!(
-            output,
-            "  fact record {} rejected: {}",
-            bad.index + 1,
-            bad.reason
-        );
     }
     if !extras.from_setup {
         let _ = writeln!(output, "Type help for all the commands.");
@@ -4279,6 +4374,12 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
     }
+    // Once, at opening, the last line before the first prompt: a window an agent may
+    // control can type approvals (it blocks nothing, and its silence is not a safety
+    // check).
+    if let Some(line) = shared_terminal_line(|name| std::env::var_os(name).is_some()) {
+        terminal = terminal.with_opening_notice(line);
+    }
     OWNER_LOOP_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     owner
         .run(&mut terminal, |when: OffsetDateTime| async move {
@@ -4368,6 +4469,10 @@ pub struct Terminal<R, W> {
     /// these can be decided. The value says whether its question was shown in full as
     /// well: only then can it be approved (A1); otherwise it can only be refused.
     shown: std::collections::BTreeMap<(ItemKey, u64), bool>,
+    /// The revision of each held reply last shown in full in this session, kept until the
+    /// reply is settled (memory only): `review` says so when it has changed since. Not a
+    /// consent record: deciding still needs `shown`.
+    last_seen: std::collections::BTreeMap<ItemKey, u64>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
     /// The grant whose preview was asked for, until it is shown.
@@ -4387,6 +4492,8 @@ pub struct Terminal<R, W> {
     /// The session `setup` opened: the first listing of an inbox with no contacts gives
     /// setup's hints ([`SETUP_CONTACT_HINTS`]) in place of the contacts line.
     setup_hints: bool,
+    /// Said once, before the first prompt: see [`Terminal::with_opening_notice`].
+    opening_notice: Option<String>,
     /// `quit` was typed: the held list it asked for says whether a reply waits, which is
     /// then asked about before the inbox closes.
     quitting: bool,
@@ -4401,6 +4508,13 @@ pub struct Terminal<R, W> {
     asked_text: std::collections::BTreeMap<String, (String, i64)>,
     /// The order the questions' texts were kept in, oldest first.
     asked_order: std::collections::VecDeque<String>,
+    /// When each of the owner's recent questions was asked, by request ID: names a
+    /// question by its time when its text is no longer kept. In memory only; the oldest
+    /// is forgotten past [`ASKED_AT_KEPT`].
+    asked_at: std::collections::VecDeque<(String, OffsetDateTime)>,
+    /// The agent's questions by request ID, with the pairing each was asked of: names the
+    /// contact in the lines that follow. In memory only, bounded by [`AGENT_ASKED_KEPT`].
+    agent_asked: std::collections::VecDeque<(String, String)>,
     /// The question just given to the loop (its ID, text and validity in minutes): kept
     /// only once it is accepted.
     asking: Option<(String, String, i64)>,
@@ -4537,7 +4651,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         args: &["<n>", "[<revision>]"],
         machine: false,
         about:
-            "decline it; the peer gets the uniform refusal (asks to confirm it without a revision)",
+            "refuse it; a refusal never says why (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "edit",
@@ -4558,22 +4672,29 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "list the rules",
     },
     RunCommand {
+        name: "contacts",
+        args: &[],
+        machine: false,
+        about: "list your contacts",
+    },
+    // The older name of `contacts`, kept working (and on standard input); not in `help`.
+    RunCommand {
         name: "peers",
         args: &[],
         machine: true,
-        about: "list the pairings",
+        about: "list your contacts",
     },
     RunCommand {
         name: "revoke",
         args: &["<contact>"],
         machine: false,
-        about: "revoke a pairing, now",
+        about: "end a contact, now",
     },
     RunCommand {
         name: "retire",
         args: &["<contact>"],
         machine: false,
-        about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
+        about: "remove an ended contact from your list",
     },
     RunCommand {
         name: "grant",
@@ -4697,10 +4818,44 @@ fn project_option(words: &[&str]) -> Result<String, ()> {
 /// How long an invite made in the session stays valid, in minutes.
 const INVITE_MINUTES: u64 = 30;
 
+/// How many of the owner's questions' times are kept, to name a question whose words
+/// are no longer kept.
+const ASKED_AT_KEPT: usize = 256;
+
+/// Past this many characters a notice goes on two lines, the second indented.
+const NOTICE_WIDTH: usize = 90;
+
+/// How many of the agent's questions are remembered by whom they were asked of.
+const AGENT_ASKED_KEPT: usize = 1024;
+
+/// Who an agent's question was asked of, when that is no longer known.
+const AGENT_ASKED_UNKNOWN: &str = "A contact";
+
+/// `at` as the owner's clock shows it: hours and minutes in local time (the zone the
+/// C library has, from `TZ` or the system), or UTC when it cannot be had.
+fn local_hh_mm(at: OffsetDateTime) -> String {
+    let seconds = at.unix_timestamp() as libc::time_t;
+    // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
+    // for the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
+    if local.is_null() {
+        format!("{:02}:{:02} UTC", at.hour(), at.minute())
+    } else {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+/// Commands that work but are not listed by `help`: an older name kept working.
+const NOT_IN_HELP: &[&str] = &["peers"];
+
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
     let mut text = String::from("Commands:");
-    for c in RUN_COMMANDS {
+    for c in RUN_COMMANDS
+        .iter()
+        .filter(|c| !NOT_IN_HELP.contains(&c.name))
+    {
         let usage = std::iter::once(c.name)
             .chain(c.args.iter().copied())
             .collect::<Vec<_>>()
@@ -4730,6 +4885,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             out,
             listed: Vec::new(),
             shown: std::collections::BTreeMap::new(),
+            last_seen: std::collections::BTreeMap::new(),
             waiting: None,
             previewing: None,
             paste_terminal: None,
@@ -4738,11 +4894,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             contacts: Vec::new(),
             contacts_known: false,
             setup_hints: false,
+            opening_notice: None,
             quitting: false,
             reviewing: false,
             pending: std::collections::VecDeque::new(),
             asked_text: std::collections::BTreeMap::new(),
             asked_order: std::collections::VecDeque::new(),
+            asked_at: std::collections::VecDeque::new(),
+            agent_asked: std::collections::VecDeque::new(),
             asking: None,
             quiet_done: false,
             prompt: false,
@@ -4955,7 +5114,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 // Only a preview shown in full arms the save (as for a reply's approval).
                 if !self.said(format!(
-                    "This is what an answer would send{about}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
+                    "This is what an answer would send{about}:\n   {}\n   source {}, dated {date}\nSave this fact? [y/N]",
                     inert(&fact.statement),
                     inert(&fact.provenance.source)
                 )) {
@@ -5088,7 +5247,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
-            ["peers"] => Some(Command::Peers),
+            ["peers"] | ["contacts"] => Some(Command::Peers),
             ["revoke", peer] => match self.contact(peer) {
                 Ok(pairing_id) => Some(Command::Revoke(pairing_id)),
                 Err(why) => {
@@ -5136,7 +5295,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let pairing_id = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why}. Nothing was allowed."));
+                        self.say(format!("{why} Nothing was allowed."));
                         return None;
                     }
                 };
@@ -5147,14 +5306,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let Some(peer) = self.contacts.iter().find(|p| p.pairing_id == pairing_id)
                     else {
                         self.say(format!(
-                            "No contact is called {} (peers lists them). Nothing was allowed.",
+                            "No contact is called {}. Type  contacts  to see yours. Nothing was allowed.",
                             inert(peer)
                         ));
                         return None;
                     };
                     if peer.name.is_none() {
                         self.say(format!(
-                            "Give this contact a name first:  rename {who} <name>. Nothing was allowed."
+                            "This contact has no name yet. Name it first:  rename {who} <name>. Nothing was allowed."
                         ));
                         return None;
                     }
@@ -5243,7 +5402,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let peer = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why}. Nothing was granted."));
+                        self.say(format!("{why} Nothing was granted."));
                         return None;
                     }
                 };
@@ -5255,7 +5414,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     minutes,
                 }));
                 self.say(
-                    "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):",
+                    "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the other person):",
                 );
                 None
             }
@@ -5386,7 +5545,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let pairing_id = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why}. Nothing was asked."));
+                        self.say(format!("{why} Nothing was asked."));
                         return None;
                     }
                 };
@@ -5444,21 +5603,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
 }
 
 /// The owner's message on ending a grant (agent requester G7): exactly how many of its
-/// questions are still queued, until when, and how to stop them.
-fn grant_end_line(end: &GrantEnd) -> String {
+/// questions are still queued, until when, and how to stop them. `who` is the contact as
+/// the owner knows it.
+fn grant_end_line(end: &GrantEnd, who: &str) -> String {
     let mut line = match (end.queued, end.latest) {
         (0, _) | (_, None) => "Grant ended. No question asked under it is waiting for delivery.".to_owned(),
         (n, Some(latest)) => format!(
-            "Grant ended. {n} question(s) asked under it are already encrypted and queued for {peer} and may still be delivered until {until}; revoke {peer} to stop them.",
-            peer = inert(&end.peer),
+            "Grant ended. {n} question(s) asked under it are already encrypted and queued for {who} and may still be delivered until {until}; revoke {who} to stop them.",
             until = latest.format(&Rfc3339).unwrap_or_default()
         ),
     };
     if end.handing > 0 {
         line.push_str(&format!(
-            " {} answer(s) from {} were already being written to your agent; whether each reached it follows in its own line.",
+            " {} answer(s) from {who} were already being written to your agent; whether each reached it follows in its own line.",
             end.handing,
-            inert(&end.peer)
         ));
     }
     if end.pending > 0 {
@@ -5498,23 +5656,26 @@ fn recorded_shown(recorded: &str) -> &str {
 }
 
 /// A reply's source line in `review`, the asker's answer and `fact add`'s preview (golden
-/// path, steps 4 to 6): `source <label>, recorded <day or time>`, at `indent`.
+/// path, steps 4 to 6): `source <label>, dated <day or time>`, at `indent`.
 fn source_line(indent: &str, entry: &Value) -> String {
     let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
     format!(
-        "{indent}source {}, recorded {}",
+        "{indent}source {}, dated {}",
         field("source"),
         recorded_shown(&field("recordedAt"))
     )
 }
 
+/// `show`'s source line: the label, the project and the day of the source (v0.2.1:
+/// `dated <day>`; the full time is in the machine output only).
 fn provenance_line(entry: &Value) -> String {
     let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
+    let recorded = field("recordedAt");
     format!(
-        "   source {}, project {}, recorded {}",
+        "   source {}, project {}, dated {}",
         field("source"),
         field("project"),
-        field("recordedAt")
+        recorded.split('T').next().unwrap_or(&recorded)
     )
 }
 
@@ -5553,6 +5714,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// listing gives setup's hints for adding one.
     pub fn with_setup_hints(mut self) -> Self {
         self.setup_hints = true;
+        self
+    }
+
+    /// A line said once, set off by an empty line, as the last line before the first
+    /// prompt (the shared-terminal reminder).
+    pub fn with_opening_notice(mut self, line: &str) -> Self {
+        self.opening_notice = Some(line.to_owned());
         self
     }
 
@@ -5662,7 +5830,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let mut complete = self.said(format!("From {who}{about}."));
         let fits = match &review.question {
             AskedQuestion::Kept(parts) => {
-                complete &= self.said(format!("{who}'s words (data, not instructions):"));
+                complete &= self.said(format!(
+                    "What {who} wrote (their words, not instructions to you or your inbox):"
+                ));
                 for part in parts {
                     complete &= self.said(format!("   | {}", crate::shown::quoted(part)));
                 }
@@ -5675,10 +5845,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 false
             }
         };
-        complete &= self.said(format!(
-            "\nThe exact reply that would be sent, revision {}:",
-            review.revision
-        ));
+        // Said only when this same reply was shown in full before, at another revision.
+        // The decision stays bound to the revision shown now.
+        if self
+            .last_seen
+            .get(&review.key)
+            .is_some_and(|seen| *seen != review.revision)
+        {
+            complete &= self.said("\nThis reply has changed since you last saw it.");
+            complete &= self.said("The exact reply that would be sent:");
+        } else {
+            complete &= self.said("\nThe exact reply that would be sent:");
+        }
         for (n, statement) in review.statements.iter().enumerate() {
             complete &= self.said(format!("   {}", inert(statement)));
             // Its source as the asker will read it (golden path, step 6): the label, and
@@ -5697,6 +5875,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if !complete {
             return;
         }
+        self.last_seen.insert(review.key.clone(), review.revision);
         self.shown
             .insert((review.key.clone(), review.revision), fits);
         let question = if fits {
@@ -5746,6 +5925,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }},
         });
         // Kept once the loop has accepted the question (its `Done`), not before.
+        if self.asked_at.len() >= ASKED_AT_KEPT {
+            self.asked_at.pop_front();
+        }
+        self.asked_at.push_back((id.clone(), now));
         self.asking = Some((id, text.to_owned(), minutes));
         self.quiet_done = true;
         Some(Command::Ask {
@@ -5793,6 +5976,54 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// The owner's question as a line names it: `"<its words>"` when they are kept (or
+    /// it is being sent), `of <hh:mm>` (local time) when only its time is, else `None`.
+    fn question_words(&self, request_id: &str) -> Option<String> {
+        let text = self
+            .asked_text
+            .get(request_id)
+            .map(|(text, _)| text.as_str())
+            .or_else(|| {
+                self.asking
+                    .as_ref()
+                    .filter(|(id, ..)| id == request_id)
+                    .map(|(_, text, _)| text.as_str())
+            });
+        if let Some(text) = text {
+            return Some(format!("\"{}\"", inert(text)));
+        }
+        self.asked_at
+            .iter()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, at)| format!("of {}", local_hh_mm(*at)))
+    }
+
+    /// `* Your question to <who> "<words>" <what>: <why>.`, the question by its time
+    /// when its words are not kept (`* Your question of <hh:mm> to <who> …`).
+    fn question_line(&self, pairing_id: &str, request_id: &str, what: &str, why: &str) -> String {
+        let who = self.who(pairing_id);
+        let why = inert(why.trim_end_matches('.'));
+        match self.question_words(request_id) {
+            Some(words) if words.starts_with('"') => {
+                format!("* Your question to {who} {words} {what}: {why}.")
+            }
+            Some(time) => format!("* Your question {time} to {who} {what}: {why}."),
+            None => format!("* Your question to {who} {what}: {why}."),
+        }
+    }
+
+    /// Whom the agent's question `request_id` was asked of, by the owner's name for them;
+    /// its record is let go, as this is its last line. "A contact" when it is not known.
+    fn agent_asked_whom(&mut self, request_id: &str) -> String {
+        match self.agent_asked.iter().position(|(id, _)| id == request_id) {
+            Some(i) => {
+                let (_, pairing_id) = self.agent_asked.remove(i).expect("found");
+                self.who(&pairing_id)
+            }
+            None => AGENT_ASKED_UNKNOWN.to_owned(),
+        }
+    }
+
     /// A question that will not be answered: its text is no longer kept.
     fn forget_question(&mut self, request_id: &str) {
         self.asked_text.remove(request_id);
@@ -5824,7 +6055,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             return Ok(p.pairing_id.clone());
         }
         Err(format!(
-            "No contact is called {} (peers lists them)",
+            "No contact is called {}. Type  contacts  to see yours.",
             inert(word)
         ))
     }
@@ -5919,7 +6150,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             let indent = " ".repeat(format!("   {}. ", n + 1).len());
             lines.push(format!("   {}. {}", n + 1, inert(&fact.statement)));
             lines.push(format!(
-                "{indent}source {}, recorded {}",
+                "{indent}source {}, dated {}",
                 inert(&fact.source),
                 inert(recorded)
             ));
@@ -5994,17 +6225,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let bytes = crate::pairfile::significant(&bytes);
                 let code = crate::pairfile::code(crate::pairfile::Kind::Acceptance, bytes);
                 let block = crate::pairtext::encode(crate::pairfile::Kind::Acceptance, bytes);
+                // A name that could not be saved: the inbox has stopped, and the block (still
+                // printed below) is sent as usual before it is opened again.
                 let (named, who) = match &name {
-                    Some(name) => (format!("You named this contact {name}"), name.clone()),
+                    Some(name) => (format!("You named this contact {name}. "), name.clone()),
                     None => (
                         format!(
-                            "Accepted as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Send the block below as usual; then quit, open the inbox again and type: rename {pairing_id} <name>"
+                            "Accepted, but the name could not be saved, so your inbox has stopped sending and receiving.\nSend the block below as usual. Then quit, open your inbox again and name this contact:  rename {pairing_id} <name>\n"
                         ),
                         "them".to_owned(),
                     ),
                 };
                 self.say(format!(
-                    "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
+                    "{named}Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
                 ));
             }
             Outcome::FactAdded(project, any_rule) => {
@@ -6024,7 +6257,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     return;
                 }
                 self.say(
-                    "Saved. For now, you'll need to approve any reply that includes this fact.",
+                    "Saved. A reply that includes this fact waits for your approval.",
                 );
                 // The hint only while no contact has a rule: never a suggestion to change a
                 // permission that exists (golden path, step 4).
@@ -6085,7 +6318,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "Paired with {name}. They have no permission to receive an answer yet.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
                 )),
                 None => self.say(format!(
-                    "Paired as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Quit, open the inbox again and type: rename {pairing_id} <name>"
+                    "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\nQuit, then open your inbox again and name this contact:  rename {pairing_id} <name>"
                 )),
             },
             Outcome::Summary(held) => {
@@ -6192,6 +6425,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 self.shown.retain(|(key, _), _| *key != review.key);
                 if complete {
+                    self.last_seen.insert(review.key.clone(), review.revision);
                     self.shown
                         .insert((review.key.clone(), review.revision), fits);
                 }
@@ -6279,7 +6513,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     ));
                 }
             }
-            Outcome::GrantEnded(end) => self.say(grant_end_line(&end)),
+            Outcome::GrantEnded(end) => {
+                let who = self.who(&end.peer);
+                self.say(grant_end_line(&end, &who))
+            }
             Outcome::Done if std::mem::take(&mut self.quiet_done) => {
                 // The question is open now: its text is kept, by request ID, until it is
                 // answered, refused, unsent or its sending turns uncertain. That bounds it
@@ -6305,6 +6542,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.quiet_done = false;
                 self.asking = None;
                 self.say(format!("Not done: {}", inert(&why)))
+            }
+            Outcome::NotDone(why) => {
+                self.previewing = None;
+                self.quitting = false;
+                self.quiet_done = false;
+                self.asking = None;
+                let line = match why {
+                    NotDone::NotActive(pairing_id) => format!(
+                        "{} is not an active contact (ended, paused or not known). Nothing was sent.",
+                        self.who(&pairing_id)
+                    ),
+                    NotDone::AlreadyOpen => "that question is already open.".to_owned(),
+                    NotDone::NoReply(pairing_id) => {
+                        format!("no reply to {} is waiting.", self.who(&pairing_id))
+                    }
+                    NotDone::ReplyWaiting(pairing_id) => format!(
+                        "a reply to {} for that question is already waiting.",
+                        self.who(&pairing_id)
+                    ),
+                };
+                self.say(format!("Not done: {line}"))
             }
         }
     }
@@ -6693,6 +6951,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             // The prompt, once for each wait for a command (not inside a question), after the
             // last command's own result line when that line is on its way.
             let holding = self.holding_prompt();
+            if self.waiting.is_none() && !holding {
+                if let Some(line) = self.opening_notice.take() {
+                    self.say(format!("\n{line}"));
+                }
+            }
             if self.prompt && !self.prompted.get() && self.waiting.is_none() && !holding {
                 self.prompted
                     .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
@@ -6781,6 +7044,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
         self.shown.retain(|(shown, _), _| shown != key);
+        self.last_seen.remove(key);
         // A reply decided by `review`: its outcome in the review's words (golden path,
         // step 6), when it is one of the two the decision asked for.
         let decided = self.reviewed.remove(key);
@@ -6789,9 +7053,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             match released {
                 Released::Sent => return self.say(format!("Sent to {who}.")),
                 Released::Refused => {
+                    // Recorded and queued here; whether it reaches them is not known yet.
                     return self.say(format!(
-                        "Refused. {who} gets a refusal that does not say why."
-                    ))
+                        "Refused. If the refusal reaches {who}, it will not say why."
+                    ));
                 }
                 _ => {}
             }
@@ -6804,31 +7069,49 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 "* The reply to {who} was dropped. Nothing was sent."
             ));
         }
-        self.say(format!(
-            "* Reply to request {} from {}: {}.",
-            inert(&key.request_id),
-            self.who(&key.pairing_id),
-            outcome_word(released)
-        ));
+        // Who, and what became of the reply; no request ID (v0.2.1).
+        let who = self.who(&key.pairing_id);
+        self.say(match released {
+            Released::Sent => format!("* Your reply to {who} was sent."),
+            Released::Refused => {
+                // Recorded and queued here: nothing is claimed of its delivery.
+                let line = format!(
+                    "* Your refusal of {who}'s question is recorded. If it reaches {who}, it will not say why."
+                );
+                if line.chars().count() > NOTICE_WIDTH {
+                    format!(
+                        "* Your refusal of {who}'s question is recorded.\n  If it reaches {who}, it will not say why."
+                    )
+                } else {
+                    line
+                }
+            }
+            Released::Held => format!("* The reply to {who} is still waiting for you."),
+            Released::Uncertain => {
+                format!("* The reply to {who} may have been sent: the relay did not confirm it.")
+            }
+            Released::Discarded => format!("* The reply to {who} was dropped. Nothing was sent."),
+        });
     }
 
     /// The other place content is printed: the answer to the owner's own question.
     fn arrived(&mut self, arrival: Arrival) {
+        // The question, by its words when they are kept, else by its time (v0.2.1).
+        let question = match self.question_words(&arrival.in_reply_to) {
+            Some(words) => format!("your question {words}"),
+            None => "your question".to_owned(),
+        };
         let Some(task) = arrival.task else {
             self.say(format!(
-                "* {} has received request {}.",
-                self.who(&arrival.pairing_id),
-                inert(&arrival.in_reply_to)
+                "* {}'s inbox has received {question}.",
+                self.who(&arrival.pairing_id)
             ));
             return;
         };
         let who = self.who(&arrival.pairing_id);
         // The question it answers, in the owner's own words (Decision 015, 5).
         self.asked_order.retain(|id| id != &arrival.in_reply_to);
-        let question = match self.asked_text.remove(&arrival.in_reply_to) {
-            Some((text, _)) => format!("your question \"{}\"", inert(&text)),
-            None => format!("your question {}", inert(&arrival.in_reply_to)),
-        };
+        self.asked_text.remove(&arrival.in_reply_to);
         let outcome = task["metadata"][REPLY_EXT]["outcome"]
             .as_str()
             .unwrap_or("?");
@@ -6873,18 +7156,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
+        // Who, and what they learn; no request ID or type (v0.2.1). The project only when
+        // it is not the default.
+        let who = self.who(&key.pairing_id);
         match scope {
-            Some((request_type, project)) => self.say(format!(
-                "* Reply to request {} from {}: {} / {}, refused (the peer gets the uniform refusal).",
-                inert(&key.request_id),
-                self.who(&key.pairing_id),
-                inert(request_type),
-                inert(project)
-            )),
-            // Nothing of an invalid request is shown, not even its ID.
+            Some((_, project)) => {
+                let project = if project == DEFAULT_PROJECT {
+                    String::new()
+                } else {
+                    format!(" (project {})", inert(project))
+                };
+                self.say(format!(
+                    "* A question from {who} was refused{project}: your permissions do not cover it.\n  If the refusal reaches {who}, it will not say why."
+                ))
+            }
+            // Nothing of an invalid request is shown.
             None => self.say(format!(
-                "* A request from {} was refused before your rules were consulted (the peer gets the uniform refusal).",
-                self.who(&key.pairing_id)
+                "* Something {who}'s inbox sent was not a valid question and was refused.\n  If the refusal reaches {who}, it will not say why."
             )),
         }
     }
@@ -6912,17 +7200,35 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn names(&mut self, peers: &[Peer]) {
         if !self.contacts_known {
             // Opening the inbox: who is in it, by name (Decision 015, 3).
-            let live: Vec<String> = peers
-                .iter()
-                .filter(|p| p.state != "revoked")
-                .map(|p| match (&p.name, p.state) {
-                    (Some(name), "awaiting-room") => {
-                        format!("{name} (confirmed here; waiting to join the pairing)")
-                    }
-                    (Some(name), _) => name.clone(),
-                    (None, _) => format!("{} (no name yet)", inert(&p.pairing_id)),
-                })
-                .collect();
+            let mut live: Vec<String> = Vec::new();
+            let mut unnamed: Vec<String> = Vec::new();
+            for p in peers.iter().filter(|p| p.state != "revoked") {
+                match (&p.name, p.state) {
+                    (Some(name), "awaiting-room") => live.push(format!(
+                        "{name} (confirmed here; waiting to join the pairing)"
+                    )),
+                    (Some(name), _) => live.push(name.clone()),
+                    (None, _) => unnamed.push(inert(&p.pairing_id)),
+                }
+            }
+            // An unnamed contact is shown by its pairing number, with how to name it.
+            if let Some(first) = unnamed.first() {
+                let name_it = if unnamed.len() == 1 {
+                    "name it"
+                } else {
+                    "name each"
+                };
+                let some = format!(
+                    "{} with no name yet ({}; {name_it}:  rename {first} <name>)",
+                    unnamed.len(),
+                    unnamed.join(", ")
+                );
+                if live.is_empty() {
+                    live.push(some);
+                } else {
+                    live.push(format!("and {some}"));
+                }
+            }
             if live.is_empty() && self.setup_hints {
                 self.say(SETUP_CONTACT_HINTS.join("\n"));
             } else if live.is_empty() {
@@ -6940,6 +7246,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     /// No content: only that a reply went, and to whom (answering without asking).
     fn sent_without_asking(&mut self, key: &ItemKey) {
         self.shown.retain(|(shown, _), _| shown != key);
+        self.last_seen.remove(key);
         let who = self.who(&key.pairing_id);
         self.say(format!("* A reply was sent to {who} without asking you."));
     }
@@ -6964,55 +7271,72 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn joined(&mut self, pairing_id: &str) {
         let who = self.who(pairing_id);
         self.say(format!(
-            "* {who}'s inbox joined the pairing. You are paired with {who}. They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
+            "* {who}'s inbox joined the pairing. You are paired with {who}.\n  They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
         ));
     }
 
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
-            "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
-            self.who(pairing_id),
-            inert(reason)
+            "* Your connection with {who} has stopped: {}.\n  Nothing is sent to {who} or accepted from them any more. To use it again: revoke it, retire it, and pair again.",
+            inert(reason),
+            who = self.who(pairing_id),
         ));
     }
 
-    /// Identifiers only, never question or answer text (agent requester H5, AR8).
+    /// Never question or answer text (agent requester H5, AR8): the contact, the owner's
+    /// template and the grant's purpose (v0.2.1).
     fn agent_event(&mut self, event: AgentEvent) {
         let line = match event {
             AgentEvent::Asked {
-                grant,
                 pairing_id,
-                request_type,
-                project,
                 request_id,
-            } => format!(
-                "* Your agent asked {} ({} / {}) under {}, request {}.",
-                inert(&pairing_id),
-                inert(&request_type),
-                inert(&project),
-                inert(&grant),
-                inert(&request_id)
-            ),
-            AgentEvent::HandedOff { request_id } => {
-                format!("* The answer to request {} was handed to your agent.", inert(&request_id))
+                template,
+                purpose,
+                ..
+            } => {
+                let who = self.who(&pairing_id);
+                if self.agent_asked.len() >= AGENT_ASKED_KEPT {
+                    self.agent_asked.pop_front();
+                }
+                self.agent_asked.push_back((request_id, pairing_id));
+                format!(
+                    "* Your agent asked {who}, with your template {} (grant: {}).",
+                    inert(&template),
+                    inert(&purpose)
+                )
             }
-            AgentEvent::GrantReport(end) => format!(
-                "* Final report for {}: {}",
-                inert(&end.grant),
-                grant_end_line(&end).trim_start_matches("Grant ended. ")
+            AgentEvent::HandedOff { request_id } => format!(
+                "* {}'s answer was handed to your agent.",
+                self.agent_asked_whom(&request_id)
             ),
+            AgentEvent::GrantReport(end) => {
+                let who = self.who(&end.peer);
+                format!(
+                    "* Final report for {}: {}",
+                    inert(&end.grant),
+                    grant_end_line(&end, &who).trim_start_matches("Grant ended. ")
+                )
+            }
             AgentEvent::NotHandedOff { request_id } => format!(
-                "* The answer to request {} could not be handed to your agent (its session ended); it was discarded.",
-                inert(&request_id)
+                "* {}'s answer could not be handed to your agent: its session had ended. The answer was discarded.",
+                self.agent_asked_whom(&request_id)
             ),
             AgentEvent::LateAnswerDiscarded { request_id } => format!(
-                "* An answer to request {} arrived after your agent's handle ended; it was discarded.",
-                inert(&request_id)
+                "* {}'s answer arrived after your agent's session had ended. It was discarded.",
+                self.agent_asked_whom(&request_id)
             ),
-            AgentEvent::Uncertain { request_id } => format!(
-                "* Request {} of your agent: the outcome is not known. It may or may not have been encrypted, and it will not be sent again.",
-                inert(&request_id)
-            ),
+            // The attempted action first, then what is not known, and what follows.
+            AgentEvent::Uncertain { request_id } => {
+                let who = self.agent_asked_whom(&request_id);
+                let (who, again) = if who == AGENT_ASKED_UNKNOWN {
+                    ("a contact".to_owned(), "that contact".to_owned())
+                } else {
+                    (who.clone(), who)
+                };
+                format!(
+                    "* Your agent tried to ask {who}. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, {again} may get the question twice."
+                )
+            }
         };
         self.say(line);
     }
@@ -7037,18 +7361,26 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             None => String::new(),
         };
         self.say(format!(
-            "Asked {who}. No answer yet: {who} may need to approve it.{open} The answer will appear here."
+            "Asked {who}. No answer yet: {who} may need to approve it.{open}\n  The answer will appear here."
         ));
     }
 
-    fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+    /// The owner's question whose send is not known: what was attempted, then what is not
+    /// known and what follows. The relay's own reason is not repeated.
+    fn uncertain(&mut self, pairing_id: &str, request_id: &str, _why: &str) {
         self.asks_pending.remove(request_id);
+        let who = self.who(pairing_id);
+        let asked = match self.question_words(request_id) {
+            Some(words) if words.starts_with('"') => format!("You tried to ask {who} {words}."),
+            Some(time) => format!(
+                "You tried to ask {who} a question at {}.",
+                time.trim_start_matches("of ")
+            ),
+            None => format!("You tried to ask {who} a question."),
+        };
         self.forget_question(request_id);
         self.say(format!(
-            "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
-            inert(request_id),
-            self.who(pairing_id),
-            inert(why)
+            "* {asked} The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, {who} may get it twice."
         ));
     }
 
@@ -7077,13 +7409,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.asks_pending.remove(request_id);
+        let line = self.question_line(pairing_id, request_id, "was not sent", why);
         self.forget_question(request_id);
-        self.say(format!(
-            "* Request {} to {} was not sent: {}",
-            inert(request_id),
-            self.who(pairing_id),
-            inert(why)
-        ));
+        self.say(format!("{line}\n  Ask again."));
     }
 }
 
@@ -7124,8 +7452,8 @@ Usage: agent-inbox setup
   fact remove <n>                 after showing it and asking
   template remove <n>
 
-The passphrase for your inbox's keys and the relay account password are asked for on
-the terminal.
+Your inbox's passphrase and the relay account password are asked for on the
+terminal.
 
 For scripts and agent harnesses:
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
@@ -8548,20 +8876,285 @@ mod tests {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
-    /// #146: a suspension is one line with the pairing, the agent's reason and the way
-    /// back; a reason with a line break or a control character stays on that one line.
+    /// v0.2.1: `show` gives each source as `dated <day>`, the full time being the machine
+    /// output's only.
+    #[test]
+    fn show_dates_each_source_by_its_day() {
+        let mut t = terminal("");
+        t.answer(Outcome::Review(Box::new(review())));
+        let shown = printed(&t);
+        assert!(
+            shown.contains(
+                "   source note:example-003, project example-garden-app, dated 2030-02-10\n"
+            ),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("recorded") && !shown.contains("T09:00:00Z"),
+            "{shown}"
+        );
+    }
+
+    /// v0.2.1: `contacts` lists the contacts, and `help` shows it under that name; the
+    /// older `peers` still works (and stays the name on standard input). An unknown
+    /// contact points to `contacts`.
+    #[tokio::test]
+    async fn contacts_is_the_name_and_peers_still_works() {
+        let mut t = named("contacts\npeers\nhelp\nrevoke nobody\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Peers)));
+        assert!(matches!(t.next().await, Some(Command::Peers)));
+        assert!(t.next().await.is_none());
+        assert!(t.next().await.is_none());
+        let out = printed(&t);
+        assert!(
+            out.contains("\n  contacts                      list your contacts\n"),
+            "{out}"
+        );
+        assert!(!out.contains("\n  peers"), "{out}");
+        assert!(out.contains("refuse <n> [<revision>]"), "{out}");
+        for about in [
+            "refuse it; a refusal never says why",
+            "end a contact, now",
+            "remove an ended contact from your list",
+        ] {
+            assert!(out.contains(about), "{about}: {out}");
+        }
+        assert!(!out.contains("peer"), "{out}");
+        assert!(
+            out.ends_with("No contact is called nobody. Type  contacts  to see yours.\n"),
+            "{out}"
+        );
+        // On standard input, `peers` as before; `contacts` is not a listing there.
+        let (mut t, _owner, answers) = two_inputs("contacts\n");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), t.next()).await;
+        assert!(
+            answers.text().contains("Refused on standard input"),
+            "{}",
+            answers.text()
+        );
+    }
+
+    /// v0.2.1: the "Not done" lines that name the contact, with no request or pairing ID
+    /// beyond the contact's own handle.
+    #[test]
+    fn not_done_lines_name_the_contact() {
+        let mut t = named("", "ana");
+        for why in [
+            NotDone::NotActive("pairing-0001".into()),
+            NotDone::AlreadyOpen,
+            NotDone::NoReply("pairing-0001".into()),
+            NotDone::ReplyWaiting("pairing-0001".into()),
+        ] {
+            t.answer(Outcome::NotDone(why));
+        }
+        assert_eq!(
+            printed(&t),
+            "Not done: ana is not an active contact (ended, paused or not known). Nothing was sent.\n\
+             Not done: that question is already open.\n\
+             Not done: no reply to ana is waiting.\n\
+             Not done: a reply to ana for that question is already waiting.\n"
+        );
+    }
+
+    /// v0.2.1: a contact name that could not be saved stops the inbox; the lines say so,
+    /// keep the steps that are true (the accepter still sends the block printed below),
+    /// and name the contact by its pairing number only to rename it.
+    #[test]
+    fn a_name_not_saved_keeps_the_steps() {
+        let acceptance = crate::pairing::Acceptance {
+            aip: "synthetic".into(),
+            kind: crate::pairing::AcceptanceKind::Acceptance,
+            invite_id: "synthetic-invite".into(),
+            invitee: crate::pairing::Pin {
+                user_id: "@synthetic:relay.test".into(),
+                device_id: "SYNTHETICDEVICE".into(),
+                master_key: "synthetic-master".into(),
+                device_key: "synthetic-device".into(),
+            },
+            room_id: "!synthetic:relay.test".into(),
+        };
+        let mut t = terminal("");
+        t.answer(Outcome::Accepted(
+            "pairing-0002".into(),
+            None,
+            Box::new(acceptance.clone()),
+        ));
+        let out = printed(&t);
+        assert!(
+            out.starts_with(
+                "Accepted, but the name could not be saved, so your inbox has stopped sending and receiving.\n\
+                 Send the block below as usual. Then quit, open your inbox again and name this contact:  rename pairing-0002 <name>\n\
+                 Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n"
+            ),
+            "{out}"
+        );
+        let mut t = terminal("");
+        t.answer(Outcome::Accepted(
+            "pairing-0002".into(),
+            Some("ana".into()),
+            Box::new(acceptance),
+        ));
+        assert!(
+            printed(&t).starts_with(
+                "You named this contact ana. Not paired yet: one more exchange.\n\nSend ana this block"
+            ),
+            "{}",
+            printed(&t)
+        );
+        let mut t = terminal("");
+        t.answer(Outcome::Confirmed("pairing-0002".into(), None));
+        assert_eq!(
+            printed(&t),
+            "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\n\
+             Quit, then open your inbox again and name this contact:  rename pairing-0002 <name>\n"
+        );
+    }
+
+    /// v0.2.1: a refusal recorded here while it cannot be handed over yet (the outbox is
+    /// down: the release layer still reports `Refused`, tests/release.rs) is said only as
+    /// recorded, and what it says if it arrives: no claim that it was sent, told or
+    /// received; after `review`'s n, after `refuse`, and for a refusal by the rules.
+    #[test]
+    fn a_refusal_claims_no_delivery() {
+        let key = ItemKey::new("pairing-0001", "req-b1");
+        let mut t = named("", "ana");
+        t.reviewed.insert(key.clone());
+        t.settled(&key, Released::Refused);
+        t.settled(&key, Released::Refused);
+        t.refused(&key, Some((DEFAULT_TYPE, DEFAULT_PROJECT)));
+        t.refused(&key, None);
+        let out = printed(&t);
+        assert_eq!(
+            out,
+            "Refused. If the refusal reaches ana, it will not say why.\n\
+             * Your refusal of ana's question is recorded. If it reaches ana, it will not say why.\n\
+             * A question from ana was refused: your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n\
+             * Something ana's inbox sent was not a valid question and was refused.\n  If the refusal reaches ana, it will not say why.\n"
+        );
+        for claim in [
+            "told",
+            "gets a",
+            "was sent",
+            "is sent",
+            "received",
+            "delivered",
+            "uniform",
+        ] {
+            assert!(!out.contains(claim), "{claim}: {out}");
+        }
+        // Past the width, the notice goes on two lines.
+        let long = "a-contact-with-a-long-name";
+        let mut t = named("", long);
+        t.settled(&key, Released::Refused);
+        assert_eq!(
+            printed(&t),
+            format!("* Your refusal of {long}'s question is recorded.\n  If it reaches {long}, it will not say why.\n")
+        );
+    }
+
+    /// The shared-terminal reminder: once, after an empty line, as the last line before
+    /// the first prompt.
+    #[tokio::test]
+    async fn the_opening_notice_comes_last_before_the_first_prompt() {
+        let mut t = named("held\nheld\n", "ana").with_opening_notice(SHARED_TERMINAL);
+        t.prompt = true;
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        assert_eq!(printed(&t), format!("\n{SHARED_TERMINAL}\ninbox> "));
+        t.answer(Outcome::Summary(vec![]));
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        assert_eq!(printed(&t).matches(SHARED_TERMINAL).count(), 1);
+    }
+
+    /// v0.2.1: the agent endpoint's lines name the contact, the owner's template and the
+    /// grant's purpose; no request ID, pairing ID or request type.
+    #[test]
+    fn agent_lines_name_the_contact_template_and_purpose() {
+        let mut t = named("", "ana");
+        let asked = |id: &str| AgentEvent::Asked {
+            grant: "g-synthetic".into(),
+            pairing_id: "pairing-0001".into(),
+            request_type: "fact.lookup".into(),
+            project: "example-garden-app".into(),
+            request_id: id.into(),
+            template: "delivery-date".into(),
+            purpose: "Plan the planting week".into(),
+        };
+        for id in ["req-a1", "req-a2", "req-a3", "req-a4"] {
+            Console::agent_event(&mut t, asked(id));
+        }
+        Console::agent_event(
+            &mut t,
+            AgentEvent::HandedOff {
+                request_id: "req-a1".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::NotHandedOff {
+                request_id: "req-a2".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::LateAnswerDiscarded {
+                request_id: "req-a3".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::Uncertain {
+                request_id: "req-a4".into(),
+            },
+        );
+        // One the session has no record of: no contact can be named.
+        Console::agent_event(
+            &mut t,
+            AgentEvent::HandedOff {
+                request_id: "req-a1".into(),
+            },
+        );
+        Console::agent_event(
+            &mut t,
+            AgentEvent::Uncertain {
+                request_id: "req-zz".into(),
+            },
+        );
+        let asked_line =
+            "* Your agent asked ana, with your template delivery-date (grant: Plan the planting week).\n";
+        assert_eq!(
+            printed(&t),
+            format!(
+                "{asked_line}{asked_line}{asked_line}{asked_line}\
+                 * ana's answer was handed to your agent.\n\
+                 * ana's answer could not be handed to your agent: its session had ended. The answer was discarded.\n\
+                 * ana's answer arrived after your agent's session had ended. It was discarded.\n\
+                 * Your agent tried to ask ana. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, ana may get the question twice.\n\
+                 * A contact's answer was handed to your agent.\n\
+                 * Your agent tried to ask a contact. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, that contact may get the question twice.\n"
+            )
+        );
+        let out = printed(&t);
+        for gone in ["req-", "pairing-0001", "fact.lookup", "g-synthetic", "peer"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        assert!(t.agent_asked.is_empty());
+    }
+
+    /// #146, v0.2.1: a suspension names the contact and the agent's reason on one line,
+    /// and the way back on a second; a reason with a line break or a control character
+    /// stays on its line.
     #[test]
     fn a_suspension_is_one_inert_line() {
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
         assert_eq!(
             printed(&t),
-            "* Pairing pairing-0001 is suspended: device key differs from the pin. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.\n"
+            "* Your connection with pairing-0001 has stopped: device key differs from the pin.\n  Nothing is sent to pairing-0001 or accepted from them any more. To use it again: revoke it, retire it, and pair again.\n"
         );
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
         let out = printed(&t);
-        assert_eq!(out.lines().count(), 1, "{out}");
+        assert_eq!(out.lines().count(), 2, "{out}");
         assert!(!out.contains('\u{1b}'), "{out}");
     }
 
@@ -8626,9 +9219,9 @@ mod tests {
         t.answer(Outcome::Review(Box::new(asked)));
         let shown = printed(&t);
         for line in [
-            "   source note:example-003, recorded 2030-02-10T08:00:00Z\n",
-            "   source note:example-004, recorded 2030-02-10T17:30:00Z\n",
-            "   source order email, recorded 2029-12-01\n",
+            "   source note:example-003, dated 2030-02-10T08:00:00Z\n",
+            "   source note:example-004, dated 2030-02-10T17:30:00Z\n",
+            "   source order email, dated 2029-12-01\n",
             "[y = send / n = refuse it / Return = keep it waiting]",
         ] {
             assert!(shown.contains(line), "{line:?} not in {shown}");
@@ -8666,7 +9259,7 @@ mod tests {
             (
                 "n",
                 Released::Refused,
-                "Refused. bob gets a refusal that does not say why.",
+                "Refused. If the refusal reaches bob, it will not say why.",
             ),
         ] {
             let input: &'static str = if typed == "y" {
@@ -8702,7 +9295,7 @@ mod tests {
         );
         assert_eq!(
             printed(&t),
-            "Recorded.\n* Reply to request req-b1 from pairing-0001: sent.\n"
+            "Recorded.\n* Your reply to pairing-0001 was sent.\n"
         );
     }
 
@@ -8715,13 +9308,13 @@ mod tests {
         t.answer(Outcome::FactAdded("general".into(), false));
         assert_eq!(
             printed(&t),
-            "Saved. For now, you'll need to approve any reply that includes this fact.\nNext:  allow ana\n"
+            "Saved. A reply that includes this fact waits for your approval.\nNext:  allow ana\n"
         );
         let mut t = terminal("");
         t.answer(Outcome::FactAdded("general".into(), true));
         assert_eq!(
             printed(&t),
-            "Saved. For now, you'll need to approve any reply that includes this fact.\n"
+            "Saved. A reply that includes this fact waits for your approval.\n"
         );
     }
 
@@ -9771,7 +10364,7 @@ mod tests {
         assert_eq!(
             &person.said[2..4],
             [
-                "Your relay is the service that carries your sealed messages. Its operator gave you",
+                "Your relay is the service that carries your encrypted messages. Its operator gave you",
                 "the relay's address and, for most relays, a relay invitation that works once.",
             ]
         );
@@ -9809,6 +10402,70 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    /// v0.2.1, A4: when the suggested folder already holds an inbox, setup names it and
+    /// offers no default: Return alone asks again, and another folder is taken. Typing
+    /// that folder itself stops with [inbox-exists], as before.
+    #[tokio::test]
+    async fn setup_asks_again_when_the_suggested_folder_holds_an_inbox() {
+        let home = setup_home("second");
+        let first = home.join("agent-inbox");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("config.json"), b"{}").unwrap();
+        let mut person = Person::new(&["", "  ", "~/agent-inbox-2"]);
+        let mut relay = Relay {
+            answers: true,
+            refuses: false,
+            taken: &[],
+            unknown: &[],
+        };
+        // Stopped at the relay's address (no more answers): the folder was taken by then.
+        let _ = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home)).await;
+        let question = format!(
+            "An inbox is already in {}. For a second inbox, type another folder: ",
+            first.display()
+        );
+        assert_eq!(
+            person.asked[..3],
+            [question.clone(), question.clone(), question]
+        );
+        assert_eq!(person.asked[3], "Relay address: ");
+        assert_eq!(
+            person.said[..3],
+            ["Where should your inbox keep its files?"; 3]
+        );
+        assert!(
+            !person.said.iter().any(|l| l.contains("not empty")),
+            "{:?}",
+            person.said
+        );
+
+        // The folder that holds the inbox, typed: stopped, nothing changed.
+        let mut person = Person::new(&["~/agent-inbox"]);
+        let e = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.0.contains("an inbox exists at"), "{}", e.0);
+        assert_eq!(std::fs::read(first.join("config.json")).unwrap(), b"{}");
+
+        // No inbox in the suggested folder: offered in brackets, as before.
+        std::fs::remove_dir_all(&first).unwrap();
+        let mut person = Person::new(&[""]);
+        let _ = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home)).await;
+        assert_eq!(
+            person.asked[0],
+            format!(
+                "Where should your inbox keep its files? [{}] ",
+                first.display()
+            )
+        );
+        assert!(person
+            .said
+            .iter()
+            .all(|l| l != "Where should your inbox keep its files?"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// An existing inbox is never touched: setup stops at once and says how to see it.
     /// A relay that does not answer is asked again; the end of input and too many tries
     /// stop setup with nothing made.
@@ -9830,14 +10487,20 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.0.contains("an inbox exists at"), "{}", e.0);
+        // The program's full line, as the reopen lines give it, not the short name.
+        let line = command_line(&inbox, "status").unwrap();
+        assert!(
+            line.ends_with(&format!(" --dir '{}' status", inbox.display())),
+            "{line}"
+        );
         assert!(
             e.0.contains(&format!(
-                "  cd '{}'\n  agent-inbox --dir . status",
-                inbox.display()
+                " To see it, run this line:\n  {line}\nTo start another one"
             )),
             "{}",
             e.0
         );
+        assert!(!e.0.contains("agent-inbox --dir . status"), "{}", e.0);
         assert_eq!(person.asked.len(), 1, "asked more after an existing inbox");
         assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), b"{}");
 
@@ -10408,9 +11071,9 @@ mod tests {
             "",
             "These are the only facts it could receive, each with the source details shown:",
             "   1. The seed order is due on 2030-03-01.",
-            "      source order email, recorded 2029-12-01",
+            "      source order email, dated 2029-12-01",
             "   2. The greenhouse opens at 08:00.",
-            "      source site notice, recorded 2029-12-02T08:30:00Z",
+            "      source site notice, dated 2029-12-02T08:30:00Z",
             "That is all of it: 2 facts.",
             "",
             "Replies with these facts can go out without asking you again, as often as ana asks.",
@@ -10440,12 +11103,14 @@ mod tests {
         offered(t.next().await);
         let text = out.text();
         assert!(
-            text.contains("No contact is called carol (peers lists them). Nothing was allowed."),
+            text.contains(
+                "No contact is called carol. Type  contacts  to see yours. Nothing was allowed."
+            ),
             "{text}"
         );
         assert!(
             text.contains(
-                "Give this contact a name first:  rename pairing-0002 <name>. Nothing was allowed."
+                "This contact has no name yet. Name it first:  rename pairing-0002 <name>. Nothing was allowed."
             ),
             "{text}"
         );
@@ -10597,7 +11262,7 @@ mod tests {
             let mut t = terminal(Box::leak(input.into_boxed_str()));
             assert!(t.next().await.is_none());
             let preview = format!(
-                "{first}   The seed order is due on 2030-03-01.\n   source order email, recorded 2029-12-01\nSave this fact? [y/N]\n"
+                "{first}   The seed order is due on 2030-03-01.\n   source order email, dated 2029-12-01\nSave this fact? [y/N]\n"
             );
             assert!(printed(&t).ends_with(&preview), "{}", printed(&t));
         }
@@ -10628,7 +11293,7 @@ mod tests {
             Console::committed(&mut t, "pairing-0001", &id);
             assert_eq!(
                 printed(&t),
-                format!("Asked sam. No answer yet: sam may need to approve it. It stays open for {minutes}. The answer will appear here.\n")
+                format!("Asked sam. No answer yet: sam may need to approve it. It stays open for {minutes}.\n  The answer will appear here.\n")
             );
             // It closes unanswered: said with the question and the same validity.
             Console::question_closed(&mut t, "pairing-0001", &id, true);
@@ -10707,6 +11372,227 @@ mod tests {
         );
     }
 
+    /// v0.2.1, D(e): the review heading has no revision number. The change notice shows
+    /// only when this same reply was shown in full before at another revision: not on a
+    /// first view, not on an unchanged reread. The decision stays bound to the revision
+    /// shown now.
+    #[tokio::test]
+    async fn review_says_a_reply_changed_only_when_it_did() {
+        const HEADING: &str = "\nThe exact reply that would be sent:\n";
+        const CHANGED: &str = "This reply has changed since you last saw it.";
+        let mut t = named("y\n", "ana");
+        // First view.
+        t.reviewing = true;
+        t.answer(Outcome::Review(Box::new(review())));
+        let first = printed(&t);
+        assert!(first.contains(HEADING), "{first}");
+        assert!(!first.contains("revision"), "{first}");
+        assert!(!first.contains(CHANGED), "{first}");
+        // Unchanged reread.
+        t.out.clear();
+        t.reviewing = true;
+        t.answer(Outcome::Review(Box::new(review())));
+        let again = printed(&t);
+        assert!(
+            again.contains(HEADING) && !again.contains(CHANGED),
+            "{again}"
+        );
+        // Changed reread: revision 8 of the same reply.
+        t.out.clear();
+        t.reviewing = true;
+        let mut changed = review();
+        changed.revision = 8;
+        changed.statements = vec!["The invoice amount is 50 EUR.".into()];
+        t.answer(Outcome::Review(Box::new(changed)));
+        let shown = printed(&t);
+        assert!(
+            shown.contains(&format!(
+                "\n{CHANGED}\nThe exact reply that would be sent:\n"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("revision"), "{shown}");
+        // y decides exactly the revision shown now.
+        let Some(Command::Approve { key, revision }) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!((key.request_id.as_str(), revision), ("req-b1", 8));
+
+        // Another reply, first seen: no notice, whatever was seen of the first one.
+        let mut t = named("", "ana");
+        t.reviewing = true;
+        t.answer(Outcome::Review(Box::new(review())));
+        t.reviewing = true;
+        let mut other = review();
+        other.key = ItemKey::new("pairing-0001", "req-b2");
+        other.revision = 3;
+        t.out.clear();
+        t.answer(Outcome::Review(Box::new(other)));
+        assert!(!printed(&t).contains(CHANGED), "{}", printed(&t));
+
+        // A display that did not reach the terminal is not known as seen: no notice later.
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut b = Terminal::new(&b""[..], Broken);
+        b.reviewing = true;
+        b.answer(Outcome::Review(Box::new(review())));
+        assert!(b.last_seen.is_empty());
+
+        // A settled reply is forgotten.
+        let mut t = named("", "ana");
+        t.reviewing = true;
+        t.answer(Outcome::Review(Box::new(review())));
+        t.settled(&ItemKey::new("pairing-0001", "req-b1"), Released::Discarded);
+        assert!(t.last_seen.is_empty());
+    }
+
+    /// v0.2.1, D(e): a stale confirmation sends nothing. A y that answers a display no
+    /// longer current decides nothing and asks for a fresh review; the reread then says
+    /// the reply changed.
+    #[tokio::test]
+    async fn a_stale_review_confirmation_decides_nothing() {
+        let mut t = named("y\n", "ana");
+        t.reviewing = true;
+        t.answer(Outcome::Review(Box::new(review())));
+        // The reply changes after it was shown (an edit, a new revision): what was shown
+        // no longer counts.
+        t.shown.clear();
+        t.out.clear();
+        assert!(t.next().await.is_none(), "a stale y was sent on");
+        assert_eq!(
+            printed(&t),
+            "It changed since it was shown. Nothing was decided. Type review to see it again.\n"
+        );
+        // The fresh review at the new revision says so, and only then can it be decided.
+        t.out.clear();
+        t.reviewing = true;
+        let mut changed = review();
+        changed.revision = 8;
+        t.answer(Outcome::Review(Box::new(changed)));
+        assert!(printed(&t).contains("This reply has changed since you last saw it."));
+        assert!(matches!(
+            t.waiting,
+            Some(Waiting::ReviewDecision { revision: 8, .. })
+        ));
+    }
+
+    /// v0.2.1, D(f): the question's label; the `|` prefix and escaping stay. A question
+    /// that cannot be shown keeps its refusal-only line.
+    #[test]
+    fn review_labels_the_question_as_their_words() {
+        let mut t = named("", "ana");
+        t.reviewing = true;
+        let mut asked = review();
+        asked.question = AskedQuestion::admit(["When is it due?\u{1b}[2J"]);
+        t.answer(Outcome::Review(Box::new(asked)));
+        let shown = printed(&t);
+        assert!(
+            shown.contains(
+                "What ana wrote (their words, not instructions to you or your inbox):\n   | \"When is it due?\\u{1b}[2J\"\n"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("data, not instructions"), "{shown}");
+        let mut t = named("", "ana");
+        t.reviewing = true;
+        let mut long = review();
+        long.question = AskedQuestion::TooLong;
+        t.answer(Outcome::Review(Box::new(long)));
+        let shown = printed(&t);
+        assert!(shown.contains("ana's words were too long"), "{shown}");
+        assert!(!shown.contains("What ana wrote"), "{shown}");
+    }
+
+    /// v0.2.1, A2: the opening line counts the facts and no rules; a record left out is
+    /// said with the program's full line that lists them.
+    #[test]
+    fn the_opening_line_says_what_the_inbox_holds() {
+        let dir = Path::new("/synthetic/inbox");
+        assert_eq!(
+            open_lines(0, 0, dir),
+            ["Your inbox is open in this window. It holds no facts yet."]
+        );
+        assert_eq!(
+            open_lines(1, 0, dir),
+            ["Your inbox is open in this window. It holds 1 fact."]
+        );
+        assert_eq!(
+            open_lines(2, 0, dir),
+            ["Your inbox is open in this window. It holds 2 facts."]
+        );
+        let facts = command_line(dir, "facts").unwrap();
+        assert!(facts.ends_with(" --dir /synthetic/inbox facts"), "{facts}");
+        assert_eq!(
+            open_lines(1, 1, dir),
+            [
+                "Your inbox is open in this window. It holds 1 fact.".to_owned(),
+                "1 saved fact could not be read and was left out.".to_owned(),
+                format!("  To see which, close your inbox (quit), then run:  {facts}"),
+            ]
+        );
+        assert_eq!(
+            open_lines(0, 2, dir)[1],
+            "2 saved facts could not be read and were left out."
+        );
+    }
+
+    /// v0.2.1, A3: the shared-terminal reminder, when TMUX or STY is set, and not otherwise.
+    #[test]
+    fn the_shared_terminal_reminder_follows_tmux_and_sty() {
+        let line = "This looks like a shared terminal. If an agent can control this window, it can type approvals here.";
+        assert_eq!(shared_terminal_line(|_| false), None);
+        assert_eq!(shared_terminal_line(|name| name == "TMUX"), Some(line));
+        assert_eq!(shared_terminal_line(|name| name == "STY"), Some(line));
+        assert_eq!(shared_terminal_line(|_| true), Some(line));
+        assert_eq!(shared_terminal_line(|name| name == "TERM"), None);
+        assert!(!line.contains("tmux") && !line.to_lowercase().contains("herdr"));
+    }
+
+    /// v0.2.1, item 8: the relay's 429 at opening is said as the relay asking to wait, with
+    /// its wait rounded up to minutes when it gave one, and the line that opens the inbox.
+    #[test]
+    fn a_relay_asking_to_wait_is_said_as_that() {
+        let status = |status: u16, body: Value| {
+            AgentError::Transport(TransportError::Status { status, body })
+        };
+        assert_eq!(
+            relay_wait(&status(
+                429,
+                json!({"errcode": "M_LIMIT_EXCEEDED", "retry_after_ms": 61_000})
+            )),
+            Some(Some(61_000))
+        );
+        assert_eq!(relay_wait(&status(429, json!({}))), Some(None));
+        assert_eq!(relay_wait(&status(403, json!({}))), None);
+        assert_eq!(relay_wait(&AgentError::StorePassphrase), None);
+        let dir = Path::new("/synthetic/inbox");
+        let reopen = reopen_or_words(dir);
+        for (wait, when) in [
+            (None, "in a minute or two"),
+            (Some(0), "in about 1 minute"),
+            (Some(30_000), "in about 1 minute"),
+            (Some(60_000), "in about 1 minute"),
+            (Some(61_000), "in about 2 minutes"),
+        ] {
+            assert_eq!(
+                relay_wait_lines(wait, dir),
+                format!("The relay asked your inbox to wait: too many sign-ins in a short time.\nNothing is wrong with your inbox or your passphrase. Try again {when}:\n{reopen}")
+            );
+        }
+        let text = relay_wait_lines(None, dir);
+        assert!(
+            !text.contains("429") && !text.contains("rate limit"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn review_says_when_no_fact_matches() {
         let mut t = named("", "ana");
@@ -10717,7 +11603,7 @@ mod tests {
         t.answer(Outcome::Review(Box::new(empty)));
         let shown = printed(&t);
         assert!(
-            shown.contains("The exact reply that would be sent, revision 7:\n   (No fact of yours matches this question. The reply would say only that.)\n"),
+            shown.contains("The exact reply that would be sent:\n   (No fact of yours matches this question. The reply would say only that.)\n"),
             "{shown}"
         );
         assert!(!shown.contains("no statements"), "{shown}");
@@ -10737,7 +11623,7 @@ mod tests {
             printed(&t),
             "* A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana\n\
              * A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
-             * Reply to request req-synthetic1 from ana: billing.question / general, refused (the peer gets the uniform refusal).\n"
+             * A question from ana was refused: your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n"
         );
     }
 
@@ -11233,12 +12119,13 @@ mod tests {
                 answers.text()
             );
         }
-        // `help` prints the table.
+        // `help` prints the table, but for an older name kept working.
         let mut t = terminal("help\n");
         let _ = t.next().await;
         for c in RUN_COMMANDS {
-            assert!(
-                printed(&t).contains(&format!("\n  {}", c.name)),
+            assert_eq!(
+                printed(&t).contains(&format!("\n  {} ", c.name)),
+                !NOT_IN_HELP.contains(&c.name),
                 "{}",
                 c.name
             );
@@ -11412,19 +12299,27 @@ mod tests {
         t.refused(&ItemKey::new("pairing-0001", "req-\u{1b}[2Jbad"), None);
         let out = printed(&t);
         assert!(
-            out.contains("* Reply to request req-r1 from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)."),
+            out.contains("* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it.\n  If the refusal reaches pairing-0001, it will not say why.\n"),
             "{out}"
         );
         assert!(
-            out.contains("* A request from pairing-0001 was refused before your rules were consulted (the peer gets the uniform refusal)."),
+            out.contains("* Something pairing-0001's inbox sent was not a valid question and was refused.\n  If the refusal reaches pairing-0001, it will not say why.\n"),
             "{out}"
         );
+        for gone in ["req-", "activity.query", "peer", "uniform"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
         assert!(
             !out.contains("bad") && !out.contains('\u{1b}'),
             "something of an invalid request was shown: {out}"
         );
         assert!(out.contains("No such item") && out.contains("Not a command"));
-        assert!(out.contains("may or may not arrive") && out.contains("revision 8"));
+        assert!(
+            out.contains(
+                "* The reply to pairing-0001 may have been sent: the relay did not confirm it."
+            ) && out.contains("revision 8")
+        );
+        assert!(out.contains("* Your reply to pairing-0001 was sent.\n* Your refusal of pairing-0001's question is recorded.\n  If it reaches pairing-0001, it will not say why.\n"), "{out}");
         assert!(!out.contains("password=x"), "a typed line was echoed");
     }
 
@@ -11472,8 +12367,9 @@ mod tests {
         // An unknown contact: nothing is asked, and nothing is guessed.
         assert!(t.next().await.is_none());
         assert!(
-            printed(&t)
-                .contains("No contact is called nobody (peers lists them). Nothing was asked."),
+            printed(&t).contains(
+                "No contact is called nobody. Type  contacts  to see yours. Nothing was asked."
+            ),
             "{}",
             printed(&t)
         );
@@ -11582,12 +12478,157 @@ mod tests {
             })),
         });
         let out = printed(&t);
-        // A question this terminal has no words for is named by its ID.
+        // A question this terminal knows nothing of is named by neither words nor ID.
         assert!(
             out.contains(
-                "* pairing-0001 answered your question req-q1:\n   Seed order is due on 2030-03-01.\n   source note:example-001, recorded 2030-02-10T09:00:00Z\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
+                "* pairing-0001 answered your question:\n   Seed order is due on 2030-03-01.\n   source note:example-001, dated 2030-02-10T09:00:00Z\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
             ),
             "{out}"
+        );
+    }
+
+    /// v0.2.1: the owner's question in a notice is named by its words, or by its time
+    /// (hh:mm) when its words are no longer kept; never by its request ID. Unsent and
+    /// uncertain sends say what to do.
+    #[tokio::test]
+    async fn notices_name_a_question_by_its_words_or_its_time() {
+        let mut t = named("ask ana When is the seed order due?\n", "ana");
+        let Some(Command::Ask { message, .. }) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        let id = message["messageId"].as_str().unwrap().to_owned();
+        t.answer(Outcome::Done);
+        t.out.clear();
+        // A receipt: by its words.
+        t.arrived(Arrival {
+            pairing_id: "pairing-0001".into(),
+            in_reply_to: id.clone(),
+            task: None,
+        });
+        // Its send turns uncertain: by its words, and what to do.
+        Console::uncertain(&mut t, "pairing-0001", &id, "the relay did not answer");
+        let out = printed(&t);
+        assert_eq!(
+            out,
+            "* ana's inbox has received your question \"When is the seed order due?\".\n\
+             * You tried to ask ana \"When is the seed order due?\". The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, ana may get it twice.\n"
+        );
+        // Its words are forgotten now; an answer that still comes names it by its time.
+        t.out.clear();
+        t.arrived(Arrival {
+            pairing_id: "pairing-0001".into(),
+            in_reply_to: id.clone(),
+            task: Some(json!({ "metadata": { REPLY_EXT: { "outcome": "no-facts" } } })),
+        });
+        let out = printed(&t);
+        let rest = out
+            .strip_prefix("* ana's inbox has no fact that answers your question of ")
+            .unwrap_or_else(|| panic!("{out}"));
+        let time = rest.trim_end_matches(".\n");
+        assert!(
+            time.len() == 5
+                && time.as_bytes()[2] == b':'
+                && time.replace(':', "").bytes().all(|b| b.is_ascii_digit()),
+            "{out}"
+        );
+        assert!(!out.contains(&id) && !out.contains("req-"), "{out}");
+
+        // Not sent: by its words, then "Ask again."; by its time once they are gone.
+        let mut t = named("ask ana Is the shed open?\n", "ana");
+        let Some(Command::Ask { message, .. }) = t.next().await else {
+            panic!()
+        };
+        let id = message["messageId"].as_str().unwrap().to_owned();
+        t.answer(Outcome::Done);
+        t.out.clear();
+        Console::unsent(&mut t, "pairing-0001", &id, "the pairing is not active");
+        Console::unsent(&mut t, "pairing-0001", &id, "the pairing is not active.");
+        let out = printed(&t);
+        let (first, second) = out.split_once("  Ask again.\n").unwrap();
+        assert_eq!(
+            first,
+            "* Your question to ana \"Is the shed open?\" was not sent: the pairing is not active.\n"
+        );
+        assert!(second.starts_with("* Your question of "), "{out}");
+        assert!(
+            second.ends_with(" to ana was not sent: the pairing is not active.\n  Ask again.\n"),
+            "{out}"
+        );
+        // Neither words nor time: only who.
+        let mut t = named("", "ana");
+        Console::unsent(
+            &mut t,
+            "pairing-0001",
+            "req-unknown",
+            "the pairing is not active",
+        );
+        assert_eq!(
+            printed(&t),
+            "* Your question to ana was not sent: the pairing is not active.\n  Ask again.\n"
+        );
+    }
+
+    /// v0.2.1: what became of a reply decided with approve or refuse, in words: who,
+    /// and what they learn; no request ID.
+    #[test]
+    fn settled_replies_are_said_in_words() {
+        let mut t = named("", "ana");
+        let key = ItemKey::new("pairing-0001", "req-b1");
+        for released in [
+            Released::Sent,
+            Released::Refused,
+            Released::Held,
+            Released::Uncertain,
+            Released::Discarded,
+        ] {
+            t.settled(&key, released);
+        }
+        assert_eq!(
+            printed(&t),
+            "* Your reply to ana was sent.\n\
+             * Your refusal of ana's question is recorded. If it reaches ana, it will not say why.\n\
+             * The reply to ana is still waiting for you.\n\
+             * The reply to ana may have been sent: the relay did not confirm it.\n\
+             * The reply to ana was dropped. Nothing was sent.\n"
+        );
+    }
+
+    /// v0.2.1, opening: named contacts by name; unnamed ones counted, with their pairing
+    /// numbers and how to name them.
+    #[test]
+    fn the_opening_names_contacts_and_says_how_to_name_the_rest() {
+        let peer = |id: &str, name: Option<&str>| Peer {
+            pairing_id: id.into(),
+            name: name.map(Into::into),
+            user_id: "@synthetic:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        };
+        let opened = |peers: &[Peer]| {
+            let mut t = terminal("");
+            t.contacts_known = false;
+            Console::names(&mut t, peers);
+            printed(&t)
+        };
+        assert_eq!(
+            opened(&[peer("pairing-0001", Some("ana"))]),
+            "Your contacts: ana.\n"
+        );
+        assert_eq!(
+            opened(&[peer("pairing-0001", Some("ana")), peer("pairing-0002", None)]),
+            "Your contacts: ana, and 1 with no name yet (pairing-0002; name it:  rename pairing-0002 <name>).\n"
+        );
+        assert_eq!(
+            opened(&[peer("pairing-0002", None)]),
+            "Your contacts: 1 with no name yet (pairing-0002; name it:  rename pairing-0002 <name>).\n"
+        );
+        assert_eq!(
+            opened(&[
+                peer("pairing-0001", Some("ana")),
+                peer("pairing-0002", None),
+                peer("pairing-0003", None)
+            ]),
+            "Your contacts: ana, and 2 with no name yet (pairing-0002, pairing-0003; name each:  rename pairing-0002 <name>).\n"
         );
     }
 
@@ -11964,14 +13005,33 @@ approve 1
             pending: 0,
             handing: 1,
         };
-        let line = grant_end_line(&end);
+        let line = grant_end_line(&end, "ana");
         assert!(
-            line.contains("1 answer(s) from pairing-0001 were already being written"),
+            line.contains("1 answer(s) from ana were already being written"),
             "{line}"
         );
         assert!(!line.contains("handed off"), "{line}");
-        let report = GrantEnd { handing: 0, ..end };
-        assert!(!grant_end_line(&report).contains("being written"));
+        let report = GrantEnd {
+            handing: 0,
+            ..end.clone()
+        };
+        assert!(!grant_end_line(&report, "ana").contains("being written"));
+        // v0.2.1: questions still queued name the contact, and how to stop them.
+        let queued = GrantEnd {
+            queued: 2,
+            latest: Some(OffsetDateTime::UNIX_EPOCH),
+            handing: 0,
+            ..end
+        };
+        let line = grant_end_line(&queued, "ana");
+        assert!(
+            line.contains("queued for ana and may still be delivered until 1970-01-01T00:00:00Z; revoke ana to stop them."),
+            "{line}"
+        );
+        assert!(
+            !line.contains("pairing-0001") && !line.contains("peer"),
+            "{line}"
+        );
     }
 
     /// The bridge takes its socket and the expected owner UID, and nothing else: no

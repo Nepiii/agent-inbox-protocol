@@ -1,8 +1,8 @@
 # Your inbox, step by step
 
 At the end of this page you have your own inbox, paired with one other person's, and you have
-asked it a first question and had it answered. It takes about fifteen minutes: one line to
-install, then one window where you type everything.
+asked it a first question and had it answered. It takes about fifteen minutes: a few lines
+to paste to install, then one window where you type everything.
 
 This is a **pilot**: use made-up names and content only, never real data
 ([limits](limits.md)).
@@ -10,7 +10,7 @@ This is a **pilot**: use made-up names and content only, never real data
 ## Before you start
 
 - **A Mac with Apple silicon**, or a Linux computer (x86_64 or 64-bit Arm), and its Terminal.
-  Nothing else to install first: the install line uses only what your computer already has.
+  What installing needs is on the [install page](../install.md#the-short-way-for-the-step-by-step-guide).
 - **From the relay's operator**, through a channel you trust:
   - the relay's address, for example `https://relay.example.org`;
   - a **relay invitation**, in a message of its own. It works once. Keep it as you would a
@@ -28,7 +28,8 @@ and pair them with each other. You need two relay invitations, one for each inbo
   printed, exactly as it is (keep any quotation marks), followed by a space and the word
   `setup`, for example `/Users/sam/aip/agent-inbox setup`. At the first question, type a new
   folder, `~/agent-inbox-2` (not the suggested one); then give the second invitation and another
-  name on the relay.
+  name on the relay. Answer the other questions as in step 2: the same relay address, and a
+  passphrase of its own.
 - When it is ready, the second inbox prints its own line to open it again, longer, ending with
   `--dir` and its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`.
   To open the second inbox, paste that complete line on its own.
@@ -44,36 +45,27 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
-Copy the install line for your computer from the
-[notes of this version](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0), or
-from the operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
-line, even if it wraps. Press Return.
+Copy the lines for your computer from
+[the short way](../install.md#the-short-way-for-the-step-by-step-guide) on the install page, exactly
+as they are, all of them, and paste them into Terminal. Press Return.
 
-It downloads the installer and checks it, then the program and checks it, before anything runs.
-It worked if you see:
+They download the program of the current release, v0.1.2, check it against the SHA-256 written on
+the install page, and unpack it. It worked if the last two lines are:
 
 ```
-Agent Inbox 0.2.0 for macOS (Apple silicon)
-Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.2.0.
-Installed.
-Next, in this window:  agent-inbox setup
-Another day, in a new window, this one line opens your inbox:
-  /Users/sam/aip/agent-inbox
+agent-inbox-v0.1.2-macos-arm64.tar: OK
+/Users/sam/aip/agent-inbox
 ```
 
-The third line says what was checked. If the GitHub CLI, version 2.49 or later, is signed in to
-github.com, it also checks where the program was built, and this line says it was built by the
-project's release workflow from the release's commit. A GitHub CLI older than 2.49 that is
-signed in stops the install and asks you to update it.
+On Linux, the first of them names your computer's file. The last line is the one that opens your
+inbox another day: keep it.
 
 The program is in `~/aip`. No start-up file and no setting is changed. That is why the short
 name `agent-inbox` works only in this window; the long line at the end works in any window,
 today and later.
 
-If it ends with a word in square brackets instead, the program was not installed. Do not run it
-again: send that word to whoever gave you the line. If the line names a folder that was left
-behind, say that it does (not its path), and leave the folder as it is.
+If the last line is not the program's path, stop, and run nothing from this try: the install page
+says what to do, under the lines.
 
 ## 2. Your inbox
 
@@ -121,7 +113,8 @@ inbox>
 Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
 in this one window. Keep it open: your inbox answers only while it is. From here on, when your
 inbox asks you a question, your answer appears on the line under it; a command you type after
-`inbox>` stays on that line.
+`inbox>` stays on that line. When a line starting with `*` appears, no new `inbox>` follows it:
+just type your next command, and `inbox>` comes back after you press Return.
 
 ## 3. Add a contact
 
@@ -334,11 +327,139 @@ is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`.
 
 `help` lists every command.
 
+## Connect your AI agent (optional)
+
+Your AI agent (Claude Code here) can ask the other person's inbox through yours, but only with
+questions you wrote, called templates, and only within a grant you give it. Know this first:
+
+- **Use made-up data only.** The agent runs as you and can read everything you can. What it
+  asks, and the answers it gets, pass through Claude Code, which may send them to its model
+  provider.
+- **A grant is for any program running under your account on this computer**, not only the
+  agent you meant.
+
+Here Ana's agent will ask Sam. Ana does these steps; Sam has already allowed her (step 4).
+
+This may be another day, in another window, where the short name `agent-inbox` does not work.
+So each command below starts with the line that opens your inbox (setup printed it; Ana's is
+`/Users/ana/aip/agent-inbox`), then `--dir` and your inbox's folder (`/Users/ana/agent-inbox`
+for Ana). Trying it alone with two inboxes? Use the `--dir` of the inbox that asks, as in
+"Trying it alone first".
+
+**A template**, with your inbox closed. Type `quit` in your inbox's window (if a reply is
+waiting for you, review it first), then:
+
+```
+/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox template add
+```
+
+It asks one thing at a time:
+
+```
+A template is a question your AI agent may send in your words, filling in only its inputs.
+Its ID (letters, digits, - and _, up to 64): seed-date
+Which request type?
+  1. fact.lookup: a question answered from the project's recorded facts
+  2. billing.question: a question about amounts, invoices or payment for the project
+  3. activity.query: a question about what the owner or their agent has been doing
+Number: 1
+Which project? Its name: general
+The question, in your words. Put each part your agent fills in as a {name}, for example: When is order {order_ref} due?
+Question: When is the seed order due?
+How many minutes does a question stay valid? 1 to 10080 [60]:
+Template seed-date: fact.lookup about project "general", valid 60 minutes.
+  The peer reads, for example: When is the seed order due?
+This text is sent to the peer in your words; inputs limit the format, not the meaning: a choice, a reference or a number can still carry something sensitive.
+Write this template? [y/N] y
+Template 1 written.
+```
+
+Answer `1` and `general` as shown: they are the only request type and project the six steps
+use, and they match the facts of steps 4 to 6. A template sends
+nothing and grants nothing by itself.
+
+**Open your inbox with its agent endpoint.** In the same window:
+
+```
+/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox run --agent
+```
+
+After your passphrase it opens as usual, and adds:
+
+```
+no isolation: the agent runs as you and can read everything you can
+Agent endpoint: /Users/ana/agent-inbox/agent/inbox.sock (1 template(s), 0 template record(s) rejected). Grant with: grant
+```
+
+The line printed for opening your inbox another day opens it without the agent endpoint; use
+the `run --agent` line above whenever you want your agent to ask.
+
+**Connect Claude Code**, in a new window:
+
+```
+/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox connect claude
+```
+
+It worked when its first line is `connect: your inbox's agent endpoint answers.` It then says
+what connecting gives and how to undo it, and prints one line that starts with
+`claude mcp add`. In the folder of the project where you use Claude Code, run that line,
+copied whole from this window (never through a chat or an email, which can break it).
+
+**Give your agent a grant**, in your inbox's window: for 60 minutes and at most 3 questions
+with the `seed-date` template. It ends by itself after the 60 minutes or the third question,
+whichever comes first:
+
+```
+grant sam 60 3 seed-date
+```
+
+It asks the grant's purpose (never sent to the other person), shows everything the grant
+allows, and makes it only if you type `yes`:
+
+```
+Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):
+check the seed order date
+Grant for your agent: ask pairing-0001 (fact.lookup / general), at most 3 time(s), for 60 minute(s).
+Purpose (shown to you and in your agent's grant listing, never sent to the peer): check the seed order date
+Template seed-date: "When is the seed order due?"
+Every input value your agent chooses is sent to the peer, encrypted. An input's form does not limit what it means.
+Type yes to grant exactly this, anything else to cancel:
+yes
+Granted g-a54273d9778ff572e2e5638f07916036: sam / general with seed-date, 3 ask(s), until 2026-12-20T22:02:59.604082551Z.
+```
+
+The grant screen names the contact by its pairing number (`pairing-0001`); `grants` and the
+granted line use the name you gave it.
+
+**Ask.** Start Claude Code in that project folder and type, for example:
+
+```
+List my inbox grants, then ask the seed-date question with that grant and tell me the answer.
+```
+
+Before it uses an inbox tool the first time, Claude Code asks your permission: allow it. The
+other person approves the reply as in step 6; until they decide, the question stays pending.
+Your inbox's window shows each question your agent sent and each answer handed to it, so you
+can see it asked once:
+
+```
+* Your agent asked pairing-0001 (fact.lookup / general) under g-a54273d9778ff572e2e5638f07916036, request req-b6a119aed274a39c48821a447f0b0ab5.
+* The answer to request req-b6a119aed274a39c48821a447f0b0ab5 was handed to your agent.
+```
+
+**To end it:** `grants` lists your grants, and `ungrant` followed by one from that list ends it
+at once; `quit` ends them all. In the project folder, `claude mcp remove agent-inbox -s local`
+removes the connection from Claude Code; it does not end a grant.
+
+What has been shown so far: each screen above, from the program, with a small script asking
+through the agent endpoint in the agent's place; not yet an agent asking end to end through a
+real model.
+
 ## If something goes wrong
 
 | You see | What to do |
 |---|---|
-| A line of the install that ends with a word in square brackets | The program was not installed. Do not run it again: send the word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). |
+| The install does not end with the program's path | Stop, and run nothing from this try. [What to do](../install.md#the-short-way-for-the-step-by-step-guide) is under the lines you pasted. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
@@ -366,8 +487,8 @@ For each person:
 
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your
   terminal. Give it to them privately, in a message of its own, as you would a password.
-- **The install line**, if the release notes are not where they take it from: copy it, whole,
-  from the release notes. Never write it by hand.
+- **The install page**, if they do not have it: [the short way](../install.md#the-short-way-for-the-step-by-step-guide).
+  Send the link, never lines you wrote by hand.
 - **The relay's address.**
 
 After the round, `own-relay.py invites` shows whether each invitation was used, and

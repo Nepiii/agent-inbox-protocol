@@ -233,13 +233,13 @@ fn soak_the_owner_and_agent_loop() {
         std::env::var_os("AGENT_INBOX_SOAK_EP").map_or_else(|| root.join("ep"), PathBuf::from);
     let socket = endpoint.join("inbox.sock");
     let b = bob.run();
-    b.wait_for(0, "3 rule(s), 3 fact(s) loaded");
+    b.wait_for(0, "Your inbox is open in this window. It holds 3 facts.");
     let mut a = Running::start_on_terminal(alice.command(&[
         "run",
         "--agent-endpoint",
         endpoint.to_str().unwrap(),
     ]));
-    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
     at = until_active(&mut a, at, false);
     let mut mcp = Mcp::start(&socket, my_uid());
     let pids = [

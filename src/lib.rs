@@ -49,6 +49,7 @@ pub mod digest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod endpoint;
 pub mod envelope;
+mod forkguard;
 pub mod guided;
 pub mod inbox;
 pub mod lines;

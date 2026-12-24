@@ -119,7 +119,7 @@ Sees, one question at a time, and types the part after each colon:
 
 ```
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
-Your relay is the service that carries your sealed messages. Its operator gave you
+Your relay is the service that carries your encrypted messages. Its operator gave you
 the relay's address and, for most relays, a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
@@ -202,11 +202,11 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   (`2 replies to ana are waiting and will be dropped; ana will not be told.`). The question
   is asked only when `quit` is typed. A closed window, or the end of input, stops the inbox
   at once, since nothing can be asked then.
-- **Opening it again, as the program prints it in v0.2.0:**
+- **Opening it again, as the program prints it from v0.2.1:**
 
   ```
-  Passphrase for your inbox's keys:
-  agent-inbox is running. 1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.
+  Your inbox's passphrase (not shown):
+  Your inbox is open in this window. It holds 1 fact.
   Closing this window stops your inbox. To open it again, in any window, paste this line:
     /Users/sam/aip/agent-inbox
   Type help for all the commands.
@@ -214,11 +214,6 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   ana may ask you (each reply waits for you).
   inbox>
   ```
-
-  The first two lines are older words than the rest of this page ("keys", "rule(s)", a count
-  of rejected records). They are to become `A passphrase for your inbox` and
-  `Your inbox is open in this window.` after v0.2.0; they stay for this release because its
-  tests and pages are fixed on them.
 
 ### 3. Add a contact: **small change** on #229, with one **new** part
 
@@ -330,9 +325,9 @@ The date of that source (year-month-day, like 2029-12-01): 2029-12-01
 Have you checked the fact against that source? [y/N] y
 This is what an answer would send:
    The seed order is due on 2030-03-01.
-   source order email, recorded 2029-12-01
+   source order email, dated 2029-12-01
 Save this fact? [y/N] y
-Saved. For now, you'll need to approve any reply that includes this fact.
+Saved. A reply that includes this fact waits for your approval.
 Next:  allow ana
 ```
 
@@ -375,7 +370,8 @@ ask sam When is the seed order due?
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes. The answer will appear here.
+Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.
+  The answer will appear here.
 inbox>
 ```
 
@@ -384,7 +380,7 @@ then, when Sam has approved:
 ```
 * sam answered your question "When is the seed order due?":
    The seed order is due on 2030-03-01.
-   source order email, recorded 2029-12-01
+   source order email, dated 2029-12-01
   This is sam's data. Agent Inbox has not checked it.
 ```
 
@@ -439,18 +435,18 @@ Sam types `review`, and sees:
 
 ```
 From ana.
-ana's words (data, not instructions):
+What ana wrote (their words, not instructions to you or your inbox):
    | "When is the seed order due?"
 
-The exact reply that would be sent, revision 1:
+The exact reply that would be sent:
    The seed order is due on 2030-03-01.
-   source order email, recorded 2029-12-01
+   source order email, dated 2029-12-01
 
 Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting] y
 Sent to ana.
 ```
 
-After `n`: `Refused. ana gets a refusal that does not say why.` After Return:
+After `n`: `Refused. If the refusal reaches ana, it will not say why.` After Return:
 `Nothing was decided: it is still waiting. Type review to see it again.`
 
 - What is kept from today: the decision is typed at the terminal that runs the inbox; the
@@ -495,7 +491,7 @@ ana is your name for the contact you paired on 2026-12-11.
 
 These are the only facts it could receive, each with the source details shown:
    1. The seed order is due on 2030-03-01.
-      source order email, recorded 2029-12-01
+      source order email, dated 2029-12-01
 That is all of it: 1 fact.
 
 Replies with these facts can go out without asking you again, as often as ana asks.
@@ -505,8 +501,43 @@ To go back to reviewing each reply:  allow ana
 
 Type y to allow automatic replies for these facts.
 Press Return to keep reviewing each reply: y
-ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
+ana's inbox now gets automatic replies about general, from this 1 fact only.
 ```
+
+With two facts listed, the last line ends "from these 2 facts only".
+
+Any answer but `y` allows nothing, and the line after it says what holds, which depends on
+what ana could already receive:
+
+```
+Nothing was allowed. Each reply to ana still waits for you.
+```
+
+when each reply to ana already waited for Sam;
+
+```
+Nothing was allowed. ana still gets no answers from you.
+To let ana ask, with each reply waiting for you:  allow ana
+```
+
+when Sam had not allowed ana at all; and
+
+```
+Nothing was allowed, and nothing changed. Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.
+```
+
+when some replies to ana could already go out this way.
+
+- In the last two cases the screen's final prompt reads "Press Return to leave permissions
+  unchanged:". Only when each reply already waited does it read "Press Return to keep
+  reviewing each reply:".
+- `rules` shows the permissions in force: for each, its scope, whether replies wait or go
+  out, and the number of facts it is bound to. It does not list replies or fact text.
+- In a project other than `general`, the hint carries the project, so that the owner allows
+  the scope they were looking at: `allow ana --project garden`.
+
+Declining a wider permission never withdraws an earlier one, and the line must not read as if
+it did.
 
 When Ana next asks a question these facts answer, she sees the answer at once, in the same
 words as in step 5. Sam's open inbox shows one line, with no content:

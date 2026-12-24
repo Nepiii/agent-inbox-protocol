@@ -129,9 +129,14 @@ test('the build guard refuses by resolved identity, before the module runs', asy
     pkg(join(root, 'node_modules', 'svgo'), 'innocent');                    // the folder, by a relative path
     pkg(join(root, 'vendor', 'css-select'), 'css-select');                  // reached through a link
     symlinkSync(join(root, 'vendor', 'css-select'), join(root, 'node_modules', 'linked'));
+    pkg(join(root, 'node_modules', 'aliased-too'), 'domutils');             // the same three ways, for domutils
+    pkg(join(root, 'node_modules', 'domutils'), 'innocent-utils');
+    pkg(join(root, 'vendor', 'linked-utils'), 'domutils');
+    symlinkSync(join(root, 'vendor', 'linked-utils'), join(root, 'node_modules', 'linked-too'));
     pkg(join(root, 'node_modules', '@img', 'sharp-x'), 'innocent-too');     // a scoped folder
     pkg(join(root, 'node_modules', 'harmless'), 'harmless');                // the control
     const cases = [['aliased', 'css-what'], ['./node_modules/svgo/index.js', 'svgo'], ['linked', 'css-select'],
+                   ['aliased-too', 'domutils'], ['./node_modules/domutils/index.js', 'domutils'], ['linked-too', 'domutils'],
                    ['./node_modules/@img/sharp-x/index.js', '@img/sharp-x']];
     for (const [request, identity] of cases) {
       for (const code of [`require(${JSON.stringify(request)})`,
@@ -141,7 +146,7 @@ test('the build guard refuses by resolved identity, before the module runs', asy
         assert.match(run.stderr, new RegExp(`forbid-sharp: the build tried to load "${request.replace(/[./]/g, '\\$&')}", which is ${identity.replace('/', '\\/')}`), code);
       }
     }
-    assert.deepEqual(['css-what', 'innocent', 'css-select', 'innocent-too'].filter(n => existsSync(join(root, `ran-${n}`))), [],
+    assert.deepEqual(['css-what', 'innocent', 'css-select', 'domutils', 'innocent-utils', 'innocent-too'].filter(n => existsSync(join(root, `ran-${n}`))), [],
       'a refused fixture ran');
     // control: an ordinary package still loads, by require and by import, under the guard
     for (const code of ["require('harmless')", "import('harmless').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })"]) {
@@ -158,9 +163,9 @@ test('the build guard refuses by resolved identity, before the module runs', asy
 test('the build guard, a second line, refuses sharp and svgo\'s chain by require and by import', async () => {
   const { spawnSync } = await import('node:child_process');
   const guard = new URL('./forbid-sharp.mjs', import.meta.url).pathname;
-  // svgo, css-select and css-what are in the lock (astro depends on svgo) but never loaded:
+  // svgo, css-select, css-what and domutils are in the lock (astro depends on svgo) but never loaded:
   // the site configures no SVG optimiser.
-  for (const name of ['sharp', 'svgo', 'css-select', 'css-what', 'css-what/package.json']) {
+  for (const name of ['sharp', 'svgo', 'css-select', 'css-what', 'css-what/package.json', 'domutils', 'domutils/package.json']) {
     for (const code of [`require('${name}')`, `import('${name}').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })`]) {
       const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
       assert.notEqual(run.status, 0, code);

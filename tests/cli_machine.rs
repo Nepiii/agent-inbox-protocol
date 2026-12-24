@@ -213,10 +213,10 @@ while time.monotonic() < end:
         if not chunk:
             break
         seen += chunk
-        # A whole prompt ("Passphrase for your inbox's keys: ", "Paste the invite, then press Enter:"),
+        # A whole prompt ("Your inbox's passphrase (not shown): ", "Paste the invite, then press Enter:"),
         # not a message that only names the passphrase variable, and not the first part
         # of a prompt that arrived in two reads.
-        if b"keys:" in seen.lower() or b"then press enter:" in seen.lower():
+        if b"(not shown):" in seen.lower() or b"then press enter:" in seen.lower():
             break
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -302,14 +302,14 @@ fn non_interactive_never_asks_on_a_terminal() {
     let (screen, code) = init(&["--non-interactive"]);
     assert_eq!(code, 3, "{screen}");
     assert!(
-        !screen.to_lowercase().contains("passphrase:"),
+        !screen.to_lowercase().contains("passphrase (not shown):"),
         "a prompt was shown: {screen}"
     );
     assert!(screen.contains("is not set"), "{screen}");
     // Control: without the flag, the same terminal is asked.
     let (screen, _) = init(&[]);
     assert!(
-        screen.contains("Passphrase for your inbox's keys:"),
+        screen.contains("Your inbox's passphrase (not shown):"),
         "the control saw no prompt: {screen}"
     );
 }
@@ -370,7 +370,7 @@ fn a_missing_value_touches_nothing() {
         assert_eq!(code, 1, "{flag}: {screen}");
         assert!(screen.contains("needs a value"), "{flag}: {screen}");
         assert!(
-            !screen.to_lowercase().contains("passphrase:"),
+            !screen.to_lowercase().contains("passphrase (not shown):"),
             "{flag}: {screen}"
         );
         assert!(
@@ -576,7 +576,7 @@ fn init_and_pairing_as_json_and_the_store_codes() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     };
-    wait_for("agent-inbox is running", 1);
+    wait_for("Your inbox is open in this window", 1);
     {
         let mut stdin = held.stdin.take().unwrap();
         stdin.write_all(b"approve 1 1\nquit\nheld\n").unwrap();
@@ -952,7 +952,10 @@ fn pairing_at_a_terminal_compares_the_code_before_anything_else() {
     assert!(screen.contains(&code.to_string()), "{screen}");
     assert!(screen.contains("Same digits? [y/N]"), "{screen}");
     assert!(screen.contains("nothing was done"), "{screen}");
-    assert!(!screen.to_lowercase().contains("passphrase:"), "{screen}");
+    assert!(
+        !screen.to_lowercase().contains("passphrase (not shown):"),
+        "{screen}"
+    );
     assert!(!Path::new(&d).exists(), "the inbox directory was touched");
 
     // Control: "y" goes on, to opening the inbox (here there is none, so it stops
