@@ -34,7 +34,7 @@
 #    checks the folders above ~/aip, hashes exactly the bytes it copies against those pins, runs
 #    itself once, and publishes ~/aip with one exclusive atomic rename, or stops with nothing
 #    installed. Not as root: it installs into the person's own home folder.
-# 9. The staging folder is removed and seen to be gone. Then the installed program is run by its
+# 9. The staging folder is removed, without an error, and seen to be gone. Then the installed program is run by its
 #    full path (agent-inbox first-start): it says how to open the inbox, and makes one with the
 #    person when they are at a terminal and have none. It never opens an inbox that is there.
 #
@@ -307,8 +307,7 @@ not_started() {
 }
 
 # The staging folder is gone, and seen to be gone, before anything else starts.
-rm -rf "$stage" 2>/dev/null
-if [ -e "$stage" ] || [ -L "$stage" ]; then
+if ! rm -rf "$stage" 2>/dev/null || [ -e "$stage" ] || [ -L "$stage" ]; then
     not_started
 fi
 stage=''

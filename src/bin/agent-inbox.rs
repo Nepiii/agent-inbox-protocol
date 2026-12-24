@@ -297,6 +297,7 @@ async fn run_session(
     agent_endpoint: Option<&std::path::Path>,
     agent: bool,
     from_setup: bool,
+    fresh: bool,
     secrets: &mut impl cli::Secrets,
 ) -> Result<(), Failure> {
     // Owner decisions, and every other command, are read from the controlling
@@ -331,12 +332,16 @@ async fn run_session(
     } else {
         owner_terminal()
     };
+    if fresh && terminal.is_none() {
+        return Err(Failure::refused(cli::made_not_opened(dir)));
+    }
     let paste_terminal = terminal.as_ref().map(|(_, tty)| {
         use std::os::fd::AsRawFd;
         tty.0.as_raw_fd()
     });
     let extras = cli::RunExtras {
         from_setup,
+        fresh,
         paste_terminal,
         machine: machine_input(),
         machine_json: mode.json,
@@ -769,13 +774,9 @@ async fn command(
             // The answers' secrets move into a provider that gives each once; the answers
             // themselves are gone before the session starts (Decision 015, 2).
             let mut secrets = answers.into_session_secrets();
-            // Started by the installer: what was typed or pasted while the account was being
-            // made is no command to the inbox that opens now.
-            #[cfg(unix)]
-            if from_installer {
-                cli::discard_pending_input(0);
-            }
-            run_session(&dir, mode, None, false, true, &mut secrets).await?;
+            // Started by the installer: what was typed or pasted while the inbox was being
+            // made and opened is no command to it.
+            run_session(&dir, mode, None, false, true, from_installer, &mut secrets).await?;
         }
         // Decision 007: at the owner's terminal only; the listings read only.
         Invocation::RuleAdd => {
@@ -894,6 +895,7 @@ async fn command(
                 mode,
                 agent_endpoint.as_deref(),
                 agent,
+                false,
                 false,
                 &mut secrets,
             )

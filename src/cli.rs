@@ -3540,6 +3540,14 @@ pub fn closing_lines(dir: &Path) -> Vec<String> {
     ]
 }
 
+/// The inbox is made, and there is no terminal of its own to open it in.
+pub fn made_not_opened(dir: &Path) -> String {
+    format!(
+        "Your inbox is made, but not opened: this window's terminal cannot be used.\nTo open it, in any window, paste this line:\n{}",
+        reopen_or_words(dir)
+    )
+}
+
 /// What `setup` prints when the inbox is made: the success line, then the next step as
 /// lines to copy, each block with its own `cd`.
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
@@ -4303,6 +4311,9 @@ pub struct RunExtras {
     /// `setup` opens this session, right after making the inbox: it opens with setup's
     /// last lines (golden path, step 2) in place of the counts and the contacts line.
     pub from_setup: bool,
+    /// The installer started this session's `setup`: see
+    /// [`Terminal::with_fresh_first_command`].
+    pub fresh: bool,
     /// The machine input and where its answers go (in the program, standard input and
     /// standard output); the owner's output is `run`'s own writer.
     pub machine: Option<(Box<dyn AsyncBufRead + Unpin>, Box<dyn Write>)>,
@@ -4572,6 +4583,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
     }
+    if extras.fresh {
+        terminal = terminal.with_fresh_first_command();
+    }
     // Once, at opening, the last line before the first prompt: a window an agent may
     // control can type approvals (it blocks nothing, and its silence is not a safety
     // check).
@@ -4640,6 +4654,9 @@ pub struct Terminal<R, W> {
     /// What waits on the owner's terminal could not be discarded: nothing more is read
     /// from it, and the session ends.
     input_unusable: bool,
+    /// The first prompt is still to come, and only what is typed after it is a command
+    /// ([`Terminal::with_fresh_first_command`]).
+    fresh_first: bool,
     /// A second input, if any (in the program, standard input when it is not the
     /// terminal): it is read for listings only. Decisions, the text a command asks for
     /// and `quit` are never taken from it (#71).
@@ -5181,6 +5198,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             lines: OwnerLines::new(input),
             line_ended: false,
             input_unusable: false,
+            fresh_first: false,
             machine: None,
             stop: None,
             machine_listing: false,
@@ -6056,6 +6074,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// prompt (the shared-terminal reminder).
     pub fn with_opening_notice(mut self, line: &str) -> Self {
         self.opening_notice = Some(line.to_owned());
+        self
+    }
+
+    /// The first command is only what is typed after the first prompt was written in full:
+    /// what waited on the owner's terminal until then, typed or pasted while the inbox was
+    /// opening, is discarded. If the prompt cannot be shown, or that input not discarded, no
+    /// command is taken and the session ends.
+    pub fn with_fresh_first_command(mut self) -> Self {
+        self.fresh_first = true;
         self
     }
 
@@ -7434,6 +7461,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             if self.prompt && !self.prompted.get() && self.waiting.is_none() && !holding {
                 self.prompted
                     .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
+            }
+            // Before anything is read: nothing was, since the session opened.
+            if std::mem::take(&mut self.fresh_first)
+                && !(self.prompted.get()
+                    && self.paste_terminal.is_some_and(discarded_waiting_input))
+            {
+                self.input_unusable = true;
+                self.say("\nThis terminal's input could not be cleared, so no command was taken.");
+                continue;
             }
             // `next_line` may be dropped and called again without losing input.
             let hold = if holding {
@@ -13753,6 +13789,59 @@ mod tests {
             assert!(got.is_err(), "{marker}: something was taken");
             assert!(t.waiting.is_none(), "{marker}");
         }
+    }
+
+    /// A session opened by the installer's setup: what waited on the terminal before its first
+    /// prompt is no command, what is typed after it is. Without that promise it is one, as
+    /// before (the control).
+    #[tokio::test]
+    async fn only_what_follows_the_first_prompt_is_the_first_command() {
+        for fresh in [true, false] {
+            let out = Shared::default();
+            let (mut keys, mut t) = own_terminal(out.clone());
+            if fresh {
+                t = t.with_fresh_first_command();
+            }
+            // A whole line, and one without its Return. (`quit` first asks what waits.)
+            keys.write_all(b"quit\nqui").unwrap();
+            let early = after_saying(&mut t, &out, PROMPT).await;
+            if !fresh {
+                assert!(matches!(early, Some(Some(Command::Summary))), "the control");
+                continue;
+            }
+            assert!(
+                early.is_none(),
+                "something typed before the prompt was taken"
+            );
+            assert_eq!(out.text(), PROMPT);
+            keys.write_all(b"quit\n").unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(20), t.next()).await;
+            assert!(matches!(got, Ok(Some(Command::Summary))));
+        }
+    }
+
+    /// If the first prompt cannot be shown, or what waits cannot be discarded, or there is no
+    /// terminal, no command is taken and the session ends.
+    #[tokio::test]
+    async fn a_first_prompt_that_cannot_be_made_fresh_ends_the_session() {
+        use std::os::fd::AsRawFd;
+        let not_a_terminal = std::fs::File::open("/dev/null").unwrap();
+        for fd in [Some(not_a_terminal.as_raw_fd()), None] {
+            let mut t = terminal("peers\npeers\n").with_fresh_first_command();
+            t.prompt = true;
+            t.paste_terminal = fd;
+            assert!(t.next().await.is_none());
+            assert!(t.next().await.is_none(), "it stays ended");
+            assert!(
+                printed(&t).contains("no command was taken"),
+                "{}",
+                printed(&t)
+            );
+        }
+        let (mut keys, t) = own_terminal(Broken);
+        let mut t = t.with_fresh_first_command();
+        keys.write_all(b"quit\n").unwrap();
+        assert!(t.next().await.is_none());
     }
 
     /// If what waits on the terminal cannot be discarded, the pairing is dropped and the

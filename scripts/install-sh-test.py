@@ -264,14 +264,19 @@ class Installs(unittest.TestCase):
             self.assertNotIn("Installed, but not started.", r.stdout)
             self.assert_clean(c)
 
-    def test_a_staging_folder_that_stays_starts_nothing(self):
-        c = Case()
-        write_exec(c.bin / "rm", "#!/bin/sh\nexit 1\n")
-        r = c.run()
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stdout.splitlines()[-3:], ["Installed, but not started.", "To start it, paste this line:",
-                                                      f"  {c.dest}/agent-inbox"])
-        self.assertNotIn("first-start", c.ran.read_text())
+    def test_a_staging_folder_not_surely_gone_starts_nothing(self):
+        """It stays; or nothing is to be seen of it, but its removal reported an error; or it stays
+        although no error was reported."""
+        real = shutil.which("rm")
+        for how in ("exit 1", f'{real} "$@"; exit 1', "exit 0"):
+            with self.subTest(how):
+                c = Case()
+                write_exec(c.bin / "rm", f"#!/bin/sh\n{how}\n")
+                r = c.run()
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout.splitlines()[-3:], [
+                    "Installed, but not started.", "To start it, paste this line:", f"  {c.dest}/agent-inbox"])
+                self.assertNotIn("first-start", c.ran.read_text())
 
     def test_a_home_with_a_space_is_quoted_on_the_reopen_line(self):
         c = Case()

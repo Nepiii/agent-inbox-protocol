@@ -1801,15 +1801,24 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
     found
 }
 
-/// Started by the installer (`first-start`), setup ends in the open inbox too, and a line
-/// pasted behind its last answer is no command there. Started by hand, it is one (the control).
+/// Started by the installer (`first-start`), setup ends in the open inbox too. A line pasted
+/// behind its last answer, and one typed while a slow relay is signing in, are no commands
+/// there; what is typed at `inbox>` is. Started by hand, both are commands (the control).
 #[test]
-fn what_is_pasted_during_the_installers_setup_is_no_command() {
+fn what_is_typed_before_the_first_prompt_is_no_command_after_the_install() {
+    use common::front::{Front, Rule};
     let root = scratch("cli-first-start");
     let relay = DevRelay::start(&format!("t-{}-firststart", std::process::id()));
+    let front = Front::start(
+        &relay.url,
+        Rule {
+            login_takes: Some(std::time::Duration::from_secs(3)),
+            ..Rule::default()
+        },
+    );
     let passphrase = "synthetic first-start passphrase";
     let behind = format!("{passphrase}\nsynthetic-pasted-line");
-    for (command, taken) in [("first-start", false), ("setup", true)] {
+    for (command, taken) in [("first-start", 0), ("setup", 2)] {
         let inbox = root.join(command);
         let name = format!("{command}{}", std::process::id());
         let screen = on_a_terminal(
@@ -1819,7 +1828,7 @@ fn what_is_pasted_during_the_installers_setup_is_no_command() {
                 "keep its files?",
                 inbox.to_str().unwrap(),
                 "Relay address: ",
-                &relay.url,
+                &front.base,
                 "Relay invitation (not shown",
                 "",
                 "Your name on the relay: ",
@@ -1828,19 +1837,24 @@ fn what_is_pasted_during_the_installers_setup_is_no_command() {
                 passphrase,
                 "Again, to check",
                 &behind,
-                "if you were sent a block, type      accept",
+                // The last line before the session opens, which then signs in, slowly.
+                "you need only your passphrase and this inbox folder.",
+                "synthetic-typed-line",
+                "inbox> ",
                 "quit",
             ],
         );
         assert!(screen.contains("EXIT 0"), "{command}: {screen}");
-        assert!(
-            screen.contains("Your inbox is ready and open in this window."),
-            "{screen}"
-        );
+        assert!(screen.contains("Your inbox is closed."), "{screen}");
         assert_eq!(
-            screen.contains("Not a command."),
+            screen.matches("Not a command.").count(),
             taken,
             "{command}: {screen}"
+        );
+        let typed = screen.find("synthetic-typed-line").unwrap();
+        assert!(
+            typed < screen.find("Your inbox is ready and open").unwrap(),
+            "typed too late to show anything: {screen}"
         );
     }
 }

@@ -851,8 +851,9 @@ installed and the one line that opens the inbox. Then:
   makes it answer, and nobody asked for that yet.
 
 In a `setup` started this way, whatever was typed or pasted before a question is shown is
-discarded, and again just before the new inbox opens, so a line pasted after the install command
-answers nothing and is no command. That is about input
+discarded, and again once the new inbox shows its first `inbox>`, before a command is read, so a
+line pasted after the install command answers nothing and is no command. If that cannot be done,
+no command is taken, and the program ends with the line that opens the inbox it made. That is about input
 waiting on the terminal; it does not show that a person typed the answer. If the installer cannot
 remove its staging folder, or cannot run the program, it says `Installed, but not started.` with
 the line to paste. The exit code is the program's.
