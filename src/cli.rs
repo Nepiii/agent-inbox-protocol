@@ -934,6 +934,14 @@ impl Secrets for EnvOrTerminal {
 /// ends (an error included). Nothing typed is written anywhere. Not covered: a signal
 /// that ends the process while it waits leaves echo off.
 fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
+    prompt_without_echo_then(prompt, |_| Ok(()))
+}
+
+/// The same, with `ready` called once the question is shown, before the answer is read.
+fn prompt_without_echo_then(
+    prompt: &str,
+    ready: impl Fn(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<String> {
     use std::io::BufRead;
     let tty = std::fs::OpenOptions::new()
         .read(true)
@@ -969,6 +977,7 @@ fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
         ));
     }
     (&tty).write_all(prompt.as_bytes())?;
+    ready(&tty)?;
     let mut line = String::new();
     let read = std::io::BufReader::new(&tty).read_line(&mut line);
     (&tty).write_all(b"\n")?;
@@ -3555,8 +3564,89 @@ pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     lines
 }
 
+/// The three secret variables ([`EnvOrTerminal::from_environment`]): whether any is set, to
+/// whatever value. To be asked before they are taken.
+pub fn secrets_given() -> bool {
+    [
+        Secret::StorePassphrase,
+        Secret::AccountPassword,
+        Secret::RegistrationToken,
+    ]
+    .iter()
+    .any(|secret| std::env::var_os(secret.variable()).is_some())
+}
+
+/// Whether this process is in the foreground of its controlling terminal, with standard
+/// input, output and error all on that same terminal.
+#[cfg(unix)]
+pub fn whole_foreground_terminal() -> bool {
+    // tcgetpgrp answers only for the caller's controlling terminal, and fails (ENOTTY) for
+    // any other terminal and for anything that is not one.
+    // SAFETY: both calls only ask.
+    [0, 1, 2]
+        .iter()
+        .all(|fd| unsafe { libc::tcgetpgrp(*fd) == libc::getpgrp() })
+}
+
+/// How the installer's last screen ends ([`first_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstStart {
+    /// Nothing is in the default folder: setup starts.
+    Setup,
+    /// Something is there already, or could not be looked at: nothing starts.
+    AlreadyThere,
+    /// No terminal of the person's own, or secrets came with the environment: nothing starts.
+    Unattended,
+}
+
+/// What the installer's `first-start` does. An inbox that is there is never opened by it:
+/// opening makes it answer, and nobody asked for that.
+pub fn first_start(terminal: bool, secrets: bool, dir: Option<&Path>) -> FirstStart {
+    let Some(dir) = dir.filter(|_| terminal && !secrets) else {
+        return FirstStart::Unattended;
+    };
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FirstStart::Setup,
+        _ => FirstStart::AlreadyThere,
+    }
+}
+
+/// The installer's last lines, from the program it installed. `program` is its line.
+pub fn first_start_lines(start: FirstStart, program: &str) -> String {
+    match start {
+        FirstStart::Setup => format!(
+            "Installed.\nAnother day, in any window, this one line opens your inbox:\n  {program}\nNow let's make your inbox.\n\nAgent Inbox: your agent asks another person's inbox,\nand they decide what is answered.\nYou have no inbox yet. Let's make one. To stop, press Control-C.\n"
+        ),
+        FirstStart::AlreadyThere => format!(
+            "Installed. Nothing was started.\nTo open your inbox, paste this line:\n  {program}\n"
+        ),
+        FirstStart::Unattended => format!(
+            "Installed. Nothing was started.\nTo open your inbox, run this line in a terminal:\n  {program}\n"
+        ),
+    }
+}
+
 /// The owner's terminal for `setup`: questions on `/dev/tty`, answers from it.
-pub struct TerminalSetup;
+pub struct TerminalSetup {
+    /// The installer started this: what was typed or pasted before a question is shown is
+    /// discarded, so that a line pasted after the install line answers nothing.
+    pub fresh: bool,
+}
+
+impl TerminalSetup {
+    /// After a question is on the screen, before its answer is read.
+    fn ready(&self, tty: &std::fs::File) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if self.fresh {
+            use std::os::fd::AsRawFd;
+            if !discarded_waiting_input(tty.as_raw_fd()) {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let _ = tty;
+        Ok(())
+    }
+}
 
 impl SetupIo for TerminalSetup {
     fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
@@ -3567,6 +3657,7 @@ impl SetupIo for TerminalSetup {
             .open("/dev/tty")?;
         (&tty).write_all(prompt.as_bytes())?;
         (&tty).flush()?;
+        self.ready(&tty)?;
         let mut line = String::new();
         if std::io::BufReader::new(&tty).read_line(&mut line)? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -3575,7 +3666,7 @@ impl SetupIo for TerminalSetup {
     }
 
     fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
-        prompt_without_echo(prompt)
+        prompt_without_echo_then(prompt, |tty| self.ready(tty))
     }
 
     fn say(&mut self, line: &str) {
@@ -7881,6 +7972,8 @@ For scripts and agent harnesses:
                                   run by the installer only: the staged program puts
                                   itself in <dir>, which must not exist, once its two
                                   files match the SHA-256 given (no --dir; not as root)
+  first-start                     run by the installer only: says how to open the inbox,
+                                  and starts setup when there is a person and no inbox
   pair accept and pair confirm, without a file, read standard input. Without an owner
   terminal (--json, --non-interactive), give them --code <25 digits> (the code the
   sender gave over a channel that authenticates them) or --trust-channel (the file's
@@ -8275,6 +8368,19 @@ pub const SELF_INSTALL: CliCommand = CliCommand {
     about: "run by the installer only, never as root: the staged program checks its own staging folder and the destination's folders, copies its two files next to the destination and checks their SHA-256 against the ones given, runs the copy once, and puts it in place with an exclusive rename; refuses an existing destination",
 };
 
+/// `first-start`, the installer's last step (Decision 016): no `--dir`, no option.
+pub const FIRST_START: CliCommand = CliCommand {
+    path: &["first-start"],
+    operand: None,
+    dir: false,
+    endpoint_only: true,
+    options: &[],
+    modes: false,
+    stdin: None,
+    json: &[],
+    about: "run by the installer only, once the program is in place: says that it is installed and the line that opens the inbox; starts setup only in the foreground of a terminal, with no secret in the environment and nothing in the default folder yet; never opens an inbox that is there",
+};
+
 /// The exit codes, as `Exit` defines them; 0 is success.
 pub const EXIT_CODES: &[(u8, &str)] = &[
     (0, "done"),
@@ -8357,7 +8463,11 @@ pub fn help_json() -> Value {
         "commands": COMMANDS
             .iter()
             .map(|c| (c, c.dir))
-            .chain([(&BRIDGE, false), (&SELF_INSTALL, false)])
+            .chain([
+                (&BRIDGE, false),
+                (&SELF_INSTALL, false),
+                (&FIRST_START, false),
+            ])
             .filter(|(c, _)| here(c.endpoint_only))
             .map(|(c, dir)| command(c, dir))
             .collect::<Vec<_>>(),
@@ -12790,8 +12900,9 @@ mod tests {
             .to_string();
         assert_eq!(help["platform"], std::env::consts::OS);
         if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert_eq!(listed.len(), COMMANDS.len() + 2);
+            assert_eq!(listed.len(), COMMANDS.len() + 3);
             assert!(listed.contains(&"bridge".to_owned()));
+            assert!(listed.contains(&"first-start".to_owned()));
             assert!(listed.contains(&"self-install".to_owned()));
             assert!(run_options.contains("--agent-endpoint"));
         } else {
@@ -12799,6 +12910,7 @@ mod tests {
             assert_eq!(listed.len(), COMMANDS.len());
             assert!(!listed.contains(&"bridge".to_owned()));
             assert!(!listed.contains(&"self-install".to_owned()));
+            assert!(!listed.contains(&"first-start".to_owned()));
             assert!(!run_options.contains("--agent-endpoint"));
         }
         assert_eq!(

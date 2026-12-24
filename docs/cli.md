@@ -40,6 +40,7 @@ agent-inbox --dir <directory> templates                     # the templates, num
 agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>  # run by the installer only (below)
+agent-inbox first-start                                     # run by the installer only (below)
 ```
 
 The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
@@ -831,6 +832,25 @@ directory and writing the harness's configuration by hand:
   same name. `connect` prints the lookup (`codex mcp get agent-inbox`) and the add as two
   separate commands, the add with that warning. Without `--user-wide` it prints nothing to
   run, and exits 1.
+
+## After the install: `first-start`
+
+`agent-inbox first-start` is what the one-command installer runs last, by the installed program's
+full path, once its own staging folder is gone. It takes nothing, and prints that the program is
+installed and the one line that opens the inbox. Then:
+
+- **It starts `setup`** only when all of this is so: standard input, output and error are this
+  window's own terminal, and the program is in its foreground; none of the three secret variables
+  is set, not even to nothing; and nothing at all is at `~/agent-inbox`.
+- **Otherwise it starts nothing** and exits 0. An inbox that is there is never opened: opening it
+  makes it answer, and nobody asked for that yet.
+
+In a `setup` started this way, whatever was typed or pasted before a question is shown is
+discarded, and again just before the new inbox opens, so a line pasted after the install command
+answers nothing and is no command. That is about input
+waiting on the terminal; it does not show that a person typed the answer. If the installer cannot
+remove its staging folder, or cannot run the program, it says `Installed, but not started.` with
+the line to paste. The exit code is the program's.
 
 ## Installing itself: `self-install`
 

@@ -28,12 +28,21 @@ PLATFORMS = {"macos-arm64": ("Darwin", "arm64"), "linux-x86_64": ("Linux", "x86_
 PIN = {"macos-arm64": "SHA256_MACOS_ARM64", "linux-x86_64": "SHA256_LINUX_X86_64",
        "linux-aarch64": "SHA256_LINUX_AARCH64", "linux-x86_64-musl": "SHA256_LINUX_X86_64_MUSL"}
 # The stand-in for the program: `self-install --to <dir>` makes <dir> from its own staging folder
-# when FAKE_SELF is ok, and otherwise refuses the way the program does (one bracketed line).
+# when FAKE_SELF is ok, and otherwise refuses the way the program does (one bracketed line);
+# with `noexec`, what it installs cannot be run. `first-start` says by which path it was run and
+# whether a staging folder is still there, and ends with FAKE_FIRST.
 PROGRAM = """#!/bin/sh
 echo "run $*" >> "$RAN"
+if [ "$1" = first-start ]; then
+  [ $# -eq 1 ] || exit 2
+  for left in "$HOME"/.aip-install.*; do [ ! -e "$left" ] || echo "STAGING LEFT: $left"; done
+  echo "first-start by $0"
+  exit "${FAKE_FIRST:-0}"
+fi
 [ "$1" = self-install ] && [ "$2" = --to ] || exit 2
 case "$FAKE_SELF" in
   ok) mkdir "$3" && cp "$(dirname "$0")/agent-inbox" "$(dirname "$0")/THIRD-PARTY-NOTICES" "$3/" ;;
+  noexec) mkdir "$3" && cp "$(dirname "$0")/agent-inbox" "$3/" && chmod 600 "$3/agent-inbox" ;;
   bracket) echo "agent-inbox: a folder above $3 can be written by others; nothing was installed [parent-unsafe]" >&2; exit 1 ;;
   *) echo "something went wrong" >&2; exit 1 ;;
 esac
@@ -176,14 +185,12 @@ class Installs(unittest.TestCase):
             "Agent Inbox 9.8.7 for Linux (x86_64)",
             "Downloaded. Checking it…",
             f"Matches the SHA-256 this installer pins for {TAG}.",
-            "Installed.",
-            "Next, in this window:  agent-inbox setup",
-            "Another day, in a new window, this one line opens your inbox:",
-            f"  {c.dest}/agent-inbox"])
+            f"first-start by {c.dest}/agent-inbox"])
         self.assertEqual(r.stderr, "")
         self.assertEqual(sorted(p.name for p in c.dest.iterdir()), ["THIRD-PARTY-NOTICES", "agent-inbox"])
         self.assertEqual(c.ran.read_text().split(), ["run", "self-install", "--to", str(c.dest),
-                                                     "--program-sha256", PROGRAM_SHA, "--notices-sha256", NOTICES_SHA])
+                                                     "--program-sha256", PROGRAM_SHA, "--notices-sha256", NOTICES_SHA,
+                                                     "run", "first-start"])
         self.assert_clean(c)
 
     def test_curl_is_https_only_and_reads_no_config(self):
@@ -234,7 +241,7 @@ class Installs(unittest.TestCase):
         c = Case()
         r = c.run(env_extra={"TAR_OPTIONS": "--exclude=agent-inbox", "TAPE": "/nonexistent"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Installed.", r.stdout)
+        self.assertIn("first-start by", r.stdout)
 
     def test_every_platform(self):
         for platform, label in (("macos-arm64", "macOS (Apple silicon)"), ("linux-aarch64", "Linux (aarch64)")):
@@ -248,14 +255,34 @@ class Installs(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"/{TAG}/agent-inbox-{TAG}-linux-x86_64-musl.tar", c.log.read_text())
 
+    def test_the_programs_end_is_the_installers(self):
+        """Setup may stop, or the person may: the installer ends as the program did."""
+        for code in ("0", "1", "4"):
+            c = Case()
+            r = c.run(env_extra={"FAKE_FIRST": code})
+            self.assertEqual((r.returncode, r.stderr), (int(code), ""))
+            self.assertNotIn("Installed, but not started.", r.stdout)
+            self.assert_clean(c)
+
+    def test_a_staging_folder_that_stays_starts_nothing(self):
+        c = Case()
+        write_exec(c.bin / "rm", "#!/bin/sh\nexit 1\n")
+        r = c.run()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.splitlines()[-3:], ["Installed, but not started.", "To start it, paste this line:",
+                                                      f"  {c.dest}/agent-inbox"])
+        self.assertNotIn("first-start", c.ran.read_text())
+
     def test_a_home_with_a_space_is_quoted_on_the_reopen_line(self):
         c = Case()
         spaced = c.root / "my home"
         c.home.rename(spaced)
         c.home = spaced
-        r = c.run()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines()[-1], f"  '{spaced}/aip/agent-inbox'")
+        r = c.run(self_install="noexec")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.splitlines()[-3:], ["Installed, but not started.", "To start it, paste this line:",
+                                                      f"  '{spaced}/aip/agent-inbox'"])
+        self.assert_clean(c)
 
 
 class Refuses(unittest.TestCase):
@@ -681,7 +708,7 @@ class ThePastedCommand(unittest.TestCase):
                           env_extra={"TMPDIR": str(tmp)})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("left: none", r.stdout)
-                self.assertIn("Installed.", r.stdout)
+                self.assertIn(f"first-start by {c.home}/aip/agent-inbox", r.stdout)
                 self.assertIn(f"PATH={c.home}/aip:", r.stdout)
                 self.nothing_left(c, tmp)
 
