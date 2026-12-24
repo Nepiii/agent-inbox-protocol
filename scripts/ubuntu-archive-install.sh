@@ -30,8 +30,10 @@ write_config() {
         http://ports.ubuntu.com/ubuntu-ports/ 2 ;;
     *) fail "no Ubuntu archive is listed here for '$arch'" ;;
   esac > "$dir/mirrors.txt"
+  # No arch= here: it would shut out the build variant a runner uses (amd64v3 on 26.04), and
+  # the package it already has would count as a downgrade.
   for suite in "$release" "$release-updates" "$release-security"; do
-    echo "deb [arch=$arch signed-by=$key] mirror+file:$dir/mirrors.txt $suite main universe"
+    echo "deb [signed-by=$key] mirror+file:$dir/mirrors.txt $suite main universe"
   done > "$dir/ubuntu.list"
   mkdir -p "$dir/lists/partial"
   cat > "$dir/apt.conf" <<CONF
@@ -76,6 +78,6 @@ trap 'sudo rm -rf "$dir"' EXIT
 chmod 755 "$dir" # apt drops to its own user to fetch
 write_config "$dir" "$VERSION_CODENAME" "$(dpkg --print-architecture)"
 sudo apt-get -c "$dir/apt.conf" update -q --error-on=any
-sudo apt-get -c "$dir/apt.conf" install -y --no-install-recommends "$@"
 apt-cache -c "$dir/apt.conf" policy "$@"
+sudo apt-get -c "$dir/apt.conf" install -y --no-install-recommends "$@"
 for package in "$@"; do check_origin "$dir" "$package"; done
