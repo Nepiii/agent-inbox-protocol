@@ -22,6 +22,8 @@ REPO = "example-owner/example-repo"
 RUN = 1000001
 WORKFLOW_ID = 4242
 RELEASE_ID = 4343
+TAG, COMMIT, TAG_OBJECT = "v0.1.2", "c" * 40, "d" * 40
+NO_TAG = {"tag": "", "tag_object": "", "commit": ""}
 
 
 def script(marker):
@@ -46,6 +48,28 @@ def release_run(**changes):
     """A dry run of the release workflow, on the push of a commit to main."""
     return run_record(**{"event": "push", "head_branch": "main", "workflow_id": RELEASE_ID,
                          "path": ".github/workflows/release.yml", **changes})
+
+
+def tag_run(**changes):
+    """A version tag's release run whose macOS job got no runner, as on 2026-12-24."""
+    return release_run(**{"head_branch": TAG, "head_sha": COMMIT, "conclusion": "failure", **changes})
+
+
+def tag_answers(attempts=("a-person",), earlier=None, ref=None, target=None):
+    """The API's further answers for a tag's run: the tag, and each attempt (who asked for it,
+    its jobs: `earlier` gives those of an earlier attempt that differ)."""
+    base = f"/repos/{REPO}"
+    answers = {
+        f"{base}/git/ref/tags/{TAG}": {"ref": "refs/tags/" + TAG, "object": {"type": "tag", "sha": TAG_OBJECT}, **(ref or {})},
+        f"{base}/git/tags/{TAG_OBJECT}": {"tag": TAG, "object": {"type": "commit", "sha": COMMIT, **(target or {})}},
+    }
+    for n, who in enumerate(attempts, 1):
+        path = f"{base}/actions/runs/{RUN}/attempts/{n}"
+        answers[path] = {"id": RUN, "run_attempt": n, "triggering_actor": who if who is None else {"login": who}}
+        if n < len(attempts):
+            listed = (earlier or {}).get(n, release_jobs())
+            answers[path + "/jobs"] = {"total_count": len(listed), "jobs": listed}
+    return answers
 
 
 def release_jobs(macos=None, release=None):
@@ -75,9 +99,10 @@ def macos_job(**changes):
 class Api:
     """A stand-in for the API: fixed answers by path, and a log of every request."""
 
-    def __init__(self, run, jobs, page_size=100, count=lambda page, real: real):
+    def __init__(self, run, jobs, page_size=100, count=lambda page, real: real, more=None):
         """`count(page, real)` is the total_count the API gives on that page (None: none)."""
         self.run, self.jobs, self.page_size, self.count = run, jobs, page_size, count
+        self.more = more or {}
         self.log = []
         api = self
 
@@ -96,6 +121,8 @@ class Api:
             def do_GET(self):
                 api.log.append(("GET", self.path))
                 path, _, query = self.path.partition("?")
+                if path in api.more:
+                    return self.answer(200, copy.deepcopy(api.more[path]))
                 for file, workflow_id in (("macos.yml", WORKFLOW_ID), ("release.yml", RELEASE_ID)):
                     if path == f"/repos/{REPO}/actions/workflows/{file}":
                         return self.answer(200, {"id": workflow_id, "path": ".github/workflows/" + file})
@@ -143,8 +170,8 @@ def execute(code, api, env):
 
 
 class Decide(unittest.TestCase):
-    def decide(self, run, jobs, switch="", run_id=str(RUN), page_size=100, count=lambda page, real: real):
-        api = Api(run, jobs, page_size, count)
+    def decide(self, run, jobs, switch="", run_id=str(RUN), page_size=100, count=lambda page, real: real, more=None):
+        api = Api(run, jobs, page_size, count, more)
         try:
             r, outputs, summary = execute(script("POLICY"), api, {"RUN_ID": run_id, "SWITCH": switch})
         finally:
@@ -156,7 +183,7 @@ class Decide(unittest.TestCase):
 
     def test_a_macos_job_with_no_runner_is_eligible(self):
         outputs, text = self.decide(run_record(), [macos_job()])
-        self.assertEqual(outputs, {"eligible": "true", "authorized": "false", "run_id": str(RUN), "attempt": "1"})
+        self.assertEqual(outputs, {"eligible": "true", "authorized": "false", "run_id": str(RUN), "attempt": "1", **NO_TAG})
         self.assertIn("got no runner", text)
         self.assertIn("901 s", text)
         self.assertIn("a person should re-run its failed jobs (retry switch off)", text)
@@ -179,7 +206,7 @@ class Decide(unittest.TestCase):
                          ["    if: needs.decide.outputs.authorized == 'true'"])
         self.assertIn("\n    needs: decide\n", retry)
         # Only the retry job may write; the workflow and the decide job read at most.
-        grants = [n for n, l in enumerate(WORKFLOW.splitlines()) if l.strip() == "actions: write"]
+        grants = [n for n, l in enumerate(WORKFLOW.splitlines()) if l.strip().endswith(": write")]
         self.assertEqual(len(grants), 1)
         self.assertLess(WORKFLOW[:WORKFLOW.index("\n  retry:\n")].count("\n"), grants[0])
         self.assertIn("\npermissions: {}\n", WORKFLOW)
@@ -239,10 +266,91 @@ class Decide(unittest.TestCase):
         outputs, _ = self.decide(release_run(), release_jobs())
         self.assertEqual((outputs["eligible"], outputs["authorized"]), ("true", "false"), "the switch is off")
 
-    def test_a_release_run_that_is_not_a_dry_run_on_main_is_never_retried(self):
+    def tag(self, attempts=("a-person",), run=None, jobs=None, **answers):
+        outputs, text = self.decide(tag_run(run_attempt=len(attempts), **(run or {})), release_jobs() if jobs is None else jobs,
+                                    switch="on", more=tag_answers(attempts, **answers))
+        self.assertEqual(outputs["eligible"], outputs["authorized"])
+        return outputs["authorized"], text
+
+    def test_a_version_tags_run_is_retried_at_most_twice_whoever_pressed_before(self):
+        bot = "github-actions[bot]"
+        for attempts, expected in [
+            (("a-person",), "true"),
+            (("a-person", bot), "true"),
+            (("a-person", bot, bot), "false"),
+            # A person's own re-runs do not use the two retries up, and do not renew them.
+            (("a-person", "a-person", "a-person", "a-person"), "true"),
+            (("a-person", "a-person", "a-person", "a-person", bot), "true"),
+            (("a-person", "a-person", "a-person", "a-person", bot, bot), "false"),
+            (("a-person", bot, bot, "a-person"), "false"),
+            # The first attempt is the push of the tag, whoever pushed it: never a retry.
+            ((bot, bot), "true"),
+            (("a-person",) * 20, "true"),
+            (("a-person",) * 21, "false"),
+        ]:
+            authorized, text = self.tag(attempts)
+            self.assertEqual(authorized, expected, f"{attempts}: {text}")
+        _, text = self.tag(("a-person", bot, bot))
+        self.assertIn("it was retried 2 times already; a person re-runs its failed jobs", text)
+        # A candidate's tag as well; and with the switch off, only a report.
+        name = "v0.2.0-rc.1"
+        more = {k.replace(TAG, name): v for k, v in tag_answers(ref={"ref": "refs/tags/" + name}).items()}
+        for switch, expected in [("on", "true"), ("", "false"), ("On", "false")]:
+            outputs, text = self.decide(tag_run(head_branch=name), release_jobs(), switch=switch, more=more)
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("true", expected), text)
+
+    def test_a_tags_run_is_left_to_a_person_unless_only_the_runner_was_missing(self):
+        real = {"conclusion": "success", "runner_id": 7, "runner_name": "GitHub Actions 7", "steps": [{"name": "x"}]}
+        failed = {**real, "conclusion": "failure"}
+        two = ("a-person", "a-person")
+        for case, arguments in {
+            "the run was cancelled": {"run": {"conclusion": "cancelled"}},
+            "the run timed out": {"run": {"conclusion": "timed_out"}},
+            "the run succeeded": {"run": {"conclusion": "success"}},
+            "the run is not completed": {"run": {"status": "in_progress", "conclusion": None}},
+            "started by hand on the tag": {"run": {"event": "workflow_dispatch"}},
+            "from a fork": {"run": {"head_repository": {"full_name": "someone/fork"}}},
+            "the macOS job ran and failed": {"jobs": release_jobs(macos=failed)},
+            "the macOS job was cancelled with a step begun": {"jobs": release_jobs(macos={"steps": [{"name": "x"}]})},
+            "the release job ran": {"jobs": release_jobs(release=real)},
+            "the release job failed": {"jobs": release_jobs(release=failed)},
+            "the release job ran in an earlier attempt": {"attempts": two, "answers": {"earlier": {1: release_jobs(release=real)}}},
+            "the release job failed in an earlier attempt": {"attempts": two, "answers": {"earlier": {1: release_jobs(release=failed)}}},
+            "no release job in an earlier attempt": {"attempts": two, "answers": {"earlier": {1: []}}},
+            "a Linux job failed too": {"jobs": release_jobs() + [macos_job(name="another linux job", conclusion="failure", runner_id=8)]},
+            "nobody named for an attempt": {"attempts": ("a-person", None)},
+            "an empty name for an attempt": {"attempts": ("a-person", "")},
+            "the tag now points at another commit": {"answers": {"target": {"sha": "e" * 40}}},
+            "the tag points at no commit": {"answers": {"target": {"type": "tree"}}},
+            "a lightweight tag": {"answers": {"ref": {"object": {"type": "commit", "sha": COMMIT}}}},
+            "another tag's answer": {"answers": {"ref": {"ref": "refs/tags/v0.1.20"}}},
+            "the run names no commit": {"run": {"head_sha": None}, "answers": {"target": {"sha": None}}},
+        }.items():
+            answers = arguments.pop("answers", {})
+            authorized, text = self.tag(**arguments, **answers)
+            self.assertEqual(authorized, "false", f"{case}: {text}")
+            if case == "a lightweight tag":
+                self.assertIn("the version tag is not an annotated tag", text)
+        # A branch named like a version, or a tag that is gone: there is no such tag to read.
+        outputs, text = self.decide(tag_run(), release_jobs(), switch="on", more={})
+        self.assertEqual(outputs["authorized"], "false")
+        self.assertIn("the version tag could not be read (HTTP 404)", text)
+        # Names that are not a version's.
+        for name in ("v1", "v0.1.2-beta", "v0.1.2/x", "xv0.1.2", "v0.1.2\n", "V0.1.2", None, ""):
+            outputs, text = self.decide(tag_run(head_branch=name), release_jobs(), switch="on", more=tag_answers())
+            self.assertEqual(outputs["authorized"], "false", f"{name!r}: {text}")
+            self.assertIn("neither to main nor of a version tag", text)
+        # Only the release workflow has a tag's run.
+        _, text = self.decide(run_record(event="push", head_branch=TAG, head_sha=COMMIT, conclusion="failure"), [macos_job()],
+                              switch="on", more=tag_answers())
+        self.assertIn("neither to main nor of a version tag", text)
+        # The same shapes, whole (control).
+        self.assertEqual(self.tag(two)[0], "true")
+
+    def test_a_release_run_that_is_neither_on_main_nor_a_tags_is_never_retried(self):
         real = {"conclusion": "success", "runner_id": 7, "runner_name": "GitHub Actions 7", "steps": [{"name": "x"}]}
         cases = {
-            "a tag's run": (release_run(head_branch="v0.1.2"), release_jobs()),
+            "another branch's run": (release_run(head_branch="feature"), release_jobs()),
             "a pull request's dry run": (release_run(event="pull_request", head_branch="notes"), release_jobs()),
             "a manual run": (release_run(event="workflow_dispatch"), release_jobs()),
             "the release job ran": (release_run(), release_jobs(release=real)),
@@ -256,8 +364,7 @@ class Decide(unittest.TestCase):
         for case, (run, jobs) in cases.items():
             outputs, text = self.decide(run, jobs, switch="on")
             self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
-        _, text = self.decide(release_run(head_branch="v0.1.2"), release_jobs(), switch="on")
-        self.assertIn("a release run is run again only by a person", text)
+        self.assertIn("the release job was not skipped", self.decide(release_run(), release_jobs(release=real), switch="on")[1])
 
     def test_missing_or_doubled_data_is_never_evidence_of_no_runner(self):
         """Each field must be there with exactly the value GitHub gives; one macOS job only."""
@@ -304,7 +411,7 @@ class Decide(unittest.TestCase):
 
     def test_a_run_id_that_is_not_a_number_is_not_used(self):
         outputs, text = self.decide(run_record(), [macos_job()], run_id="1; echo x")
-        self.assertEqual(outputs, {"eligible": "false", "authorized": "false", "run_id": "", "attempt": ""})
+        self.assertEqual(outputs, {"eligible": "false", "authorized": "false", "run_id": "", "attempt": "", **NO_TAG})
         self.assertIn("not a number", text)
 
     def test_skipped_jobs_beside_it_are_expected_and_every_page_is_read(self):
@@ -319,13 +426,76 @@ class Decide(unittest.TestCase):
 
 
 class Retry(unittest.TestCase):
-    def retry(self, run, attempt="1"):
-        api = Api(run, [])
+    def retry(self, run, attempt="1", more=None, **tag):
+        api = Api(run, [], more=more)
         try:
-            r, _, _ = execute(script("RETRY"), api, {"RUN_ID": str(RUN), "ATTEMPT": attempt})
+            r, _, _ = execute(script("RETRY"), api, {"RUN_ID": str(RUN), "ATTEMPT": attempt, "TAG": "", "TAG_OBJECT": "", "COMMIT": "",
+                                                     **{k.upper(): v for k, v in tag.items()}})
         finally:
             api.close()
         return r, api.log
+
+    def test_a_tags_retry_reads_the_tag_and_the_run_again_after_the_decision(self):
+        """The two scripts one after the other, as the workflow runs them: what the first gives
+        is what the second gets, and what changed in between is what the second must see."""
+        api = Api(tag_run(), release_jobs(), more=tag_answers())
+        try:
+            r, given, _ = execute(script("POLICY"), api, {"RUN_ID": str(RUN), "SWITCH": "on"})
+        finally:
+            api.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(given, {"eligible": "true", "authorized": "true", "run_id": str(RUN), "attempt": "1",
+                                 "tag": TAG, "tag_object": TAG_OBJECT, "commit": COMMIT})
+        given = {k: given[k] for k in ("tag", "tag_object", "commit")}
+        base = f"/repos/{REPO}"
+        # Nothing changed: the tag, its object, the run, then the one request.
+        r, log = self.retry(tag_run(), more=tag_answers(), **given)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log, [("GET", f"{base}/git/ref/tags/{TAG}"), ("GET", f"{base}/git/tags/{TAG_OBJECT}"),
+                               ("GET", f"{base}/actions/runs/{RUN}"), ("POST", f"{base}/actions/runs/{RUN}/rerun-failed-jobs")])
+        other = "e" * 40
+        replaced = tag_answers(ref={"object": {"type": "tag", "sha": other}})
+        replaced[f"{base}/git/tags/{other}"] = {"tag": TAG, "object": {"type": "commit", "sha": COMMIT}}
+        no_object = tag_answers()
+        del no_object[f"{base}/git/tags/{TAG_OBJECT}"]
+        for case, run, more, changed in [
+            ("the tag was removed", {}, {}, {}),
+            ("the tag was replaced, on the same commit", {}, replaced, {}),
+            ("the tag became a lightweight one", {}, tag_answers(ref={"object": {"type": "commit", "sha": COMMIT}}), {}),
+            ("the same sha, not as a tag object", {}, tag_answers(ref={"object": {"type": "commit", "sha": TAG_OBJECT}}), {}),
+            ("the tag has no object in the answer", {}, tag_answers(ref={"object": None}), {}),
+            ("the answer is another tag's", {}, tag_answers(ref={"ref": "refs/tags/v0.1.20"}), {}),
+            ("the tag object cannot be read", {}, no_object, {}),
+            ("the tag object names another commit", {}, tag_answers(target={"sha": other}), {}),
+            ("the tag object names no commit", {}, tag_answers(target={"type": "tree"}), {}),
+            ("a person cancelled the run", {"conclusion": "cancelled"}, tag_answers(), {}),
+            ("the run is another tag's", {"head_branch": "v0.1.3"}, tag_answers(), {}),
+            ("the run is of another commit", {"head_sha": other}, tag_answers(), {}),
+            ("the run was not a push", {"event": "workflow_dispatch"}, tag_answers(), {}),
+            ("the run is another workflow's", {"path": ".github/workflows/macos.yml"}, tag_answers(), {}),
+            ("no tag was given", {}, tag_answers(), {"tag": ""}),
+            ("no tag object was given", {}, tag_answers(), {"tag_object": ""}),
+            ("no commit was given", {}, tag_answers(), {"commit": ""}),
+            ("nothing of the tag was given", {}, tag_answers(), dict(NO_TAG)),
+            ("a name that is not a version's", {"head_branch": "v1/../x"}, tag_answers(), {"tag": "v1/../x"}),
+        ]:
+            r, log = self.retry(tag_run(**run), more=more, **{**given, **changed})
+            self.assertNotEqual(r.returncode, 0, case)
+            self.assertIn("nothing asked", r.stderr, case)
+            self.assertNotIn("Traceback", r.stderr, case)
+            self.assertNotIn("POST", [m for m, _ in log], case)
+            if changed and changed != NO_TAG:
+                self.assertEqual(log, [], f"{case}: tag data that is not whole is not used at all")
+        # Another attempt began, or it ended well: not an error, and nothing is asked.
+        for run in ({"run_attempt": 2, "status": "queued", "conclusion": None}, {"run_attempt": 2}, {"status": "in_progress", "conclusion": None}, {"conclusion": "success"}):
+            r, log = self.retry(tag_run(**run), more=tag_answers(), **given)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("nothing asked", r.stdout)
+            self.assertNotIn("POST", [m for m, _ in log])
+
+    def test_a_dry_run_on_main_is_asked_for_again_without_a_tag(self):
+        r, log = self.retry(release_run())
+        self.assertEqual((r.returncode, log[-1][0]), (0, "POST"), r.stderr)
 
     def test_it_reads_again_then_asks_once(self):
         r, log = self.retry(run_record())
