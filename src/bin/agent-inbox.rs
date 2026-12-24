@@ -90,16 +90,14 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         // A `Failure` never carries reply, fact or question text, or a secret. Its class
         // is the exit code (cli::Exit); with --json it is also printed as one JSON object.
-        // Its error code (cli::ERROR_CODES) is printed with it: in brackets after the text,
+        // Its error code (cli::ERROR_CODES) is printed with it: in brackets (cli::refusal_text),
         // unless it is `other`, and as `code` in the JSON object.
         Err(Failure(message, exit, code)) => {
             let line = if cli::requested_mode(&args).json {
                 serde_json::json!({ "error": message, "exit": exit as u8, "code": code })
                     .to_string()
-            } else if code == "other" {
-                format!("agent-inbox: {message}")
             } else {
-                format!("agent-inbox: {message} [{code}]")
+                cli::refusal_text(&message, code)
             };
             // The line is assembled first, then written with one write_all call: standard
             // error is unbuffered, and eprintln! writes each piece of its format on its
@@ -752,18 +750,11 @@ async fn command(
                         // relay that needs one (nothing was registered): that refusal says
                         // itself what to do.
                         if code == "stored-password-unusable"
-                            || why == cli::SETUP_NEEDS_INVITATION
+                            || why == cli::setup_needs_invitation()
                         {
                             return Failure(why, exit, code);
                         }
-                        let end = if why.ends_with('.') { "" } else { "." };
-                        Failure(
-                            format!(
-                                "{why}{end} If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
-                            ),
-                            exit,
-                            code,
-                        )
+                        Failure(cli::setup_stopped(&why, code), exit, code)
                     })?;
                 // Decision 015, 1: its relay password was made here and is kept in the
                 // inbox, under the passphrase.
