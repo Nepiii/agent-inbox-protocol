@@ -1053,7 +1053,7 @@ fn run_json_closes_standard_input_on_an_over_long_line_at_once() {
     b.type_machine(r#"{"command":"peers","id":"p2"}"#);
     // The owner still has control.
     b.type_terminal("peers");
-    b.wait_for(bt, "T| No pairings.");
+    b.wait_for(bt, "T| No contacts yet.");
     std::thread::sleep(std::time::Duration::from_millis(500));
     let text = b.text();
     assert!(
@@ -2751,8 +2751,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     b.type_raw("\x1b[200~y\n\x1b[201~");
     bt = b
-        .wait_for(bt, "Nothing was done: the answer was pasted, not typed")
+        .wait_for(bt, "Nothing was done: the answer was pasted, not typed.")
         .1;
+    bt = b.wait_for(bt, "Type  accept,  paste the block again,").1;
+    bt = b.wait_for(bt, "and type the answer yourself.").1;
     assert!(
         !b.text()
             .contains("Accepted, but the name could not be saved"),

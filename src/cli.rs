@@ -380,7 +380,7 @@ const DROP_READS: usize = 16;
 /// that does not end: a pairing that is being stopped never waits for it.
 #[cfg(unix)]
 fn drop_waiting(mut input: impl std::io::Read) -> Result<(), Failure> {
-    let pasted = || answer_refused("the answer was pasted, not typed: type the answer yourself");
+    let pasted = || answer_refused(ANSWER_PASTED);
     let mut chunk = [0u8; 4096];
     for _ in 0..DROP_READS {
         match input.read(&mut chunk) {
@@ -397,6 +397,16 @@ fn drop_waiting(mut input: impl std::io::Read) -> Result<(), Failure> {
     }
     Err(pasted())
 }
+
+/// A code question's answer that was pasted, as the one-line error says it.
+#[cfg(unix)]
+const ANSWER_PASTED: &str = "the answer was pasted, not typed: type the answer yourself";
+/// Its last words, which the inbox replaces with the command to type.
+const ANSWER_PASTED_HOW: &str = ": type the answer yourself";
+
+/// The inbox has no contact: said when it opens, and by `contacts`.
+const NO_CONTACTS: &str =
+    "No contacts yet.\nTo add one, type:  invite  (or  accept  if you were sent a block)";
 
 /// How a refused answer's one-line error ends.
 const NOTHING_DONE: &str = ", so nothing was done";
@@ -681,11 +691,7 @@ impl PasteTerminal {
             match byte[0] {
                 b'\r' | b'\n' => break Ok(String::from_utf8_lossy(&line).trim().to_owned()),
                 0x04 => break Err(refused("no answer was typed")),
-                0x1b => {
-                    break Err(refused(
-                        "the answer was pasted, not typed: type the answer yourself",
-                    ))
-                }
+                0x1b => break Err(refused(ANSWER_PASTED)),
                 0x7f | 0x08 => {
                     if line.pop().is_some() {
                         self.say("\x08 \x08");
@@ -3127,7 +3133,7 @@ pub async fn setup_questions(
         let typed = if taken {
             io.say("Where should your inbox keep its files?");
             io.ask(&format!(
-                "An inbox is already in {}. For a second inbox, type another folder: ",
+                "An inbox is already in {}.\nFor a second inbox, type another folder: ",
                 inert(&default.to_string_lossy())
             ))
         } else {
@@ -6219,10 +6225,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Err(Failure(why, ..)) => {
                 // The one-line error ends with what this line already begins with.
                 let why = why.strip_suffix(NOTHING_DONE).unwrap_or(&why);
-                self.say(format!(
-                    "Nothing was done: {}.",
-                    why.replacen(": ", ":\n", 1)
-                ));
+                let again = match kind {
+                    crate::pairfile::Kind::Invite => "accept",
+                    crate::pairfile::Kind::Acceptance => "confirm",
+                };
+                self.say(match why.strip_suffix(ANSWER_PASTED_HOW) {
+                    // Back at `inbox> ` without the block: what to type, not only what was
+                    // wrong.
+                    Some(what) => format!(
+                        "Nothing was done: {what}.\nType  {again},  paste the block again,\nand type the answer yourself."
+                    ),
+                    None => format!("Nothing was done: {}.", why.replacen(": ", ":\n", 1)),
+                });
                 None
             }
         }
@@ -6581,7 +6595,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Outcome::Peers(peers) => {
                 if peers.is_empty() {
-                    self.say("No pairings.");
+                    self.say(NO_CONTACTS);
                 }
                 for peer in peers {
                     let id = inert(&peer.pairing_id);
@@ -7343,9 +7357,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             if live.is_empty() && self.setup_hints {
                 self.say(SETUP_CONTACT_HINTS.join("\n"));
             } else if live.is_empty() {
-                self.say(
-                    "No contacts yet.\nTo add one, type:  invite  (or  accept  if you were sent a block)",
-                );
+                self.say(NO_CONTACTS);
             } else {
                 self.say(format!("Your contacts: {}.", live.join(", ")));
             }
@@ -10563,7 +10575,7 @@ mod tests {
         // Stopped at the relay's address (no more answers): the folder was taken by then.
         let _ = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home)).await;
         let question = format!(
-            "An inbox is already in {}. For a second inbox, type another folder: ",
+            "An inbox is already in {}.\nFor a second inbox, type another folder: ",
             first.display()
         );
         assert_eq!(

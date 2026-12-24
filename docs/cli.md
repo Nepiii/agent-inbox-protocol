@@ -52,7 +52,7 @@ ends by opening the inbox it made, in the same terminal.
   pass:
   - the folder (`~/agent-inbox` unless you give another): new, or empty. When
     `~/agent-inbox` already holds an inbox, it is not offered: `setup` says
-    `An inbox is already in <folder>. For a second inbox, type another folder:`, and
+    `An inbox is already in <folder>.` / `For a second inbox, type another folder:`, and
     Return alone asks again;
   - then, after two lines on what a relay is (`Your relay is the service that carries
     your encrypted messages.` / `Its operator gave you the relay's address and, for most
