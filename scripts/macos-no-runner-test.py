@@ -23,6 +23,7 @@ RUN = 1000001
 WORKFLOW_ID = 4242
 RELEASE_ID = 4343
 TAG, COMMIT, TAG_OBJECT = "v0.1.2", "c" * 40, "d" * 40
+NO_TAG = {"tag": "", "tag_object": "", "commit": ""}
 
 
 def script(marker):
@@ -182,7 +183,7 @@ class Decide(unittest.TestCase):
 
     def test_a_macos_job_with_no_runner_is_eligible(self):
         outputs, text = self.decide(run_record(), [macos_job()])
-        self.assertEqual(outputs, {"eligible": "true", "authorized": "false", "run_id": str(RUN), "attempt": "1"})
+        self.assertEqual(outputs, {"eligible": "true", "authorized": "false", "run_id": str(RUN), "attempt": "1", **NO_TAG})
         self.assertIn("got no runner", text)
         self.assertIn("901 s", text)
         self.assertIn("a person should re-run its failed jobs (retry switch off)", text)
@@ -205,7 +206,7 @@ class Decide(unittest.TestCase):
                          ["    if: needs.decide.outputs.authorized == 'true'"])
         self.assertIn("\n    needs: decide\n", retry)
         # Only the retry job may write; the workflow and the decide job read at most.
-        grants = [n for n, l in enumerate(WORKFLOW.splitlines()) if l.strip() == "actions: write"]
+        grants = [n for n, l in enumerate(WORKFLOW.splitlines()) if l.strip().endswith(": write")]
         self.assertEqual(len(grants), 1)
         self.assertLess(WORKFLOW[:WORKFLOW.index("\n  retry:\n")].count("\n"), grants[0])
         self.assertIn("\npermissions: {}\n", WORKFLOW)
@@ -410,7 +411,7 @@ class Decide(unittest.TestCase):
 
     def test_a_run_id_that_is_not_a_number_is_not_used(self):
         outputs, text = self.decide(run_record(), [macos_job()], run_id="1; echo x")
-        self.assertEqual(outputs, {"eligible": "false", "authorized": "false", "run_id": "", "attempt": ""})
+        self.assertEqual(outputs, {"eligible": "false", "authorized": "false", "run_id": "", "attempt": "", **NO_TAG})
         self.assertIn("not a number", text)
 
     def test_skipped_jobs_beside_it_are_expected_and_every_page_is_read(self):
@@ -425,13 +426,76 @@ class Decide(unittest.TestCase):
 
 
 class Retry(unittest.TestCase):
-    def retry(self, run, attempt="1"):
-        api = Api(run, [])
+    def retry(self, run, attempt="1", more=None, **tag):
+        api = Api(run, [], more=more)
         try:
-            r, _, _ = execute(script("RETRY"), api, {"RUN_ID": str(RUN), "ATTEMPT": attempt})
+            r, _, _ = execute(script("RETRY"), api, {"RUN_ID": str(RUN), "ATTEMPT": attempt, "TAG": "", "TAG_OBJECT": "", "COMMIT": "",
+                                                     **{k.upper(): v for k, v in tag.items()}})
         finally:
             api.close()
         return r, api.log
+
+    def test_a_tags_retry_reads_the_tag_and_the_run_again_after_the_decision(self):
+        """The two scripts one after the other, as the workflow runs them: what the first gives
+        is what the second gets, and what changed in between is what the second must see."""
+        api = Api(tag_run(), release_jobs(), more=tag_answers())
+        try:
+            r, given, _ = execute(script("POLICY"), api, {"RUN_ID": str(RUN), "SWITCH": "on"})
+        finally:
+            api.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(given, {"eligible": "true", "authorized": "true", "run_id": str(RUN), "attempt": "1",
+                                 "tag": TAG, "tag_object": TAG_OBJECT, "commit": COMMIT})
+        given = {k: given[k] for k in ("tag", "tag_object", "commit")}
+        base = f"/repos/{REPO}"
+        # Nothing changed: the tag, its object, the run, then the one request.
+        r, log = self.retry(tag_run(), more=tag_answers(), **given)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log, [("GET", f"{base}/git/ref/tags/{TAG}"), ("GET", f"{base}/git/tags/{TAG_OBJECT}"),
+                               ("GET", f"{base}/actions/runs/{RUN}"), ("POST", f"{base}/actions/runs/{RUN}/rerun-failed-jobs")])
+        other = "e" * 40
+        replaced = tag_answers(ref={"object": {"type": "tag", "sha": other}})
+        replaced[f"{base}/git/tags/{other}"] = {"tag": TAG, "object": {"type": "commit", "sha": COMMIT}}
+        no_object = tag_answers()
+        del no_object[f"{base}/git/tags/{TAG_OBJECT}"]
+        for case, run, more, changed in [
+            ("the tag was removed", {}, {}, {}),
+            ("the tag was replaced, on the same commit", {}, replaced, {}),
+            ("the tag became a lightweight one", {}, tag_answers(ref={"object": {"type": "commit", "sha": COMMIT}}), {}),
+            ("the same sha, not as a tag object", {}, tag_answers(ref={"object": {"type": "commit", "sha": TAG_OBJECT}}), {}),
+            ("the tag has no object in the answer", {}, tag_answers(ref={"object": None}), {}),
+            ("the answer is another tag's", {}, tag_answers(ref={"ref": "refs/tags/v0.1.20"}), {}),
+            ("the tag object cannot be read", {}, no_object, {}),
+            ("the tag object names another commit", {}, tag_answers(target={"sha": other}), {}),
+            ("the tag object names no commit", {}, tag_answers(target={"type": "tree"}), {}),
+            ("a person cancelled the run", {"conclusion": "cancelled"}, tag_answers(), {}),
+            ("the run is another tag's", {"head_branch": "v0.1.3"}, tag_answers(), {}),
+            ("the run is of another commit", {"head_sha": other}, tag_answers(), {}),
+            ("the run was not a push", {"event": "workflow_dispatch"}, tag_answers(), {}),
+            ("the run is another workflow's", {"path": ".github/workflows/macos.yml"}, tag_answers(), {}),
+            ("no tag was given", {}, tag_answers(), {"tag": ""}),
+            ("no tag object was given", {}, tag_answers(), {"tag_object": ""}),
+            ("no commit was given", {}, tag_answers(), {"commit": ""}),
+            ("nothing of the tag was given", {}, tag_answers(), dict(NO_TAG)),
+            ("a name that is not a version's", {"head_branch": "v1/../x"}, tag_answers(), {"tag": "v1/../x"}),
+        ]:
+            r, log = self.retry(tag_run(**run), more=more, **{**given, **changed})
+            self.assertNotEqual(r.returncode, 0, case)
+            self.assertIn("nothing asked", r.stderr, case)
+            self.assertNotIn("Traceback", r.stderr, case)
+            self.assertNotIn("POST", [m for m, _ in log], case)
+            if changed and changed != NO_TAG:
+                self.assertEqual(log, [], f"{case}: tag data that is not whole is not used at all")
+        # Another attempt began, or it ended well: not an error, and nothing is asked.
+        for run in ({"run_attempt": 2, "status": "queued", "conclusion": None}, {"run_attempt": 2}, {"status": "in_progress", "conclusion": None}, {"conclusion": "success"}):
+            r, log = self.retry(tag_run(**run), more=tag_answers(), **given)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("nothing asked", r.stdout)
+            self.assertNotIn("POST", [m for m, _ in log])
+
+    def test_a_dry_run_on_main_is_asked_for_again_without_a_tag(self):
+        r, log = self.retry(release_run())
+        self.assertEqual((r.returncode, log[-1][0]), (0, "POST"), r.stderr)
 
     def test_it_reads_again_then_asks_once(self):
         r, log = self.retry(run_record())

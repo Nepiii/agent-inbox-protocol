@@ -19,13 +19,18 @@ name: macos-no-runner
 #   - the release job must have been skipped in every attempt so far: a run that may have
 #     attested or drafted anything is left to a person;
 #   - the two retries are counted by who asked for each attempt, so that a person's own re-runs
-#     do not use them up.
+#     do not use them up;
+#   - just before it asks, the retry job reads the tag and the run again: the same tag object on
+#     the same commit, and the same failed attempt, or nothing is asked.
+#   To stop a release: the switch stops only what is decided after it, not a retry already
+#   authorized. So also cancel this workflow's runs that are queued or running, and the release
+#   run; then look for an attempt that started meanwhile, and for a draft release.
 # - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, an empty name) and
 #   an empty list of steps, each present in GitHub's answer: missing data shows nothing. That shows that no runner was given; it does not show who cancelled it: a person
 #   who cancels a job still waiting for a runner leaves the same signs. The Product Lead
 #   accepted that a retry may undo such a cancel, bounded at two (Decision 012).
-# - The decide job reads only (actions: read; contents: read, for the tag). It authorizes a retry only if the run is
-#   eligible AND the repository variable MACOS_NO_RUNNER_RETRY is exactly "on" (compared in
+# - The decide job reads only (actions: read; contents: read, for the tag). It authorizes a
+#   retry only if the run is eligible AND the repository variable MACOS_NO_RUNNER_RETRY is exactly "on" (compared in
 #   the script: an Actions expression would ignore case). The retry job, the only one with
 #   actions: write, runs only on that authorization. Unset or any other value: report only,
 #   and no write token is made.
@@ -61,6 +66,9 @@ jobs:
       authorized: ${{ steps.decide.outputs.authorized }}
       run_id: ${{ steps.decide.outputs.run_id }}
       attempt: ${{ steps.decide.outputs.attempt }}
+      tag: ${{ steps.decide.outputs.tag }}
+      tag_object: ${{ steps.decide.outputs.tag_object }}
+      commit: ${{ steps.decide.outputs.commit }}
     steps:
       - name: Decide from the run as the API shows it
         id: decide
@@ -144,7 +152,10 @@ jobs:
               held = named(jobs, prefix)
               return len(held) == 1 and held[0].get("status") == "completed" and held[0].get("conclusion") == "skipped"
 
-          # Why the run is not one of this version tag, as it is now; or "".
+          # A tag's run that is eligible: the tag, its object and its commit, for the retry job.
+          TAG_READ = {"tag": "", "tag_object": "", "commit": ""}
+
+          # Why the run is not one of this version tag, as it is now; or "", and TAG_READ filled.
           def not_this_tag(name, commit):
               try:
                   ref = get(f"/repos/{REPO}/git/ref/tags/{name}")
@@ -154,8 +165,9 @@ jobs:
                   target = get(f"/repos/{REPO}/git/tags/{held['sha']}").get("object") or {}
               except urllib.error.HTTPError as e:
                   return f"the version tag could not be read (HTTP {e.code})"
-              if not commit or target.get("type") != "commit" or target.get("sha") != commit:
+              if not re.fullmatch("[0-9a-f]{40}", str(commit)) or target.get("type") != "commit" or target.get("sha") != commit:
                   return "the version tag does not point at the run's commit"
+              TAG_READ.update(tag=name, tag_object=held["sha"], commit=commit)
               return ""
 
           # Why a tag's run may not be retried after these attempts; or "".
@@ -244,6 +256,8 @@ jobs:
               out.write(f"authorized={'true' if authorized else 'false'}\n")
               out.write(f"run_id={RUN_ID if RUN_ID.isdigit() else ''}\n")
               out.write(f"attempt={attempt if isinstance(attempt, int) else ''}\n")
+              for key, value in TAG_READ.items():
+                  out.write(f"{key}={value if eligible else ''}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               out.write(line + "\n")
           POLICY
@@ -256,21 +270,26 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      contents: read
     steps:
-      - name: Read the run again, then ask once for its failed jobs to run again
+      - name: Read the tag and the run again, then ask once for its failed jobs to run again
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ needs.decide.outputs.run_id }}
           ATTEMPT: ${{ needs.decide.outputs.attempt }}
+          TAG: ${{ needs.decide.outputs.tag }}
+          TAG_OBJECT: ${{ needs.decide.outputs.tag_object }}
+          COMMIT: ${{ needs.decide.outputs.commit }}
         run: |
           python3 -I - <<'RETRY'
-          import json, os, sys, urllib.error, urllib.request
+          import json, os, re, sys, urllib.error, urllib.request
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["REPO"]
           RUN_ID = os.environ["RUN_ID"]
           ATTEMPT = os.environ["ATTEMPT"]
+          TAG, TAG_OBJECT, COMMIT = (os.environ[k] for k in ("TAG", "TAG_OBJECT", "COMMIT"))
           if not (RUN_ID.isdigit() and ATTEMPT.isdigit()):
               sys.exit("no run or attempt to act on")
 
@@ -286,14 +305,38 @@ jobs:
               except urllib.error.HTTPError as e:
                   return e.code, None
 
+          def stop(why):
+              sys.exit(f"run {RUN_ID}: {why}; nothing asked")
+
+          # A tag's run: the tag must still be the very object that was decided on, on the same
+          # commit. The jobs that run again would not notice: the plan that read the tag stays.
+          tagged = bool(TAG or TAG_OBJECT or COMMIT)
+          if tagged:
+              if not (re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?", TAG) and all(re.fullmatch("[0-9a-f]{40}", x) for x in (TAG_OBJECT, COMMIT))):
+                  stop("the tag it was decided on is not given whole")
+              status, ref = call("GET", f"/repos/{REPO}/git/ref/tags/{TAG}")
+              if status != 200 or not ref or ref.get("ref") != "refs/tags/" + TAG or (ref.get("object") or {}).get("type") != "tag" or ref["object"].get("sha") != TAG_OBJECT:
+                  stop(f"the version tag is not as it was when this was decided (HTTP {status})")
+              status, held = call("GET", f"/repos/{REPO}/git/tags/{TAG_OBJECT}")
+              target = (held or {}).get("object") or {}
+              if status != 200 or target.get("type") != "commit" or target.get("sha") != COMMIT:
+                  stop(f"the version tag does not point at the commit this was decided on (HTTP {status})")
+
           # Just before the call: the run must still be completed, without success, at the
           # attempt that was decided on. A person's re-run in between changes that.
           status, run = call("GET", f"/repos/{REPO}/actions/runs/{RUN_ID}")
           if status != 200 or not run:
               sys.exit(f"run {RUN_ID}: could not be read again (HTTP {status}); nothing asked")
+          release = str(run.get("path", "")).split("@")[0] == ".github/workflows/release.yml"
+          if tagged and not (release and run.get("event") == "push" and run.get("head_branch") == TAG and run.get("head_sha") == COMMIT):
+              stop("it is not the tag's release run this was decided on")
+          if release and not tagged and run.get("head_branch") != "main":
+              stop("a release run that is not on main, and no tag was given")
           if run.get("status") != "completed" or run.get("conclusion") == "success" or str(run.get("run_attempt")) != ATTEMPT:
               print(f"run {RUN_ID}: no longer attempt {ATTEMPT} completed without success; nothing asked")
               sys.exit(0)
+          if tagged and run.get("conclusion") != "failure":
+              stop(f"it ended as {run.get('conclusion')}, not as failure")
           # One call, never repeated.
           status, _ = call("POST", f"/repos/{REPO}/actions/runs/{RUN_ID}/rerun-failed-jobs")
           print(f"run {RUN_ID}, attempt {ATTEMPT}: re-run of its failed jobs asked for (HTTP {status})")
