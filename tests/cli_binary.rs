@@ -425,12 +425,13 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     // Bob's screen says so, in words: who, and what they learn; no request ID or type.
     let (denied, next) = b.wait_for(
         bt,
-        "* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it.",
+        "* A question from pairing-0001 was refused (project example-garden-app):",
     );
     assert!(
         !denied.contains("req-") && !denied.contains("activity.query"),
         "{denied}"
     );
+    let next = b.wait_for(next, "  your permissions do not cover it.").1;
     // What it says if it arrives; nothing is claimed of its delivery.
     bt = b
         .wait_for(
@@ -472,10 +473,13 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
-    a.wait_for(
-        at,
-        "Not done: pairing-0001 is not an active contact (ended, paused or not known). Nothing was sent.",
-    );
+    let next = a
+        .wait_for(
+            at,
+            "Not done: pairing-0001 is not an active contact (ended, paused or not known).",
+        )
+        .1;
+    a.wait_for(next, "Nothing was sent.");
 
     // Both stop cleanly.
     for (owner, mut running) in [("alice", a), ("bob", b)] {
@@ -1604,7 +1608,7 @@ fn setup_makes_an_inbox_by_asking() {
         "",
         "Your name on the relay: ",
         &name,
-        "A passphrase for your inbox",
+        "Type a new passphrase for your inbox",
         "synthetic setup passphrase",
         "Again, to check",
         "synthetic setup passphrase",
@@ -1624,13 +1628,16 @@ fn setup_makes_an_inbox_by_asking() {
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut at = 0;
     for expected in [
-        "Your relay is the service that carries your encrypted messages. Its operator gave you",
-        "the relay's address and, for most relays, a relay invitation that works once.",
+        "Your relay is the service that carries your encrypted messages.",
+        "Its operator gave you the relay's address and, for most relays,",
+        "a relay invitation that works once.",
         &format!("Relay address: {}", relay.url),
         "A relay answered.",
-        "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+        "If you were given no relay invitation, just press Return.",
+        "Relay invitation (not shown as you paste it): ",
         &format!("Your name on the relay: {name}"),
-        "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+        "You will need a passphrase each time you open your inbox.",
+        "Type a new passphrase for your inbox (not shown): ",
         "Again, to check: ",
     ] {
         let found = lines[at..]
@@ -1645,7 +1652,8 @@ fn setup_makes_an_inbox_by_asking() {
         "Your inbox saves the relay password here. Your passphrase unlocks it, so",
         "you need only your passphrase and this inbox folder.",
         "Your inbox is ready and open in this window.",
-        "Closing this window stops your inbox. To open it again, in any window, paste this line:",
+        "Closing this window stops your inbox.",
+        "To open it again, in any window, paste this line:",
         reopen.as_str(),
         "",
         "To add a contact:",
@@ -1658,6 +1666,7 @@ fn setup_makes_an_inbox_by_asking() {
         .unwrap_or_else(|| panic!("no last lines in {screen}"))
         + at;
     assert_eq!(&lines[first..first + last.len()], last, "{screen}");
+    own_lines_within_80(&screen);
     assert!(lines[first + last.len()].starts_with("inbox> "), "{screen}");
     for gone in [
         "setup: done",
@@ -1721,13 +1730,15 @@ fn setup_makes_an_inbox_by_asking() {
         "",
         "Your name on the relay: ",
         &format!("dora{}", std::process::id()),
-        "A passphrase for your inbox",
+        "Type a new passphrase for your inbox",
         "^D",
     ]);
     assert!(screen.contains("EXIT 1"), "{screen}");
     assert!(screen.contains("nothing was made"), "{screen}");
     assert_eq!(
-        screen.matches("A passphrase for your inbox").count(),
+        screen
+            .matches("Type a new passphrase for your inbox")
+            .count(),
         1,
         "asked again: {screen}"
     );
@@ -1811,7 +1822,7 @@ fn setup_keeps_one_secret_for_a_new_account() {
             "",
             "Your name on the relay: ",
             &name,
-            "A passphrase for your inbox",
+            "Type a new passphrase for your inbox",
             passphrase,
             "Again, to check",
             passphrase,
@@ -2046,7 +2057,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         .unwrap()
         .block_on(common::register_without_device(&relay.url, &name, password));
     let folder = inbox.to_str().unwrap();
-    let question = "That name is taken on this relay. Is it an account made for this inbox";
+    let question = "Is it an account made for this inbox";
     let screen = setup_on_a_terminal(
         &root,
         &[
@@ -2071,7 +2082,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             &name,
             "Its full Matrix ID",
             &user_id,
-            "A passphrase for your inbox",
+            "Type a new passphrase for your inbox",
             "synthetic setup passphrase",
             "Again, to check",
             "synthetic setup passphrase",
@@ -2380,6 +2391,48 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
     relay.stop();
 }
 
+/// Every line the program writes of its own is at most 80 characters: a new Terminal window
+/// on a Mac is 80 wide. Not its own: paths to copy, pasted or printed blocks, IDs, a
+/// question's words, and a reason that is shown escaped, on one line.
+fn own_lines_within_80(screen: &str) {
+    let mut long = Vec::new();
+    for line in without_controls(screen).lines() {
+        let line = line.trim_end().trim_start_matches("inbox> ");
+        let other = line.trim_start().starts_with(['/', '\''])
+            || line.contains("keep its files?")
+            || line.contains("setup: done")
+            || line.starts_with("Not done: ")
+            || line.contains(": pairing-")
+            || line.contains(". request ")
+            || line.starts_with("Request ")
+            || line.contains("  | \"")
+            || !line.contains(' ');
+        if line.chars().count() > 80 && !other {
+            long.push(line.to_owned());
+        }
+    }
+    assert!(long.is_empty(), "longer than 80 characters: {long:#?}");
+}
+
+/// The screen without the terminal's own control sequences.
+fn without_controls(screen: &str) -> String {
+    let mut out = String::new();
+    let mut chars = screen.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: up to its final letter.
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Runs the program with no argument on a pseudo-terminal, with `home` as its home folder
 /// and these variables: when the screen shows `wait_for`, `answer` is typed (`^D`: end of
 /// input). Returns the screen and the exit code.
@@ -2561,7 +2614,7 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     assert!(!screen.contains(" --dir "), "{screen}");
     // v0.2.1, A2 and A3: the opening line says what it holds, with no rule count; with
     // neither TMUX nor STY set, no shared-terminal reminder.
-    const SHARED: &str = "This looks like a shared terminal. If an agent can control this window, it can type approvals here.";
+    const SHARED: &str = "This looks like a shared terminal.\r\nIf an agent can control this window, it can type approvals here.";
     assert!(
         screen.contains("Your inbox is open in this window. It holds no facts yet.\r\n"),
         "{screen}"
@@ -2582,7 +2635,7 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
         assert_eq!(screen.matches(SHARED).count(), 1, "{variable}: {screen}");
         assert!(
             screen.contains(&format!(
-                "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)\r\n\r\n{SHARED}\r\ninbox> "
+                "No contacts yet.\r\nTo add one, type:  invite  (or  accept  if you were sent a block)\r\n\r\n{SHARED}\r\ninbox> "
             )),
             "{variable}: {screen}"
         );
@@ -2883,21 +2936,14 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // Bob's line names her and the command that allows her, and nothing of the question.
     a.type_line("ask bob When is the seed order due?");
     at = a
-        .wait_for(
-            at,
-            "Asked bob. No answer yet: bob may need to approve it. It stays open for 60 minutes.",
-        )
+        .wait_for(at, "Asked bob. No answer yet: bob may need to approve it.")
         .1;
-    let (refused, next) = b.wait_for(
-        bt,
-        "* A question from alice was refused: you have not allowed alice to get answers.",
-    );
+    at = a.wait_for(at, "  It stays open for 60 minutes.").1;
+    let (refused, next) = b.wait_for(bt, "* A question from alice was refused:");
     let next = b
-        .wait_for(
-            next,
-            "  To allow it, with each reply waiting for you:  allow alice",
-        )
+        .wait_for(next, "  you have not allowed alice to get answers.")
         .1;
+    let next = b.wait_for(next, "    allow alice").1;
     assert!(
         !refused.contains("req-") && !refused.contains("seed") && !refused.contains("fact.lookup"),
         "{refused}"
@@ -2971,7 +3017,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             screen,
-            "Nothing was allowed, and nothing changed. Some replies to alice can still go out without asking you.",
+            "Some replies to alice can still go out without asking you.",
         )
         .1;
     b.type_line("allow alice --without-asking");
@@ -2982,9 +3028,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             bt,
-            "alice's inbox now gets automatic replies about general, from this 1 fact only.",
+            "alice's inbox now gets automatic replies about general,",
         )
         .1;
+    bt = b.wait_for(bt, "from this 1 fact only.").1;
     a.type_line("ask bob When is the seed order due?");
     at = a.wait_for(at, &asked("bob")).1;
     let (lines, next) = answer_lines(&a, at, "bob", "When is the seed order due?");
@@ -3028,11 +3075,9 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // Going back asks its own question, and review-first holds again.
     b.type_line("allow alice");
     bt = b
-        .wait_for(
-            bt,
-            "Switch alice's inbox back to review-first for general? [y = yes / Return = no]",
-        )
+        .wait_for(bt, "Switch alice's inbox back to review-first for general?")
         .1;
+    bt = b.wait_for(bt, "[y = yes / Return = no]").1;
     b.type_line("y");
     bt = b
         .wait_for(bt, "Replies about general now wait for your review.")
@@ -3053,18 +3098,17 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // is told, with her question and its validity.
     a.type_line("ask bob --minutes 1 When is the seed harvest due?");
     at = a
-        .wait_for(
-            at,
-            "Asked bob. No answer yet: bob may need to approve it. It stays open for 1 minute.",
-        )
+        .wait_for(at, "Asked bob. No answer yet: bob may need to approve it.")
         .1;
+    at = a.wait_for(at, "  It stays open for 1 minute.").1;
     bt = b.wait_for(bt, WAITING).1;
     at = a
         .wait_for(
             at,
-            "* Your question to bob \"When is the seed harvest due?\" got no answer before its time ran out (1 minute).",
+            "* Your question to bob \"When is the seed harvest due?\" got no answer before",
         )
         .1;
+    at = a.wait_for(at, "  its time ran out (1 minute).").1;
     at = a.wait_for(at, "  Ask again if you still need it.").1;
 
     // A rename changes only the name: the pairing ID still works, the new name too.
@@ -3076,11 +3120,11 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.wait_for(0, "Your inbox is closed.");
     // Bob quits with two replies waiting for him (the seed delivery and the last seed
     // order question): asked first. Return stays; y quits.
-    let quit_question =
-        "2 replies to alice are waiting and will be dropped; alice will not be told.";
+    let quit_question = "2 replies to alice are waiting and will be dropped;";
     let quit_choice = "  Review them first, or quit anyway? [y = quit / Return = stay]";
     b.type_line("quit");
     bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, "  alice will not be told.").1;
     bt = b.wait_for(bt, quit_choice).1;
     b.type_line("");
     b.type_line("peers");
@@ -3088,6 +3132,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     assert!(!b.text().contains("Your inbox is closed."), "{}", b.text());
     b.type_line("quit");
     bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, "  alice will not be told.").1;
     bt = b.wait_for(bt, quit_choice).1;
     b.type_line("y");
     b.wait_for(bt, "Your inbox is closed.");
@@ -3112,6 +3157,9 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     );
     let _ = bt;
 
+    own_lines_within_80(&a.text());
+    own_lines_within_80(&b.text());
+    own_lines_within_80(&bob_again.text());
     relay.stop();
 }
 

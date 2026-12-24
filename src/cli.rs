@@ -398,11 +398,21 @@ fn drop_waiting(mut input: impl std::io::Read) -> Result<(), Failure> {
     Err(pasted())
 }
 
+/// How a refused answer's one-line error ends.
+const NOTHING_DONE: &str = ", so nothing was done";
+
 /// A code question's answer that decides nothing, and why.
 #[cfg(unix)]
 fn answer_refused(why: &str) -> Failure {
-    Failure::refused(format!("{why}, so nothing was done")).code("code-mismatch")
+    Failure::refused(format!("{why}{NOTHING_DONE}")).code("code-mismatch")
 }
+
+/// Why a block that did not come as a marked paste is refused, in a one-line error; and the
+/// same as the inbox says it, within 80 characters a line.
+#[cfg(unix)]
+const TYPED_BLOCK: &str = "it was typed, or this terminal does not mark a paste: paste the whole block at once, in a terminal that marks pastes (macOS Terminal, iTerm2 and most Linux terminals do)";
+#[cfg(unix)]
+const TYPED_BLOCK_LINES: &str = "It was typed, or this terminal does not mark a paste.\nPaste the whole block at once, in a terminal that marks pastes\n(macOS Terminal, iTerm2 and most Linux terminals do).";
 
 /// A pipe, both ends closed on exec.
 #[cfg(unix)]
@@ -602,7 +612,7 @@ impl PasteTerminal {
                 break Err(if head.first() == Some(&0x04) {
                     refused("nothing was pasted".into())
                 } else {
-                    refused("it was typed, or this terminal does not mark a paste: paste the whole block at once, in a terminal that marks pastes (macOS Terminal, iTerm2 and most Linux terminals do)".into())
+                    refused(TYPED_BLOCK.into())
                 });
             }
             if got.len() > crate::pairtext::MAX_TEXT + 64 {
@@ -3072,8 +3082,8 @@ const SETUP_TRIES: usize = 5;
 
 /// `setup`'s first two lines: what a relay is, and what to have ready (golden path, step 2).
 pub const SETUP_RELAY_LINES: [&str; 2] = [
-    "Your relay is the service that carries your encrypted messages. Its operator gave you",
-    "the relay's address and, for most relays, a relay invitation that works once.",
+    "Your relay is the service that carries your encrypted messages.",
+    "Its operator gave you the relay's address and, for most relays,\na relay invitation that works once.",
 ];
 
 /// `setup`'s refusal when the relay asked for a relay invitation and none was typed.
@@ -3185,24 +3195,24 @@ pub async fn setup_questions(
         }
         if let Err(e) = HttpTransport::new(&typed, "") {
             io.say(&format!(
-                "That is not a relay address this inbox can use ({e}). It looks like https://relay.example.org or http://127.0.0.1:8008."
+                "That is not a relay address this inbox can use ({e}).\nIt looks like https://relay.example.org or http://127.0.0.1:8008."
             ));
             continue;
         }
         if !checks.relay_answers(&typed).await {
             if checks.relay_refuses_access(&typed).await {
                 io.say(&format!(
-                    "The relay at {} refused this address (it may not be open to it yet): ask its operator, then try again.",
+                    "The relay at {} refused this address (it may not be open to it yet):\nask its operator, then try again.",
                     inert(&typed)
                 ));
             } else if typed.starts_with("https://") {
                 io.say(&format!(
-                    "No relay answered at {} within 5 seconds, or its certificate is not one this machine trusts: check the address, and that the relay is running. A relay with a certificate from a private CA is set up with init --relay-ca (docs/cli.md, A relay over HTTPS).",
+                    "No relay answered at {} within 5 seconds,\nor its certificate is not one this machine trusts:\ncheck the address, and that the relay is running.\nA relay with a certificate from a private CA is set up with init --relay-ca\n(docs/cli.md, A relay over HTTPS).",
                     inert(&typed)
                 ));
             } else {
                 io.say(&format!(
-                    "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
+                    "No relay answered at {} within 5 seconds:\nstart it (or your tunnel), then try again.",
                     inert(&typed)
                 ));
             }
@@ -3220,7 +3230,7 @@ pub async fn setup_questions(
     // sent only if the relay's registration asks for one (golden path, step 2).
     let mut typed = io
         .ask_hidden(
-            "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+            "If you were given no relay invitation, just press Return.\nRelay invitation (not shown as you paste it): ",
         )
         .map_err(stopped)?;
     // Owned by a wiping type at once: whatever stops setup from here (end of input, an
@@ -3245,7 +3255,7 @@ pub async fn setup_questions(
             Some(false) => {
                 // Nothing is chosen from a taken name by itself: only a yes makes it a login.
                 let answer = io
-                    .ask("That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no] ")
+                    .ask("That name is taken on this relay.\nIs it an account made for this inbox, with its password?\n[y = yes / Return = no] ")
                     .map_err(stopped)?;
                 if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
                     io.say("Then choose another name.");
@@ -3258,7 +3268,7 @@ pub async fn setup_questions(
                 let mut given = None;
                 for _ in 0..SETUP_TRIES {
                     let id = io
-                        .ask("Its full Matrix ID, as you were given it (it starts with @ and ends with the server's name, like @name:example.org): ")
+                        .ask("Its full Matrix ID, as you were given it\n(it starts with @ and ends with the server's name, like @name:example.org): ")
                         .map_err(stopped)?;
                     let id = id.trim();
                     if existing_account_id(id).is_ok_and(|parsed| parsed.localpart() == typed) {
@@ -3266,7 +3276,7 @@ pub async fn setup_questions(
                         break;
                     }
                     io.say(&format!(
-                        "That is not the full Matrix ID of {typed}: it looks like @{typed}:server-name."
+                        "That is not the full Matrix ID of {typed}:\nit looks like @{typed}:server-name."
                     ));
                 }
                 let Some(given) = given else {
@@ -3278,7 +3288,7 @@ pub async fn setup_questions(
             // not taken for free. A taken name is then refused at registration, with no
             // account made (the folder and its lock file are, as for any failed init).
             None => io.say(
-                "  The relay did not say whether that name is free, so it was not checked: if it is taken, setup will stop and say so.",
+                "  The relay did not say whether that name is free, so it was not checked:\n  if it is taken, setup will stop and say so.",
             ),
         }
         user = Some(typed);
@@ -3294,7 +3304,7 @@ pub async fn setup_questions(
     for _ in 0..SETUP_TRIES {
         let first = io
             .ask_hidden(
-                "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+                "You will need a passphrase each time you open your inbox.\nType a new passphrase for your inbox (not shown): ",
             )
             .map_err(stopped)?;
         if first.is_empty() {
@@ -3371,7 +3381,7 @@ pub fn reopen_line(dir: &Path) -> Option<String> {
 fn reopen_or_words(dir: &Path) -> String {
     match reopen_line(dir) {
         Some(line) => format!("  {line}"),
-        None => "  (the program, by its full path, with --dir and this inbox's folder: they cannot be shown as one line to paste)".to_owned(),
+        None => "  (the program, by its full path, with --dir and this inbox's folder:\n  they cannot be shown as one line to paste)".to_owned(),
     }
 }
 
@@ -3454,7 +3464,7 @@ pub fn open_lines(facts: usize, rejected: usize, dir: &Path) -> Vec<String> {
     // `facts` refuses while the inbox is open: the line says to close it first.
     lines.push(match command_line(dir, "facts") {
         Some(line) => format!("  To see which, close your inbox (quit), then run:  {line}"),
-        None => "  To see which, close your inbox (quit), then run the program by its full path with --dir, this inbox's folder and facts (they cannot be shown as one line to paste).".to_owned(),
+        None => "  To see which, close your inbox (quit), then run the program by its full path\n  with --dir, this inbox's folder and facts\n  (they cannot be shown as one line to paste).".to_owned(),
     });
     lines
 }
@@ -3467,7 +3477,7 @@ pub fn shared_terminal_line(is_set: impl Fn(&str) -> bool) -> Option<&'static st
 
 /// The shared-terminal reminder (review-security's words).
 pub const SHARED_TERMINAL: &str =
-    "This looks like a shared terminal. If an agent can control this window, it can type approvals here.";
+    "This looks like a shared terminal.\nIf an agent can control this window, it can type approvals here.";
 
 /// The running program by its full path, `--dir` and `dir` made absolute, then `command`:
 /// a line that works from any window. `None` when a path cannot be one shell word.
@@ -3480,7 +3490,7 @@ pub fn command_line(dir: &Path, command: &str) -> Option<String> {
 /// What the inbox says when it opens (Decision 015, 1; golden path, step 2).
 pub fn opening_lines(dir: &Path) -> Vec<String> {
     vec![
-        "Closing this window stops your inbox. To open it again, in any window, paste this line:"
+        "Closing this window stops your inbox.\nTo open it again, in any window, paste this line:"
             .to_owned(),
         reopen_or_words(dir),
     ]
@@ -3500,7 +3510,7 @@ pub fn closing_lines(dir: &Path) -> Vec<String> {
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     let mut lines = vec![
         format!("setup: done, inbox at {}", inert(&dir.to_string_lossy())),
-        "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused."
+        "Its rules.json and facts.json start empty:\nuntil you add rules (rule add), every request is refused."
             .to_owned(),
     ];
     if let Some(word) = shell_word(dir) {
@@ -3923,7 +3933,7 @@ pub fn inert_path(path: &Path) -> String {
 pub fn run_next(dir: &Path) -> Vec<String> {
     match shell_word(dir) {
         Some(dir) => vec![
-            "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:"
+            "Next, to answer this peer's questions, write a fact and a rule;\neach asks its questions:"
                 .to_owned(),
             format!("  cd {dir}"),
             "  agent-inbox --dir . fact add".to_owned(),
@@ -3933,7 +3943,7 @@ pub fn run_next(dir: &Path) -> Vec<String> {
             "  agent-inbox --dir . run".to_owned(),
         ],
         None => vec![
-            "Next, to answer this peer's questions, write a fact and a rule (fact add, rule add) for this inbox; then start run in a second terminal, and keep it open."
+            "Next, to answer this peer's questions, write a fact and a rule\n(fact add, rule add) for this inbox;\nthen start run in a second terminal, and keep it open."
                 .to_owned(),
         ],
     }
@@ -4047,7 +4057,7 @@ fn unchanged(
         }
         (NotAllowed::Declined, _) => "Nothing was allowed.".to_owned(),
         (NotAllowed::NothingToOffer, _) => format!(
-            "There is no checked fact about {} that {who}'s inbox could receive, so nothing was changed.",
+            "There is no checked fact about {}\nthat {who}'s inbox could receive,\nso nothing was changed.",
             inert(project)
         ),
         (NotAllowed::NotBound(reason), _) => {
@@ -4062,12 +4072,12 @@ fn unchanged(
                 format!("allow {who} --project {}", inert(project))
             };
             format!(
-                "{first} {who} still gets no answers from you. To let {who} ask, with each reply waiting for you:  {allow}"
+                "{first}\n{who} still gets no answers from you.\nTo let {who} ask, with each reply waiting for you:\n  {allow}"
             )
         }
-        Answering::ReviewFirst => format!("{first} Each reply to {who} still waits for you."),
+        Answering::ReviewFirst => format!("{first}\nEach reply to {who} still waits for you."),
         Answering::SomeWithoutAsking => format!(
-            "{first} Some replies to {who} can still go out without asking you. Type  rules  to see which permissions are in force."
+            "{first}\nSome replies to {who} can still go out without asking you.\nType  rules  to see which permissions are in force."
         ),
     }
 }
@@ -4893,9 +4903,6 @@ const INVITE_MINUTES: u64 = 30;
 /// are no longer kept.
 const ASKED_AT_KEPT: usize = 256;
 
-/// Past this many characters a notice goes on two lines, the second indented.
-const NOTICE_WIDTH: usize = 90;
-
 /// How many of the agent's questions are remembered by whom they were asked of.
 const AGENT_ASKED_KEPT: usize = 1024;
 
@@ -4920,7 +4927,29 @@ fn local_hh_mm(at: OffsetDateTime) -> String {
 /// Commands that work but are not listed by `help`: an older name kept working.
 const NOT_IN_HELP: &[&str] = &["peers"];
 
-/// `help` inside `run`: the table, one command per line (a long one on two).
+/// Where `help` starts each description, and how wide one of its lines may be: 80 in all.
+const HELP_COLUMN: usize = 32;
+const HELP_WIDTH: usize = 80 - HELP_COLUMN;
+
+/// A description from [`RUN_COMMANDS`] (this program's own words, nothing else), broken
+/// between words to fit its column.
+fn help_about(about: &'static str) -> String {
+    let mut lines = vec![String::new()];
+    for word in about.split(' ') {
+        let line = lines.last_mut().expect("never empty");
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > HELP_WIDTH {
+            lines.push(word.to_owned());
+        } else {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    lines.join(&format!("\n{:HELP_COLUMN$}", ""))
+}
+
+/// `help` inside `run`: the table, one command per line (a long one on more).
 fn run_help() -> String {
     let mut text = String::from("Commands:");
     for c in RUN_COMMANDS
@@ -4932,9 +4961,9 @@ fn run_help() -> String {
             .collect::<Vec<_>>()
             .join(" ");
         if usage.len() <= 29 {
-            text.push_str(&format!("\n  {usage:<30}{}", c.about));
+            text.push_str(&format!("\n  {usage:<30}{}", help_about(c.about)));
         } else {
-            text.push_str(&format!("\n  {usage}\n  {:<30}{}", "", c.about));
+            text.push_str(&format!("\n  {usage}\n  {:<30}{}", "", help_about(c.about)));
         }
     }
     text
@@ -5059,7 +5088,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     });
                 if let Some(why) = refused {
                     self.say(format!(
-                        "{}. What do you call this contact? A short name, no spaces (Return alone: stop)",
+                        "{}.\nWhat do you call this contact?\nA short name, no spaces (Return alone: stop)",
                         capital(&why)
                     ));
                     self.waiting = Some(Waiting::PairName { kind, bytes });
@@ -5107,7 +5136,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("Nothing was saved.");
                     return None;
                 }
-                if !self.said("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:") {
+                if !self.said("Where does it come from?\nA short label, like \"order email\".\nIt is sent with every answer.\nSource:") {
                     return None;
                 }
                 self.waiting = Some(Waiting::FactSource {
@@ -5223,7 +5252,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 if !matches!(line.trim(), "y" | "yes") {
                     let who = self.who(&pairing_id);
                     self.say(format!(
-                        "Nothing was changed. Replies to {who} about {} still go out without asking you.",
+                        "Nothing was changed.\nReplies to {who} about {} still go out without asking you.",
                         inert(&project)
                     ));
                     return None;
@@ -5368,7 +5397,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let pairing_id = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why} Nothing was allowed."));
+                        self.say(format!("{why}\nNothing was allowed."));
                         return None;
                     }
                 };
@@ -5379,14 +5408,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let Some(peer) = self.contacts.iter().find(|p| p.pairing_id == pairing_id)
                     else {
                         self.say(format!(
-                            "No contact is called {}. Type  contacts  to see yours. Nothing was allowed.",
+                            "No contact is called {}. Type  contacts  to see yours.\nNothing was allowed.",
                             inert(peer)
                         ));
                         return None;
                     };
                     if peer.name.is_none() {
                         self.say(format!(
-                            "This contact has no name yet. Name it first:  rename {who} <name>. Nothing was allowed."
+                            "This contact has no name yet.\nName it first:  rename {who} <name>.\nNothing was allowed."
                         ));
                         return None;
                     }
@@ -5411,7 +5440,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     .any(|(p, j)| *p == pairing_id && *j == project)
                 {
                     if self.said(format!(
-                        "Switch {who}'s inbox back to review-first for {}? [y = yes / Return = no]",
+                        "Switch {who}'s inbox back to review-first for {}?\n[y = yes / Return = no]",
                         inert(&project)
                     )) {
                         self.waiting = Some(Waiting::BackToReviewConfirm {
@@ -5475,7 +5504,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let peer = match self.contact(peer) {
                     Ok(pairing_id) => pairing_id,
                     Err(why) => {
-                        self.say(format!("{why} Nothing was granted."));
+                        self.say(format!("{why}\nNothing was granted."));
                         return None;
                     }
                 };
@@ -5487,7 +5516,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     minutes,
                 }));
                 self.say(
-                    "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the other person):",
+                    "Purpose of this grant\n(one line; shown to you and in your agent's grant listing,\nnever sent to the other person):",
                 );
                 None
             }
@@ -5512,19 +5541,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     .collect();
                 let [(revision, question_shown)] = recorded[..] else {
                     self.say(format!(
-                        "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                        "Show it first: show {n}.\nOnly a revision you have seen in full can be decided."
                     ));
                     return None;
                 };
                 let approve = *verb == "approve";
                 if approve && !question_shown {
                     self.say(format!(
-                        "Its question was not kept, so it was not shown and it cannot be approved. It can be refused: refuse {n}"
+                        "Its question was not kept, so it was not shown and it cannot be approved.\nIt can be refused: refuse {n}"
                     ));
                     return None;
                 }
                 let prompt = format!(
-                    "{} reply {n}, revision {revision}, as shown above? [y = yes / Return = no]",
+                    "{} reply {n}, revision {revision}, as shown above?\n[y = yes / Return = no]",
                     if approve { "Approve" } else { "Refuse" }
                 );
                 // Only a prompt that reached the owner's terminal can be answered.
@@ -5545,7 +5574,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // Consent is to what was shown: exactly this revision, in full.
                 let Some(&question_shown) = self.shown.get(&(key.clone(), revision)) else {
                     self.say(format!(
-                        "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                        "Show it first: show {n}.\nOnly a revision you have seen in full can be decided."
                     ));
                     return None;
                 };
@@ -5553,7 +5582,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // to show completely leaves only refusal.
                 if *verb == "approve" && !question_shown {
                     self.say(format!(
-                        "Its question was not kept, so it was not shown and it cannot be approved. It can be refused: refuse {n} {revision}"
+                        "Its question was not kept, so it was not shown and it cannot be approved.\nIt can be refused: refuse {n} {revision}"
                     ));
                     return None;
                 }
@@ -5579,7 +5608,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["ask", peer, rest @ ..] => {
                 // Decision 015, 4: the type is fact.lookup and the project general unless
                 // named; the question follows the contact on the line, or comes on the next.
-                let usage = "ask <contact> <question>   (options: --project <name>, --type <type>, --minutes <n>)";
+                let usage = "ask <contact> <question>\n  (options: --project <name>, --type <type>, --minutes <n>)";
                 let (mut request_type, mut project, mut minutes) =
                     (DEFAULT_TYPE.to_owned(), DEFAULT_PROJECT.to_owned(), 60_i64);
                 let mut text: Vec<&str> = Vec::new();
@@ -5810,7 +5839,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     fn start_paste(&mut self, kind: crate::pairfile::Kind) {
         let Some(fd) = self.paste_terminal else {
             self.say(format!(
-                "{} needs this inbox's own terminal, to read the pasted block from it. Nothing was done.",
+                "{} needs this inbox's own terminal, to read the pasted block from it.\nNothing was done.",
                 match kind {
                     crate::pairfile::Kind::Invite => "accept",
                     crate::pairfile::Kind::Acceptance => "confirm",
@@ -5851,7 +5880,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let bytes = match read {
             Ok(bytes) => bytes,
             Err(Failure(why, ..)) => {
-                self.say(format!("Nothing was done: {why}."));
+                // "that is not an invite block: <reason>": the reason on its own line.
+                match why.split_once(" block: ") {
+                    Some((what, TYPED_BLOCK)) => self.say(format!(
+                        "Nothing was done: {what} block.\n{TYPED_BLOCK_LINES}"
+                    )),
+                    Some((what, reason)) => {
+                        self.say(format!("Nothing was done: {what} block:\n{reason}."))
+                    }
+                    None => self.say(format!("Nothing was done: {why}.")),
+                }
                 return;
             }
         };
@@ -5876,7 +5914,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
         };
         let question = format!(
-            "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/n]"
+            "{first}\n   {code}\nWait for the other person to read you their code on the call.\nDo not read yours first.\nIs it the same, every digit? [y/n]"
         );
         // Written while the terminal still marks pastes; only a complete write arms the
         // answer. Otherwise the terminal is put back here and nothing waits.
@@ -5913,7 +5951,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             AskedQuestion::TooLong | AskedQuestion::NotKept => {
                 complete &= self.said(format!(
-                    "{who}'s words were too long, or too many replies wait, to keep them: this reply can only be refused."
+                    "{who}'s words were too long, or too many replies wait, to keep them:\nthis reply can only be refused."
                 ));
                 false
             }
@@ -5952,7 +5990,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.shown
             .insert((review.key.clone(), review.revision), fits);
         let question = if fits {
-            format!("\nSend this exact reply to {who}? [y = send / n = refuse it / Return = keep it waiting]")
+            format!("\nSend this exact reply to {who}?\n[y = send / n = refuse it / Return = keep it waiting]")
         } else {
             "\nRefuse it? [n = refuse it / Return = keep it waiting]".to_owned()
         };
@@ -6029,15 +6067,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
         let first = match (waiting.len(), whos.as_slice()) {
             (1, [who]) => format!(
-                "A reply to {who} is waiting and will be dropped; {who} will not be told.\n  Review it first"
+                "A reply to {who} is waiting and will be dropped;\n  {who} will not be told.\n  Review it first"
             ),
             (n, [who]) => format!(
-                "{n} replies to {who} are waiting and will be dropped; {who} will not be told.\n  Review them first"
+                "{n} replies to {who} are waiting and will be dropped;\n  {who} will not be told.\n  Review them first"
             ),
             (n, _) => {
                 let (last, rest) = whos.split_last().expect("not empty");
                 format!(
-                    "{n} replies, to {} and {last}, are waiting and will be dropped; they will not be told.\n  Review them first",
+                    "{n} replies, to {} and {last},\n  are waiting and will be dropped;\n  they will not be told.\n  Review them first",
                     rest.join(", ")
                 )
             }
@@ -6157,7 +6195,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     ) -> Option<Command> {
         match answer {
             Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
-                if self.said("What do you call this contact? A short name, no spaces:") {
+                if self.said("What do you call this contact?\nA short name, no spaces:") {
                     self.waiting = Some(Waiting::PairName { kind, bytes });
                 }
                 None
@@ -6179,7 +6217,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             Err(Failure(why, ..)) => {
-                self.say(format!("Nothing was done: {why}."));
+                // The one-line error ends with what this line already begins with.
+                let why = why.strip_suffix(NOTHING_DONE).unwrap_or(&why);
+                self.say(format!(
+                    "Nothing was done: {}.",
+                    why.replacen(": ", ":\n", 1)
+                ));
                 None
             }
         }
@@ -6218,7 +6261,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     inert(&day)
                 ),
                 None => format!(
-                    "{who} is your name for this contact (the day you paired was not recorded)."
+                    "{who} is your name for this contact\n(the day you paired was not recorded)."
                 ),
             },
             String::new(),
@@ -6244,10 +6287,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         ));
         lines.push(String::new());
         lines.push(format!(
-            "Replies with these facts can go out without asking you again, as often as {who} asks."
+            "Replies with these facts can go out without asking you again,\nas often as {who} asks."
         ));
-        lines.push("Only these facts, as shown. A fact you add or change later waits for you, as now, until you".to_owned());
-        lines.push("allow it here again.".to_owned());
+        lines.push("Only these facts, as shown.\nA fact you add or change later waits for you, as now,\nuntil you allow it here again.".to_owned());
         // The command that goes back for exactly this project: bare `allow` means general.
         let back = if offer.project == DEFAULT_PROJECT {
             format!("allow {who}")
@@ -6313,7 +6355,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     Some(name) => (format!("You named this contact {name}. "), name.clone()),
                     None => (
                         format!(
-                            "Accepted, but the name could not be saved, so your inbox has stopped sending and receiving.\nSend the block below as usual. Then quit, open your inbox again and name this contact:  rename {pairing_id} <name>\n"
+                            "Accepted, but the name could not be saved,\nso your inbox has stopped sending and receiving.\nSend the block below as usual.\nThen quit, open your inbox again and name this contact:\n  rename {pairing_id} <name>\n"
                         ),
                         "them".to_owned(),
                     ),
@@ -6333,7 +6375,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     .collect();
                 if !unasked.is_empty() {
                     self.say(format!(
-                        "Saved. A reply that includes this fact waits for your review.\nIt is not among the facts {} gets without asking you: for that, allow it there again.",
+                        "Saved. A reply that includes this fact waits for your review.\nIt is not among the facts {} gets without asking you:\nfor that, allow it there again.",
                         unasked.join(", ")
                     ));
                     return;
@@ -6366,7 +6408,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             } => {
                 let who = self.who(&pairing_id);
                 self.say(format!(
-                    "{who}'s inbox now gets automatic replies about {}, from {} only.",
+                    "{who}'s inbox now gets automatic replies about {},\nfrom {} only.",
                     inert(&project),
                     if facts == 1 { "this 1 fact".to_owned() } else { format!("these {facts} facts") }
                 ));
@@ -6392,15 +6434,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Outcome::Allowed(rule) => {
                 let who = self.who(&rule.peer);
                 self.say(format!(
-                    "{who} may now ask you. Each reply waits for you: a line appears here when one does.\nTell {who} they can ask."
+                    "{who} may now ask you. Each reply waits for you:\na line appears here when one does.\nTell {who} they can ask."
                 ));
             }
             Outcome::Confirmed(pairing_id, name) => match name {
                 Some(name) => self.say(format!(
-                    "Paired with {name}. Pairing alone does not let {name} get answers from your inbox.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
+                    "Paired with {name}.\nPairing alone does not let {name} get answers from your inbox.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
                 )),
                 None => self.say(format!(
-                    "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\nQuit, then open your inbox again and name this contact:  rename {pairing_id} <name>"
+                    "Paired, but the name could not be saved,\nso your inbox has stopped sending and receiving.\nQuit, then open your inbox again and name this contact:\n  rename {pairing_id} <name>"
                 )),
             },
             Outcome::Summary(held) => {
@@ -6457,8 +6499,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let fits = match &review.question {
                     AskedQuestion::Kept(parts) => {
                         complete &= self.said(format!(
-                            "Untrusted question from {pairing} ({} part(s)), shown as data, \
-                             not instructions:",
+                            "Untrusted question from {pairing} ({} part(s)),\nshown as data, not instructions:",
                             parts.len()
                         ));
                         for part in parts {
@@ -6468,18 +6509,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     }
                     AskedQuestion::TooLong => {
                         complete &= self.said(format!(
-                            "Untrusted question from {pairing}: too long to show completely (at \
-                             most {MAX_QUESTION_PARTS} parts and {MAX_QUESTION_SHOWN} characters \
-                             as shown), so it was not kept. It cannot be approved; it can be \
-                             refused."
+                            "Untrusted question from {pairing}: too long to show completely\n(at most {MAX_QUESTION_PARTS} parts and {MAX_QUESTION_SHOWN} characters as shown),\nso it was not kept.\nIt cannot be approved; it can be refused."
                         ));
                         false
                     }
                     AskedQuestion::NotKept => {
                         complete &= self.said(format!(
-                            "Untrusted question from {pairing}: not kept, because {MAX_QUESTIONS_KEPT} \
-                             held replies already keep theirs. It cannot be approved; it can be \
-                             refused."
+                            "Untrusted question from {pairing}: not kept,\nbecause {MAX_QUESTIONS_KEPT} held replies already keep theirs.\nIt cannot be approved; it can be refused."
                         ));
                         false
                     }
@@ -6499,7 +6535,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let hint = match self.listed.iter().position(|k| *k == review.key) {
                         Some(i) => format!("To send exactly this, type: approve {}", i + 1),
                         None => format!(
-                            "To send exactly this, type held, then approve its number from that list (revision {}).",
+                            "To send exactly this, type held, then approve its number\nfrom that list (revision {}).",
                             review.revision
                         ),
                     };
@@ -6632,7 +6668,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.asking = None;
                 let line = match why {
                     NotDone::NotActive(pairing_id) => format!(
-                        "{} is not an active contact (ended, paused or not known). Nothing was sent.",
+                        "{} is not an active contact (ended, paused or not known).\nNothing was sent.",
                         self.who(&pairing_id)
                     ),
                     NotDone::AlreadyOpen => "that question is already open.".to_owned(),
@@ -7157,16 +7193,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Released::Sent => format!("* Your reply to {who} was sent."),
             Released::Refused => {
                 // Recorded and queued here: nothing is claimed of its delivery.
-                let line = format!(
-                    "* Your refusal of {who}'s question is recorded. If it reaches {who}, it will not say why."
-                );
-                if line.chars().count() > NOTICE_WIDTH {
-                    format!(
-                        "* Your refusal of {who}'s question is recorded.\n  If it reaches {who}, it will not say why."
-                    )
-                } else {
-                    line
-                }
+                format!(
+                    "* Your refusal of {who}'s question is recorded.\n  If it reaches {who}, it will not say why."
+                )
             }
             Released::Held => format!("* The reply to {who} is still waiting for you."),
             Released::Uncertain => {
@@ -7249,7 +7278,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     format!(" (project {})", inert(project))
                 };
                 self.say(format!(
-                    "* A question from {who} was refused{project}: your permissions do not cover it.\n  If the refusal reaches {who}, it will not say why."
+                    "* A question from {who} was refused{project}:\n  your permissions do not cover it.\n  If the refusal reaches {who}, it will not say why."
                 ))
             }
             // Nothing of an invalid request is shown.
@@ -7273,7 +7302,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             format!("allow {who} --project {}", inert(project))
         };
         self.say(format!(
-            "* A question from {who} was refused: you have not allowed {who} to get answers.\n  To allow it, with each reply waiting for you:  {allow}"
+            "* A question from {who} was refused:\n  you have not allowed {who} to get answers.\n  To allow it, with each reply waiting for you:\n    {allow}"
         ));
     }
 
@@ -7301,7 +7330,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     "name each"
                 };
                 let some = format!(
-                    "{} with no name yet ({}; {name_it}:  rename {first} <name>)",
+                    "{} with no name yet ({};\n  {name_it}:  rename {first} <name>)",
                     unnamed.len(),
                     unnamed.join(", ")
                 );
@@ -7315,7 +7344,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 self.say(SETUP_CONTACT_HINTS.join("\n"));
             } else if live.is_empty() {
                 self.say(
-                    "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)",
+                    "No contacts yet.\nTo add one, type:  invite  (or  accept  if you were sent a block)",
                 );
             } else {
                 self.say(format!("Your contacts: {}.", live.join(", ")));
@@ -7359,7 +7388,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
-            "* Your connection with {who} has stopped: {}.\n  Nothing is sent to {who} or accepted from them any more. To use it again: revoke it, retire it, and pair again.",
+            "* Your connection with {who} has stopped:\n  {}.\n  Nothing is sent to {who} or accepted from them any more.\n  To use it again: revoke it, retire it, and pair again.",
             inert(reason),
             who = self.who(pairing_id),
         ));
@@ -7400,11 +7429,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 )
             }
             AgentEvent::NotHandedOff { request_id } => format!(
-                "* {}'s answer could not be handed to your agent: its session had ended. The answer was discarded.",
+                "* {}'s answer could not be handed to your agent:\n  its session had ended. The answer was discarded.",
                 self.agent_asked_whom(&request_id)
             ),
             AgentEvent::LateAnswerDiscarded { request_id } => format!(
-                "* {}'s answer arrived after your agent's session had ended. It was discarded.",
+                "* {}'s answer arrived after your agent's session had ended.\n  It was discarded.",
                 self.agent_asked_whom(&request_id)
             ),
             // The attempted action first, then what is not known, and what follows.
@@ -7416,7 +7445,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     (who.clone(), who)
                 };
                 format!(
-                    "* Your agent tried to ask {who}. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, {again} may get the question twice."
+                    "* Your agent tried to ask {who}.\n  The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself.\n  If your agent asks again, {again} may get the question twice."
                 )
             }
         };
@@ -7439,7 +7468,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     .map(|(_, _, minutes)| *minutes)
             });
         let open = match minutes {
-            Some(minutes) => format!(" It stays open for {}.", minutes_said(minutes)),
+            Some(minutes) => format!("\n  It stays open for {}.", minutes_said(minutes)),
             None => String::new(),
         };
         self.say(format!(
@@ -7462,7 +7491,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         };
         self.forget_question(request_id);
         self.say(format!(
-            "* {asked} The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, {who} may get it twice."
+            "* {asked}\n  The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself.\n  If you ask again, {who} may get it twice."
         ));
     }
 
@@ -7478,12 +7507,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         let who = self.who(pairing_id);
         let line = match kept {
             Some((text, minutes)) => format!(
-                "* Your question to {who} \"{}\" got no answer before its time ran out ({}).\n  Ask again if you still need it.",
+                "* Your question to {who} \"{}\" got no answer before\n  its time ran out ({}).\n  Ask again if you still need it.",
                 inert(&text),
                 minutes_said(minutes)
             ),
             None => format!(
-                "* Your question to {who} got no answer before its time ran out.\n  Ask again if you still need it."
+                "* Your question to {who} got no answer before\n  its time ran out.\n  Ask again if you still need it."
             ),
         };
         self.say(line);
@@ -8968,8 +8997,28 @@ mod tests {
         t
     }
 
+    /// Every line of the inbox's own is at most 80 characters: a new Terminal window on a Mac
+    /// is 80 wide.
+    fn within_80(text: String) -> String {
+        for line in text.lines() {
+            let n = line.chars().count();
+            // Not this program's own sentences: they hold IDs, times, a relay address or
+            // another person's text, which it never breaks; machine output; and the agent's
+            // lines, for now.
+            let other = line.starts_with('{')
+                || line.contains("n standard input:")
+                || line.contains(". request ")
+                || line.starts_with("Request ")
+                || line.starts_with("pairing-")
+                || line.starts_with("* Your agent asked ")
+                || (line.starts_with("* Your question to ") && line.contains('"'));
+            assert!(n <= 80 || other, "a line of {n} characters: {line}");
+        }
+        text
+    }
+
     fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {
-        String::from_utf8(t.out.clone()).unwrap()
+        within_80(String::from_utf8(t.out.clone()).unwrap())
     }
 
     /// v0.2.1: `show` gives each source as `dated <day>`, the full time being the machine
@@ -9045,10 +9094,7 @@ mod tests {
         }
         assert_eq!(
             printed(&t),
-            "Not done: ana is not an active contact (ended, paused or not known). Nothing was sent.\n\
-             Not done: that question is already open.\n\
-             Not done: no reply to ana is waiting.\n\
-             Not done: a reply to ana for that question is already waiting.\n"
+            "Not done: ana is not an active contact (ended, paused or not known).\nNothing was sent.\nNot done: that question is already open.\nNot done: no reply to ana is waiting.\nNot done: a reply to ana for that question is already waiting.\n"
         );
     }
 
@@ -9078,9 +9124,7 @@ mod tests {
         let out = printed(&t);
         assert!(
             out.starts_with(
-                "Accepted, but the name could not be saved, so your inbox has stopped sending and receiving.\n\
-                 Send the block below as usual. Then quit, open your inbox again and name this contact:  rename pairing-0002 <name>\n\
-                 Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n"
+                "Accepted, but the name could not be saved,\nso your inbox has stopped sending and receiving.\nSend the block below as usual.\nThen quit, open your inbox again and name this contact:\n  rename pairing-0002 <name>\nNot paired yet: one more exchange.\n\nSend them this block, and only this block:\n"
             ),
             "{out}"
         );
@@ -9101,8 +9145,7 @@ mod tests {
         t.answer(Outcome::Confirmed("pairing-0002".into(), None));
         assert_eq!(
             printed(&t),
-            "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\n\
-             Quit, then open your inbox again and name this contact:  rename pairing-0002 <name>\n"
+            "Paired, but the name could not be saved,\nso your inbox has stopped sending and receiving.\nQuit, then open your inbox again and name this contact:\n  rename pairing-0002 <name>\n"
         );
     }
 
@@ -9122,10 +9165,7 @@ mod tests {
         let out = printed(&t);
         assert_eq!(
             out,
-            "Refused. If the refusal reaches ana, it will not say why.\n\
-             * Your refusal of ana's question is recorded. If it reaches ana, it will not say why.\n\
-             * A question from ana was refused: your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n\
-             * Something ana's inbox sent was not a valid question and was refused.\n  If the refusal reaches ana, it will not say why.\n"
+            "Refused. If the refusal reaches ana, it will not say why.\n* Your refusal of ana's question is recorded.\n  If it reaches ana, it will not say why.\n* A question from ana was refused:\n  your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n* Something ana's inbox sent was not a valid question and was refused.\n  If the refusal reaches ana, it will not say why.\n"
         );
         for claim in [
             "told",
@@ -9220,13 +9260,7 @@ mod tests {
         assert_eq!(
             printed(&t),
             format!(
-                "{asked_line}{asked_line}{asked_line}{asked_line}\
-                 * ana's answer was handed to your agent.\n\
-                 * ana's answer could not be handed to your agent: its session had ended. The answer was discarded.\n\
-                 * ana's answer arrived after your agent's session had ended. It was discarded.\n\
-                 * Your agent tried to ask ana. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, ana may get the question twice.\n\
-                 * A contact's answer was handed to your agent.\n\
-                 * Your agent tried to ask a contact. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, that contact may get the question twice.\n"
+                "{asked_line}{asked_line}{asked_line}{asked_line}* ana's answer was handed to your agent.\n* ana's answer could not be handed to your agent:\n  its session had ended. The answer was discarded.\n* ana's answer arrived after your agent's session had ended.\n  It was discarded.\n* Your agent tried to ask ana.\n  The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself.\n  If your agent asks again, ana may get the question twice.\n* A contact's answer was handed to your agent.\n* Your agent tried to ask a contact.\n  The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself.\n  If your agent asks again, that contact may get the question twice.\n"
             )
         );
         let out = printed(&t);
@@ -9236,8 +9270,8 @@ mod tests {
         assert!(t.agent_asked.is_empty());
     }
 
-    /// #146, v0.2.1: a suspension names the contact and the agent's reason on one line,
-    /// and the way back on a second; a reason with a line break or a control character
+    /// #146, v0.2.1: a suspension names the contact, the agent's reason on a line of its
+    /// own, then the way back; a reason with a line break or a control character
     /// stays on its line.
     #[test]
     fn a_suspension_is_one_inert_line() {
@@ -9245,12 +9279,12 @@ mod tests {
         Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
         assert_eq!(
             printed(&t),
-            "* Your connection with pairing-0001 has stopped: device key differs from the pin.\n  Nothing is sent to pairing-0001 or accepted from them any more. To use it again: revoke it, retire it, and pair again.\n"
+            "* Your connection with pairing-0001 has stopped:\n  device key differs from the pin.\n  Nothing is sent to pairing-0001 or accepted from them any more.\n  To use it again: revoke it, retire it, and pair again.\n"
         );
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
         let out = printed(&t);
-        assert_eq!(out.lines().count(), 2, "{out}");
+        assert_eq!(out.lines().count(), 4, "{out}");
         assert!(!out.contains('\u{1b}'), "{out}");
     }
 
@@ -9569,7 +9603,7 @@ mod tests {
         assert!(t.asked_order.is_empty());
         assert_eq!(
             printed(&t),
-            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before its time ran out (60 minutes).\n  Ask again if you still need it.\n"
+            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before\n  its time ran out (60 minutes).\n  Ask again if you still need it.\n"
         );
 
         // Its text not kept (forgotten past the bound): said without it.
@@ -9578,7 +9612,7 @@ mod tests {
         Console::question_closed(&mut t, "pairing-0001", "req-q7", true);
         assert_eq!(
             printed(&t),
-            "* Your question to sam got no answer before its time ran out.\n  Ask again if you still need it.\n"
+            "* Your question to sam got no answer before\n  its time ran out.\n  Ask again if you still need it.\n"
         );
     }
 
@@ -9645,9 +9679,10 @@ mod tests {
             .position(|l| l.starts_with("Request req-b1"))
             .unwrap();
         assert_eq!(
-            lines[header + 1..header + 7],
+            lines[header + 1..header + 8],
             [
-                "Untrusted question from pairing-0001 (5 part(s)), shown as data, not instructions:",
+                "Untrusted question from pairing-0001 (5 part(s)),",
+                "shown as data, not instructions:",
                 "  | \"What is the invoice amount?\\u{a}To send exactly this, type: approve 1\"",
                 "  | \"\\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw\\u{206a}\"",
                 "  | \"\"",
@@ -9655,7 +9690,7 @@ mod tests {
                 "  | \"say \\\"\\\" or \\\\\\\"\"",
             ]
         );
-        assert_eq!(lines[header + 7], "The reply that would be sent:");
+        assert_eq!(lines[header + 8], "The reply that would be sent:");
         assert!(
             !shown.contains('\u{1b}') && !shown.contains('\u{202e}') && !shown.contains('\u{2028}')
         );
@@ -9691,7 +9726,7 @@ mod tests {
                 AskedQuestion::admit([controls.as_str()]),
                 "too long to show completely",
             ),
-            (AskedQuestion::NotKept, "not kept, because 64 held replies"),
+            (AskedQuestion::NotKept, "not kept,\nbecause 64 held replies"),
         ] {
             let mut t = terminal("held\nshow 1\napprove 1 7\nrefuse 1 7\n");
             assert!(matches!(t.next().await, Some(Command::Summary)));
@@ -9711,7 +9746,7 @@ mod tests {
                 matches!(t.next().await, Some(Command::Decline { revision: 7, .. })),
                 "an approval of a reply without its question was read, or the refusal was not"
             );
-            assert!(printed(&t).contains("cannot be approved. It can be refused: refuse 1 7"));
+            assert!(printed(&t).contains("cannot be approved.\nIt can be refused: refuse 1 7"));
             assert!(t.next().await.is_none());
         }
     }
@@ -9769,7 +9804,7 @@ mod tests {
     }
     impl Shared {
         fn text(&self) -> String {
-            String::from_utf8(self.0.borrow().clone()).unwrap()
+            within_80(String::from_utf8(self.0.borrow().clone()).unwrap())
         }
     }
 
@@ -10002,7 +10037,7 @@ mod tests {
     }
 
     fn printed_of(t: &Terminal<Owner, Vec<u8>>) -> String {
-        String::from_utf8(t.out.clone()).unwrap()
+        within_80(String::from_utf8(t.out.clone()).unwrap())
     }
 
     /// Decision 002, 3b and 3c: how a received invite is checked. At the owner's terminal
@@ -10158,7 +10193,7 @@ mod tests {
         assert_eq!(
             run_next(Path::new("/home/a/my inbox")),
             [
-                "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:",
+                "Next, to answer this peer's questions, write a fact and a rule;\neach asks its questions:",
                 "  cd '/home/a/my inbox'",
                 "  agent-inbox --dir . fact add",
                 "  agent-inbox --dir . rule add",
@@ -10457,22 +10492,22 @@ mod tests {
             .collect();
         let mut expected = vec!["Relay address: "; 3];
         expected.extend([
-            "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+            "If you were given no relay invitation, just press Return.\nRelay invitation (not shown as you paste it): ",
             "Your name on the relay: ",
             "Your name on the relay: ",
             "Your name on the relay: ",
-            "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
-            "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+            "You will need a passphrase each time you open your inbox.\nType a new passphrase for your inbox (not shown): ",
+            "You will need a passphrase each time you open your inbox.\nType a new passphrase for your inbox (not shown): ",
             "Again, to check: ",
-            "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+            "You will need a passphrase each time you open your inbox.\nType a new passphrase for your inbox (not shown): ",
             "Again, to check: ",
         ]);
         assert_eq!(order, expected);
         assert_eq!(
             &person.said[2..4],
             [
-                "Your relay is the service that carries your encrypted messages. Its operator gave you",
-                "the relay's address and, for most relays, a relay invitation that works once.",
+                "Your relay is the service that carries your encrypted messages.",
+                "Its operator gave you the relay's address and, for most relays,\na relay invitation that works once.",
             ]
         );
         assert!(
@@ -10498,7 +10533,7 @@ mod tests {
         }
         assert!(person.asked[0].contains(&home.join("agent-inbox").display().to_string()));
         assert!(person.asked.iter().any(|q| q.contains(
-            "That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no]"
+            "That name is taken on this relay.\nIs it an account made for this inbox, with its password?\n[y = yes / Return = no]"
         )));
         assert!(
             answers.existing_account.is_none(),
@@ -10751,14 +10786,16 @@ mod tests {
             person
                 .said
                 .iter()
-                .filter(|l| l.as_str()
-                    == "That is not the full Matrix ID of carol: it looks like @carol:server-name.")
+                .filter(|l| {
+                    l.as_str()
+                    == "That is not the full Matrix ID of carol:\nit looks like @carol:server-name."
+                })
                 .count(),
             2,
             "{:?}",
             person.said
         );
-        let question = "That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no] ";
+        let question = "That name is taken on this relay.\nIs it an account made for this inbox, with its password?\n[y = yes / Return = no] ";
         assert_eq!(
             person.asked.iter().filter(|q| *q == question).count(),
             3,
@@ -10962,7 +10999,7 @@ mod tests {
             other => panic!("not back to review: {:?}", other.is_some()),
         }
         assert!(out.text().contains(
-            "Switch ana's inbox back to review-first for garden? [y = yes / Return = no]"
+            "Switch ana's inbox back to review-first for garden?\n[y = yes / Return = no]"
         ));
     }
 
@@ -11003,7 +11040,7 @@ mod tests {
             paired_on: Some("2026-12-11".into()),
         }];
         t.contacts_known = true;
-        let still = "Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.";
+        let still = "Some replies to ana can still go out without asking you.\nType  rules  to see which permissions are in force.";
         assert!(matches!(
             t.next().await,
             Some(Command::OfferWithoutAsking { .. })
@@ -11027,7 +11064,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "Nothing was allowed, and nothing changed. {still}"
+                "Nothing was allowed, and nothing changed.\n{still}"
             )),
             "{text}"
         );
@@ -11044,13 +11081,13 @@ mod tests {
         let text = out.text();
         assert!(
             text.contains(&format!(
-                "There is no checked fact about general that ana's inbox could receive, so nothing was changed. {still}"
+                "There is no checked fact about general\nthat ana's inbox could receive,\nso nothing was changed.\n{still}"
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
-                "Nothing was allowed: what was shown has changed. {still}"
+                "Nothing was allowed: what was shown has changed.\n{still}"
             )),
             "{text}"
         );
@@ -11083,7 +11120,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana"),
+            text.contains("Nothing was allowed.\nana still gets no answers from you.\nTo let ana ask, with each reply waiting for you:\n  allow ana"),
             "{text}"
         );
         // In another project, the hint allows that project, not the default one.
@@ -11094,7 +11131,7 @@ mod tests {
                 "garden",
                 crate::owner::Answering::Not
             ),
-            "Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana --project garden"
+            "Nothing was allowed.\nana still gets no answers from you.\nTo let ana ask, with each reply waiting for you:\n  allow ana --project garden"
         );
     }
 
@@ -11183,9 +11220,8 @@ mod tests {
             "      source site notice, dated 2029-12-02T08:30:00Z",
             "That is all of it: 2 facts.",
             "",
-            "Replies with these facts can go out without asking you again, as often as ana asks.",
-            "Only these facts, as shown. A fact you add or change later waits for you, as now, until you",
-            "allow it here again.",
+            "Replies with these facts can go out without asking you again,\nas often as ana asks.",
+            "Only these facts, as shown.\nA fact you add or change later waits for you, as now,\nuntil you allow it here again.",
             "To go back to reviewing each reply:  allow ana",
             "",
             "Type y to allow automatic replies for these facts.",
@@ -11211,13 +11247,13 @@ mod tests {
         let text = out.text();
         assert!(
             text.contains(
-                "No contact is called carol. Type  contacts  to see yours. Nothing was allowed."
+                "No contact is called carol. Type  contacts  to see yours.\nNothing was allowed."
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "This contact has no name yet. Name it first:  rename pairing-0002 <name>. Nothing was allowed."
+                "This contact has no name yet.\nName it first:  rename pairing-0002 <name>.\nNothing was allowed."
             ),
             "{text}"
         );
@@ -11230,7 +11266,7 @@ mod tests {
         offered(t.next().await);
         assert!(
             out.text()
-                .contains("Nothing was allowed. Each reply to ana still waits for you."),
+                .contains("Nothing was allowed.\nEach reply to ana still waits for you."),
             "{}",
             out.text()
         );
@@ -11242,7 +11278,7 @@ mod tests {
         offered(t.next().await);
         assert_eq!(
             out.text()
-                .matches("Nothing was allowed. Each reply to ana still waits for you.")
+                .matches("Nothing was allowed.\nEach reply to ana still waits for you.")
                 .count(),
             2
         );
@@ -11261,7 +11297,7 @@ mod tests {
             facts: 2,
         });
         assert!(out.text().contains(
-            "ana's inbox now gets automatic replies about general, from these 2 facts only."
+            "ana's inbox now gets automatic replies about general,\nfrom these 2 facts only."
         ));
         t.without_asking(&[("pairing-0001".into(), "general".into())]);
         // A reply sent this way: one line, no content.
@@ -11284,14 +11320,14 @@ mod tests {
         let text = out.text();
         assert_eq!(
             text.matches(
-                "Switch ana's inbox back to review-first for general? [y = yes / Return = no]"
+                "Switch ana's inbox back to review-first for general?\n[y = yes / Return = no]"
             )
             .count(),
             2,
             "{text}"
         );
         assert!(text.contains(
-            "Nothing was changed. Replies to ana about general still go out without asking you."
+            "Nothing was changed.\nReplies to ana about general still go out without asking you."
         ));
         assert!(
             !text.contains("Let ana receive answers from your facts?"),
@@ -11312,7 +11348,7 @@ mod tests {
             crate::owner::Answering::ReviewFirst,
         ));
         assert!(out.text().ends_with(
-            "There is no checked fact about general that ana's inbox could receive, so nothing was changed. Each reply to ana still waits for you.\n"
+            "There is no checked fact about general\nthat ana's inbox could receive,\nso nothing was changed.\nEach reply to ana still waits for you.\n"
         ));
         assert!(t.waiting.is_none());
         assert!(t.next().await.is_none());
@@ -11402,13 +11438,13 @@ mod tests {
             Console::committed(&mut t, "pairing-0001", &id);
             assert_eq!(
                 printed(&t),
-                format!("Asked sam. No answer yet: sam may need to approve it. It stays open for {minutes}.\n  The answer will appear here.\n")
+                format!("Asked sam. No answer yet: sam may need to approve it.\n  It stays open for {minutes}.\n  The answer will appear here.\n")
             );
             // It closes unanswered: said with the question and the same validity.
             Console::question_closed(&mut t, "pairing-0001", &id, true);
             assert!(
                 printed(&t).ends_with(&format!(
-                    "* Your question to sam \"When is the seed order due?\" got no answer before its time ran out ({minutes}).\n  Ask again if you still need it.\n"
+                    "* Your question to sam \"When is the seed order due?\" got no answer before\n  its time ran out ({minutes}).\n  Ask again if you still need it.\n"
                 )),
                 "{}",
                 printed(&t)
@@ -11655,7 +11691,7 @@ mod tests {
     /// v0.2.1, A3: the shared-terminal reminder, when TMUX or STY is set, and not otherwise.
     #[test]
     fn the_shared_terminal_reminder_follows_tmux_and_sty() {
-        let line = "This looks like a shared terminal. If an agent can control this window, it can type approvals here.";
+        let line = "This looks like a shared terminal.\nIf an agent can control this window, it can type approvals here.";
         assert_eq!(shared_terminal_line(|_| false), None);
         assert_eq!(shared_terminal_line(|name| name == "TMUX"), Some(line));
         assert_eq!(shared_terminal_line(|name| name == "STY"), Some(line));
@@ -11730,17 +11766,65 @@ mod tests {
         Console::refused_without_rule(&mut t, &key, "billing.question", DEFAULT_PROJECT);
         assert_eq!(
             printed(&t),
-            "* A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana\n\
-             * A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
-             * A question from ana was refused: your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n"
+            "* A question from ana was refused:\n  you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:\n    allow ana\n* A question from ana was refused:\n  you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:\n    allow ana --project garden-app\n* A question from ana was refused:\n  your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n"
         );
+    }
+
+    /// The lines that name a contact stay within 80 characters with a name of 12, the
+    /// command to type on a line of its own.
+    #[test]
+    fn lines_with_a_name_of_twelve_characters_fit() {
+        use crate::owner::Answering;
+        let who = "annamariabee";
+        let key = ItemKey::new("pairing-0001", "req-synthetic1");
+        let mut t = named("", who);
+        for project in [DEFAULT_PROJECT, "garden"] {
+            Console::refused_without_rule(&mut t, &key, DEFAULT_TYPE, project);
+            Console::refused_without_rule(&mut t, &key, "billing.question", project);
+        }
+        Console::joined(&mut t, "pairing-0001");
+        Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
+        Console::committed(&mut t, "pairing-0001", "req-a");
+        Console::uncertain(&mut t, "pairing-0001", "req-a", "");
+        Console::question_closed(&mut t, "pairing-0001", "req-a", true);
+        Console::unsent(&mut t, "pairing-0001", "req-a", "the relay refused it");
+        for released in [
+            Released::Sent,
+            Released::Refused,
+            Released::Held,
+            Released::Uncertain,
+            Released::Discarded,
+        ] {
+            Console::settled(&mut t, &key, released);
+        }
+        t.answer(Outcome::Confirmed("pairing-0001".into(), Some(who.into())));
+        let out = printed(&t);
+        assert!(
+            out.contains("\n    allow annamariabee --project garden\n"),
+            "{out}"
+        );
+        for answering in [
+            Answering::Not,
+            Answering::ReviewFirst,
+            Answering::SomeWithoutAsking,
+        ] {
+            for project in [DEFAULT_PROJECT, "garden"] {
+                for why in [
+                    NotAllowed::Declined,
+                    NotAllowed::NothingToOffer,
+                    NotAllowed::NotBound("what was shown has changed"),
+                ] {
+                    within_80(unchanged(why, who, project, answering));
+                }
+            }
+        }
     }
 
     /// `quit` with a reply waiting for review asks first: Return stays, `y` quits. With
     /// none waiting (or only decided ones), it quits at once.
     #[tokio::test]
     async fn quit_asks_first_while_a_reply_waits() {
-        let question = "A reply to ana is waiting and will be dropped; ana will not be told.\n  Review it first, or quit anyway? [y = quit / Return = stay]\n";
+        let question = "A reply to ana is waiting and will be dropped;\n  ana will not be told.\n  Review it first, or quit anyway? [y = quit / Return = stay]\n";
         let mut t = named("quit\n\nquit\ny\n", "ana");
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-w1")]));
@@ -11779,7 +11863,7 @@ mod tests {
         ]));
         assert_eq!(
             printed(&t),
-            "3 replies, to ana and sam, are waiting and will be dropped; they will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
+            "3 replies, to ana and sam,\n  are waiting and will be dropped;\n  they will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
         );
         // Anything but y stays.
         assert!(t.next().await.is_none());
@@ -11788,7 +11872,7 @@ mod tests {
         t.answer(Outcome::Summary(vec![summary("req-w6"), summary("req-w7")]));
         assert_eq!(
             printed(&t),
-            "2 replies to ana are waiting and will be dropped; ana will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
+            "2 replies to ana are waiting and will be dropped;\n  ana will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
         );
     }
 
@@ -11808,7 +11892,7 @@ mod tests {
         Console::names(&mut t, &[]);
         assert_eq!(
             printed(&t),
-            "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)\n"
+            "No contacts yet.\nTo add one, type:  invite  (or  accept  if you were sent a block)\n"
         );
     }
 
@@ -11864,7 +11948,7 @@ mod tests {
             setup_done_lines(Path::new("/home/a/my inbox")),
             [
                 "setup: done, inbox at /home/a/my inbox",
-                "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused.",
+                "Its rules.json and facts.json start empty:\nuntil you add rules (rule add), every request is refused.",
                 "Next: invite someone to pair, or accept an invite you received.",
                 "To invite, run these two lines:",
                 "  cd '/home/a/my inbox'",
@@ -12408,7 +12492,7 @@ mod tests {
         t.refused(&ItemKey::new("pairing-0001", "req-\u{1b}[2Jbad"), None);
         let out = printed(&t);
         assert!(
-            out.contains("* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it.\n  If the refusal reaches pairing-0001, it will not say why.\n"),
+            out.contains("* A question from pairing-0001 was refused (project example-garden-app):\n  your permissions do not cover it.\n  If the refusal reaches pairing-0001, it will not say why.\n"),
             "{out}"
         );
         assert!(
@@ -12619,8 +12703,7 @@ mod tests {
         let out = printed(&t);
         assert_eq!(
             out,
-            "* ana's inbox has received your question \"When is the seed order due?\".\n\
-             * You tried to ask ana \"When is the seed order due?\". The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, ana may get it twice.\n"
+            "* ana's inbox has received your question \"When is the seed order due?\".\n* You tried to ask ana \"When is the seed order due?\".\n  The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself.\n  If you ask again, ana may get it twice.\n"
         );
         // Its words are forgotten now; an answer that still comes names it by its time.
         t.out.clear();
@@ -12694,11 +12777,7 @@ mod tests {
         }
         assert_eq!(
             printed(&t),
-            "* Your reply to ana was sent.\n\
-             * Your refusal of ana's question is recorded. If it reaches ana, it will not say why.\n\
-             * The reply to ana is still waiting for you.\n\
-             * The reply to ana may have been sent: the relay did not confirm it.\n\
-             * The reply to ana was dropped. Nothing was sent.\n"
+            "* Your reply to ana was sent.\n* Your refusal of ana's question is recorded.\n  If it reaches ana, it will not say why.\n* The reply to ana is still waiting for you.\n* The reply to ana may have been sent: the relay did not confirm it.\n* The reply to ana was dropped. Nothing was sent.\n"
         );
     }
 
@@ -12725,11 +12804,11 @@ mod tests {
         );
         assert_eq!(
             opened(&[peer("pairing-0001", Some("ana")), peer("pairing-0002", None)]),
-            "Your contacts: ana, and 1 with no name yet (pairing-0002; name it:  rename pairing-0002 <name>).\n"
+            "Your contacts: ana, and 1 with no name yet (pairing-0002;\n  name it:  rename pairing-0002 <name>).\n"
         );
         assert_eq!(
             opened(&[peer("pairing-0002", None)]),
-            "Your contacts: 1 with no name yet (pairing-0002; name it:  rename pairing-0002 <name>).\n"
+            "Your contacts: 1 with no name yet (pairing-0002;\n  name it:  rename pairing-0002 <name>).\n"
         );
         assert_eq!(
             opened(&[
@@ -12737,7 +12816,7 @@ mod tests {
                 peer("pairing-0002", None),
                 peer("pairing-0003", None)
             ]),
-            "Your contacts: ana, and 2 with no name yet (pairing-0002, pairing-0003; name each:  rename pairing-0002 <name>).\n"
+            "Your contacts: ana, and 2 with no name yet (pairing-0002, pairing-0003;\n  name each:  rename pairing-0002 <name>).\n"
         );
     }
 
@@ -12832,7 +12911,7 @@ mod tests {
         };
         assert_eq!((key, revision), (ItemKey::new("pairing-0001", "req-b1"), 7));
         assert!(printed(&t)
-            .contains("Approve reply 1, revision 7, as shown above? [y = yes / Return = no]"));
+            .contains("Approve reply 1, revision 7, as shown above?\n[y = yes / Return = no]"));
         assert!(t.next().await.is_none());
 
         // The same for refuse.
@@ -12846,7 +12925,7 @@ mod tests {
             Some(Command::Decline { revision: 7, .. })
         ));
         assert!(printed(&t)
-            .contains("Refuse reply 1, revision 7, as shown above? [y = yes / Return = no]"));
+            .contains("Refuse reply 1, revision 7, as shown above?\n[y = yes / Return = no]"));
     }
 
     /// Anything but `y` or `yes` decides nothing: `n`, an empty line, another command,

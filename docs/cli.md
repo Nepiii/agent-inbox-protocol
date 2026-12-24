@@ -55,11 +55,12 @@ ends by opening the inbox it made, in the same terminal.
     `An inbox is already in <folder>. For a second inbox, type another folder:`, and
     Return alone asks again;
   - then, after two lines on what a relay is (`Your relay is the service that carries
-    your encrypted messages. Its operator gave you` / `the relay's address and, for most
-    relays, a relay invitation that works once.`), `Relay address:`: the address you
+    your encrypted messages.` / `Its operator gave you the relay's address and, for most
+    relays,` / `a relay invitation that works once.`), `Relay address:`: the address you
     were given (an empty answer is asked again). It must answer like a relay, so start
     it, or your tunnel to it, first; when it does, `setup` says `A relay answered.`;
-  - `Relay invitation (not shown as you paste it; press Return if you were given none):`,
+  - `If you were given no relay invitation, just press Return.` / `Relay invitation (not
+    shown as you paste it):`,
     before the name and the passphrase. It is kept in memory only and sent only if the
     relay's registration asks for one (see "An invitation", under Secrets). If the relay
     asks and none was given, `setup` stops with nothing registered:
@@ -74,8 +75,8 @@ ends by opening the inbox it made, in the same terminal.
     given it (`@name:server`, of the name you typed), so that the login is for exactly
     that account; where it would ask for a new password it asks for that account's own.
     Any other answer asks for another name.
-  - `A passphrase for your inbox (not shown; you will need it each time you open your
-    inbox):`, then `Again, to check:`, not shown as you type. For an account
+  - `You will need a passphrase each time you open your inbox.` / `Type a new passphrase
+    for your inbox (not shown):`, then `Again, to check:`, not shown as you type. For an account
     that `setup` registers, that is the only secret: the relay password is not asked (see
     "One secret for an inbox `setup` made", under Secrets). For an existing account,
     `setup` also asks that account's own password, not shown.
@@ -94,7 +95,8 @@ ends by opening the inbox it made, in the same terminal.
 
   ```
   Your inbox is ready and open in this window.
-  Closing this window stops your inbox. To open it again, in any window, paste this line:
+  Closing this window stops your inbox.
+  To open it again, in any window, paste this line:
     /Users/sam/aip/agent-inbox
 
   To add a contact:
@@ -391,7 +393,7 @@ composed) gets the uniform refusal without being held, and is shown as
 while the relay cannot take it, so these lines say only what it says if it arrives.
 One that no rule covers, of the guided path's
 type (`fact.lookup`), is shown instead as
-`* A question from ana was refused: you have not allowed ana to get answers.` then, on its own line, `  To allow it, with each reply waiting for you:  allow ana`
+`* A question from ana was refused: you have not allowed ana to get answers.` then, on its own line, `  To allow it, with each reply waiting for you:` and `allow ana`
 (with `--project <name>` after `allow ana` for a project other than `general`), with no request
 ID, type or question text. A request refused before your rules were
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
@@ -463,7 +465,7 @@ ana's inbox now gets automatic replies about general, from this 1 fact only.
   then is what holds for that contact, over its rules in every project:
   - every reply waits for you: `Nothing was allowed. Each reply to ana still waits for you.`;
   - no rule lets it ask (its questions are refused): `Nothing was allowed. ana still gets no
-    answers from you. To let ana ask, with each reply waiting for you:  allow ana` (with
+    answers from you. To let ana ask, with each reply waiting for you:` and `allow ana` (with
     `--project <name>` after it when the offer was for another project than `general`);
   - some replies can already go out without asking (a binding made earlier, or an older
     `auto` rule): `Nothing was allowed, and nothing changed. Some replies to ana can still go
@@ -1005,8 +1007,8 @@ the passphrase. `setup` says so: `Your inbox saves the relay password here. Your
 relay that registers by invitation, such as one run with Decision 008's script. Its
 operator gives it to you; it is single-use and expires.
 
-- `setup` asks for it before the name, hidden (`Relay invitation (not shown as you paste
-  it; press Return if you were given none):`), keeps it in memory only and sends it only
+- `setup` asks for it before the name, hidden (`Relay invitation (not shown as you
+  paste it):`; Return alone if you were given none), keeps it in memory only and sends it only
   if the relay asks for one; a relay that asks when none was given stops `setup` with
   `This relay needs a relay invitation. Ask its operator for one, then run setup again.`
   (`registration-closed`). `init` asks for it only when the relay asks for one, at its
