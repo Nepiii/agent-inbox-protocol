@@ -110,6 +110,13 @@ cp THIRD-PARTY-NOTICES "$out/files/THIRD-PARTY-NOTICES"
 chmod 755 "$out/files/agent-inbox"
 chmod 644 "$out/files/THIRD-PARTY-NOTICES"
 sha="$(shasum -a 256 "$bin" | cut -d' ' -f1)"
+# The time in the tar is the commit's, as in scripts/linux-release-check.sh, so that the
+# tar's bytes depend only on the commit and on the two files: a dry run's tar and the tag's
+# can be compared.
+when="$(git log -1 --format=%ct "$head")"
+python3 -I -c 'import os, sys
+for path in sys.argv[2:]:
+    os.utime(path, (int(sys.argv[1]),) * 2)' "$when" "$out/files/THIRD-PARTY-NOTICES" "$out/files/agent-inbox"
 COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname "" --gname "" \
   -cf "$out/agent-inbox-macos-arm64.tar" -C "$out/files" THIRD-PARTY-NOTICES agent-inbox
 listing="$(tar -tvf "$out/agent-inbox-macos-arm64.tar")"
@@ -124,6 +131,13 @@ tar -xf "$out/agent-inbox-macos-arm64.tar" -C "$out/check" agent-inbox THIRD-PAR
   || fail "the program in the tar is not the program checked"
 cmp -s "$out/check/THIRD-PARTY-NOTICES" THIRD-PARTY-NOTICES \
   || fail "THIRD-PARTY-NOTICES in the tar is not the committed one"
+python3 -I -c 'import sys, tarfile
+want = ("THIRD-PARTY-NOTICES", "agent-inbox")
+with tarfile.open(sys.argv[1]) as tar:
+    got = [(m.name, m.mtime, m.uid, m.gid, m.uname, m.gname) for m in tar]
+if got != [(name, int(sys.argv[2]), 0, 0, "", "") for name in want]:
+    sys.exit(f"the tar holds {got}")' "$out/agent-inbox-macos-arm64.tar" "$when" \
+  || fail "the order, times or owners in the tar are not the fixed ones"
 echo "agent-inbox sha256: $sha"
 echo "THIRD-PARTY-NOTICES sha256: $(shasum -a 256 THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"
