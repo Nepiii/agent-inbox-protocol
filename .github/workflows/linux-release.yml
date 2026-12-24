@@ -18,6 +18,7 @@ on:
       - "rust-toolchain.toml"
       - "scripts/rust-check.sh"
       - "scripts/linux-release-check.sh"
+      - "scripts/ubuntu-archive-install.sh"
       - "THIRD-PARTY-NOTICES"
       - "scripts/third-party-notices.py"
       - "scripts/notices/**"
@@ -61,9 +62,7 @@ jobs:
       # repository or PPA is added. Its version and origin are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: an AppArmor setting
