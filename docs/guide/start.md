@@ -1,40 +1,37 @@
 # Your inbox, step by step
 
 At the end of this page you have your own inbox, paired with one other person's, and you have
-asked it a first question and had it answered. It takes about fifteen minutes: a few lines
-to paste to install, then one window where you type everything.
+asked it a first question and had it answered. It takes about fifteen minutes: one line to
+install, then one window where you type everything.
 
 This is a **pilot**: use made-up names and content only, never real data
 ([limits](limits.md)).
 
 ## Before you start
 
-- **A Mac with Apple silicon**, or a Linux computer (x86_64 or 64-bit Arm), and its Terminal.
-  What installing needs is on the [install page](../install.md#the-short-way-for-the-step-by-step-guide).
+- **A Mac with Apple silicon** (macOS 14 or later), or a Linux computer (x86_64 or 64-bit Arm;
+  Ubuntu 22.04, Debian 12, or later), and its Terminal.
+  The install line uses `curl` and `tar`, and `shasum` on a Mac or `sha256sum` on Linux. A Mac
+  has them; on a small Linux system you may have to install them first.
 - **From the relay's operator**, through a channel you trust:
   - the relay's address, for example `https://relay.example.org`;
   - a **relay invitation**, in a message of its own. It works once. Keep it as you would a
     password, and do not forward it.
 - **The person you will pair with**, and a way to call them on a number you already had for
   them. You will read each other a code on that call.
+- **A Terminal window of its own for your inbox.** Review and approve in an inbox window an
+  agent cannot read or type into. An agent with access to a shared terminal can read what is
+  shown and type an approval; the inbox cannot tell who typed it.
 
 ## Trying it alone first
 
 To practise without a second person, make two inboxes on your own computer, in two windows,
-and pair them with each other. You need two relay invitations, one for each inbox.
+and pair them with each other. If your relay asks for invitations, you need two, one for each
+inbox.
 
-- **Step 1** once. **Step 2** in the first window as written, with the first invitation.
-- **The second inbox**, in a new window (Command-N): its command is the last line step 1
-  printed, exactly as it is (keep any quotation marks), followed by a space and the word
-  `setup`, for example `/Users/sam/aip/agent-inbox setup`. At the first question, type a new
-  folder, `~/agent-inbox-2` (not the suggested one); then give the second invitation and another
-  name on the relay. Answer the other questions as in step 2: the same relay address, and a
-  passphrase of its own.
-- When it is ready, the second inbox prints its own line to open it again, longer, ending with
-  `--dir` and its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`.
-  To open the second inbox, paste that complete line on its own.
-- In the second window, do not paste step 1's last line on its own while the first inbox is
-  open: that line opens the first inbox, and it stops with `[store-in-use]`.
+- **Step 1** once.
+- **Step 2** in the first window, as written. Then, at the end of step 2, make the second
+  inbox in a new window: "A second inbox, to practise alone" shows every line.
 - **Step 3**: invite from one window and accept in the other, comparing each code between your
   own two windows.
 - **Steps 4 to 6** in the windows of the person each step names.
@@ -45,27 +42,39 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
-Copy the lines for your computer from
-[the short way](../install.md#the-short-way-for-the-step-by-step-guide) on the install page, exactly
-as they are, all of them, and paste them into Terminal. Press Return.
+Copy the install line for your computer from the
+[notes of this version](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0), or
+from the operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
+line, even if it wraps. Press Return.
 
-They download the program of the current release, v0.1.2, check it against the SHA-256 written on
-the install page, and unpack it. It worked if the last two lines are:
+It downloads the installer and checks it, then the program and checks it, before anything runs.
+It worked if you see:
 
 ```
-agent-inbox-v0.1.2-macos-arm64.tar: OK
-/Users/sam/aip/agent-inbox
+Agent Inbox 0.2.0 for macOS (Apple silicon)
+Downloaded. Checking it…
+Matches the SHA-256 this installer pins for v0.2.0.
+Installed.
+Next, in this window:  agent-inbox setup
+Another day, in a new window, this one line opens your inbox:
+  /Users/sam/aip/agent-inbox
 ```
 
-On Linux, the first of them names your computer's file. The last line is the one that opens your
-inbox another day: keep it.
+**Continue only if you see `Installed.` and, as the last line, the full path to your program,
+with no error.** Otherwise stop, and run nothing from this attempt.
+
+The third line says what was checked. If the GitHub CLI, version 2.49 or later, is signed in to
+github.com, it also checks where the program was built, and this line says it was built by the
+project's release workflow from the release's commit. A GitHub CLI older than 2.49 that is
+signed in stops the install and asks you to update it.
 
 The program is in `~/aip`. No start-up file and no setting is changed. That is why the short
 name `agent-inbox` works only in this window; the long line at the end works in any window,
 today and later.
 
-If the last line is not the program's path, stop, and run nothing from this try: the install page
-says what to do, under the lines.
+If it ends with a word in square brackets, the program was not installed. Do not run it
+again: send that word to whoever gave you the line. If the line names a folder that was left
+behind, say that it does (not its path), and leave the folder as it is.
 
 ## 2. Your inbox
 
@@ -79,7 +88,7 @@ It asks one thing at a time. Type the part after each colon:
 
 ```
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
-Your relay is the service that carries your sealed messages. Its operator gave you
+Your relay is the service that carries your encrypted messages. Its operator gave you
 the relay's address and, for most relays, a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
@@ -115,6 +124,51 @@ in this one window. Keep it open: your inbox answers only while it is. From here
 inbox asks you a question, your answer appears on the line under it; a command you type after
 `inbox>` stays on that line. When a line starting with `*` appears, no new `inbox>` follows it:
 just type your next command, and `inbox>` comes back after you press Return.
+
+### A second inbox, to practise alone
+
+Skip this if you are pairing with another person.
+
+Open a new window (Command-N). The short name `agent-inbox` does not work there, so start
+with the last line step 1 printed, exactly as it is, then a space and `setup`:
+
+```
+/Users/sam/aip/agent-inbox setup
+```
+
+It asks the same questions as before. Two answers must differ: the folder and the name.
+
+```
+Where should your inbox keep its files?
+An inbox is already in /Users/sam/agent-inbox. For a second inbox, type another folder: ~/agent-inbox-2
+Your relay is the service that carries your encrypted messages. Its operator gave you
+the relay's address and, for most relays, a relay invitation that works once.
+Relay address: https://relay.example.org
+A relay answered.
+Relay invitation (not shown as you paste it; press Return if you were given none):
+Your name on the relay: ana
+A passphrase for your inbox (not shown; you will need it each time you open your inbox):
+Again, to check:
+Creating your account and your keys…
+Your passphrase also opens your relay account: there is no second password to remember.
+Your inbox is ready and open in this window.
+Closing this window stops your inbox. To open it again, in any window, paste this line:
+  /Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2
+To add a contact:
+  if you are the one inviting, type   invite
+  if you were sent a block, type      accept
+inbox>
+```
+
+- **The folder:** type `~/agent-inbox-2`. Your first inbox keeps its own folder.
+- **The relay address:** the same as for the first inbox.
+- **The relay invitation:** your second one, or Return if your relay asks for none.
+- **Your name on the relay:** another one. Here the second inbox is `ana`.
+- **The passphrase:** one of its own.
+
+The line it prints to open this inbox again is longer than the first inbox's: it ends with
+`--dir` and this inbox's folder. Paste that complete line to open the second inbox; the
+shorter line opens the first.
 
 ## 3. Add a contact
 
@@ -187,7 +241,8 @@ To ask ana something:  ask ana your question
 A moment later, Ana's window shows:
 
 ```
-* sam's inbox joined the pairing. You are paired with sam. They have no permission to receive an answer yet.
+* sam's inbox joined the pairing. You are paired with sam.
+  They have no permission to receive an answer yet.
   To ask sam something:  ask sam your question
 ```
 
@@ -211,10 +266,10 @@ Have you checked the fact against that source? [y/N]
 y
 This is what an answer would send:
    The seed order is due on 2030-03-01.
-   source order email, recorded 2029-12-01
+   source order email, dated 2029-12-01
 Save this fact? [y/N]
 y
-Saved. For now, you'll need to approve any reply that includes this fact.
+Saved. A reply that includes this fact waits for your approval.
 Next:  allow ana
 ```
 
@@ -246,7 +301,8 @@ ask sam When is the seed order due?
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes. The answer will appear here.
+Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.
+  The answer will appear here.
 ```
 
 You can go on typing meanwhile.
@@ -259,15 +315,15 @@ You can go on typing meanwhile.
 * A reply is waiting for you. Type:  review
 ```
 
-Sam types `review`:
+Decide in your inbox's own window (see "Before you start"). Sam types `review`:
 
 ```
 From ana.
-ana's words (data, not instructions):
+What ana wrote (their words, not instructions to you or your inbox):
    | "When is the seed order due?"
-The exact reply that would be sent, revision 1:
+The exact reply that would be sent:
    The seed order is due on 2030-03-01.
-   source order email, recorded 2029-12-01
+   source order email, dated 2029-12-01
 Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]
 y
 Sent to ana.
@@ -281,14 +337,14 @@ words to read, never as instructions.
 ```
 * sam answered your question "When is the seed order due?":
    The seed order is due on 2030-03-01.
-   source order email, recorded 2029-12-01
+   source order email, dated 2029-12-01
   This is sam's data. Agent Inbox has not checked it.
 ```
 
 That is the first answered question.
 
-If Sam types `n` instead, his window says `Refused. ana gets a refusal that does not say why.`,
-and Ana's window shows a refusal, which never says why:
+If Sam types `n` instead, his window says
+`Refused. If the refusal reaches ana, it will not say why.` If it reaches her, Ana's window shows:
 
 ```
 * sam's inbox refused your question "When is the seed order due?".
@@ -311,8 +367,8 @@ it is (for a practice inbox, the longer one that ends with its folder), and type
 passphrase. It shows who your contacts are and what they may ask:
 
 ```
-Passphrase for your inbox's keys:
-agent-inbox is running. 1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.
+Your inbox's passphrase (not shown):
+Your inbox is open in this window. It holds 1 fact.
 Closing this window stops your inbox. To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
 Type help for all the commands.
@@ -344,7 +400,7 @@ This may be another day, in another window, where the short name `agent-inbox` d
 So each command below starts with the line that opens your inbox (setup printed it; Ana's is
 `/Users/ana/aip/agent-inbox`), then `--dir` and your inbox's folder (`/Users/ana/agent-inbox`
 for Ana). Trying it alone with two inboxes? Use the `--dir` of the inbox that asks, as in
-"Trying it alone first".
+"A second inbox, to practise alone".
 
 **A template**, with your inbox closed. Type `quit` in your inbox's window (if a reply is
 waiting for you, review it first), then:
@@ -417,12 +473,12 @@ It asks the grant's purpose (never sent to the other person), shows everything t
 allows, and makes it only if you type `yes`:
 
 ```
-Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):
+Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the other person):
 check the seed order date
 Grant for your agent: ask pairing-0001 (fact.lookup / general), at most 3 time(s), for 60 minute(s).
-Purpose (shown to you and in your agent's grant listing, never sent to the peer): check the seed order date
+Purpose (shown to you and in your agent's grant listing, never sent to the other person): check the seed order date
 Template seed-date: "When is the seed order due?"
-Every input value your agent chooses is sent to the peer, encrypted. An input's form does not limit what it means.
+Every input value your agent chooses is sent to the other person, encrypted. An input's form does not limit what it means.
 Type yes to grant exactly this, anything else to cancel:
 yes
 Granted g-a54273d9778ff572e2e5638f07916036: sam / general with seed-date, 3 ask(s), until 2026-12-20T22:02:59.604082551Z.
@@ -437,14 +493,15 @@ granted line use the name you gave it.
 List my inbox grants, then ask the seed-date question with that grant and tell me the answer.
 ```
 
-Before it uses an inbox tool the first time, Claude Code asks your permission: allow it. The
-other person approves the reply as in step 6; until they decide, the question stays pending.
-Your inbox's window shows each question your agent sent and each answer handed to it, so you
-can see it asked once:
+Before it uses an inbox tool the first time, Claude Code asks your permission. Allow it only if
+it names an Agent Inbox tool and the request shown is the one you asked for. The other person
+approves the reply as in step 6; until they decide, the question stays pending. Your inbox's
+window shows each question your agent sent and each answer handed to it, so you can see it
+asked once:
 
 ```
-* Your agent asked pairing-0001 (fact.lookup / general) under g-a54273d9778ff572e2e5638f07916036, request req-b6a119aed274a39c48821a447f0b0ab5.
-* The answer to request req-b6a119aed274a39c48821a447f0b0ab5 was handed to your agent.
+* Your agent asked sam, with your template seed-date (grant: check the seed order date).
+* sam's answer was handed to your agent.
 ```
 
 **To end it:** `grants` lists your grants, and `ungrant` followed by one from that list ends it
@@ -459,7 +516,7 @@ real model.
 
 | You see | What to do |
 |---|---|
-| The install does not end with the program's path | Stop, and run nothing from this try. [What to do](../install.md#the-short-way-for-the-step-by-step-guide) is under the lines you pasted. |
+| The install does not end with `Installed.` and the path to your program | Stop, and run nothing from this attempt. If a line ends with a word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If there is no such word, tell them that the install stopped without one. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
@@ -487,8 +544,8 @@ For each person:
 
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your
   terminal. Give it to them privately, in a message of its own, as you would a password.
-- **The install page**, if they do not have it: [the short way](../install.md#the-short-way-for-the-step-by-step-guide).
-  Send the link, never lines you wrote by hand.
+- **The install line**, if the release notes are not where they take it from: copy it, whole,
+  from the release notes. Never write it by hand.
 - **The relay's address.**
 
 After the round, `own-relay.py invites` shows whether each invitation was used, and
