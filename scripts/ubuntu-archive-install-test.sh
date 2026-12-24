@@ -28,7 +28,7 @@ if [ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ]; then
   expect pass "every source is the archive, checked with its key only" '
     write_config "$d" noble amd64
     [ "$(wc -l < "$d/ubuntu.list")" = 3 ]
-    if grep -vxE "deb \[arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring\.gpg\] mirror\+file:$d/mirrors\.txt noble(-updates|-security)? main universe" "$d/ubuntu.list"; then exit 1; fi
+    if grep -vxE "deb \[signed-by=/usr/share/keyrings/ubuntu-archive-keyring\.gpg\] mirror\+file:$d/mirrors\.txt noble(-updates|-security)? main universe" "$d/ubuntu.list"; then exit 1; fi
     if grep -vE "^http://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/[[:space:]]priority:[123]$" "$d/mirrors.txt"; then exit 1; fi'
   expect pass "apt reads that list only, and its own index folder" '
     write_config "$d" noble arm64
