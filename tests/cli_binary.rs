@@ -3144,9 +3144,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.wait_for(bt, "Your inbox is closed.");
     // Reopened, an inbox says who is in it, by name.
     let mut again = alice.run();
-    again.wait_for(0, "Your contacts: robert.");
-    again.type_line("quit");
-    again.wait_for(0, "Your inbox is closed.");
+    let gt = again.wait_for(0, "Your contacts: robert.").1;
     // Bob's fact and rule were written: his inbox opened again loads one more of each.
     let mut bob_again = bob.run();
     bob_again.wait_for(0, "Your inbox is open in this window. It holds 5 facts.");
@@ -3166,7 +3164,35 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     own_lines_within_80(&a.text());
     own_lines_within_80(&b.text());
     own_lines_within_80(&bob_again.text());
+
+    // The relay goes away while Alice's inbox is open. Her question waits in it, and after
+    // a while she is told so, once. Quitting would lose it: asked first. Return stays; y
+    // quits.
     relay.stop();
+    again.type_line("ask robert Is the seed delivery on time?");
+    let not_yet = "Your inbox cannot yet confirm whether your question to robert was sent.";
+    let gt = again.wait_for(gt, &format!("* {not_yet}")).1;
+    let gt = again
+        .wait_for(
+            gt,
+            "  Keep this inbox open. It can retry while the question is open.",
+        )
+        .1;
+    let mut gt = again
+        .wait_for(gt, "  If you ask again, robert may get it twice.")
+        .1;
+    let choice = "  Quit anyway? [y = quit / Return = stay]";
+    for answer in ["", "y"] {
+        again.type_line("quit");
+        gt = again.wait_for(gt, not_yet).1;
+        gt = again.wait_for(gt, "  If you quit now, it may be lost.").1;
+        gt = again.wait_for(gt, choice).1;
+        again.type_line(answer);
+    }
+    again.wait_for(gt, "Your inbox is closed.");
+    assert!(!again.text().contains("Asked robert."), "{}", again.text());
+    assert_eq!(again.text().matches("* Your inbox cannot yet").count(), 1);
+    own_lines_within_80(&again.text());
 }
 
 /// Decision 015, 1: a session stopped (SIGTERM) while `accept` waits for the pasted block,
