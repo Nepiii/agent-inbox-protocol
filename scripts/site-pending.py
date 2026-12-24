@@ -10,17 +10,21 @@ commit from main's head back to the live commit, plus one for each commit it pub
 
 The live commit is not public; the live bytes only fit some commits' manifests. So:
 - with --receipts, it is the commit of the last deploy recorded there as confirmed, and the
-  live files must be exactly that commit's. If they are not, or the last attempt has no
-  recorded result, the answer is "unknown"; the public files alone never move it forward;
-- without, it is the oldest commit on main whose manifest the live files match, so the number
-  of commits waiting is an upper bound.
+  live files must be exactly that commit's. If they are not, if the last attempt has no
+  recorded result, or if the recorded deploys could not have followed each other (backwards,
+  or more than 25 commits at once), the answer is "unknown"; the public files alone never move
+  it forward;
+- without, there is only an estimate: every commit whose manifest the live files match could
+  be the live one, and the oldest gives the most commits that can be waiting. An estimate is
+  never enough to call a deploy ready.
 A receipts file has one line per event: "<UTC time> attempt|confirmed|nothing <full commit>".
 "attempt" is written before the helper runs; then "confirmed" once it exited 0 and the
-post-deploy check passed, or "nothing" once it exited 1 or 2 (nothing was published).
+post-deploy check passed, or "nothing" once it exited 1 or 2 (nothing was published). The
+first two lines are the anchor: a deploy known from the helper's own success and a live check.
 
 Usage: site-pending.py [--receipts FILE] [--target COMMIT] [--origin ORIGIN]
 Exit 0 fewer than 15 commits wait; 1 from 15 to 25; 2 more than 25, or no run is possible;
-3 unknown: do not call a deploy ready.
+3 unknown, or only an estimate (no --receipts): do not call a deploy ready.
 """
 import argparse
 import hashlib
@@ -104,8 +108,9 @@ class Live:
             return all(pool.map(lambda item: self.has(*item), reviewed.items()))
 
 
-def last_confirmed(text):
-    """The commit of the last confirmed deploy in a receipts file."""
+def last_confirmed(text, chain):
+    """The place in the chain of the last confirmed deploy in a receipts file. Each confirmed
+    deploy must be one the helper could have made after the one before it."""
     open_attempt = confirmed = None
     for number, line in enumerate(text.splitlines(), 1):
         event = EVENT.fullmatch(line)
@@ -115,30 +120,35 @@ def last_confirmed(text):
         if (kind == "attempt") != (open_attempt is None) or (kind != "attempt" and commit != open_attempt):
             raise Unknown(f"receipts line {number} does not follow from the line before it")
         open_attempt = commit if kind == "attempt" else None
-        confirmed = commit if kind == "confirmed" else confirmed
+        if kind == "confirmed":
+            if commit not in chain:
+                raise Unknown(f"receipts line {number}: {commit[:12]} is not on main's first-parent history")
+            at = chain.index(commit)
+            if confirmed is not None and not 0 <= confirmed - at <= MAX_RANGE:
+                raise Unknown(f"receipts line {number}: the helper cannot have gone from {chain[confirmed][:12]} to "
+                              f"{commit[:12]} in one run, so a deploy is missing or wrong")
+            confirmed = at
     if open_attempt:
         raise Unknown(f"the attempt for {open_attempt[:12]} has no recorded result")
-    if not confirmed:
+    if confirmed is None:
         raise Unknown("the receipts hold no confirmed deploy")
     return confirmed
 
 
-def live_position(chain, live, receipts):
-    """The live commit's place in the chain, i.e. how many commits wait after it."""
+def live_positions(chain, live, receipts):
+    """The places in the chain where the live commit can be, newest first; a commit's place is
+    the number of commits that wait after it. With receipts there is exactly one."""
     blobs = manifests(chain)
     if receipts is not None:
-        commit = last_confirmed(receipts)
-        if commit not in chain:
-            raise Unknown(f"the last confirmed deploy, {commit[:12]}, is not on main's first-parent history")
-        at = chain.index(commit)
+        at = last_confirmed(receipts, chain)
         if blobs[at] is None or not live.matches(blobs[at]):
-            raise Unknown(f"the live files are not those of the last confirmed deploy, {commit[:12]}")
-        return at
+            raise Unknown(f"the live files are not those of the last confirmed deploy, {chain[at][:12]}")
+        return [at]
     verdict = {blob: live.matches(blob) for blob in dict.fromkeys(blobs) if blob}
     fits = [i for i, blob in enumerate(blobs) if verdict.get(blob)]
     if not fits:
         raise Unknown("the live files match no commit's manifest on main")
-    return fits[-1]
+    return fits
 
 
 def cost(walk, publish):
@@ -172,7 +182,8 @@ def main(argv):
             except (OSError, ValueError):
                 raise Unknown("the receipts file could not be read") from None
         chain = history()
-        waiting = live_position(chain, Live(args.origin), receipts)
+        places = live_positions(chain, Live(args.origin), receipts)
+        waiting = places[-1]
         target = args.target or chain[0]
         if target not in chain:
             raise Unknown("the target is not a full commit ID on main's first-parent history")
@@ -182,8 +193,16 @@ def main(argv):
     except (Unknown, subprocess.TimeoutExpired) as exc:
         print(f"site-pending: UNKNOWN: {exc}. Do not call a deploy ready.")
         return 3
-    print(f"site-pending: live {chain[waiting][:12]} ({'last confirmed deploy' if receipts is not None else 'oldest match'}), "
-          f"main {chain[0][:12]}: {'' if receipts is not None else 'at most '}{waiting} commit(s) wait")
+    if receipts is None:
+        print(f"site-pending: ESTIMATE from the public files alone, which fit {len(places)} commit(s): at most {waiting} "
+              f"commit(s) wait (main {chain[0][:12]}, oldest fit {chain[waiting][:12]})")
+        if waiting - publish >= places[0]:
+            print(f"site-pending: whether {target[:12]} is already live is unknown")
+        else:
+            print(f"site-pending: if the oldest fit is the live one, publishing {target[:12]} is {publish} commit(s)")
+        print("site-pending: for the cost, and before calling a deploy ready, use --receipts")
+        return 3
+    print(f"site-pending: live {chain[waiting][:12]} (last confirmed deploy), main {chain[0][:12]}: {waiting} commit(s) wait")
     needed = runs(waiting, publish)
     if not publish:
         print(f"site-pending: {target[:12]} is already live; nothing to publish")

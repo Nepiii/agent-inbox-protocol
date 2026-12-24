@@ -50,6 +50,7 @@ python3 -I scripts/site-pending.py --receipts <the seat's receipts file>
 
 It says how many commits wait and what publishing them costs, or `UNKNOWN`. It is for
 planning only: it authorises nothing, and does not promise that the quota is still free.
+Without `--receipts` it gives an estimate, which is never enough to call a deploy ready.
 Run it after merges, at every candidate and tag approval, and before calling a deploy ready.
 
 - **From 15 waiting,** deploy, even when nothing changed for readers.
@@ -72,6 +73,10 @@ Run it after merges, at every candidate and tag approval, and before calling a d
    (for example `2026-01-31T12:00:00Z attempt <full commit ID>`). Once the result is known, add
    one more: `confirmed` after exit 0 and a passed step 4, `nothing` after exit 1 or 2. After
    `HELD`, or a failed step 4, add none until it is settled: the count then says `UNKNOWN`.
+   - A new file starts with both lines of a deploy known from the helper's own success output
+     and a passed step 4, never from the public pages alone.
+   - If a deploy is missing from the file, the count says `UNKNOWN`. Find the missing result in
+     the helper's saved output and add it; without that evidence ask the lead, never guess.
    Publish through the helper:
    ```sh
    COMMIT=$(git rev-parse HEAD)
