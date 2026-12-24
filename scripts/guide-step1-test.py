@@ -3,8 +3,8 @@ short way (docs/install.md) installs only what it pins.
 
 Step 1 is the one-command installer's (scripts/install.sh, Decision 016). Words written by hand
 on a page drift from what the program prints, so:
-- step 1 carries no install command of its own: the line is taken whole from the release notes
-  (they, not the site, fix the installer's SHA-256), and the page says so;
+- step 1 carries no install command of its own: the line is taken whole from the install
+  page on GitHub (not from the site, which serves the installer), and the page says so;
 - every line of its success screen is one the installer prints, word for word;
 - the page says when to go on (Installed. and the path), and otherwise to run nothing: an
   interrupted install prints no error of its own;
@@ -55,8 +55,11 @@ class Step1(unittest.TestCase):
         body = step1()
         for word in ("curl", "sh -c", "shasum", "sha256sum", "mktemp", "git clone", "install-release.py"):
             self.assertNotIn(word, body, word)
-        # The notes of this exact version, not a moving list of releases.
-        self.assertRegex(body, r"\(https://github\.com/Nepiii/agent-inbox-protocol/releases/tag/v\d+\.\d+\.\d+\)")
+        # Decision 016: the line's SHA-256 never comes from the site that serves the installer, so
+        # the link is GitHub's in full; a relative one opens the site's copy.
+        self.assertIn("(https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md)", body)
+        self.assertNotIn("../install.md", body)
+        self.assertRegex(body, r"take only the line labelled v\d+\.\d+\.\d+\.")
         self.assertIn("exactly as it is, all of it", body)
 
     def test_the_success_screen_is_the_installers(self):

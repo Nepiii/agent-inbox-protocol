@@ -43,9 +43,12 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
 Copy the install line for your computer from the
-[notes of this version](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0), or
+[install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), or
 from the operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
 line, even if it wraps. Press Return.
+
+From that page, take only the line labelled v0.2.0. If the page still gives v0.1.2, there is no
+install line for v0.2.0 yet: wait, and do not use another version's line.
 
 It downloads the installer and checks it, then the program and checks it, before anything runs.
 It worked if you see:
@@ -167,15 +170,16 @@ To add a contact:
 inbox>
 ```
 
-- **The folder:** type `~/agent-inbox-2`. Your first inbox keeps its own folder.
+- **The folder:** type `~/agent-inbox-2`. Your first inbox keeps its own folder; this
+  example assumes that you pressed Return for it.
 - **The relay address:** the same as for the first inbox.
 - **The relay invitation:** your second one, or Return if your relay asks for none.
 - **Your name on the relay:** another one. Here the second inbox is `ana`.
 - **The passphrase:** one of its own.
 
-The line it prints to open this inbox again is longer than the first inbox's: it ends with
-`--dir` and this inbox's folder. Paste that complete line to open the second inbox; the
-shorter line opens the first.
+The line it prints to open this inbox ends with `--dir` and this inbox's folder: paste all of
+it to open the second inbox. The shorter line, without `--dir`, opens your first inbox if that
+one is in the suggested folder; if not, use the whole line that one printed.
 
 ## 3. Add a contact
 
@@ -539,15 +543,15 @@ real model.
 
 | You see | What to do |
 |---|---|
-| The install does not end with `Installed.` and the path to your program | Stop, and run nothing from this attempt. If a line ends with a word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If there is no such word, tell them that the install stopped without one. |
+| The install does not end with `Installed.` and the path to your program | Stop, and run nothing from this attempt. For `[destination-exists]`, see the next row. If a line ends with another word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If there is no such word, tell them that the install stopped without one. |
 | The install says `already exists` `[destination-exists]` | Something is at `~/aip` already, and nothing in it was changed. Only if you installed Agent Inbox here yourself before, and `~/aip` is a real folder, not a link or a file: paste the full line that install printed. Otherwise run nothing, and send that word to whoever gave you the line. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
-| `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it then says that the folder is not empty, type another one, such as `~/agent-inbox-2`. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
+| `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. It asks for the folder first. If it says that the folder is not empty, type one you have not used, such as `~/agent-inbox-retry`. Then keep the whole line it prints at the end, with `--dir`: use it each time you open this inbox. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
 | You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
-| `This relay needs a relay invitation. Ask its operator for one, then run setup again.` `[registration-closed]` | Run `agent-inbox setup` again and paste the relay invitation when it asks; if you have none, ask the operator for one. If it then says that the folder is not empty, type another one, such as `~/agent-inbox-2`. |
+| `This relay needs a relay invitation. Ask its operator for one, then run setup again.` `[registration-closed]` | Run `agent-inbox setup` again and paste the relay invitation when it asks; if you have none, ask the operator for one. It asks for the folder first. If it says that the folder is not empty, type one you have not used, such as `~/agent-inbox-retry`. Then keep the whole line it prints at the end, with `--dir`: use it each time you open this inbox. |
 | `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
 | The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |
 
@@ -568,8 +572,9 @@ For each person:
 
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your
   terminal. Give it to them privately, in a message of its own, as you would a password.
-- **The install line**, if the release notes are not where they take it from: copy it, whole,
-  from the release notes. Never write it by hand.
+- **The install line**, if the install page on GitHub is not where they take it from: copy the one
+  labelled v0.2.0, whole, from [that page](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
+  Never write it by hand.
 - **The relay's address.**
 
 After the round, `own-relay.py invites` shows whether each invitation was used, and
