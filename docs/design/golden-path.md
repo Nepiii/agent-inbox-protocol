@@ -83,15 +83,16 @@ Agent Inbox <version> for macOS (Apple silicon)
 Downloaded. Checking it…
 <one line saying exactly what was checked, and nothing more>
 Installed.
-Next, in this window:  agent-inbox setup
-Another day, in a new window, this one line opens your inbox:
+Another day, in any window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
+Now let's make your inbox.
 ```
 
-The last line is the program's exact full path, as installed on this computer (shown here as
-`/Users/sam/aip/agent-inbox`). The short name `agent-inbox` works only in the window where the install
-ran: the install changes no start-up file (Decision 016). So the full-path line is printed
-here and at every close, and a person returning tomorrow pastes that one line.
+The line with the path is the program's exact full path, as installed on this computer (shown
+here as `/Users/sam/aip/agent-inbox`). The install changes no start-up file (Decision 016), so the
+full-path line is printed here and at every close, and a person returning tomorrow pastes that
+one line. Then the program itself goes on with step 2, in the same window. With something
+already in the inbox's folder, or without a terminal, nothing is started, and it says so.
 
 The checking line says what was actually verified in that run and never more: for example
 that the build's provenance was checked, or that the download matches a checksum fixed in the
@@ -109,15 +110,12 @@ installed.
 
 ### 2. Your inbox: **small change**, with one **new** part
 
-Types:
+Types nothing to start it. Sees, one question at a time, and types the part after each colon:
 
 ```
-agent-inbox setup
-```
-
-Sees, one question at a time, and types the part after each colon:
-
-```
+Agent Inbox: your agent asks another person's inbox,
+and they decide what is answered.
+You have no inbox yet. Let's make one. To stop, press Control-C.
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
 Your relay is the service that carries your encrypted messages.
 Its operator gave you the relay's address and, for most relays,
