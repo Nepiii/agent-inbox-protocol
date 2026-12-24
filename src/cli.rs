@@ -367,6 +367,16 @@ impl PasteCancel {
     }
 }
 
+/// The code question's second asking, after a pasted block and an empty first answer: in
+/// the session, and for `pair accept --text` and `pair confirm --text`.
+pub const PASTED_AGAIN: &str = "No answer yet, so nothing is decided.\nType y if every digit is the same. n or Return cancels. [y/N]\n";
+
+/// A code question's answer that decides nothing, and why.
+#[cfg(unix)]
+fn answer_refused(why: &str) -> Failure {
+    Failure::refused(format!("{why}, so nothing was done")).code("code-mismatch")
+}
+
 /// A pipe, both ends closed on exec.
 #[cfg(unix)]
 fn cancel_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
@@ -597,11 +607,56 @@ impl PasteTerminal {
     /// [`MAX_ANSWER`] printable characters, echoed as it is typed. Anything else refuses it
     /// and nothing is decided: the end of input, a read error or Ctrl-D before the line
     /// ends; a paste or any escape sequence, however it is timed; a character that cannot be
-    /// typed here; a longer line. Afterwards, the terminal's waiting input is discarded.
-    pub fn answer(&mut self) -> Result<String, Failure> {
-        let refused = |why: &str| {
-            Failure::refused(format!("{why}, so nothing was done")).code("code-mismatch")
+    /// typed here; a longer line.
+    ///
+    /// An empty line, or one of spaces only, is asked about once more, with `again` (a
+    /// Return pressed out of habit after the paste answers the first question). Whatever
+    /// was waiting before `again` was written in full does not count: it is read and
+    /// dropped, and refuses the answer if any of it is an escape sequence or Ctrl-D, so that
+    /// a paste cut in two is never taken for typing. The second answer is final: an empty one
+    /// is returned as it is. Afterwards, the terminal's waiting input is discarded.
+    pub fn answer(&mut self, again: &str) -> Result<String, Failure> {
+        let first = self.typed_line();
+        let read = match first {
+            Ok(line) if line.is_empty() => {
+                if !self.say(again) {
+                    Err(answer_refused("the question could not be shown again"))
+                } else {
+                    self.drop_waiting().and_then(|()| self.typed_line())
+                }
+            }
+            first => first,
         };
+        discard_pending_input(self.fd());
+        read
+    }
+
+    /// Reads and drops what the terminal holds now, without waiting for more. An escape
+    /// sequence or Ctrl-D among it refuses the answer; so does a read that fails.
+    fn drop_waiting(&self) -> Result<(), Failure> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut (&self.input), &mut chunk) {
+                Ok(0) => return Err(answer_refused("no answer was typed")),
+                Ok(n) if chunk[..n].contains(&0x1b) => {
+                    return Err(answer_refused(
+                        "the answer was pasted, not typed: type the answer yourself",
+                    ))
+                }
+                Ok(n) if chunk[..n].contains(&0x04) => {
+                    return Err(answer_refused("no answer was typed"))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(answer_refused("no answer was typed")),
+            }
+        }
+    }
+
+    /// One line as [`PasteTerminal::answer`] takes it, trimmed.
+    fn typed_line(&mut self) -> Result<String, Failure> {
+        let refused = answer_refused;
         let mut line: Vec<u8> = Vec::new();
         let mut byte = [0u8; 1];
         let read = loop {
@@ -637,17 +692,17 @@ impl PasteTerminal {
             }
         };
         self.say("\n");
-        discard_pending_input(self.fd());
         read
     }
 
     /// Asks `question` (written in full first, or nothing is read) and reads the typed
-    /// answer, for [`check_pairing`]. A refused answer is said, and counts as no.
+    /// answer, for [`check_pairing`]. A refused answer is said, and counts as no: it is
+    /// returned as an empty one, which is never asked about again.
     pub fn ask(&mut self, question: &str) -> std::io::Result<String> {
         if !self.say(question) {
             return Err(std::io::Error::other("the question could not be shown"));
         }
-        match self.answer() {
+        match self.answer(PASTED_AGAIN) {
             Ok(answer) => Ok(answer),
             Err(Failure(why, ..)) => {
                 self.say(&format!("{why}\n"));
@@ -3779,12 +3834,17 @@ pub fn check_pairing(
     let code = crate::pairfile::code(kind, bytes);
     let terminal = !mode.json && !mode.non_interactive;
     match (terminal, check) {
-        (true, PairCheck::Ask) => {
+        (true, PairCheck::Ask | PairCheck::AskPasted) => {
+            let choices = if matches!(check, PairCheck::AskPasted) {
+                "[y/n]"
+            } else {
+                "[y/N]"
+            };
             let question = format!(
                 "The code of this {} file: {code}\n\
                  Ask the person who sent it to read you the code their inbox printed,\n\
                  on a call or in person, not in the message that carried the file.\n\
-                 Same digits? [y/N] ",
+                 Same digits? {choices} ",
                 kind.word()
             );
             let answer = ask(&question).map_err(|_| {
@@ -3805,7 +3865,7 @@ pub fn check_pairing(
         (true, _) => fail(
             "--code and --trust-channel are for scripts (with --non-interactive or --json); at a terminal the code is compared aloud",
         ),
-        (false, PairCheck::Ask) => fail(format!(
+        (false, PairCheck::Ask | PairCheck::AskPasted) => fail(format!(
             "without an owner terminal, give --code <25 digits>, the code the sender gave over a channel that authenticates them, or --trust-channel, if the channel that brought this {} already does (P2)",
             kind.word()
         )),
@@ -5803,7 +5863,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
         };
         let question = format!(
-            "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/N]"
+            "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/n]"
         );
         // Written while the terminal still marks pastes; only a complete write arms the
         // answer. Otherwise the terminal is put back here and nothing waits.
@@ -5813,7 +5873,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let Some(mut terminal) = terminal else {
             return;
         };
-        let task = tokio::task::spawn_blocking(move || terminal.answer());
+        let task = tokio::task::spawn_blocking(move || terminal.answer(PASTED_AGAIN));
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
     }
 
@@ -6089,11 +6149,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 None
             }
-            Ok(_) => {
+            Ok(answer) => {
                 self.say(format!(
                     "The codes were not confirmed, so nothing was done with this {}.",
                     kind.word()
                 ));
+                // Empty only when the question was asked twice and Return was the answer
+                // both times (`PasteTerminal::answer`): every refused answer is an error.
+                // Never after an n or another word: there the codes may really differ.
+                if answer.is_empty() {
+                    self.say(format!(
+                        "If you pressed Return by mistake, type {}, paste the same block and compare every digit again on the call.",
+                        match kind {
+                            crate::pairfile::Kind::Invite => "accept",
+                            crate::pairfile::Kind::Acceptance => "confirm",
+                        }
+                    ));
+                }
                 None
             }
             Err(Failure(why, ..)) => {
@@ -7979,12 +8051,26 @@ pub fn help_json() -> Value {
 pub enum PairCheck {
     /// The person at the owner's terminal compares the code aloud and answers y/N.
     Ask,
+    /// As [`PairCheck::Ask`], after a block pasted there: an empty answer is asked about
+    /// once more by the terminal's reader ([`PasteTerminal::answer`]), so the question does
+    /// not offer Return as a no.
+    AskPasted,
     /// The expected code, from the expected sender over a channel that authenticates
     /// them and protects integrity, independently of the file's channel.
     Code(crate::pairfile::Code),
     /// The caller asserts that the file's channel itself authenticates the sender and
     /// protects integrity (P2). Nothing is verified.
     TrustChannel,
+}
+
+impl PairCheck {
+    /// The same check once the block was pasted at the terminal.
+    pub fn after_paste(self) -> Self {
+        match self {
+            Self::Ask => Self::AskPasted,
+            other => other,
+        }
+    }
 }
 
 /// The parsed command line.
@@ -9952,6 +10038,17 @@ mod tests {
             if !ok {
                 assert!(got.unwrap_err().0.contains("nothing was done"));
             }
+            // After a pasted block: the same decision, and the question is put once by this
+            // function (its reader asks an empty line again), without a default.
+            let mut times = 0;
+            let check = PairCheck::Ask.after_paste();
+            let got = check_pairing(Kind::Invite, bytes, check, at_terminal, &mut |q| {
+                times += 1;
+                asked = q.to_owned();
+                Ok(answer.to_owned())
+            });
+            assert_eq!((got.is_ok(), times), (ok, 1), "{answer:?}");
+            assert!(asked.trim_end().ends_with("[y/n]"), "{asked}");
         }
         // No terminal to ask on: refused, with what to do.
         let got = check_pairing(

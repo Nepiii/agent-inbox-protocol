@@ -249,7 +249,7 @@ She pastes it, and sees:
 The code of this invite:
    41207 88310 05592 77146 30981
 Wait for the other person to read you their code on the call. Do not read yours first.
-Is it the same, every digit? [y/N] y
+Is it the same, every digit? [y/n] y
 (If any digit differs, or you are not sure who is on the call, answer n and stop.)
 What do you call this contact? sam
 You named this contact sam. Not paired yet: one more exchange.
@@ -276,7 +276,7 @@ He pastes it, and sees:
 The code of this acceptance (a second code, for the block you were just sent):
    63310 20954 71188 04426 59017
 Wait for the other person to read you their code on the call. Do not read yours first.
-Is it the same, every digit? [y/N] y
+Is it the same, every digit? [y/n] y
 What do you call this contact? ana
 Paired with ana. They have no permission to receive an answer yet.
 To let ana get answers from you:  fact add  then  allow ana
