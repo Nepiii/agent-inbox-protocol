@@ -122,9 +122,9 @@ COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --uid 0 --gi
 listing="$(tar -tvf "$out/agent-inbox-macos-arm64.tar")"
 echo "$listing"
 [ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 2 ] || fail "the tar does not hold exactly two entries"
-printf '%s\n' "$listing" | grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' \
+grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' <<< "$listing" \
   || fail "the tar has no THIRD-PARTY-NOTICES with mode 644"
-printf '%s\n' "$listing" | grep -qE '^-rwxr-xr-x .* agent-inbox$' \
+grep -qE '^-rwxr-xr-x .* agent-inbox$' <<< "$listing" \
   || fail "the tar has no executable agent-inbox with mode 755"
 tar -xf "$out/agent-inbox-macos-arm64.tar" -C "$out/check" agent-inbox THIRD-PARTY-NOTICES
 [ "$(shasum -a 256 "$out/check/agent-inbox" | cut -d' ' -f1)" = "$sha" ] \
