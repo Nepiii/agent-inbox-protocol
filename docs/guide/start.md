@@ -174,6 +174,10 @@ shorter line opens the first.
 
 You and the other person are on the call. Agree who invites; here, Sam invites and Ana accepts.
 
+Both times, the one who pastes the block says "pasted" when the window shows `Block received.`;
+only then does the one who sent it read the code aloud, digit by digit. The other compares in
+silence and answers "the same" or "different": go on only after "the same".
+
 **Sam** types `invite`, and sees:
 
 ```
@@ -289,6 +293,8 @@ Tell ana they can ask.
 ```
 
 Nothing is sent without you: every reply waits until you have seen it and said yes (step 6).
+
+Tell Ana she can ask now; her part is step 5.
 
 ## 5. Ask
 
