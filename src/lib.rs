@@ -39,6 +39,7 @@
 //! ```
 
 pub mod agent;
+mod askline;
 pub mod bridge;
 pub mod cli;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
