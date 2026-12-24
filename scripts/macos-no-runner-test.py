@@ -21,6 +21,7 @@ WORKFLOW = (ROOT / ".github/workflows/macos-no-runner.yml").read_text()
 REPO = "example-owner/example-repo"
 RUN = 1000001
 WORKFLOW_ID = 4242
+RELEASE_ID = 4343
 
 
 def script(marker):
@@ -39,6 +40,25 @@ def run_record(**changes):
     }
     record.update(changes)
     return record
+
+
+def release_run(**changes):
+    """A dry run of the release workflow, on the push of a commit to main."""
+    return run_record(**{"event": "push", "head_branch": "main", "workflow_id": RELEASE_ID,
+                         "path": ".github/workflows/release.yml", **changes})
+
+
+def release_jobs(macos=None, release=None):
+    # The jobs of a dry run whose macOS job got no runner, as GitHub gave them on 2026-12-22.
+    ran = {"conclusion": "success", "runner_id": 7, "runner_name": "GitHub Actions 7", "steps": [{"name": "x"}]}
+    skipped = {"conclusion": "skipped", "runner_id": None, "runner_name": None}
+    return [macos_job(name="plan (exact commit; tag checks)", **ran),
+            macos_job(name="linux x86_64 (tests, release build, checks, tar)", **ran),
+            macos_job(name="linux x86_64 static musl (tests, release build, checks, tar)", **ran),
+            macos_job(name="linux aarch64 (tests, release build, checks, tar)", **ran),
+            macos_job(name="macos arm64 (tests, release build, checks, tar)", **(macos or {})),
+            macos_job(name="release (checksums, provenance attestation, draft release)", **(release or skipped)),
+            macos_job(name="dry run (nothing uploaded, attested or released)", **skipped)]
 
 
 def macos_job(**changes):
@@ -76,8 +96,9 @@ class Api:
             def do_GET(self):
                 api.log.append(("GET", self.path))
                 path, _, query = self.path.partition("?")
-                if path == f"/repos/{REPO}/actions/workflows/macos.yml":
-                    return self.answer(200, {"id": WORKFLOW_ID, "path": ".github/workflows/macos.yml"})
+                for file, workflow_id in (("macos.yml", WORKFLOW_ID), ("release.yml", RELEASE_ID)):
+                    if path == f"/repos/{REPO}/actions/workflows/{file}":
+                        return self.answer(200, {"id": workflow_id, "path": ".github/workflows/" + file})
                 if path == f"/repos/{REPO}/actions/runs/{RUN}":
                     return self.answer(200, copy.deepcopy(api.run))
                 prefix = f"/repos/{REPO}/actions/runs/{RUN}/attempts/{api.run['run_attempt']}/jobs"
@@ -99,7 +120,7 @@ class Api:
                 return self.answer(404, {"message": "Not Found"})
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def close(self):
@@ -189,7 +210,8 @@ class Decide(unittest.TestCase):
             "attempt 3": (run_record(run_attempt=3), [macos_job()]),
             "a fork's pull request": (run_record(head_repository={"full_name": "someone/fork"}), [macos_job()]),
             "another repository": (run_record(repository={"full_name": "someone/other"}), [macos_job()]),
-            "another workflow file": (run_record(path=".github/workflows/release.yml"), [macos_job()]),
+            "another workflow file": (run_record(path=".github/workflows/ci.yml"), [macos_job()]),
+            "the release file with macos.yml's ID": (release_run(workflow_id=WORKFLOW_ID), release_jobs()),
             "another workflow ID": (run_record(workflow_id=WORKFLOW_ID + 1), [macos_job()]),
             "a push to another branch": (run_record(event="push", head_branch="feature"), [macos_job()]),
             "a tag push": (run_record(event="push", head_branch="v0.1.1"), [macos_job()]),
@@ -209,6 +231,76 @@ class Decide(unittest.TestCase):
             outputs, text = self.decide(run, jobs)
             self.assertEqual(outputs.get("eligible"), "false", f"{case}: {text}")
             self.assertIn("nothing to do", text, case)
+
+    def test_a_release_dry_run_on_main_is_eligible_at_most_twice(self):
+        for attempt, expected in [(1, "true"), (2, "true"), (3, "false")]:
+            outputs, text = self.decide(release_run(run_attempt=attempt), release_jobs(), switch="on")
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), (expected, expected), text)
+        outputs, _ = self.decide(release_run(), release_jobs())
+        self.assertEqual((outputs["eligible"], outputs["authorized"]), ("true", "false"), "the switch is off")
+
+    def test_a_release_run_that_is_not_a_dry_run_on_main_is_never_retried(self):
+        real = {"conclusion": "success", "runner_id": 7, "runner_name": "GitHub Actions 7", "steps": [{"name": "x"}]}
+        cases = {
+            "a tag's run": (release_run(head_branch="v0.1.2"), release_jobs()),
+            "a pull request's dry run": (release_run(event="pull_request", head_branch="notes"), release_jobs()),
+            "a manual run": (release_run(event="workflow_dispatch"), release_jobs()),
+            "the release job ran": (release_run(), release_jobs(release=real)),
+            "the release job was cancelled": (release_run(), release_jobs(release={"conclusion": "cancelled"})),
+            "no release job in the list": (release_run(), [j for j in release_jobs() if not j["name"].startswith("release (")]),
+            "two release jobs": (release_run(), release_jobs() + [release_jobs()[5]]),
+            "the macOS job ran and failed": (release_run(conclusion="failure"), release_jobs(macos={**real, "conclusion": "failure"})),
+            "a Linux job failed too": (release_run(conclusion="failure"), release_jobs() + [macos_job(name="another linux job", conclusion="failure", runner_id=8)]),
+            "only the other workflow's job name": (release_run(), [j for j in release_jobs() if not j["name"].startswith("macos")] + [macos_job()]),
+        }
+        for case, (run, jobs) in cases.items():
+            outputs, text = self.decide(run, jobs, switch="on")
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
+        _, text = self.decide(release_run(head_branch="v0.1.2"), release_jobs(), switch="on")
+        self.assertIn("a release run is run again only by a person", text)
+
+    def test_missing_or_doubled_data_is_never_evidence_of_no_runner(self):
+        """Each field must be there with exactly the value GitHub gives; one macOS job only."""
+        def without(field):
+            job = macos_job()
+            del job[field]
+            return job
+
+        broken = {f"no {f}": without(f) for f in ("status", "conclusion", "runner_id", "runner_name", "steps")}
+        for field, values in {"runner_id": (None, "0", False, 0.5), "runner_name": (None, 0), "steps": (None, {}, "")}.items():
+            for value in values:
+                broken[f"{field} {value!r}"] = macos_job(**{field: value})
+        mac = "macos arm64 (tests, release build, checks, tar)"
+        for case, job in broken.items():
+            others = [j for j in release_jobs() if j["name"] != mac]
+            for run, jobs in ((run_record(), [job]), (release_run(), others + [{**job, "name": mac}])):
+                outputs, text = self.decide(run, jobs, switch="on")
+                self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
+        for case, run, jobs in [
+            ("two macOS jobs", run_record(), [macos_job(), macos_job()]),
+            ("two release macOS jobs", release_run(), release_jobs() + [macos_job(name=mac)]),
+            ("a macOS job that ran beside it", run_record(), [macos_job(), macos_job(conclusion="success", runner_id=7, runner_name="r")]),
+            ("no workflow ID", run_record(workflow_id=None), [macos_job()]),
+            ("a workflow ID as text", run_record(workflow_id=str(WORKFLOW_ID)), [macos_job()]),
+            ("a release job not completed", release_run(), release_jobs(release={"conclusion": "skipped", "status": "queued"})),
+        ]:
+            outputs, text = self.decide(run, jobs, switch="on")
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
+        # The control: the same shapes, whole and single.
+        for run, jobs in ((run_record(), [macos_job()]), (release_run(), release_jobs())):
+            outputs, _ = self.decide(run, jobs, switch="on")
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("true", "true"))
+
+    def test_the_names_it_looks_for_are_the_workflows_own(self):
+        """A renamed job or workflow would silently stop the retry, or its release check."""
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        macos = (ROOT / ".github/workflows/macos.yml").read_text()
+        self.assertTrue(release.startswith("name: release\n"))
+        self.assertTrue(macos.startswith("name: macos\n"))
+        self.assertIn("\n    workflows: [macos, release]\n", WORKFLOW)
+        self.assertEqual(release.count("\n    name: macos arm64 ("), 1)
+        self.assertEqual(release.count("\n    name: release ("), 1)
+        self.assertEqual(macos.count("\n    name: macos ("), 1)
 
     def test_a_run_id_that_is_not_a_number_is_not_used(self):
         outputs, text = self.decide(run_record(), [macos_job()], run_id="1; echo x")
