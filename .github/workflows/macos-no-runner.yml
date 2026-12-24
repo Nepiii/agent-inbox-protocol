@@ -142,6 +142,8 @@ jobs:
           # A run of exactly this repository, and which of the files it is of (path and ID).
           def our_run(run_id, files):
               run = get(f"{BASE}/runs/{run_id}", "the run")
+              if not number(run.get("id")) or run["id"] != int(run_id):
+                  raise No("the answer is for another run")
               if part(run, "repository").get("full_name") != REPO:
                   raise No("the run is not this repository's")
               if part(run, "head_repository").get("full_name") != REPO:
@@ -246,6 +248,19 @@ jobs:
                       raise No(f"the release job was not skipped in attempt {n}; a person decides")
               return asked
 
+          # The attempt is still the latest, and it ended the way that may be retried.
+          def still_lost(run, path, attempt):
+              if run.get("run_attempt") != attempt or run.get("status") != "completed":
+                  raise Superseded(f"attempt {attempt} is no longer the latest, or runs again")
+              if run.get("conclusion") == "success":
+                  raise Superseded("the run succeeded")
+              if run.get("conclusion") not in (("failure",) if path == RELEASE else ("failure", "cancelled")):
+                  raise No(f"it ended as {run.get('conclusion')}, not as failure; a person decides")
+
+          def before(deadline):
+              if deadline and time.time() >= deadline:
+                  raise No("the run began 8 hours ago or more; a person re-runs its failed jobs")
+
           def decide():
               run, path, attempt = subject()
               run_id, event, name = run.get("id"), run.get("event"), run.get("head_branch")
@@ -254,20 +269,10 @@ jobs:
               tag = release and event == "push" and isinstance(name, str) and bool(VERSION_TAG.fullmatch(name))
               if not (event == "push" and (name == "main" or tag) or event == "pull_request" and not release):
                   raise No("not a run this workflow acts on")
-              if run.get("run_attempt") != attempt or run.get("status") != "completed":
-                  raise Superseded(f"attempt {attempt} is no longer the latest, or runs again")
-              if run.get("conclusion") == "success":
-                  raise Superseded("the run succeeded")
-              commit = tag_object = ""
-              if release:
-                  if run.get("conclusion") != "failure":
-                      raise No(f"it ended as {run.get('conclusion')}, not as failure; a person decides")
-                  if attempt > LAST_READ:
-                      raise No(f"no retry after attempt {LAST_READ}")
-                  commit, tag_object = commit_still_there(run, name, tag)
-                  asked = retries(run_id, attempt)
-              else:
-                  asked = attempt - 1
+              still_lost(run, path, attempt)
+              if release and attempt > LAST_READ:
+                  raise No(f"no retry after attempt {LAST_READ}")
+              asked = retries(run_id, attempt) if release else attempt - 1
               if asked >= most:
                   raise No(f"no retry after {most}; a person re-runs its failed jobs")
               jobs = jobs_of(run_id, attempt)
@@ -279,18 +284,34 @@ jobs:
               if any(j.get("status") != "completed" or j.get("conclusion") not in ("success", "skipped") for j in jobs if j is not macs[0]):
                   raise No("another job did not succeed")
               lost = when(macs[0].get("completed_at"), "the Mac was lost")
+              commit, tag_object, deadline = "", "", 0
               if release:
-                  now, began = time.time(), when(run.get("created_at"), "the run began")
-                  if now - lost < RELEASE_WAIT:
-                      raise No(f"only {int(now - lost)} seconds since the Mac was lost")
-                  if now - began >= RELEASE_END:
-                      raise No("the run began 8 hours ago or more; a person re-runs its failed jobs")
-              return {"run": run_id, "attempt": attempt, "commit": commit, "tag_object": tag_object}, asked, most
+                  if time.time() - lost < RELEASE_WAIT:
+                      raise No(f"only {int(time.time() - lost)} seconds since the Mac was lost")
+                  deadline = int(when(run.get("created_at"), "the run began")) + RELEASE_END
+                  before(deadline)
+                  # Last, after all the reading above: nothing long comes between this and the request.
+                  commit, tag_object = commit_still_there(run, name, tag)
+              found = {"run": run_id, "attempt": attempt, "commit": commit, "tag_object": tag_object, "deadline": deadline}
+              return found, asked, most, run, path
+
+          # The last look, after everything else: the very same run, its latest attempt still
+          # lost. Then the clock, after the last answer from GitHub.
+          def last_look(found, run, path):
+              now = get(f"{BASE}/runs/{found['run']}", "the run")
+              for key in ("id", "path", "workflow_id", "event", "head_branch", "head_sha", "created_at"):
+                  if now.get(key) != run.get(key):
+                      raise No(f"the run's {key} is not what it was")
+              for key in ("repository", "head_repository"):
+                  if part(now, key).get("full_name") != REPO:
+                      raise No(f"the run's {key} is not what it was")
+              still_lost(now, path, found["attempt"])
+              before(found["deadline"])
 
           switch = "on" if os.environ.get("SWITCH") == "on" else "off"
           found, wrong = None, True
           try:
-              found, asked, most = decide()
+              found, asked, most, run, path = decide()
               line = f"run {found['run']}, attempt {found['attempt']}: the macOS job got no runner (cancelled, no runner, no steps); {asked} of {most} retries used; "
               line += "a retry is asked for" if switch == "on" else "a person should re-run its failed jobs"
           except No as why:
@@ -312,13 +333,12 @@ jobs:
               sys.exit(1 if wrong else 0)
           if switch != "on" or agreed != os.environ["AGREED"]:
               sys.exit("not what was decided on; nothing asked")
-          # The last look: the same attempt, still ended. Then one call, never repeated.
-          status, run = call("GET", f"{BASE}/runs/{found['run']}")
-          if status != 200 or not isinstance(run, dict):
-              sys.exit(f"the run could not be read again (HTTP {status}); nothing asked")
-          if run.get("run_attempt") != found["attempt"] or run.get("status") != "completed" or run.get("conclusion") == "success":
-              print("the run went on; nothing asked")
-              sys.exit(0)
+          try:
+              last_look(found, run, path)
+          except No as why:
+              print(f"{why}; nothing asked")
+              sys.exit(0 if isinstance(why, Superseded) else 1)
+          # One call, never repeated.
           status, _ = call("POST", f"{BASE}/runs/{found['run']}/rerun-failed-jobs")
           print(f"run {found['run']}, attempt {found['attempt']}: re-run of its failed jobs asked for (HTTP {status})")
           sys.exit(0 if status == 201 else 1)

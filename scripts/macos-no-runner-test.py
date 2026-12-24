@@ -33,6 +33,10 @@ BOT, PERSON = "github-actions[bot]", "a-person"
 MINUTE = 60
 
 
+# Before the script: its clock is the real one, and what a file says, in seconds.
+CLOCK = "import os, time\nreal = time.time\ntime.time = lambda: real() + float(open(os.environ['CLOCK']).read())\n"
+
+
 def script():
     """The script between `<<'POLICY'` and its closing line, as the shell gives it."""
     start = WORKFLOW.index("<<'POLICY'\n") + len("<<'POLICY'\n")
@@ -158,11 +162,13 @@ class World:
         with tempfile.TemporaryDirectory() as tmp:
             out, summary = pathlib.Path(tmp, "out"), pathlib.Path(tmp, "summary")
             out.touch()
+            self.clock = pathlib.Path(tmp, "clock")
+            self.clock.write_text("0")
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GH_TOKEN": "synthetic-token", "REPO": REPO,
                    "GITHUB_API_URL": f"http://127.0.0.1:{self.server.server_address[1]}",
                    "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary), "SWITCH": switch,
-                   "TRIGGER_ID": self.trigger[0], "TRIGGER_ATTEMPT": self.trigger[1], "ASK": ask, "AGREED": agreed}
-            r = subprocess.run([sys.executable, "-I", "-"], input=script(), text=True, env=env, capture_output=True, timeout=60)
+                   "TRIGGER_ID": self.trigger[0], "TRIGGER_ATTEMPT": self.trigger[1], "ASK": ask, "AGREED": agreed, "CLOCK": str(self.clock)}
+            r = subprocess.run([sys.executable, "-I", "-"], input=CLOCK + script(), text=True, env=env, capture_output=True, timeout=60)
             outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
         return r, outputs
 
@@ -209,9 +215,14 @@ class Decide(Cases):
 
     def test_what_is_agreed_on_is_the_run_the_attempt_the_commit_and_the_tag_object(self):
         _, _, outputs = self.decide(World(attempts=(PERSON, BOT)))
-        self.assertEqual(json.loads(outputs["agreed"]), {"run": RUN, "attempt": 2, "commit": COMMIT, "tag_object": TAG_OBJECT})
+        whole = {"run": RUN, "attempt": 2, "commit": COMMIT, "tag_object": TAG_OBJECT}
+        agreed = json.loads(outputs["agreed"])
+        self.assertAlmostEqual(agreed.pop("deadline"), time.time() + (8 * 60 - 90) * MINUTE, delta=30)
+        self.assertEqual(agreed, whole)
         _, _, outputs = self.decide(World(name="main"))
-        self.assertEqual(json.loads(outputs["agreed"]), {"run": RUN, "attempt": 1, "commit": COMMIT, "tag_object": ""})
+        self.assertEqual({k: v for k, v in json.loads(outputs["agreed"]).items() if k != "deadline"}, {**whole, "attempt": 1, "tag_object": ""})
+        _, _, outputs = self.decide(World(file="macos.yml", name="main"))
+        self.assertEqual(json.loads(outputs["agreed"]), {"run": RUN, "attempt": 1, "commit": "", "tag_object": "", "deadline": 0})
 
     def test_the_switch_is_on_only_when_it_is_exactly_on(self):
         for value in ("on", "", "On", "ON", "true", "on "):
@@ -227,6 +238,7 @@ class Decide(Cases):
             "the third attempt": ({**main, "attempts": (PERSON, BOT, BOT)}, "no retry after 2"),
             "a person's third, too": ({**main, "attempts": (PERSON,) * 3}, "no retry after 2"),
             "a fork's pull request": ({**pull, "run": {"event": "pull_request", "head_repository": {"full_name": "someone/fork"}}}, "not from a branch"),
+            **{f"the answer's ID is {i!r}": ({**main, "run": {"id": i}}, "the answer is for another run") for i in (None, RUN + 1, str(RUN), float(RUN))},
             "another repository": ({**main, "run": {"repository": {"full_name": "someone/other"}}}, "not this repository's"),
             "another workflow file": ({**main, "run": {"path": ".github/workflows/ci.yml"}}, "not of a workflow"),
             "another workflow's ID": ({**main, "run": {"workflow_id": 9}}, "the run is not of"),
@@ -238,6 +250,7 @@ class Decide(Cases):
             "a tag": ({**main, "name": TAG}, "not a run this workflow acts on"),
             "by hand": ({**main, "run": {"event": "workflow_dispatch"}}, "not a run this workflow acts on"),
             "a run that succeeded": ({**main, "run": {"conclusion": "success"}}, "the run succeeded"),
+            "no conclusion": ({**main, "run": {"conclusion": None}}, "it ended as None"),
             "a run still going": ({**main, "run": {"status": "in_progress"}}, "no longer the latest"),
             "an attempt that is not the latest": ({**main, "run": {"run_attempt": 2}}, "no longer the latest"),
             "a release run that did not wait": ({"trigger": (str(RUN), "1")}, "not of a workflow"),
@@ -321,6 +334,7 @@ class Release(Cases):
         for name in (TAG, "main"):
             self.every({case: ({"name": name, **arguments}, words) for case, (arguments, words) in {
                 "the run was cancelled": ({"run": {"conclusion": "cancelled"}}, "it ended as cancelled"),
+                "no conclusion": ({"run": {"conclusion": None}}, "it ended as None"),
                 "it timed out": ({"run": {"conclusion": "timed_out"}}, "it ended as timed_out"),
                 "it succeeded": ({"run": {"conclusion": "success"}}, "the run succeeded"),
                 "it runs": ({"run": {"status": "in_progress", "conclusion": None}}, "no longer the latest"),
@@ -365,6 +379,8 @@ class Release(Cases):
 
     def test_the_wait_must_be_ours_whole_and_say_what_it_was_for(self):
         self.every({
+            "the answer is for another run": ({"wait": {"id": WAIT + 1}}, "the answer is for another run"),
+            "the run it names is answered by another": ({"run": {"id": RUN + 1}}, "the answer is for another run"),
             "it was cancelled": ({"wait": {"conclusion": "cancelled"}}, "there was no wait"),
             "it was skipped": ({"wait": {"conclusion": "skipped"}}, "there was no wait"),
             "it still waits": ({"wait": {"status": "in_progress"}}, "there was no wait"),
@@ -445,29 +461,58 @@ class Retry(Cases):
             self.assertEqual((r.returncode, posts(world)), (0, []), f"{case}: {r.stdout}{r.stderr}")
             self.assertIn("nothing", r.stdout, case)
 
-    def test_the_last_look_is_a_look(self):
-        """Something changes while the retry job decides again, after it has read the run once."""
-        def then(**changes):
+    def test_the_last_look_sees_what_changed_while_it_decided_again(self):
+        """The tag or main is read last, then the run once more: the change comes in between."""
+        def then(changes=None, clock=None):
             def during(world, path):
-                if path.startswith(f"/repos/{REPO}/git/ref/"):
-                    world.answers[f"{BASE}/runs/{RUN}"].update(changes)
+                if path.startswith(f"/repos/{REPO}/git/") and not path.endswith("/tags/" + TAG):
+                    if changes is None:
+                        world.answers.pop(f"{BASE}/runs/{RUN}", None)
+                    world.answers.get(f"{BASE}/runs/{RUN}", {}).update(changes or {})
+                    world.clock.write_text(str(clock or 0))
             return during
-        for changes in ({"run_attempt": 2}, {"status": "queued"}, {"conclusion": "success"}):
-            r, world = self.after_the_decision(during=then(**changes))
-            self.assertEqual((r.returncode, posts(world)), (0, []), changes)
-            self.assertIn("the run went on; nothing asked", r.stdout)
+        for name in (TAG, "main"):
+            for changes, code, words in [
+                ({"run_attempt": 2}, 0, "no longer the latest"),
+                ({"status": "queued", "conclusion": None}, 0, "no longer the latest"),
+                ({"conclusion": "success"}, 0, "the run succeeded"),
+                ({"conclusion": "cancelled"}, 1, "it ended as cancelled"),
+                ({"conclusion": None}, 1, "it ended as None"),
+                ({"conclusion": "timed_out"}, 1, "it ended as timed_out"),
+                ({"id": RUN + 1}, 1, "the run's id"), ({"event": "workflow_dispatch"}, 1, "the run's event"),
+                ({"head_branch": "v0.1.3"}, 1, "the run's head_branch"), ({"head_sha": OTHER}, 1, "the run's head_sha"),
+                ({"path": ".github/workflows/macos.yml"}, 1, "the run's path"), ({"workflow_id": 9}, 1, "the run's workflow_id"),
+                ({"created_at": ago(MINUTE)}, 1, "the run's created_at"),
+                ({"repository": None}, 1, "the run's repository"), ({"head_repository": {"full_name": "someone/fork"}}, 1, "the run's head_repository"),
+                (None, 1, "the run could not be read (HTTP 404)"),
+            ]:
+                r, world = self.after_the_decision(name=name, during=then(changes))
+                self.assertEqual((r.returncode, posts(world)), (code, []), f"{changes}: {r.stdout}{r.stderr}")
+                self.assertIn(words, r.stdout)
+                self.assertIn("nothing asked", r.stdout)
+            # The run is whole, but its 8 hours end while GitHub answers for the last time.
+            left = (8 * 60 - 90) * MINUTE
+            r, world = self.after_the_decision(name=name, during=then({}, clock=left + 5))
+            self.assertEqual((r.returncode, posts(world)), (1, []), r.stdout)
+            self.assertIn("8 hours ago or more; a person re-runs its failed jobs; nothing asked", r.stdout)
+            r, world = self.after_the_decision(name=name, during=then({}, clock=left - MINUTE))
+            self.assertEqual((r.returncode, len(posts(world))), (0, 1), f"a minute before (control): {r.stdout}")
 
-        def unreadable(world, path):
-            if path.startswith(f"/repos/{REPO}/git/ref/"):
-                world.answers.pop(f"{BASE}/runs/{RUN}", None)
-        r, world = self.after_the_decision(during=unreadable)
-        self.assertEqual((r.returncode, posts(world)), (1, []))
-        self.assertIn("could not be read again (HTTP 404); nothing asked", r.stderr)
+    def test_the_tag_or_main_is_read_after_all_else_but_the_run(self):
+        for name, reads in ((TAG, 2), ("main", 1)):
+            r, world = self.after_the_decision(name=name, attempts=(PERSON, BOT))
+            paths = [path for _, path in world.log]
+            self.assertTrue(all(p.startswith(f"/repos/{REPO}/git/") for p in paths[-2 - reads:-2]), paths)
+            self.assertFalse(any(p.startswith(f"/repos/{REPO}/git/") for p in paths[:-2 - reads]), paths)
 
     def test_only_what_was_agreed_and_only_with_the_switch_on(self):
-        whole = {"run": RUN, "attempt": 1, "commit": COMMIT, "tag_object": TAG_OBJECT}
-        for agreed in ("", "{}", "null", json.dumps({**whole, "tag_object": OTHER}, sort_keys=True), json.dumps({**whole, "attempt": 2}, sort_keys=True)):
-            r, world = self.after_the_decision(agreed=agreed)
+        same = {"run": {"created_at": ago(90 * MINUTE)}}
+        whole = json.loads(self.decide(World(**same))[2]["agreed"])
+        r, world = self.after_the_decision(agreed=json.dumps(whole, sort_keys=True), **same)
+        self.assertEqual((r.returncode, len(posts(world))), (0, 1), "whole (control)")
+        for agreed in ("", "{}", "null", *(json.dumps({**whole, **other}, sort_keys=True) for other in (
+                {"tag_object": OTHER}, {"attempt": 2}, {"commit": OTHER}, {"run": RUN + 1}, {"deadline": whole["deadline"] + 3600}))):
+            r, world = self.after_the_decision(agreed=agreed, **same)
             self.assertEqual((r.returncode, posts(world)), (1, []), agreed)
         for switch in ("", "off", "On"):
             r, world = self.after_the_decision(switch=switch)
