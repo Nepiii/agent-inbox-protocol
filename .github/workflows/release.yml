@@ -27,6 +27,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/linux-release-check.sh
+      - scripts/ubuntu-archive-install.sh
       - scripts/macos-check.sh
       - scripts/rust-check.sh
       - docs/releases/**
@@ -35,6 +36,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/linux-release-check.sh
+      - scripts/ubuntu-archive-install.sh
       - scripts/macos-check.sh
       - scripts/rust-check.sh
       - docs/releases/**

@@ -172,24 +172,26 @@ check_glibc_floor() {
 # with no program interpreter and that relocates itself. Its dynamic table may hold only
 # self-relocation entries: no NEEDED library, and none of the tags that change where or how
 # libraries are found (FORBIDDEN_TAGS). A failed, empty or ambiguous read never passes.
+# The searches here and in check_tar read a here-string, not a pipe: with pipefail, a pipe
+# whose writer grep -q cuts off reports failure, so a line that is there reads as absent.
 check_static_pie() {
   local header segments dynamic tag
   header="$(readelf -h "$1")" || fail "readelf -h cannot read $1"
-  printf '%s\n' "$header" | grep -qE '^ *Type: +DYN ' \
+  grep -qE '^ *Type: +DYN ' <<< "$header" \
     || fail "the program is not position-independent (ELF type is not DYN)"
   segments="$(readelf -l -W "$1")" || fail "readelf -l cannot read $1"
-  printf '%s\n' "$segments" | grep -q 'Program Headers:' || fail "no program headers read from $1"
-  if printf '%s\n' "$segments" | grep -qE '^ *INTERP '; then
+  grep -q 'Program Headers:' <<< "$segments" || fail "no program headers read from $1"
+  if grep -qE '^ *INTERP ' <<< "$segments"; then
     fail "the program has a program interpreter: it is not static"
   fi
   dynamic="$(readelf -d "$1")" || fail "readelf -d cannot read $1"
-  printf '%s\n' "$dynamic" | grep -qE '^ *0x[0-9a-f]+ \(FLAGS_1\) .*\bPIE\b' \
+  grep -qE '^ *0x[0-9a-f]+ \(FLAGS_1\) .*\bPIE\b' <<< "$dynamic" \
     || fail "the program's dynamic table has no FLAGS_1 PIE entry: not a static PIE, or not read"
-  if printf '%s\n' "$dynamic" | grep -q '(NEEDED)'; then
+  if grep -q '(NEEDED)' <<< "$dynamic"; then
     fail "the program needs a shared library: it is not static"
   fi
   for tag in $FORBIDDEN_TAGS; do
-    if printf '%s\n' "$dynamic" | grep -q "($tag)"; then
+    if grep -q "($tag)" <<< "$dynamic"; then
       fail "the program has a $tag tag, which changes where libraries are loaded from"
     fi
   done
@@ -230,9 +232,9 @@ check_tar() {
   listing="$(tar -tvf "$1")" || fail "the tar cannot be listed"
   echo "$listing"
   [ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 2 ] || fail "the tar does not hold exactly two entries"
-  printf '%s\n' "$listing" | grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' \
+  grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' <<< "$listing" \
     || fail "the tar has no THIRD-PARTY-NOTICES with mode 644"
-  printf '%s\n' "$listing" | grep -qE '^-rwxr-xr-x .* agent-inbox$' \
+  grep -qE '^-rwxr-xr-x .* agent-inbox$' <<< "$listing" \
     || fail "the tar has no executable agent-inbox with mode 755"
   check="$(mktemp -d)"
   if ! tar -xf "$1" -C "$check" agent-inbox THIRD-PARTY-NOTICES; then
