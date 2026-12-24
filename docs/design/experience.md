@@ -25,7 +25,7 @@ nothing about the protocol, and no screen here is final.
 - Only evaluation 011 had a person, and it is narrow: a run guided by the Product Lead, which
   advanced through steps 1 to 3 only, with blocks pasted in chat; the person did not open the
   page. Its record reports what happened in the evaluator's words. In 006, 007 and 008 the
-  "person" was a fresh agent told to act as one: a proxy that shows whether the words can be
+  "person" was an AI agent told to act as one: a proxy that shows whether the words can be
   followed, not what a person does.
 
 ## What the evidence says, in short

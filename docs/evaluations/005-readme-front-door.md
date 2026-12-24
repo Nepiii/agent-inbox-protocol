@@ -1,5 +1,10 @@
 # Evaluation 005: does the repository README work as the front door?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 Status: done, 2026-12-05, one run. Result: **yes**. From the README alone, a fresh agent
 answered four of the five front-door questions fully and one partly. Starting from the
 README's links, it then asked through the MCP bridge and got both documented outcomes in
