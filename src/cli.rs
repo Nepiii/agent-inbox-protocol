@@ -3543,7 +3543,7 @@ pub fn closing_lines(dir: &Path) -> Vec<String> {
 /// The inbox is made, and there is no terminal of its own to open it in.
 pub fn made_not_opened(dir: &Path) -> String {
     format!(
-        "Your inbox is made, but not opened: this window's terminal cannot be used.\nTo open it, in any window, paste this line:\n{}",
+        "Your inbox is made, but not opened: it cannot use this window.\nTo open it, in any window, paste this line:\n{}",
         reopen_or_words(dir)
     )
 }
@@ -7468,7 +7468,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     && self.paste_terminal.is_some_and(discarded_waiting_input))
             {
                 self.input_unusable = true;
-                self.say("\nThis terminal's input could not be cleared, so no command was taken.");
+                self.say("\nAnything typed too early could not be cleared, so no command was run.");
                 continue;
             }
             // `next_line` may be dropped and called again without losing input.
@@ -13833,7 +13833,7 @@ mod tests {
             assert!(t.next().await.is_none());
             assert!(t.next().await.is_none(), "it stays ended");
             assert!(
-                printed(&t).contains("no command was taken"),
+                printed(&t).contains("no command was run"),
                 "{}",
                 printed(&t)
             );
