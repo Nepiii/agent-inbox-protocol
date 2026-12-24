@@ -38,6 +38,11 @@ agent-inbox --dir <directory> fact remove <n>               # entry <n> of the l
 agent-inbox --dir <directory> template add                  # a template for your AI agent, by answering questions
 agent-inbox --dir <directory> templates                     # the templates, numbered
 agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
+```
+
+Three commands are run by other programs, not by you:
+
+```
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>  # run by the installer only (below)
 agent-inbox first-start                                     # run by the installer only (below)
