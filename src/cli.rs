@@ -27,7 +27,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::{
     agent::{Claimed, ExistingAccountFailure, IdentityOnAccount},
@@ -749,6 +749,13 @@ impl Drop for PasteTerminal {
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Discards what was typed on the terminal `fd` and not read yet, an unfinished line
+/// included; `false` if that failed.
+fn discarded_waiting_input(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: tcflush only discards queued input on a descriptor.
+    unsafe { libc::tcflush(fd, libc::TCIFLUSH) == 0 }
 }
 
 /// Discards whatever input is waiting on `fd` and on the owner's terminal, so that nothing
@@ -4527,7 +4534,12 @@ impl<R, W> Drop for Terminal<R, W> {
 pub struct Terminal<R, W> {
     /// The owner's own input: in the program, the controlling terminal. Every command,
     /// decisions included, is read from here.
-    lines: Lines<R>,
+    lines: OwnerLines<R>,
+    /// Whether the owner's last line was ended with Return (not by the end of input).
+    line_ended: bool,
+    /// What waits on the owner's terminal could not be discarded: nothing more is read
+    /// from it, and the session ends.
+    input_unusable: bool,
     /// A second input, if any (in the program, standard input when it is not the
     /// terminal): it is read for listings only. Decisions, the text a command asks for
     /// and `quit` are never taken from it (#71).
@@ -4979,10 +4991,42 @@ fn run_help() -> String {
     text
 }
 
+/// The owner's input, a line at a time, with whether Return ended it. A call that is
+/// dropped loses nothing: what it read is kept for the next.
+struct OwnerLines<R> {
+    input: R,
+    line: Vec<u8>,
+}
+
+impl<R: AsyncBufRead + Unpin> OwnerLines<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input,
+            line: Vec::new(),
+        }
+    }
+
+    /// `None` at the end of input, on a read error, and for a line that is not text.
+    async fn next(&mut self) -> Option<(String, bool)> {
+        let read = self.input.read_until(b'\n', &mut self.line).await;
+        if read.is_err() || self.line.is_empty() {
+            return None;
+        }
+        let mut line = std::mem::take(&mut self.line);
+        let ended = line.pop_if(|b| *b == b'\n').is_some();
+        if ended {
+            line.pop_if(|b| *b == b'\r');
+        }
+        Some((String::from_utf8(line).ok()?, ended))
+    }
+}
+
 impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     pub fn new(input: R, out: W) -> Self {
         Self {
-            lines: input.lines(),
+            lines: OwnerLines::new(input),
+            line_ended: false,
+            input_unusable: false,
             machine: None,
             stop: None,
             machine_listing: false,
@@ -5083,18 +5127,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Some(Waiting::PairName { kind, bytes }) => {
                 let name = line.trim();
-                if name == NAME_CANCEL {
+                // A name is a whole line: what the end of input cut off is not one.
+                if name == NAME_CANCEL || !self.line_ended {
                     self.say("Nothing was done with this block.");
                     return None;
                 }
                 // Return alone asks again: both people have compared a code on a call by
                 // now. The block kept is the one whose code was confirmed.
                 if name.is_empty() {
-                    if self.said(
+                    self.ask_name(
+                        kind,
+                        bytes,
                         "A name is needed. Type a short name without spaces, or /cancel to stop.",
-                    ) {
-                        self.waiting = Some(Waiting::PairName { kind, bytes });
-                    }
+                    );
                     return None;
                 }
                 let refused = crate::names::check(name)
@@ -5107,12 +5152,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                             .then(|| format!("{name} is already the name of another contact"))
                     });
                 if let Some(why) = refused {
-                    if self.said(format!(
+                    let question = format!(
                         "{}.\nType another short name without spaces, or /cancel to stop.",
                         capital(&why)
-                    )) {
-                        self.waiting = Some(Waiting::PairName { kind, bytes });
-                    }
+                    );
+                    self.ask_name(kind, bytes, &question);
                     return None;
                 }
                 return match kind {
@@ -6206,6 +6250,25 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// Asks for the contact's name, which is what accepts (or confirms) the kept block. Only
+    /// what is typed after the question was written in full can be the name: what was
+    /// waiting on the terminal before is discarded, so that a `quit` typed too early is
+    /// neither the name nor a command. If it cannot be discarded, nothing is done with the
+    /// block and the session ends.
+    fn ask_name(&mut self, kind: crate::pairfile::Kind, bytes: Vec<u8>, question: &str) {
+        let shown = self.said(question);
+        if !self.paste_terminal.is_some_and(discarded_waiting_input) {
+            self.input_unusable = true;
+            self.say(
+                "Nothing was done with this block: this terminal's input could not be cleared.",
+            );
+            return;
+        }
+        if shown {
+            self.waiting = Some(Waiting::PairName { kind, bytes });
+        }
+    }
+
     /// The typed answer: `y` or `yes` accepts (or confirms) exactly the bytes whose code was
     /// shown; anything else, or a pasted answer, does nothing.
     fn answered(
@@ -6216,9 +6279,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     ) -> Option<Command> {
         match answer {
             Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
-                if self.said("What do you call this contact?\nA short name without spaces, or /cancel to stop:") {
-                    self.waiting = Some(Waiting::PairName { kind, bytes });
-                }
+                self.ask_name(
+                    kind,
+                    bytes,
+                    "What do you call this contact?\nA short name without spaces, or /cancel to stop:",
+                );
                 None
             }
             Ok(answer) => {
@@ -7039,13 +7104,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             return Some(command);
         }
         enum Got {
-            Owner(Option<String>),
+            Owner(Option<(String, bool)>),
             Machine(Option<MachineLine>),
             Stop,
             /// The time the prompt waited for a result line is up.
             Tick,
         }
         loop {
+            if self.input_unusable {
+                return None;
+            }
             // accept or confirm under way: nothing else reads the terminal until its step
             // ends. A stop still ends the session.
             if self.pairing.is_some() {
@@ -7123,7 +7191,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                             None => std::future::pending::<()>().await,
                         }
                     } => Got::Stop,
-                    line = lines.next_line() => Got::Owner(line.ok().flatten()),
+                    line = lines.next() => Got::Owner(line),
                     _ = async {
                         match hold {
                             Some(until) => tokio::time::sleep_until(until).await,
@@ -7149,8 +7217,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
                 // The owner's input ended: so does the loop, as before.
                 Got::Owner(None) => return None,
-                Got::Owner(Some(line)) => {
+                Got::Owner(Some((line, ended))) => {
                     self.prompted.set(false);
+                    self.line_ended = ended;
                     if let Some(command) = self.read(&line) {
                         self.reply_to_machine = false;
                         return Some(command);
@@ -12902,68 +12971,199 @@ mod tests {
         .unwrap()
     }
 
-    /// The question for a contact's name, after a confirmed code: Return alone and a name
-    /// that cannot be taken ask again and keep the block; `/cancel`, there or after either
-    /// of them, and the end of input do nothing. Plain words that sound like stopping are
-    /// names.
-    #[tokio::test]
-    async fn the_name_question_keeps_the_block_until_a_name_or_cancel() {
-        const NEEDED: &str =
-            "A name is needed. Type a short name without spaces, or /cancel to stop.\n";
-        const ANOTHER: &str = "\nType another short name without spaces, or /cancel to stop.\n";
-        for (input, taken, needed, another) in [
-            ("sam\n", Some("sam"), 0, 0),
-            ("\n  \n\nsam\n", Some("sam"), 3, 0),
-            ("Sam\n\nana\nsam\n", Some("sam"), 1, 2),
-            ("stop\n", Some("stop"), 0, 0),
-            ("cancel\n", Some("cancel"), 0, 0),
-            ("quit\n", Some("quit"), 0, 0),
-            ("/cancel\n", None, 0, 0),
-            ("\n /cancel \n", None, 1, 0),
-            ("Sam\n/cancel\n", None, 0, 1),
-            ("ana\n/cancel\n", None, 0, 1),
-            ("\n", None, 1, 0),
-            ("", None, 0, 0),
-        ] {
-            // `ana` is already a contact.
-            let mut t = named("", "ana");
-            t.lines = input.as_bytes().lines();
-            t.answered(crate::pairfile::Kind::Invite, invite_file(), Ok("y".into()));
-            let got = t.next().await;
-            match (taken, got) {
-                (Some(want), Some(Command::Accept(_, name))) => assert_eq!(name, want, "{input:?}"),
-                (None, None) => {}
-                (_, got) => panic!("{input:?}: accepted {}", got.is_some()),
-            }
-            let out = printed(&t);
-            assert!(out.starts_with("What do you call this contact?\nA short name without spaces, or /cancel to stop:\n"), "{out}");
-            assert_eq!(out.matches(NEEDED).count(), needed, "{input:?}: {out}");
-            assert_eq!(out.matches(ANOTHER).count(), another, "{input:?}: {out}");
-            assert_eq!(
-                out.contains("Nothing was done with this block.\n"),
-                input.contains("/cancel"),
-                "{input:?}: {out}"
-            );
-        }
+    /// The same for the inviter's side.
+    fn acceptance_file() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "aip": "0.1",
+            "kind": "acceptance",
+            "inviteId": "0123456789abcdef0123456789abcdef",
+            "invitee": {
+                "userId": "@ana:relay.test",
+                "deviceId": "AGENTINBOX",
+                "masterKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "deviceKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            },
+            "roomId": "!synthetic:relay.test",
+        }))
+        .unwrap()
     }
 
-    /// A name typed after a question that did not reach the terminal in full names nobody:
-    /// the first question, and each of the two ways of asking again.
+    /// A terminal of this test's own, read a byte at a time as the program reads the
+    /// owner's: what is typed waits on it until it is read or discarded.
+    type OwnTerminal<W> = Terminal<tokio::io::BufReader<tokio::fs::File>, W>;
+    fn own_terminal<W: Write>(out: W) -> (std::fs::File, OwnTerminal<W>) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (mut main, mut side) = (-1, -1);
+        // SAFETY: openpty writes two descriptors, which are owned here from then on.
+        let (main, side) = unsafe {
+            let made = libc::openpty(
+                &mut main,
+                &mut side,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(made, 0);
+            (
+                std::fs::File::from_raw_fd(main),
+                std::fs::File::from_raw_fd(side),
+            )
+        };
+        let fd = side.as_raw_fd();
+        let input = tokio::io::BufReader::with_capacity(1, tokio::fs::File::from_std(side));
+        let mut t = Terminal::new(input, out).with_paste_terminal(fd);
+        // `ana` is already a contact.
+        t.contacts = named("", "ana").contacts.clone();
+        (main, t)
+    }
+
+    /// What the session does next, once it has said `until` and then waited a moment for
+    /// more; `None` if it still waits for a line. Bounded, however busy the machine is.
+    async fn after_saying(
+        t: &mut OwnTerminal<Shared>,
+        out: &Shared,
+        until: &str,
+    ) -> Option<Option<Command>> {
+        let moment = std::time::Duration::from_millis(200);
+        for _ in 0..100 {
+            let said = out.text().contains(until);
+            if let Ok(got) = tokio::time::timeout(moment, t.next()).await {
+                return Some(got);
+            }
+            if said {
+                return None;
+            }
+        }
+        panic!("never said {until:?}: {}", out.text());
+    }
+
+    const NAME_NEEDED: &str =
+        "A name is needed. Type a short name without spaces, or /cancel to stop.\n";
+    const NAME_ANOTHER: &str = "\nType another short name without spaces, or /cancel to stop.\n";
+
+    /// The question for a contact's name, on both sides: whatever was typed before it (or
+    /// before it is asked again) was written in full is neither the name nor a command. The
+    /// block is kept for a name typed after it, words such as `quit` included; `/cancel` and
+    /// a line that Return did not end do nothing with it.
+    #[tokio::test]
+    async fn a_contacts_name_is_only_what_is_typed_after_its_question() {
+        use crate::pairfile::Kind;
+        let set = tokio::task::LocalSet::new();
+        let mut cases = Vec::new();
+        for kind in [Kind::Invite, Kind::Acceptance] {
+            for (first, again) in [
+                ("", ""),
+                ("\nquit\n", NAME_NEEDED),
+                ("  \nqui", NAME_NEEDED),
+                ("Sam\nquit\n", NAME_ANOTHER),
+                ("ana\nquit\n", NAME_ANOTHER),
+            ] {
+                for (typed, name) in [
+                    ("sam\n", Some("sam")),
+                    ("quit\n", Some("quit")),
+                    ("stop\n", Some("stop")),
+                    ("cancel\n", Some("cancel")),
+                    ("/cancel\n", None),
+                    (" /cancel \n", None),
+                    // Ctrl-D ends the input before Return ends the line.
+                    ("sam\u{4}\u{4}", None),
+                ] {
+                    cases.push(set.spawn_local(one_name_question(kind, first, again, typed, name)));
+                }
+            }
+        }
+        set.run_until(async {
+            for case in cases {
+                // A case that failed fails the test.
+                case.await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    async fn one_name_question(
+        kind: crate::pairfile::Kind,
+        first: &'static str,
+        again: &'static str,
+        typed: &'static str,
+        name: Option<&'static str>,
+    ) {
+        use crate::pairfile::Kind;
+        const NOTHING: &str = "Nothing was done with this block.\n";
+        let case = format!("{kind:?} {first:?} {typed:?}");
+        let file = match kind {
+            Kind::Invite => invite_file(),
+            Kind::Acceptance => acceptance_file(),
+        };
+        let out = Shared::default();
+        let (mut keys, mut t) = own_terminal(out.clone());
+        // Typed before the first question: waiting when it is asked.
+        keys.write_all(b"quit\nqui").unwrap();
+        t.answered(kind, file.clone(), Ok("y".into()));
+        keys.write_all(first.as_bytes()).unwrap();
+        let early = after_saying(&mut t, &out, again).await;
+        assert!(early.is_none(), "{case}: {}", out.text());
+        assert!(
+            matches!(&t.waiting, Some(Waiting::PairName { bytes, .. }) if *bytes == file),
+            "{case}: the block was not kept"
+        );
+        keys.write_all(typed.as_bytes()).unwrap();
+        let until = if name.is_none() {
+            NOTHING
+        } else {
+            "never said"
+        };
+        let got = match after_saying(&mut t, &out, until).await {
+            Some(Some(Command::Accept(_, got))) if kind == Kind::Invite => Some(got),
+            Some(Some(Command::Confirm(_, got))) if kind == Kind::Acceptance => Some(got),
+            Some(Some(_)) => panic!("{case}: another command: {}", out.text()),
+            Some(None) | None => None,
+        };
+        assert_eq!(got.as_deref(), name, "{case}: {}", out.text());
+        assert!(t.waiting.is_none(), "{case}");
+        assert_eq!(out.text().contains(NOTHING), name.is_none(), "{case}");
+    }
+
+    /// The name question that did not reach the terminal in full takes no name, the first
+    /// time and each way of asking again; what was typed goes with it.
     #[tokio::test]
     async fn a_name_question_that_was_not_shown_takes_no_name() {
-        for (marker, input) in [
-            ("/cancel to stop:", "sam\n"),
-            ("A name is needed", "\nsam\n"),
-            ("Type another", "Sam\nsam\n"),
+        for (marker, typed) in [
+            ("/cancel to stop:", None),
+            ("A name is needed", Some("\npeers\n")),
+            ("Type another", Some("Sam\npeers\n")),
         ] {
             let out = BreaksAt {
                 marker,
                 taken: Vec::new(),
                 broken: false,
             };
-            let mut t = Terminal::new(input.as_bytes(), out);
+            let (mut keys, mut t) = own_terminal(out);
+            if typed.is_none() {
+                keys.write_all(b"peers\n").unwrap();
+            }
             t.answered(crate::pairfile::Kind::Invite, invite_file(), Ok("y".into()));
-            assert!(t.next().await.is_none(), "{marker}: a name was taken");
+            keys.write_all(typed.unwrap_or_default().as_bytes())
+                .unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(1), t.next()).await;
+            assert!(got.is_err(), "{marker}: something was taken");
+            assert!(t.waiting.is_none(), "{marker}");
+        }
+    }
+
+    /// If what waits on the terminal cannot be discarded, the pairing is dropped and the
+    /// session ends: the waiting text is neither a name nor a command.
+    #[tokio::test]
+    async fn a_name_question_whose_input_cannot_be_cleared_ends_the_session() {
+        use std::os::fd::AsRawFd;
+        let not_a_terminal = std::fs::File::open("/dev/null").unwrap();
+        for fd in [Some(not_a_terminal.as_raw_fd()), None] {
+            let mut t = terminal("sam\npeers\n");
+            t.paste_terminal = fd;
+            t.answered(crate::pairfile::Kind::Invite, invite_file(), Ok("y".into()));
+            assert!(t.waiting.is_none());
+            assert!(t.next().await.is_none());
+            assert!(printed(&t).contains("Nothing was done with this block"));
         }
     }
 
