@@ -15,8 +15,8 @@ This is a **pilot**: use made-up names and content only, never real data
   has them; on a small Linux system you may have to install them first.
 - **From the relay's operator**, through a channel you trust:
   - the relay's address, for example `https://relay.example.org`;
-  - a **relay invitation**, in a message of its own. It works once. Keep it as you would a
-    password, and do not forward it.
+  - a **relay invitation**, if your relay requires one, in a message of its own. It works once.
+    Keep it as you would a password, and do not forward it.
 - **The person you will pair with**, and a way to call them on a number you already had for
   them. You will read each other a code on that call.
 - **A Terminal window of its own for your inbox.** Review and approve in an inbox window an
@@ -84,7 +84,8 @@ In the same window, type:
 agent-inbox setup
 ```
 
-It asks one thing at a time. Type the part after each colon:
+It asks one thing at a time. Type your answer after each colon. This is Sam's window; yours
+shows your own folder, relay address and name:
 
 ```
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
@@ -100,7 +101,8 @@ Again, to check:
 
 - **The folder**: press Return for the one it suggests.
 - **The relay address**: the one the operator gave you.
-- **The relay invitation**: paste the one the operator sent (nothing shows), then press Return.
+- **The relay invitation**: if the operator sent you one, paste it (nothing shows), then press
+  Return. If not, just press Return.
 - **Your name on the relay**: a short made-up name. If it is taken, choose another.
 - **Your passphrase**: a new one, made up for this. The program does not check how strong it is.
   Use a long one, such as several random words. Nothing shows as you type. You need it each time
@@ -120,11 +122,12 @@ To add a contact:
 inbox>
 ```
 
-Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
-in this one window. Keep it open: your inbox answers only while it is. From here on, when your
+Your inbox is open in this window. From here to the end, everything is typed after `inbox>`, in
+this one window. Keep it open: your inbox answers only while it is. From here on, when your
 inbox asks you a question, your answer appears on the line under it; a command you type after
 `inbox>` stays on that line. When a line starting with `*` appears, no new `inbox>` follows it:
-just type your next command, and `inbox>` comes back after you press Return.
+just type your next command, and `inbox>` comes back after you press Return. After any other
+command has finished, `inbox>` appears again; most samples below leave that out.
 
 ### A second inbox, to practise alone
 
@@ -194,7 +197,9 @@ Then read them this code aloud, on the call:
 When they have sent you their block, type:  confirm
 ```
 
-Sam sends the block, from `AIP1-INVITE` to `AIP1-END`, in any chat.
+Sam sends the block, from `AIP1-INVITE` to `AIP1-END`, in any chat. The examples shorten both
+blocks. Send every line of your block through `AIP1-END`, including the first and last lines.
+Keep the code on the call.
 
 **Ana** types `accept`, and pastes the block she was sent:
 
@@ -373,9 +378,13 @@ To open it, in any window, paste this line:
   /Users/sam/aip/agent-inbox
 ```
 
-To open it again, in any window, paste the line your inbox printed when it closed, exactly as
-it is (for a practice inbox, the longer one that ends with its folder), and type your
-passphrase. It shows who your contacts are and what they may ask:
+Then your Terminal's own prompt is back.
+
+To open it again, in any window, paste the line your inbox printed when it closed, exactly as it
+is (for a practice inbox, the longer one that ends with its folder), and type your passphrase.
+It shows who your contacts are and what they may ask. This is Sam's window. Ana's shows
+`It holds no facts yet.` and `Your contacts: sam.` She added no fact and gave nobody permission,
+so there is no "may ask" line.
 
 ```
 Your inbox's passphrase (not shown):
