@@ -102,8 +102,9 @@ Again, to check:
 - **The relay address**: the one the operator gave you.
 - **The relay invitation**: paste the one the operator sent (nothing shows), then press Return.
 - **Your name on the relay**: a short made-up name. If it is taken, choose another.
-- **Your passphrase**: a new one, made up for this. Nothing shows as you type. You need it
-  each time you open your inbox, so keep it where you keep passwords.
+- **Your passphrase**: a new one, made up for this. The program does not check how strong it is.
+  Use a long one, such as several random words. Nothing shows as you type. You need it each time
+  you open your inbox, so keep it where you keep passwords.
 
 It worked if it ends:
 
@@ -256,6 +257,9 @@ The name you give a contact is yours: it is kept on your computer and never sent
 
 Only the person who will answer does this step. Here that is Sam.
 
+For this practice, imagine an order email dated 2029-12-01 that says "The seed order is due on
+2030-03-01." Check the fact against that line before you type `y`.
+
 Sam types `fact add`, and answers one question at a time:
 
 ```
@@ -321,7 +325,8 @@ You can go on typing meanwhile.
 * A reply is waiting for you. Type:  review
 ```
 
-Decide in your inbox's own window (see "Before you start"). Sam types `review`:
+Decide in your inbox's own window (see "Before you start"). Sam types `review` on the empty line
+under that notice (no new `inbox>` appears there):
 
 ```
 From ana.
