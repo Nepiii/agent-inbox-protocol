@@ -1,21 +1,30 @@
 name: macos-no-runner
 
 # Decision 012 (#217): when a run of the standalone macOS workflow (.github/workflows/macos.yml),
-# or a release dry run on main (.github/workflows/release.yml), completes because its macOS job
-# got no runner from GitHub, say so, and, only when switched on, ask GitHub to run its failed
-# jobs again, at most twice per run.
+# or a run of the release workflow (.github/workflows/release.yml) on main or for a version tag,
+# completes because its macOS job got no runner from GitHub, say so, and, only when switched on,
+# ask GitHub to run its failed jobs again, at most twice per run.
 #
 # - It acts on runs of these two files only (checked by path and workflow ID, not by name):
 #   - macos.yml: pull requests from branches of this repository, and pushes to main;
-#   - release.yml: pushes to main only, whose release job, the one that can create a draft
-#     release, was skipped, as in every dry run.
-#   Not forks, and never a tag: a tag's run can attest and create a draft release, so only a
-#   person runs it again. For a tag's run it says so, and does nothing.
+#   - release.yml: pushes to main and of version tags, whose release job, the one that can
+#     create a draft release, was skipped.
+#   Not forks.
+# - A tag's run can attest and create a draft release once all four programs are built, so a
+#   retry of one can lead to that with nobody pressing. The owner decided it by pushing the tag;
+#   publishing the draft stays with a person. For a tag's run, also:
+#   - the tag must still be there, annotated, and point at the run's commit;
+#   - the run must have ended as "failure", as it does when only the runner was missing: a run
+#     that was cancelled ends as "cancelled", and stays as it is;
+#   - the release job must have been skipped in every attempt so far: a run that may have
+#     attested or drafted anything is left to a person;
+#   - the two retries are counted by who asked for each attempt, so that a person's own re-runs
+#     do not use them up.
 # - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, an empty name) and
 #   an empty list of steps, each present in GitHub's answer: missing data shows nothing. That shows that no runner was given; it does not show who cancelled it: a person
 #   who cancels a job still waiting for a runner leaves the same signs. The Product Lead
 #   accepted that a retry may undo such a cancel, bounded at two (Decision 012).
-# - The decide job reads only (actions: read). It authorizes a retry only if the run is
+# - The decide job reads only (actions: read; contents: read, for the tag). It authorizes a retry only if the run is
 #   eligible AND the repository variable MACOS_NO_RUNNER_RETRY is exactly "on" (compared in
 #   the script: an Actions expression would ignore case). The retry job, the only one with
 #   actions: write, runs only on that authorization. Unset or any other value: report only,
@@ -46,6 +55,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       eligible: ${{ steps.decide.outputs.eligible }}
       authorized: ${{ steps.decide.outputs.authorized }}
@@ -61,18 +71,21 @@ jobs:
           SWITCH: ${{ vars.MACOS_NO_RUNNER_RETRY }}
         run: |
           python3 -I - <<'POLICY'
-          import datetime, json, os, urllib.request
+          import datetime, json, os, re, urllib.error, urllib.request
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["REPO"]
           RUN_ID = os.environ["RUN_ID"]
           # Per workflow file: its macOS job's name, the pull requests it takes, and the job
-          # that must have been skipped (the release job: skipped in every dry run).
+          # that must have been skipped (the release job: skipped until all programs are built).
           WORKFLOWS = {
               ".github/workflows/macos.yml": {"job": "macos (", "pull_request": True, "skipped": None},
               ".github/workflows/release.yml": {"job": "macos arm64 (", "pull_request": False, "skipped": "release ("},
           }
           MAX_ATTEMPT = 2  # attempts 1 and 2 may be retried: at most two retries per run
+          # A tag's run: at most two attempts asked for by a workflow, and an end to the reading.
+          VERSION_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
+          MAX_RETRIES, MAX_TAG_ATTEMPT = 2, 20
 
           def get(path):
               request = urllib.request.Request(API + path, headers={
@@ -105,6 +118,65 @@ jobs:
                       and job.get("runner_name") == ""
                       and job.get("steps") == [])
 
+          # Every job of an attempt, or none and why: the count must be given and the same on
+          # every page, and the pages must add up to it exactly.
+          def jobs_of(attempt):
+              jobs, page, total = [], 1, None
+              while True:
+                  body = get(f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{attempt}/jobs?per_page=100&page={page}")
+                  count, batch = body.get("total_count"), body.get("jobs")
+                  if not isinstance(count, int) or isinstance(count, bool) or count < 0 or not isinstance(batch, list):
+                      return None, "the list of jobs is malformed"
+                  if total is None:
+                      total = count
+                  elif count != total:
+                      return None, "the list of jobs changed while it was read"
+                  jobs += batch
+                  if len(jobs) == total:
+                      return jobs, ""
+                  if len(jobs) > total or not batch:
+                      return None, f"the list of jobs is incomplete ({len(jobs)} of {total})"
+                  page += 1
+                  if page > 10:
+                      return None, "too many jobs"
+
+          def was_skipped(jobs, prefix):
+              held = named(jobs, prefix)
+              return len(held) == 1 and held[0].get("status") == "completed" and held[0].get("conclusion") == "skipped"
+
+          # Why the run is not one of this version tag, as it is now; or "".
+          def not_this_tag(name, commit):
+              try:
+                  ref = get(f"/repos/{REPO}/git/ref/tags/{name}")
+                  held = ref.get("object") or {}
+                  if ref.get("ref") != "refs/tags/" + name or held.get("type") != "tag" or not re.fullmatch("[0-9a-f]{40}", str(held.get("sha"))):
+                      return "the version tag is not an annotated tag"
+                  target = get(f"/repos/{REPO}/git/tags/{held['sha']}").get("object") or {}
+              except urllib.error.HTTPError as e:
+                  return f"the version tag could not be read (HTTP {e.code})"
+              if not commit or target.get("type") != "commit" or target.get("sha") != commit:
+                  return "the version tag does not point at the run's commit"
+              return ""
+
+          # Why a tag's run may not be retried after these attempts; or "".
+          def tag_limit(attempt, prefix):
+              asked = 0
+              for n in range(1, attempt + 1):
+                  record = get(f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{n}")
+                  who = (record.get("triggering_actor") or {}).get("login")
+                  if record.get("run_attempt") != n or not isinstance(who, str) or not who:
+                      return f"who asked for attempt {n} is not known"
+                  asked += n > 1 and who == "github-actions[bot]"
+                  if n < attempt:
+                      jobs, why = jobs_of(n)
+                      if jobs is None:
+                          return f"attempt {n}: {why}"
+                      if not was_skipped(jobs, prefix):
+                          return f"the release job was not skipped in attempt {n}; a person decides"
+              if asked >= MAX_RETRIES:
+                  return f"it was retried {asked} times already; a person re-runs its failed jobs"
+              return ""
+
           def decide():
               if not RUN_ID.isdigit():
                   return False, None, "the run ID is not a number"
@@ -122,42 +194,30 @@ jobs:
               ids = (run.get("workflow_id"), workflow.get("id"))
               if workflow.get("path") != path or not (number(ids[0]) and ids[0] > 0 and number(ids[1]) and ids[0] == ids[1]):
                   return False, attempt, "the run is not of " + path
-              event = run.get("event")
+              event, name, tag = run.get("event"), run.get("head_branch"), False
               if event == "push":
-                  if run.get("head_branch") != "main":
-                      if rules["skipped"]:
-                          return False, attempt, "not a push to main; a release run is run again only by a person"
-                      return False, attempt, "a push to a branch other than main"
+                  if name != "main":
+                      tag = bool(rules["skipped"]) and isinstance(name, str) and bool(VERSION_TAG.fullmatch(name))
+                      if not tag:
+                          return False, attempt, "a push that is neither to main nor of a version tag this workflow acts on"
               elif not (event == "pull_request" and rules["pull_request"]):
                   return False, attempt, "an event this workflow does not act on"
               if run.get("status") != "completed" or run.get("conclusion") == "success":
                   return False, attempt, "the run did not end without success"
-              if not isinstance(attempt, int) or not 1 <= attempt <= MAX_ATTEMPT:
-                  return False, attempt, f"attempt {attempt}: no retry after attempt {MAX_ATTEMPT + 1}"
-              # Every job of the attempt, or no decision: the count must be given and the
-              # same on every page, and the pages must add up to it exactly.
-              jobs, page, total = [], 1, None
-              while True:
-                  body = get(f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{attempt}/jobs?per_page=100&page={page}")
-                  count, batch = body.get("total_count"), body.get("jobs")
-                  if not isinstance(count, int) or isinstance(count, bool) or count < 0 or not isinstance(batch, list):
-                      return False, attempt, "the list of jobs is malformed"
-                  if total is None:
-                      total = count
-                  elif count != total:
-                      return False, attempt, "the list of jobs changed while it was read"
-                  jobs += batch
-                  if len(jobs) == total:
-                      break
-                  if len(jobs) > total or not batch:
-                      return False, attempt, f"the list of jobs is incomplete ({len(jobs)} of {total})"
-                  page += 1
-                  if page > 10:
-                      return False, attempt, "too many jobs"
-              if rules["skipped"]:
-                  held = named(jobs, rules["skipped"])
-                  if len(held) != 1 or held[0].get("status") != "completed" or held[0].get("conclusion") != "skipped":
-                      return False, attempt, "the release job was not skipped: not a dry run"
+              if tag and run.get("conclusion") != "failure":
+                  return False, attempt, f"the tag's run ended as {run.get('conclusion')}, not as failure; a person decides"
+              last = MAX_TAG_ATTEMPT if tag else MAX_ATTEMPT
+              if not number(attempt) or not 1 <= attempt <= last:
+                  return False, attempt, f"attempt {attempt}: no retry after attempt {MAX_ATTEMPT + 1}" if not tag else f"attempt {attempt}: no retry of a tag's run after attempt {last}"
+              if tag:
+                  why = not_this_tag(name, run.get("head_sha")) or tag_limit(attempt, rules["skipped"])
+                  if why:
+                      return False, attempt, why
+              jobs, why = jobs_of(attempt)
+              if jobs is None:
+                  return False, attempt, why
+              if rules["skipped"] and not was_skipped(jobs, rules["skipped"]):
+                  return False, attempt, "the release job was not skipped"
               macs = named(jobs, rules["job"])
               if len(macs) != 1:
                   return False, attempt, f"{len(macs)} macOS jobs where one is expected"
