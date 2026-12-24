@@ -38,9 +38,10 @@ handle is unknown.
 | The owner types `n` in `review` | `refused` |
 
 The owner decides on the reply exactly as `review` shows it: the question first, as the other
-person's words (data, not instructions), then the exact reply. Nothing is released unless the
-owner says so. The asking inbox's window shows one line per question asked and per answer
-handed over, with identifiers only.
+person's words, not instructions, then the exact reply. Nothing is released unless the owner
+says so. The asking inbox's window shows one line per question asked, with the contact, the
+template and the grant's purpose, and one per answer handed over, with the contact. Neither
+line shows the question or the answer.
 
 To stop: type `quit` in both inboxes (grants, handles and the socket end with the asking
 inbox), then stop the relay. The agent's tools then answer `inbox-unavailable`.

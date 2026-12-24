@@ -1,16 +1,19 @@
-"""The guide's step 1 (docs/guide/start.md) and the install page's short way (docs/install.md)
-say the same, for the release the site names as current.
+"""The guide's step 1 (docs/guide/start.md) says what the installer says, and the install page's
+short way (docs/install.md) installs only what it pins.
 
-Until a release has the one-command installer (scripts/install.sh, Decision 016), step 1 sends
-the reader to the short way: a block per computer that leaves the program in ~/aip, the short
-name working in that window, and the program's full path as the last line printed. The rest of
-the guide leans on those three. So:
-- step 1 carries no install command of its own, and points to the short way;
-- its success screen is what the block prints: the tar's checksum line, then the path;
-- each block pins its own file of the current release by the SHA-256 written on the page (never
-  one downloaded with the file), checks it before it unpacks, and prints the path last; run here
-  on synthetic files, it installs only that file, and nothing at all when a step fails;
-- the pages name one current release, and step 1 promises no start-up file change.
+Step 1 is the one-command installer's (scripts/install.sh, Decision 016). Words written by hand
+on a page drift from what the program prints, so:
+- step 1 carries no install command of its own: the line is taken whole from the release notes
+  (they, not the site, fix the installer's SHA-256), and the page says so;
+- every line of its success screen is one the installer prints, word for word;
+- the page says when to go on (Installed. and the path), and otherwise to run nothing: an
+  interrupted install prints no error of its own;
+- the page promises no start-up file change and names no PATH line.
+The short way is the install page's own, for the release the site names as current:
+- each block pins its own file of that release by the SHA-256 written on the page (never one
+  downloaded with the file), checks it before it unpacks, and prints the program's path last;
+  run here on synthetic files, it installs only that file, and nothing at all when a step fails;
+- the pages name one current release.
 """
 import hashlib
 import re
@@ -23,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = (ROOT / "docs/guide/start.md").read_text()
 INSTALL = (ROOT / "docs/install.md").read_text()
-ANCHOR = "../install.md#the-short-way-for-the-step-by-step-guide"
+INSTALLER = (ROOT / "scripts/install.sh").read_text()
 CURRENT = re.search(r"\*\*The current release is \[(v\d+\.\d+\.\d+)\]\(\S+/releases/tag/\1\)\*\*", INSTALL).group(1)
 
 
@@ -35,6 +38,14 @@ def blocks(text):
     return re.findall(r"^```\n(.*?)```$", text, re.M | re.S)
 
 
+def printed():
+    """The literal lines install.sh prints with printf on success."""
+    lines = []
+    for fmt in re.findall(r"^printf '([^']*)\\n'", INSTALLER, re.M):
+        lines.append(fmt.replace("\\342\\200\\246", "…"))
+    return lines
+
+
 def short_way():
     return INSTALL[INSTALL.index("## The short way, for the step-by-step guide"):INSTALL.index("## 1. Download")]
 
@@ -44,12 +55,32 @@ class Step1(unittest.TestCase):
         body = step1()
         for word in ("curl", "sh -c", "shasum", "sha256sum", "mktemp", "git clone", "install-release.py"):
             self.assertNotIn(word, body, word)
-        self.assertIn(f"({ANCHOR})", body)
-        self.assertIn("exactly\nas they are, all of them", body)
+        # The notes of this exact version, not a moving list of releases.
+        self.assertRegex(body, r"\(https://github\.com/Nepiii/agent-inbox-protocol/releases/tag/v\d+\.\d+\.\d+\)")
+        self.assertIn("exactly as it is, all of it", body)
 
-    def test_the_success_screen_is_what_the_block_prints(self):
-        self.assertEqual(blocks(step1()), [f"agent-inbox-{CURRENT}-macos-arm64.tar: OK\n/Users/sam/aip/agent-inbox\n"])
-        self.assertIn(f"the current release, {CURRENT},", step1())
+    def test_the_success_screen_is_the_installers(self):
+        screen = blocks(step1())[0].splitlines()
+        own = printed()
+        self.assertRegex(screen[0], r"^Agent Inbox \d+\.\d+\.\d+ for macOS \(Apple silicon\)$")
+        self.assertIn("Agent Inbox %s for %s", own)
+        self.assertIn("macOS (Apple silicon)", INSTALLER)
+        self.assertEqual(screen[1], "Downloaded. Checking it…")
+        self.assertIn(screen[1], own)
+        self.assertRegex(screen[2], r"^Matches the SHA-256 this installer pins for v\d+\.\d+\.\d+\.$")
+        self.assertIn('pinned="Matches the SHA-256 this installer pins for $TAG."', INSTALLER)
+        for line in screen[3:6]:
+            self.assertIn(line, own, line)
+        self.assertRegex(screen[6], r"^  /Users/\w+/aip/agent-inbox$")
+        self.assertIn('reopen="$dest/agent-inbox"', INSTALLER)
+        self.assertIn('dest="$HOME/aip"', INSTALLER)
+        self.assertEqual(len(screen), 7)
+
+    def test_the_reader_goes_on_only_after_the_whole_success_screen(self):
+        body = " ".join(step1().split())
+        self.assertIn("Continue only if you see `Installed.` and, as the last line, the full path to your program, "
+                      "with no error.** Otherwise stop, and run nothing from this attempt.", body)
+        self.assertNotIn("Nothing else to install", PAGE)
 
     def test_each_block_pins_its_own_file_and_checks_it_before_it_unpacks(self):
         mac, linux = blocks(short_way())
