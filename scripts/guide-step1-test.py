@@ -6,6 +6,8 @@ on a page drift from what the program prints, so:
 - step 1 carries no install command of its own: the line is taken whole from the release notes
   (they, not the site, fix the installer's SHA-256), and the page says so;
 - every line of its success screen is one the installer prints, word for word;
+- the page says when to go on (Installed. and the path), and otherwise to run nothing: an
+  interrupted install prints no error of its own;
 - the page promises no start-up file change and names no PATH line.
 The short way is the install page's own, for the release the site names as current:
 - each block pins its own file of that release by the SHA-256 written on the page (never one
@@ -73,6 +75,12 @@ class Step1(unittest.TestCase):
         self.assertIn('reopen="$dest/agent-inbox"', INSTALLER)
         self.assertIn('dest="$HOME/aip"', INSTALLER)
         self.assertEqual(len(screen), 7)
+
+    def test_the_reader_goes_on_only_after_the_whole_success_screen(self):
+        body = " ".join(step1().split())
+        self.assertIn("Continue only if you see `Installed.` and, as the last line, the full path to your program, "
+                      "with no error.** Otherwise stop, and run nothing from this attempt.", body)
+        self.assertNotIn("Nothing else to install", PAGE)
 
     def test_each_block_pins_its_own_file_and_checks_it_before_it_unpacks(self):
         mac, linux = blocks(short_way())

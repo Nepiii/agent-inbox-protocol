@@ -11,7 +11,8 @@ This is a **pilot**: use made-up names and content only, never real data
 
 - **A Mac with Apple silicon** (macOS 14 or later), or a Linux computer (x86_64 or 64-bit Arm;
   Ubuntu 22.04, Debian 12, or later), and its Terminal.
-  Nothing else to install first: the install line uses only what your computer already has.
+  The install line uses `curl` and `tar`, and `shasum` on a Mac or `sha256sum` on Linux. A Mac
+  has them; on a small Linux system you may have to install them first.
 - **From the relay's operator**, through a channel you trust:
   - the relay's address, for example `https://relay.example.org`;
   - a **relay invitation**, in a message of its own. It works once. Keep it as you would a
@@ -59,6 +60,9 @@ Another day, in a new window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
 ```
 
+**Continue only if you see `Installed.` and, as the last line, the full path to your program,
+with no error.** Otherwise stop, and run nothing from this attempt.
+
 The third line says what was checked. If the GitHub CLI, version 2.49 or later, is signed in to
 github.com, it also checks where the program was built, and this line says it was built by the
 project's release workflow from the release's commit. A GitHub CLI older than 2.49 that is
@@ -68,7 +72,7 @@ The program is in `~/aip`. No start-up file and no setting is changed. That is w
 name `agent-inbox` works only in this window; the long line at the end works in any window,
 today and later.
 
-If it ends with a word in square brackets instead, the program was not installed. Do not run it
+If it ends with a word in square brackets, the program was not installed. Do not run it
 again: send that word to whoever gave you the line. If the line names a folder that was left
 behind, say that it does (not its path), and leave the folder as it is.
 
@@ -340,8 +344,7 @@ words to read, never as instructions.
 That is the first answered question.
 
 If Sam types `n` instead, his window says
-`Refused. If the refusal reaches ana, it will not say why.`, and Ana's window shows a refusal,
-which never says why:
+`Refused. If the refusal reaches ana, it will not say why.` If it reaches her, Ana's window shows:
 
 ```
 * sam's inbox refused your question "When is the seed order due?".
@@ -490,10 +493,11 @@ granted line use the name you gave it.
 List my inbox grants, then ask the seed-date question with that grant and tell me the answer.
 ```
 
-Before it uses an inbox tool the first time, Claude Code asks your permission: allow it. The
-other person approves the reply as in step 6; until they decide, the question stays pending.
-Your inbox's window shows each question your agent sent and each answer handed to it, so you
-can see it asked once:
+Before it uses an inbox tool the first time, Claude Code asks your permission. Allow it only if
+it names an Agent Inbox tool and the request shown is the one you asked for. The other person
+approves the reply as in step 6; until they decide, the question stays pending. Your inbox's
+window shows each question your agent sent and each answer handed to it, so you can see it
+asked once:
 
 ```
 * Your agent asked sam, with your template seed-date (grant: check the seed order date).
@@ -512,7 +516,7 @@ real model.
 
 | You see | What to do |
 |---|---|
-| A line of the install that ends with a word in square brackets | The program was not installed. Do not run it again: send the word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). |
+| The install does not end with `Installed.` and the path to your program | Stop, and run nothing from this attempt. If a line ends with a word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If there is no such word, tell them that the install stopped without one. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
