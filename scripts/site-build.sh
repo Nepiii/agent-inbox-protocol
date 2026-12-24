@@ -56,3 +56,4 @@ fi
 scripts/loopback-only.sh python3 -I scripts/site-browser-check.py site/dist
 scripts/loopback-only.sh python3 -I scripts/site-deploy-test.py
 scripts/loopback-only.sh python3 -I scripts/site-deploy-helper-test.py
+scripts/loopback-only.sh python3 -I scripts/site-pending-test.py
