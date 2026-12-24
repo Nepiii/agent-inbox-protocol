@@ -60,21 +60,24 @@ Another day, in a new window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
 ```
 
+The first line names your own computer, for example `Linux (aarch64)` for 64-bit Arm Linux.
+
 **Continue only if you see `Installed.` and, as the last line, the full path to your program,
 with no error.** Otherwise stop, and run nothing from this attempt.
 
-The third line says what was checked. If the GitHub CLI, version 2.49 or later, is signed in to
-github.com, it also checks where the program was built, and this line says it was built by the
-project's release workflow from the release's commit. A GitHub CLI older than 2.49 that is
-signed in stops the install and asks you to update it.
+The third line says what was checked. You do not need the GitHub CLI. If the GitHub CLI,
+version 2.49 or later, is signed in to github.com, it also checks where the program was built,
+and this line says it was built by the project's release workflow from the release's commit. A
+GitHub CLI older than 2.49 that is signed in stops the install and asks you to update it.
 
 The program is in `~/aip`. No start-up file and no setting is changed. That is why the short
 name `agent-inbox` works only in this window; the long line at the end works in any window,
 today and later.
 
-If it ends with a word in square brackets, the program was not installed. Do not run it
-again: send that word to whoever gave you the line. If the line names a folder that was left
-behind, say that it does (not its path), and leave the folder as it is.
+If it ends with a word in square brackets, the program was not installed. Do not run it again:
+send that word to whoever gave you the line, unless it is `[destination-exists]`: see the
+table at the end. If the line names a folder that was left behind, say that it does (not its
+path), and leave the folder as it is.
 
 ## 2. Your inbox
 
@@ -537,13 +540,14 @@ real model.
 | You see | What to do |
 |---|---|
 | The install does not end with `Installed.` and the path to your program | Stop, and run nothing from this attempt. If a line ends with a word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If there is no such word, tell them that the install stopped without one. |
+| The install says `already exists` `[destination-exists]` | Something is at `~/aip` already, and nothing in it was changed. Only if you installed Agent Inbox here yourself before, and `~/aip` is a real folder, not a link or a file: paste the full line that install printed. Otherwise run nothing, and send that word to whoever gave you the line. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
-| `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
+| `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it then says that the folder is not empty, type another one, such as `~/agent-inbox-2`. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
 | You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
-| `This relay needs a relay invitation. Ask its operator for one, then run setup again.` `[registration-closed]` | Run `agent-inbox setup` again and paste the relay invitation when it asks; if you have none, ask the operator for one. |
+| `This relay needs a relay invitation. Ask its operator for one, then run setup again.` `[registration-closed]` | Run `agent-inbox setup` again and paste the relay invitation when it asks; if you have none, ask the operator for one. If it then says that the folder is not empty, type another one, such as `~/agent-inbox-2`. |
 | `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
 | The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |
 
