@@ -12258,6 +12258,27 @@ mod tests {
         }
     }
 
+    /// An approved reply that was edited waits for a decision again: `quit` names it as any
+    /// other undecided one, and not as one on its way.
+    #[tokio::test]
+    async fn an_edited_reply_is_undecided_again_at_quit() {
+        let mut t = named("approve 1 7\nedit 1 1\nnew text\nquit\n", "ana");
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(matches!(t.next().await, Some(Command::Approve { .. })));
+        t.answer(Outcome::Decided);
+        assert!(matches!(t.next().await, Some(Command::Edit { .. })));
+        t.answer(Outcome::Edited { revision: 8 });
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let out = printed(&t);
+        assert!(
+            out.ends_with("A reply to ana is waiting and will be dropped;\n  ana will not be told.\n  Review it first, or quit anyway? [y = quit / Return = stay]\n"),
+            "{out}"
+        );
+        assert!(!out.contains("cannot yet confirm"), "{out}");
+    }
+
     /// `quit` names every question and approved reply that is not confirmed as sent, also
     /// at once after it was given, then asks once. A refusal, and what is settled, never.
     #[tokio::test]
