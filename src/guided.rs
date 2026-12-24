@@ -632,14 +632,23 @@ fn recorded(fact: &Fact) -> String {
         .unwrap_or_else(|_| "(a time that cannot be shown)".into())
 }
 
+/// The day of a fact's source, in UTC, as the `facts` listing shows it (v0.2.1).
+fn dated(fact: &Fact) -> String {
+    fact.provenance
+        .recorded_at
+        .to_offset(time::UtcOffset::UTC)
+        .date()
+        .to_string()
+}
+
 /// A fact's metadata, never its statement.
 fn describe_fact(n: usize, fact: &Fact) -> String {
     format!(
-        "fact {n}: project \"{}\", answers {}, source \"{}\", recorded {}, {}",
+        "fact {n}: project \"{}\", answers {}, source \"{}\", dated {}, {}",
         inert_text(&fact.project),
         inert_text(&fact.answers.join(", ")),
         inert_text(&fact.provenance.source),
-        recorded(fact),
+        dated(fact),
         if fact.reviewed {
             "checked"
         } else {
@@ -2020,6 +2029,17 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("fact 3: project \"garden\""), "{lines}");
+        // v0.2.1: the source's day, as `dated`; the full time only in machine output.
+        assert!(
+            lines.contains(
+                "fact 3: project \"garden\", answers fact.lookup, source \"label-other\", dated 2026-01-02, not checked"
+            ),
+            "{lines}"
+        );
+        assert!(
+            !lines.contains("recorded") && !lines.contains("T00:00:00Z"),
+            "{lines}"
+        );
 
         let Failure(why, ..) = fact_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
         assert!(

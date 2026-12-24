@@ -728,7 +728,7 @@ impl Requester {
                 spec.peer, first.request_type, first.project, spec.max_asks, spec.minutes
             ),
             format!(
-                "Purpose (shown to you and in your agent's grant listing, never sent to the peer): {}",
+                "Purpose (shown to you and in your agent's grant listing, never sent to the other person): {}",
                 spec.purpose
             ),
         ];
@@ -742,7 +742,7 @@ impl Requester {
             }
         }
         lines.push(
-            "Every input value your agent chooses is sent to the peer, encrypted. An input's form does not limit what it means."
+            "Every input value your agent chooses is sent to the other person, encrypted. An input's form does not limit what it means."
                 .into(),
         );
         Ok(lines)
@@ -1725,10 +1725,11 @@ mod tests {
             .join("\n");
         assert!(lines.contains("Has invoice <invoice> from <date> been paid"));
         assert!(lines.contains("a whole number from 1 to 3"));
-        assert!(lines.contains("Every input value your agent chooses is sent to the peer"));
+        assert!(lines.contains("Every input value your agent chooses is sent to the other person"));
+        assert!(!lines.contains("peer"), "{lines}");
         // The purpose reaches the agent's grant listing (AR5.2); only the peer never gets it.
         assert!(lines.contains(
-            "Purpose (shown to you and in your agent's grant listing, never sent to the peer): "
+            "Purpose (shown to you and in your agent's grant listing, never sent to the other person): "
         ));
         assert!(!lines.contains("kept here"));
     }

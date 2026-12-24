@@ -13,7 +13,7 @@ use agent_inbox::{
     inbox::{load_facts, Decision, MarkerStore, MemoryFacts, ReadLog, Rule, RuleTable, ValidFact},
     owner::{
         AgentCall, AgentEvent, AgentReply, AgentRequest, Answer, Channel, Command, Console,
-        Incoming, Line, Outcome, Owner,
+        Incoming, Line, NotDone, Outcome, Owner,
     },
     release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Refusal, Released},
     requester::{AgentError, AnswerStatus, Final, GrantSpec, Requester, Templates},
@@ -1760,7 +1760,14 @@ async fn a_question_needs_a_new_usable_id() {
         ])
         .await;
     assert!(matches!(answers[0].1, Outcome::Done), "{answers:?}");
-    for (_, outcome) in &answers[1..] {
+    // The same ID again: still open. No usable ID: refused.
+    for (_, outcome) in &answers[1..3] {
+        assert!(
+            matches!(outcome, Outcome::NotDone(NotDone::AlreadyOpen)),
+            "{answers:?}"
+        );
+    }
+    for (_, outcome) in &answers[3..5] {
         assert!(matches!(outcome, Outcome::Failed(_)), "{answers:?}");
     }
     assert_eq!(b.owner.pending_questions(), 1);
@@ -2002,7 +2009,7 @@ async fn expired_replies_are_destroyed_when_a_program_starts() {
         ])
         .await;
     assert!(
-        matches!(answers[0].1, Outcome::Failed(_)),
+        matches!(&answers[0].1, Outcome::NotDone(NotDone::NoReply(p)) if p == PEER),
         "an expired reply was shown: {answers:?}"
     );
     assert!(b.out().is_empty());
