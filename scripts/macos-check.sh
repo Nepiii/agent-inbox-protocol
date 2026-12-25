@@ -185,14 +185,16 @@ home="$inst/sam"
 mkdir -m 700 "$home"
 result="$(paste_as "$home" "$mac_command")" || fail "the pasted command failed: $result"
 echo "$result"
-grep -qx 'Installed.' <<<"$result" || fail "no 'Installed.' line"
+# No terminal here, so the installer starts nothing, and says so.
+grep -qxF 'Installed. Nothing was started.' <<<"$result" || fail "no 'Installed. Nothing was started.' line"
 grep -qxF "  $home/aip/agent-inbox" <<<"$result" || fail "no reopen line"
 grep -qF "PATH-NOW=$home/aip:" <<<"$result" || fail "PATH not set after success"
 [ "$("$home/aip/agent-inbox" --help 2>&1 | head -1)" = "Usage: agent-inbox setup" ] \
   || fail "the installed program does not answer by its full path"
 [ "$(ls -A "$home")" = aip ] || fail "the install left something else in the home folder"
 again="$(paste_as "$home" "$mac_command" 2>&1)" && fail "a second paste succeeded"
-last_ends "$again" '[destination-exists]' || fail "second paste: $again"
+# Lines on what to do next may follow the code.
+grep -q '\[destination-exists\]$' <<<"$again" || fail "second paste: $again"
 sed -E "s/^(SHA256_[A-Z0-9_]+_PROGRAM)='[0-9a-f]{64}'$/\1='$(printf 'ab%.0s' $(seq 32))'/" \
   "$inst/site/install-v9.9.9" > "$inst/edited"
 grep -q "^SHA256_MACOS_ARM64_PROGRAM='abab" "$inst/edited" || fail "the program pin was not edited"
