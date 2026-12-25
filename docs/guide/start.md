@@ -104,9 +104,9 @@ the table at the end.
 
 You type nothing to start it: the same window goes on by itself. It asks one thing at a time.
 Type your answer after each colon. If you stop at one of these questions with Control-C, paste
-the line with the full path to your program: it starts making your inbox again. Once it says
-`Creating your account on the relay…`, let it finish. This is Sam's window; yours shows your own folder,
-relay address and name:
+the line with the full path to your program: it starts making your first inbox again, with the
+same suggested folder. Once it says `Creating your account on the relay…`, let it finish. This is
+Sam's window; yours shows your own folder, relay address and name:
 
 ```
 Agent Inbox: your agent asks another person's inbox,
@@ -170,7 +170,9 @@ program, exactly as it is, then a space and `setup`:
 /Users/sam/aip/agent-inbox setup
 ```
 
-It asks the same questions as before. Two answers must differ: the folder and the name.
+It asks the same questions as before. Two answers must differ: the folder and the name. If you
+stop at one of these questions with Control-C, paste this same line again, with `setup`: without
+it, the line opens your first inbox.
 
 ```
 Where should your inbox keep its files?
@@ -451,8 +453,8 @@ inbox>
 Your contacts, facts and permissions are kept. Replies that were waiting for you are dropped
 when the inbox closes, and the person who asked is not told, so `quit` asks you first when one
 is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`. It also asks first when
-it cannot yet confirm that a question or a reply of yours was sent. Press Return to stay: your
-inbox can retry while it is open.
+it cannot yet confirm that a question or a reply of yours was sent. Press Return to stay. Your
+inbox can retry while the question is open.
 
 `help` lists every command.
 
@@ -596,9 +598,9 @@ real model.
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no]` | Press Return, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly. Then paste the line your screen shows under it, answer the questions as before, and paste the invitation again. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
-| A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
+| A code that does not match | Answer `n`: nothing changes. Stop. Check who is on the call and what was sent before starting over with a new `invite`. |
 | You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
-| `* Your inbox cannot yet confirm whether your question to sam was sent.` (or `your reply to ana`) | Your inbox cannot reach the relay at the moment. Keep it open: it can retry while the question is open. If you ask again, the other person may get the question twice. |
+| `* Your inbox cannot yet confirm whether your question to sam was sent.` (or `your reply to ana`) | It may already have been sent. Keep your inbox open. It can retry while the question is open. If you ask again, the other person may get the question twice. |
 | `This relay needs a relay invitation. Ask its operator for one.` `[registration-closed]` | If you have none, ask the operator for one. Then paste the line your screen shows under it, answer the questions as before, and paste the relay invitation when it asks. |
 | `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
 | The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |
