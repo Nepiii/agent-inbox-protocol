@@ -2814,6 +2814,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "n or Return cancels. [y/N]").1;
     b.type_line("y");
     bt = b.wait_for(bt, "What do you call this contact?").1;
+    // Return alone asks again: the call and its code are not lost. A `quit` typed with it,
+    // before the question was there again, is neither the name nor a command.
+    b.type_raw("\nquit\n");
+    bt = b.wait_for(bt, "A name is needed. Type a short name").1;
     b.type_line("Alice Smith");
     bt = b.wait_for(bt, "A name starts with a lowercase letter").1;
     b.type_line("pairing-0007");
