@@ -934,6 +934,14 @@ impl Secrets for EnvOrTerminal {
 /// ends (an error included). Nothing typed is written anywhere. Not covered: a signal
 /// that ends the process while it waits leaves echo off.
 fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
+    prompt_without_echo_then(prompt, |_| Ok(()))
+}
+
+/// The same, with `ready` called once the question is shown, before the answer is read.
+fn prompt_without_echo_then(
+    prompt: &str,
+    ready: impl Fn(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<String> {
     use std::io::BufRead;
     let tty = std::fs::OpenOptions::new()
         .read(true)
@@ -969,6 +977,7 @@ fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
         ));
     }
     (&tty).write_all(prompt.as_bytes())?;
+    ready(&tty)?;
     let mut line = String::new();
     let read = std::io::BufReader::new(&tty).read_line(&mut line);
     (&tty).write_all(b"\n")?;
@@ -3531,6 +3540,14 @@ pub fn closing_lines(dir: &Path) -> Vec<String> {
     ]
 }
 
+/// The inbox is made, and there is no terminal of its own to open it in.
+pub fn made_not_opened(dir: &Path) -> String {
+    format!(
+        "Your inbox is made, but not opened: it cannot use this window.\nTo open it, in any window, paste this line:\n{}",
+        reopen_or_words(dir)
+    )
+}
+
 /// What `setup` prints when the inbox is made: the success line, then the next step as
 /// lines to copy, each block with its own `cd`.
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
@@ -3555,8 +3572,89 @@ pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     lines
 }
 
+/// The three secret variables ([`EnvOrTerminal::from_environment`]): whether any is set, to
+/// whatever value. To be asked before they are taken.
+pub fn secrets_given() -> bool {
+    [
+        Secret::StorePassphrase,
+        Secret::AccountPassword,
+        Secret::RegistrationToken,
+    ]
+    .iter()
+    .any(|secret| std::env::var_os(secret.variable()).is_some())
+}
+
+/// Whether this process is in the foreground of its controlling terminal, with standard
+/// input, output and error all on that same terminal.
+#[cfg(unix)]
+pub fn whole_foreground_terminal() -> bool {
+    // tcgetpgrp answers only for the caller's controlling terminal, and fails (ENOTTY) for
+    // any other terminal and for anything that is not one.
+    // SAFETY: both calls only ask.
+    [0, 1, 2]
+        .iter()
+        .all(|fd| unsafe { libc::tcgetpgrp(*fd) == libc::getpgrp() })
+}
+
+/// How the installer's last screen ends ([`first_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstStart {
+    /// Nothing is in the default folder: setup starts.
+    Setup,
+    /// Something is there already, or could not be looked at: nothing starts.
+    AlreadyThere,
+    /// No terminal of the person's own, or secrets came with the environment: nothing starts.
+    Unattended,
+}
+
+/// What the installer's `first-start` does. An inbox that is there is never opened by it:
+/// opening makes it answer, and nobody asked for that.
+pub fn first_start(terminal: bool, secrets: bool, dir: Option<&Path>) -> FirstStart {
+    let Some(dir) = dir.filter(|_| terminal && !secrets) else {
+        return FirstStart::Unattended;
+    };
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FirstStart::Setup,
+        _ => FirstStart::AlreadyThere,
+    }
+}
+
+/// The installer's last lines, from the program it installed. `program` is its line.
+pub fn first_start_lines(start: FirstStart, program: &str) -> String {
+    match start {
+        FirstStart::Setup => format!(
+            "Installed.\nAnother day, in any window, this one line opens your inbox:\n  {program}\nNow let's make your inbox.\n\nAgent Inbox: your agent asks another person's inbox,\nand they decide what is answered.\nYou have no inbox yet. Let's make one. To stop, press Control-C.\n"
+        ),
+        FirstStart::AlreadyThere => format!(
+            "Installed. Nothing was started.\nTo open your inbox, paste this line:\n  {program}\n"
+        ),
+        FirstStart::Unattended => format!(
+            "Installed. Nothing was started.\nTo open your inbox, run this line in a terminal:\n  {program}\n"
+        ),
+    }
+}
+
 /// The owner's terminal for `setup`: questions on `/dev/tty`, answers from it.
-pub struct TerminalSetup;
+pub struct TerminalSetup {
+    /// The installer started this: what was typed or pasted before a question is shown is
+    /// discarded, so that a line pasted after the install line answers nothing.
+    pub fresh: bool,
+}
+
+impl TerminalSetup {
+    /// After a question is on the screen, before its answer is read.
+    fn ready(&self, tty: &std::fs::File) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if self.fresh {
+            use std::os::fd::AsRawFd;
+            if !discarded_waiting_input(tty.as_raw_fd()) {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let _ = tty;
+        Ok(())
+    }
+}
 
 impl SetupIo for TerminalSetup {
     fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
@@ -3567,6 +3665,7 @@ impl SetupIo for TerminalSetup {
             .open("/dev/tty")?;
         (&tty).write_all(prompt.as_bytes())?;
         (&tty).flush()?;
+        self.ready(&tty)?;
         let mut line = String::new();
         if std::io::BufReader::new(&tty).read_line(&mut line)? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -3575,7 +3674,7 @@ impl SetupIo for TerminalSetup {
     }
 
     fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
-        prompt_without_echo(prompt)
+        prompt_without_echo_then(prompt, |tty| self.ready(tty))
     }
 
     fn say(&mut self, line: &str) {
@@ -4212,6 +4311,9 @@ pub struct RunExtras {
     /// `setup` opens this session, right after making the inbox: it opens with setup's
     /// last lines (golden path, step 2) in place of the counts and the contacts line.
     pub from_setup: bool,
+    /// The installer started this session's `setup`: see
+    /// [`Terminal::with_fresh_first_command`].
+    pub fresh: bool,
     /// The machine input and where its answers go (in the program, standard input and
     /// standard output); the owner's output is `run`'s own writer.
     pub machine: Option<(Box<dyn AsyncBufRead + Unpin>, Box<dyn Write>)>,
@@ -4481,6 +4583,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
     }
+    if extras.fresh {
+        terminal = terminal.with_fresh_first_command();
+    }
     // Once, at opening, the last line before the first prompt: a window an agent may
     // control can type approvals (it blocks nothing, and its silence is not a safety
     // check).
@@ -4549,6 +4654,9 @@ pub struct Terminal<R, W> {
     /// What waits on the owner's terminal could not be discarded: nothing more is read
     /// from it, and the session ends.
     input_unusable: bool,
+    /// The first prompt is still to come, and only what is typed after it is a command
+    /// ([`Terminal::with_fresh_first_command`]).
+    fresh_first: bool,
     /// A second input, if any (in the program, standard input when it is not the
     /// terminal): it is read for listings only. Decisions, the text a command asks for
     /// and `quit` are never taken from it (#71).
@@ -5090,6 +5198,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             lines: OwnerLines::new(input),
             line_ended: false,
             input_unusable: false,
+            fresh_first: false,
             machine: None,
             stop: None,
             machine_listing: false,
@@ -5965,6 +6074,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// prompt (the shared-terminal reminder).
     pub fn with_opening_notice(mut self, line: &str) -> Self {
         self.opening_notice = Some(line.to_owned());
+        self
+    }
+
+    /// The first command is only what is typed after the first prompt was written in full:
+    /// what waited on the owner's terminal until then, typed or pasted while the inbox was
+    /// opening, is discarded. If the prompt cannot be shown, or that input not discarded, no
+    /// command is taken and the session ends.
+    pub fn with_fresh_first_command(mut self) -> Self {
+        self.fresh_first = true;
         self
     }
 
@@ -7344,6 +7462,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 self.prompted
                     .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
             }
+            // Before anything is read: nothing was, since the session opened.
+            if std::mem::take(&mut self.fresh_first)
+                && !(self.prompted.get()
+                    && self.paste_terminal.is_some_and(discarded_waiting_input))
+            {
+                self.input_unusable = true;
+                self.say("\nAnything typed too early could not be cleared, so no command was run.");
+                continue;
+            }
             // `next_line` may be dropped and called again without losing input.
             let hold = if holding {
                 self.hold_prompt_until
@@ -7881,6 +8008,8 @@ For scripts and agent harnesses:
                                   run by the installer only: the staged program puts
                                   itself in <dir>, which must not exist, once its two
                                   files match the SHA-256 given (no --dir; not as root)
+  first-start                     run by the installer only: says how to open the inbox,
+                                  and starts setup when there is a person and no inbox
   pair accept and pair confirm, without a file, read standard input. Without an owner
   terminal (--json, --non-interactive), give them --code <25 digits> (the code the
   sender gave over a channel that authenticates them) or --trust-channel (the file's
@@ -8275,6 +8404,19 @@ pub const SELF_INSTALL: CliCommand = CliCommand {
     about: "run by the installer only, never as root: the staged program checks its own staging folder and the destination's folders, copies its two files next to the destination and checks their SHA-256 against the ones given, runs the copy once, and puts it in place with an exclusive rename; refuses an existing destination",
 };
 
+/// `first-start`, the installer's last step (Decision 016): no `--dir`, no option.
+pub const FIRST_START: CliCommand = CliCommand {
+    path: &["first-start"],
+    operand: None,
+    dir: false,
+    endpoint_only: true,
+    options: &[],
+    modes: false,
+    stdin: None,
+    json: &[],
+    about: "run by the installer only, once the program is in place: says that it is installed and the line that opens the inbox; starts setup only in the foreground of a terminal, with no secret in the environment and nothing in the default folder yet; never opens an inbox that is there",
+};
+
 /// The exit codes, as `Exit` defines them; 0 is success.
 pub const EXIT_CODES: &[(u8, &str)] = &[
     (0, "done"),
@@ -8357,7 +8499,11 @@ pub fn help_json() -> Value {
         "commands": COMMANDS
             .iter()
             .map(|c| (c, c.dir))
-            .chain([(&BRIDGE, false), (&SELF_INSTALL, false)])
+            .chain([
+                (&BRIDGE, false),
+                (&SELF_INSTALL, false),
+                (&FIRST_START, false),
+            ])
             .filter(|(c, _)| here(c.endpoint_only))
             .map(|(c, dir)| command(c, dir))
             .collect::<Vec<_>>(),
@@ -12790,8 +12936,9 @@ mod tests {
             .to_string();
         assert_eq!(help["platform"], std::env::consts::OS);
         if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert_eq!(listed.len(), COMMANDS.len() + 2);
+            assert_eq!(listed.len(), COMMANDS.len() + 3);
             assert!(listed.contains(&"bridge".to_owned()));
+            assert!(listed.contains(&"first-start".to_owned()));
             assert!(listed.contains(&"self-install".to_owned()));
             assert!(run_options.contains("--agent-endpoint"));
         } else {
@@ -12799,6 +12946,7 @@ mod tests {
             assert_eq!(listed.len(), COMMANDS.len());
             assert!(!listed.contains(&"bridge".to_owned()));
             assert!(!listed.contains(&"self-install".to_owned()));
+            assert!(!listed.contains(&"first-start".to_owned()));
             assert!(!run_options.contains("--agent-endpoint"));
         }
         assert_eq!(
@@ -13641,6 +13789,59 @@ mod tests {
             assert!(got.is_err(), "{marker}: something was taken");
             assert!(t.waiting.is_none(), "{marker}");
         }
+    }
+
+    /// A session opened by the installer's setup: what waited on the terminal before its first
+    /// prompt is no command, what is typed after it is. Without that promise it is one, as
+    /// before (the control).
+    #[tokio::test]
+    async fn only_what_follows_the_first_prompt_is_the_first_command() {
+        for fresh in [true, false] {
+            let out = Shared::default();
+            let (mut keys, mut t) = own_terminal(out.clone());
+            if fresh {
+                t = t.with_fresh_first_command();
+            }
+            // A whole line, and one without its Return. (`quit` first asks what waits.)
+            keys.write_all(b"quit\nqui").unwrap();
+            let early = after_saying(&mut t, &out, PROMPT).await;
+            if !fresh {
+                assert!(matches!(early, Some(Some(Command::Summary))), "the control");
+                continue;
+            }
+            assert!(
+                early.is_none(),
+                "something typed before the prompt was taken"
+            );
+            assert_eq!(out.text(), PROMPT);
+            keys.write_all(b"quit\n").unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(20), t.next()).await;
+            assert!(matches!(got, Ok(Some(Command::Summary))));
+        }
+    }
+
+    /// If the first prompt cannot be shown, or what waits cannot be discarded, or there is no
+    /// terminal, no command is taken and the session ends.
+    #[tokio::test]
+    async fn a_first_prompt_that_cannot_be_made_fresh_ends_the_session() {
+        use std::os::fd::AsRawFd;
+        let not_a_terminal = std::fs::File::open("/dev/null").unwrap();
+        for fd in [Some(not_a_terminal.as_raw_fd()), None] {
+            let mut t = terminal("peers\npeers\n").with_fresh_first_command();
+            t.prompt = true;
+            t.paste_terminal = fd;
+            assert!(t.next().await.is_none());
+            assert!(t.next().await.is_none(), "it stays ended");
+            assert!(
+                printed(&t).contains("no command was run"),
+                "{}",
+                printed(&t)
+            );
+        }
+        let (mut keys, t) = own_terminal(Broken);
+        let mut t = t.with_fresh_first_command();
+        keys.write_all(b"quit\n").unwrap();
+        assert!(t.next().await.is_none());
     }
 
     /// If what waits on the terminal cannot be discarded, the pairing is dropped and the

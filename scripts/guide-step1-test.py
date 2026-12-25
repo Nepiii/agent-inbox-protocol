@@ -5,9 +5,10 @@ Step 1 is the one-command installer's (scripts/install.sh, Decision 016). Words 
 on a page drift from what the program prints, so:
 - step 1 carries no install command of its own: the line is taken whole from the install
   page on GitHub (not from the site, which serves the installer), and the page says so;
-- every line of its success screen is one the installer prints, word for word;
-- the page says when to go on (Installed. and the path), and otherwise to run nothing: an
-  interrupted install prints no error of its own;
+- every line of its success screen is one the installer prints, or the program it installed and
+  starts (first_start_lines, src/cli.rs), word for word; step 2's screen goes on where it stops;
+- the page says when to go on (Installed., the path, and the inbox's beginning), and otherwise
+  to run nothing: an interrupted install prints no error of its own;
 - the page promises no start-up file change and names no PATH line.
 The install page has a section for each version, "v<version>: install in one line":
 - each line is the composer's (scripts/install-compose.py), for the installer this repository serves
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PAGE = (ROOT / "docs/guide/start.md").read_text()
 INSTALL = (ROOT / "docs/install.md").read_text()
 INSTALLER = (ROOT / "scripts/install.sh").read_text()
+CLI = (ROOT / "src/cli.rs").read_text()
 CURRENT = re.search(r"\*\*The current release is \[(v\d+\.\d+\.\d+)\]\(\S+/releases/tag/\1\)\*\*", INSTALL).group(1)
 
 
@@ -71,6 +73,17 @@ def served(tag):
     return ROOT / f"site/public/install-{tag}.txt"
 
 
+def first_start(ending):
+    """The lines first_start_lines prints for one of its endings, with the page's own path."""
+    body = CLI[CLI.index("pub fn first_start_lines("):]
+    text = re.search(rf'FirstStart::{ending} => format!\(\s*"([^"]*)"', body[:body.index("\n}\n")]).group(1)
+    return text.replace("\\n", "\n").replace("{program}", "/Users/sam/aip/agent-inbox").splitlines()
+
+
+def step2():
+    return PAGE[PAGE.index("## 2. Your inbox"):PAGE.index("### A second inbox")]
+
+
 class Step1(unittest.TestCase):
     def test_no_install_command_on_the_page(self):
         body = step1()
@@ -97,17 +110,36 @@ class Step1(unittest.TestCase):
         self.assertIn(screen[1], own)
         self.assertRegex(screen[2], r"^Matches the SHA-256 this installer pins for v\d+\.\d+\.\d+\.$")
         self.assertIn('pinned="Matches the SHA-256 this installer pins for $TAG."', INSTALLER)
-        for line in screen[3:6]:
-            self.assertIn(line, own, line)
-        self.assertRegex(screen[6], r"^  /Users/\w+/aip/agent-inbox$")
-        self.assertIn('reopen="$dest/agent-inbox"', INSTALLER)
+        # The rest is the program's: step 1 up to its empty line, step 2 from there.
+        said = first_start("Setup")
+        gap = said.index("")
+        self.assertEqual(screen[3:], said[:gap])
+        self.assertIn("  /Users/sam/aip/agent-inbox", screen)
+        first = blocks(step2())[0].splitlines()
+        self.assertEqual(first[:len(said) - gap - 1], said[gap + 1:])
+        self.assertTrue(first[len(said) - gap - 1].startswith("Where should your inbox keep its files?"))
+        self.assertRegex(INSTALLER, r'(?m)^"\$dest/agent-inbox" first-start$')
         self.assertIn('dest="$HOME/aip"', INSTALLER)
-        self.assertEqual(len(screen), 7)
+
+    def test_the_two_other_endings_are_the_programs(self):
+        body = step1()
+        self.assertIn("`Installed. Nothing was started.`", body)
+        self.assertEqual(first_start("AlreadyThere")[0], "Installed. Nothing was started.")
+        self.assertIn("`Installed, but not started.`", body)
+        self.assertIn("printf 'Installed, but not started.\\n", INSTALLER)
+
+    def test_no_command_by_the_short_name(self):
+        # The install starts the inbox itself and changes no PATH line: a command on the page
+        # is the full path.
+        for block in blocks(PAGE):
+            for line in block.splitlines():
+                self.assertNotRegex(line, r"^agent-inbox(?! stopped\.$)")
 
     def test_the_reader_goes_on_only_after_the_whole_success_screen(self):
         body = " ".join(step1().split())
-        self.assertIn("Continue only if you see `Installed.` and, as the last line, the full path to your program, "
-                      "with no error.** Otherwise stop, and run nothing from this attempt.", body)
+        self.assertIn("Continue only if you see `Installed.`, the full path to your program and `Now let's make your "
+                      "inbox.`, with no error above them.**", body)
+        self.assertIn("**Anything else: stop, and run nothing from this attempt.**", body)
         self.assertNotIn("Nothing else to install", PAGE)
 
     def test_each_version_has_the_composers_lines_for_the_installer_served(self):

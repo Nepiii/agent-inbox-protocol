@@ -31,7 +31,7 @@ commit the release tag points at, after that commit's tests have passed there.
 ## v0.2.0: install in one line
 
 There are two ways to install, and you need only one:
-- **this one line**, which [your inbox, step by step](guide/start.md) expects. It downloads this version's
+- **this one line**, which [your inbox, step by step](https://github.com/Nepiii/agent-inbox-protocol/blob/eb8b2805dc09fa68cb646c1b27a6273b8dc771df/docs/guide/start.md) expects. It downloads this version's
   installer from agentinboxprotocol.com and runs it only if its SHA-256 is the one in the line. The
   installer then checks the program's archive the same way, before anything is unpacked. Where the
   program was built is checked too, but only if the GitHub CLI (2.49 or later) is signed in to

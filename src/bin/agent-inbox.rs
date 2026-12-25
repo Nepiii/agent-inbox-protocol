@@ -26,7 +26,26 @@ fn main() -> ExitCode {
     }
     // For every other command, first: the secret variables leave the environment, so
     // that nothing this process starts (the terminal's stty included) inherits them.
+    let secrets_given = cli::secrets_given();
     let secrets = EnvOrTerminal::from_environment();
+    // Decision 016: the installer's last step. It says how to open the inbox, and goes on to
+    // setup only for a person at this terminal who has no inbox yet.
+    let from_installer = args.first().map(String::as_str) == Some("first-start");
+    let args = if from_installer {
+        match first_start(&args[1..], secrets_given) {
+            Ok(true) => vec!["setup".to_owned()],
+            Ok(false) => return ExitCode::SUCCESS,
+            Err(Failure(why, exit, _)) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("agent-inbox: {why}\n").as_bytes(),
+                );
+                return ExitCode::from(exit as u8);
+            }
+        }
+    } else {
+        args
+    };
     // Decision 015, 1: the program alone opens the inbox in the default folder, or, with no
     // inbox there yet, starts setup. Usage stays under --help.
     let args = if args.is_empty() {
@@ -62,7 +81,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = runtime.block_on(command(&args, secrets));
+    let outcome = runtime.block_on(command(&args, secrets, from_installer));
     // run's own teardown (owner loop, store, endpoint) is complete here. Reads still
     // waiting on an idle terminal or an open standard input are not waited for: they
     // would otherwise hold the program open after a clean stop (#71).
@@ -140,6 +159,37 @@ fn self_install(args: &[String]) -> ExitCode {
             ExitCode::from(cli::Exit::Refused as u8)
         }
     }
+}
+
+/// `agent-inbox first-start` (Decision 016): the installer's last lines, on standard output.
+/// True: setup follows, at once and in this process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn first_start(rest: &[String], secrets_given: bool) -> Result<bool, Failure> {
+    use std::io::Write;
+    if !rest.is_empty() {
+        return Err(Failure::refused("first-start takes nothing"));
+    }
+    let start = cli::first_start(
+        cli::whole_foreground_terminal(),
+        secrets_given,
+        cli::default_inbox_dir().as_deref(),
+    );
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|p| cli::shell_word(&p))
+        .unwrap_or_else(|| "(the installed program, by its full path)".to_owned());
+    let mut out = std::io::stdout();
+    out.write_all(cli::first_start_lines(start, &program).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            Failure::refused(format!("the last lines could not be shown ({})", e.kind()))
+        })?;
+    Ok(start == cli::FirstStart::Setup)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn first_start(_: &[String], _: bool) -> Result<bool, Failure> {
+    Err(Failure::refused("first-start runs on Linux and macOS only"))
 }
 
 /// The invite or acceptance a pairing command was given: the named file, or standard
@@ -247,6 +297,7 @@ async fn run_session(
     agent_endpoint: Option<&std::path::Path>,
     agent: bool,
     from_setup: bool,
+    fresh: bool,
     secrets: &mut impl cli::Secrets,
 ) -> Result<(), Failure> {
     // Owner decisions, and every other command, are read from the controlling
@@ -281,12 +332,16 @@ async fn run_session(
     } else {
         owner_terminal()
     };
+    if fresh && terminal.is_none() {
+        return Err(Failure::refused(cli::made_not_opened(dir)));
+    }
     let paste_terminal = terminal.as_ref().map(|(_, tty)| {
         use std::os::fd::AsRawFd;
         tty.0.as_raw_fd()
     });
     let extras = cli::RunExtras {
         from_setup,
+        fresh,
         paste_terminal,
         machine: machine_input(),
         machine_json: mode.json,
@@ -359,7 +414,11 @@ fn pasted_block(kind: Kind) -> Result<(cli::PasteTerminal, Vec<u8>), Failure> {
     Ok((terminal, bytes))
 }
 
-async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
+async fn command(
+    args: &[String],
+    secrets: EnvOrTerminal,
+    from_installer: bool,
+) -> Result<(), Failure> {
     let (dir, invocation, mode) = cli::parse(args)?;
     // --non-interactive: the terminal is never opened, for secrets or anything else.
     let mut secrets = if mode.non_interactive {
@@ -667,7 +726,9 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             let cwd = std::env::current_dir()?;
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let mut answers = cli::setup_questions(
-                &mut cli::TerminalSetup,
+                &mut cli::TerminalSetup {
+                    fresh: from_installer,
+                },
                 &mut cli::LiveChecks,
                 &cwd,
                 home.as_deref(),
@@ -713,14 +774,16 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             // The answers' secrets move into a provider that gives each once; the answers
             // themselves are gone before the session starts (Decision 015, 2).
             let mut secrets = answers.into_session_secrets();
-            run_session(&dir, mode, None, false, true, &mut secrets).await?;
+            // Started by the installer: what was typed or pasted while the inbox was being
+            // made and opened is no command to it.
+            run_session(&dir, mode, None, false, true, from_installer, &mut secrets).await?;
         }
         // Decision 007: at the owner's terminal only; the listings read only.
         Invocation::RuleAdd => {
             agent_inbox::guided::require_terminal("rule add")?;
             agent_inbox::guided::rule_add(
                 &dir,
-                &mut cli::TerminalSetup,
+                &mut cli::TerminalSetup { fresh: false },
                 &agent_inbox::guided::state_pairings,
             )?;
         }
@@ -728,7 +791,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             agent_inbox::guided::require_terminal("fact add")?;
             agent_inbox::guided::fact_add(
                 &dir,
-                &mut cli::TerminalSetup,
+                &mut cli::TerminalSetup { fresh: false },
                 &agent_inbox::guided::state_pairings,
             )?;
         }
@@ -737,13 +800,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             agent_inbox::guided::rule_remove(
                 &dir,
                 &n,
-                &mut cli::TerminalSetup,
+                &mut cli::TerminalSetup { fresh: false },
                 &agent_inbox::guided::state_pairings,
             )?;
         }
         Invocation::FactRemove(n) => {
             agent_inbox::guided::require_terminal("fact remove")?;
-            agent_inbox::guided::fact_remove(&dir, &n, &mut cli::TerminalSetup)?;
+            agent_inbox::guided::fact_remove(&dir, &n, &mut cli::TerminalSetup { fresh: false })?;
         }
         Invocation::Rules => {
             agent_inbox::guided::require_terminal_output("rules")?;
@@ -760,11 +823,15 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         }
         Invocation::TemplateAdd => {
             agent_inbox::guided::require_terminal("template add")?;
-            agent_inbox::guided::template_add(&dir, &mut cli::TerminalSetup)?;
+            agent_inbox::guided::template_add(&dir, &mut cli::TerminalSetup { fresh: false })?;
         }
         Invocation::TemplateRemove(n) => {
             agent_inbox::guided::require_terminal("template remove")?;
-            agent_inbox::guided::template_remove(&dir, &n, &mut cli::TerminalSetup)?;
+            agent_inbox::guided::template_remove(
+                &dir,
+                &n,
+                &mut cli::TerminalSetup { fresh: false },
+            )?;
         }
         Invocation::Templates => {
             agent_inbox::guided::require_terminal_output("templates")?;
@@ -828,6 +895,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 mode,
                 agent_endpoint.as_deref(),
                 agent,
+                false,
                 false,
                 &mut secrets,
             )

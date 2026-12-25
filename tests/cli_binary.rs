@@ -1515,14 +1515,19 @@ fn status_reports_the_inbox_without_secrets_or_changes() {
 /// of a question and the line typed when the screen shows it (`^D` ends the input).
 /// Returns what the screen showed, and `EXIT <code>` on a last line.
 fn setup_on_a_terminal(root: &Path, pairs: &[&str]) -> String {
+    on_a_terminal(root, "setup", pairs)
+}
+
+/// The same for `command`: `setup`, or the installer's `first-start`.
+fn on_a_terminal(root: &Path, command: &str, pairs: &[&str]) -> String {
     let helper = r#"
 import os, pty, select, sys, time
-program, pairs = sys.argv[1], sys.argv[2:]
+program, command, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
 steps = [(pairs[i].encode(), pairs[i + 1].encode()) for i in range(0, len(pairs), 2)]
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["HOME"] = "/nonexistent-synthetic-home"
-    os.execv(program, [program, "setup"])
+    os.execv(program, [program, command])
 seen = b""
 answered = 0
 status = None
@@ -1570,6 +1575,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
         "-c".to_owned(),
         helper.to_owned(),
         env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
+        command.to_owned(),
     ];
     args.extend(pairs.iter().map(|p| (*p).to_owned()));
     let out = Command::new("python3")
@@ -1577,6 +1583,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
         .current_dir(root)
         .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
         .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .env_remove("AGENT_INBOX_REGISTRATION_TOKEN")
         // The screen is compared line by line: no shared-terminal reminder from the
         // window the tests run in (bare_on_a_terminal tests it with TMUX and STY set).
         .env_remove("TMUX")
@@ -1792,6 +1799,64 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
         }
     }
     found
+}
+
+/// Started by the installer (`first-start`), setup ends in the open inbox too. A line pasted
+/// behind its last answer, and one typed while a slow relay is signing in, are no commands
+/// there; what is typed at `inbox>` is. Started by hand, both are commands (the control).
+#[test]
+fn what_is_typed_before_the_first_prompt_is_no_command_after_the_install() {
+    use common::front::{Front, Rule};
+    let root = scratch("cli-first-start");
+    let relay = DevRelay::start(&format!("t-{}-firststart", std::process::id()));
+    let front = Front::start(
+        &relay.url,
+        Rule {
+            login_takes: Some(std::time::Duration::from_secs(3)),
+            ..Rule::default()
+        },
+    );
+    let passphrase = "synthetic first-start passphrase";
+    let behind = format!("{passphrase}\nsynthetic-pasted-line");
+    for (command, taken) in [("first-start", 0), ("setup", 2)] {
+        let inbox = root.join(command);
+        let name = format!("{command}{}", std::process::id());
+        let screen = on_a_terminal(
+            &root,
+            command,
+            &[
+                "keep its files?",
+                inbox.to_str().unwrap(),
+                "Relay address: ",
+                &front.base,
+                "Relay invitation (not shown",
+                "",
+                "Your name on the relay: ",
+                &name,
+                "Type a new passphrase for your inbox",
+                passphrase,
+                "Again, to check",
+                &behind,
+                // The last line before the session opens, which then signs in, slowly.
+                "you need only your passphrase and this inbox folder.",
+                "synthetic-typed-line",
+                "inbox> ",
+                "quit",
+            ],
+        );
+        assert!(screen.contains("EXIT 0"), "{command}: {screen}");
+        assert!(screen.contains("Your inbox is closed."), "{screen}");
+        assert_eq!(
+            screen.matches("Not a command.").count(),
+            taken,
+            "{command}: {screen}"
+        );
+        let typed = screen.find("synthetic-typed-line").unwrap();
+        assert!(
+            typed < screen.find("Your inbox is ready and open").unwrap(),
+            "typed too late to show anything: {screen}"
+        );
+    }
 }
 
 /// Decision 015, 1, "One secret": `setup` for a new account asks no relay password, makes

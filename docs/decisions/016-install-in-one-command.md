@@ -118,6 +118,14 @@ folder, so that pasting that one line is all it takes. The installer prints it a
 install (just before `Next: agent-inbox setup`); the program prints it when an inbox closes
 (build-protocol's, in design-ux's words, as part of the lean path).
 
+**From v0.2.1 the installer opens the way itself.** After a verified install, and once its staging
+folder is gone, it runs the installed program by its full path (`agent-inbox first-start`,
+[cli.md](../cli.md)). The program prints the line to reopen first, and then starts `setup`, but
+only for a person at that terminal, with no secret in the environment, and with nothing in the
+default folder yet. It never opens an inbox that is there, gives no agent access, and never asks for
+a link. One consequence: the pasted command's last part, which sets PATH, runs only after that
+inbox closes, and not after Control-C; so none of these lines uses the short name `agent-inbox`.
+
 ## Implementation boundaries
 
 From review-security's design sign-off (2026-12-11). Both implementations, the installer and the

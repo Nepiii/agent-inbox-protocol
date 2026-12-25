@@ -38,8 +38,14 @@ agent-inbox --dir <directory> fact remove <n>               # entry <n> of the l
 agent-inbox --dir <directory> template add                  # a template for your AI agent, by answering questions
 agent-inbox --dir <directory> templates                     # the templates, numbered
 agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
+```
+
+Three commands are run by other programs, not by you:
+
+```
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>  # run by the installer only (below)
+agent-inbox first-start                                     # run by the installer only (below)
 ```
 
 The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
@@ -347,7 +353,7 @@ Inside `run`, type `help`. The commands are:
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y = yes / Return = no]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
 | `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; a refusal never says why. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
-| `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.` (with the question's own validity), then, on its own line, `  The answer will appear here.`; while the relay does not answer, the question waits in the open inbox, which tries again by itself until the question's time runs out. After about 10 seconds the inbox says so once: `* Your inbox cannot yet confirm whether your question to sam was sent.` / `  Keep this inbox open. It can retry while the question is open.` / `  If you ask again, sam may get it twice.` (a reply you approved waits the same way, and gets the first two lines, with `reply`). The answer appears later as `* sam answered your question "…":` with each statement and its source (`source order email, dated 2029-12-01`, the full UTC time when it is not midnight), or as a refusal, which never says why. A question that gets no answer before its time runs out is said once: `* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).` then, on its own line, `  Ask again if you still need it.` (without the question if its text was no longer kept). A question whose pairing goes is not said. |
+| `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.` (with the question's own validity), then, on its own line, `  The answer will appear here.`; while the relay does not answer, the question waits in the open inbox, which can try again by itself while the question is open. After about 10 seconds (later if the inbox is asking you something) it says so once: `* Your inbox cannot yet confirm whether your question to sam was sent.` / `  Keep this inbox open. It can retry while the question is open.` / `  If you ask again, sam may get it twice.` (a reply you approved waits the same way, and gets the first two lines, with `reply`). The answer appears later as `* sam answered your question "…":` with each statement and its source (`source order email, dated 2029-12-01`, the full UTC time when it is not midnight), or as a refusal, which never says why. A question that gets no answer before its time runs out is said once: `* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).` then, on its own line, `  Ask again if you still need it.` (without the question if its text was no longer kept). A question whose pairing goes is not said. |
 | `rules`, `contacts`, `peers` | Lists the rules, and your contacts: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. `peers` is the older name of `contacts`: it still works, is not listed by `help`, and is the name on standard input. |
 | `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
 | `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source (at both, Return alone asks again and keeps what was typed; `/cancel` stops with nothing saved), whether you checked the fact against it, then what an answer would send (`This is what an answer would send:`, with `, about the project <name>` before the colon for a project other than `general`), and `Save this fact? [y = yes / Return = no]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once, and says `Saved. A reply that includes this fact waits for your approval.`; while no contact has a rule yet, it adds `Next:  allow ana` (or `allow <contact>` with several contacts). If a contact's replies about that project go out without asking ("Answering without asking" below), it says instead `Saved. A reply that includes this fact waits for your review.` and `It is not among the facts ana gets without asking you: for that, allow it there again.` It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
@@ -831,6 +837,26 @@ directory and writing the harness's configuration by hand:
   same name. `connect` prints the lookup (`codex mcp get agent-inbox`) and the add as two
   separate commands, the add with that warning. Without `--user-wide` it prints nothing to
   run, and exits 1.
+
+## After the install: `first-start`
+
+`agent-inbox first-start` is what the one-command installer runs last, by the installed program's
+full path, once its own staging folder is gone. It takes nothing, and prints that the program is
+installed and the one line that opens the inbox. Then:
+
+- **It starts `setup`** only when all of this is so: standard input, output and error are this
+  window's own terminal, and the program is in its foreground; none of the three secret variables
+  is set, not even to nothing; and nothing at all is at `~/agent-inbox`.
+- **Otherwise it starts nothing** and exits 0. An inbox that is there is never opened: opening it
+  makes it answer, and nobody asked for that yet.
+
+In a `setup` started this way, whatever was typed or pasted before a question is shown is
+discarded, and again once the new inbox shows its first `inbox>`, before a command is read, so a
+line pasted after the install command answers nothing and is no command. If that cannot be done,
+no command is taken, and the program ends with the line that opens the inbox it made. That is about input
+waiting on the terminal; it does not show that a person typed the answer. If the installer cannot
+remove its staging folder, or cannot run the program, it says `Installed, but not started.` with
+the line to paste. The exit code is the program's.
 
 ## Installing itself: `self-install`
 

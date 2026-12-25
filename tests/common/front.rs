@@ -41,6 +41,8 @@ pub struct Rule {
     /// password (HTTP 401 with a session), as some servers do, and does not reach the
     /// relay; the retry does.
     pub asks_password_for_identity: bool,
+    /// How long the front waits before it passes a login on: a slow opening.
+    pub login_takes: Option<Duration>,
 }
 
 /// The front: its address, and what it saw.
@@ -233,6 +235,12 @@ fn serve(
         counts.identity_uploads += 1;
         counts.identity_uploads == 1
     };
+    if let Some(wait) = rule
+        .login_takes
+        .filter(|_| request.path.ends_with("/login"))
+    {
+        std::thread::sleep(wait);
+    }
     let (status, body) = if rule.fail.is_some_and(|f| request.path.contains(f)) {
         synthetic(
             500,
