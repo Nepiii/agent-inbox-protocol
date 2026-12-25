@@ -46,7 +46,7 @@ env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
   "$TOOLS_DIR/node" scripts/check-build.mjs
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
-  "$TOOLS_DIR/node" --test scripts/provenance.test.mjs
+  "$TOOLS_DIR/node" --test scripts/provenance.test.mjs scripts/worker.test.mjs
 cd ..
 if [ "$controls" = 1 ]; then
   scripts/site-browser-controls.sh

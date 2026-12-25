@@ -4,6 +4,7 @@
 For every file in site/dist-manifest.json, GET it from the site (pages by their route,
 e.g. docs/index.html as /docs/) with no cookies and no compression, without following
 redirects, and require: status 200, the exact reviewed bytes (SHA-256), and no Set-Cookie.
+A release's installer, install-v<version>.txt, must also come from /install-v<version>.
 A missing path must answer 404 with the reviewed 404 page. A change the host makes to a
 page's final response fails as a byte difference; the known host injections (an analytics
 beacon, email obfuscation, Rocket Loader, Zaraz) are recognised by their markers and named. Each checked path (every manifest file, and the
@@ -56,6 +57,7 @@ INJECTION_MARKERS = {  # named only to explain a byte mismatch; the mismatch its
     "data-cf-beacon": "Cloudflare Web Analytics beacon",
 }
 STALE_BOUND, STALE_BOUND_MAX = 180, 600  # seconds
+INSTALLER = re.compile(r"install-v[0-9]+\.[0-9]+\.[0-9]+\.txt")
 REPORTED_HEADERS = ("content-type", "cache-control", "content-security-policy", "strict-transport-security",
                     "x-content-type-options", "referrer-policy", "permissions-policy", "server", "nel", "report-to")
 
@@ -240,6 +242,8 @@ def main(argv):
         print(f"site postdeploy check: no valid reviewed site/headers ({exc.__class__.__name__})", file=sys.stderr)
         return 2
     checks = [(rel, route(rel), 200) for rel in sorted(reviewed) if rel != "404.html"]
+    # A release's installer is asked for without its extension; the Worker finds the file.
+    checks += [(rel, "/" + rel[:-len(".txt")], 200) for rel in sorted(reviewed) if INSTALLER.fullmatch(rel)]
     checks.append(("404.html", MISSING, 404))
     responses, settled, sticky, seen_headers = {}, {}, [], {}
 

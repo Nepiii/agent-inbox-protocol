@@ -1,7 +1,8 @@
 # Deploying the website
 
 The website is served by a Cloudflare Worker with static assets. Its only code is
-`scripts/site-worker.mjs`, which hands each request to the uploaded files. A seat publishes
+`scripts/site-worker.mjs`, which hands each request to the uploaded files, and answers
+`/install-v<version>` with the file `install-v<version>.txt`. A seat publishes
 a new version after a change to the site is merged to `main`, through the helper that the
 project owner installed once ([website-deploy-helper.md](website-deploy-helper.md)). CI
 never deploys. CI tests the helper, the uploader and the post-deploy check against local
