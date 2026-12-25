@@ -412,6 +412,15 @@ const NO_CONTACTS: &str =
 /// ([`crate::names::check`] refuses `/`); plain words such as `stop` are names.
 const NAME_CANCEL: &str = "/cancel";
 
+/// Return alone at the question for a fact's source: it is asked again, with the way to stop
+/// ([`NAME_CANCEL`]).
+const SOURCE_NEEDED: &str =
+    "A source is needed. Type a short label, like \"order email\", or /cancel to stop:";
+
+/// Anything but a date at the question for the source's date: the same.
+const DATE_NEEDED: &str =
+    "A date is needed.\nType it as year-month-day, like 2029-12-01, or /cancel to stop:";
+
 /// How a refused answer's one-line error ends.
 const NOTHING_DONE: &str = ", so nothing was done";
 
@@ -5268,8 +5277,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Some(Waiting::FactSource { project, statement }) => {
                 let source = line.trim();
-                if source.is_empty() {
+                if source == NAME_CANCEL || (source.is_empty() && !self.line_ended) {
                     self.say("Nothing was saved.");
+                    return None;
+                }
+                // Return alone, often the one after a pasted fact, keeps the fact.
+                if source.is_empty() {
+                    if self.said(SOURCE_NEEDED) {
+                        self.waiting = Some(Waiting::FactSource { project, statement });
+                    }
                     return None;
                 }
                 if !self.said("The date of that source (year-month-day, like 2029-12-01):") {
@@ -5287,8 +5303,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 statement,
                 source,
             }) => {
-                let Some(recorded_at) = crate::guided::parse_date(line.trim()) else {
-                    if !self.said("Answer with a date such as 2029-12-01:") {
+                let date = line.trim();
+                if date == NAME_CANCEL || (date.is_empty() && !self.line_ended) {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                let Some(recorded_at) = crate::guided::parse_date(date) else {
+                    if !self.said(DATE_NEEDED) {
                         return None;
                     }
                     self.waiting = Some(Waiting::FactDate {
@@ -11663,6 +11684,52 @@ mod tests {
         let mut t = terminal(input);
         t.contacts[0].name = Some(name.into());
         t
+    }
+
+    /// A Return after the pasted fact lands at the question for its source: it is asked
+    /// again, as often as needed, with the fact kept, and so is the date after it. `/cancel`
+    /// stops at both with nothing saved.
+    #[tokio::test]
+    async fn a_stray_return_in_fact_add_keeps_what_was_typed() {
+        const FACT: &str = "fact add\nThe seed order is due on 2030-03-01.\n";
+        for (source, date, asked_again) in [
+            ("order email", "2029-12-01", (0, 0)),
+            ("\norder email", "2029-12-01", (1, 0)),
+            ("\n  \n\norder email", "\n2029-12-01", (3, 1)),
+            ("order email", "\nyesterday\n2029-13-01\n2029-12-01", (0, 3)),
+        ] {
+            let case = format!("{source:?}, {date:?}");
+            let input = format!("{FACT}{source}\n{date}\ny\ny\n");
+            let mut t = terminal(Box::leak(input.into_boxed_str()));
+            let Some(Command::AddFact(fact)) = t.next().await else {
+                panic!("{case}: {}", printed(&t))
+            };
+            assert_eq!(fact.statement, "The seed order is due on 2030-03-01.");
+            assert_eq!(fact.provenance.source, "order email", "{case}");
+            assert_eq!(fact.provenance.recorded_at.day(), 1, "{case}");
+            let count = |line| printed(&t).matches(line).count();
+            assert_eq!(
+                (count(SOURCE_NEEDED), count(DATE_NEEDED)),
+                asked_again,
+                "{case}"
+            );
+            assert_eq!(count("Nothing was saved."), 0, "{case}");
+        }
+        for typed in [
+            "/cancel\n",
+            "\n/cancel\n",
+            "order email\n/cancel\n",
+            "order email\nyesterday\n/cancel\n",
+        ] {
+            let input = format!("{FACT}{typed}contacts\n");
+            let mut t = terminal(Box::leak(input.into_boxed_str()));
+            assert!(
+                !matches!(t.next().await, Some(Command::AddFact(_))),
+                "{typed:?}"
+            );
+            assert!(printed(&t).contains("Nothing was saved."), "{typed:?}");
+            assert!(t.waiting.is_none(), "{typed:?}: still asking");
+        }
     }
 
     /// Golden path, step 4: `fact add`'s preview names no project for the default one,
