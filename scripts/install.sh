@@ -121,8 +121,8 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
     # Only for a real folder, as an install makes it: it names no path and vouches for nothing,
     # because what is in it was not looked at. An earlier version is upgraded, not opened.
     if [ -d "$dest" ] && [ ! -L "$dest" ]; then
-        printf 'If you installed %s here before,\nopen it with the line that install printed.\n' "$TAG" >&2
-        printf 'If it is an earlier version, first follow "How to upgrade" on the install page.\n' >&2
+        printf 'If you know this is the %s you installed here,\nopen it with the line printed at the end of that install.\n' "$TAG" >&2
+        printf 'For an older version, first follow "How to upgrade" on the install page.\nIf unsure, stop and run nothing.\n' >&2
     fi
     exit 1
 fi

@@ -337,9 +337,10 @@ class Refuses(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         first, *way_on = r.stderr.splitlines()
         self.assertTrue(first.endswith(" Nothing was installed. [destination-exists]"), r.stderr)
-        self.assertEqual(way_on, [f"If you installed {TAG} here before,",
-                                  "open it with the line that install printed.",
-                                  'If it is an earlier version, first follow "How to upgrade" on the install page.'])
+        self.assertEqual(way_on, [f"If you know this is the {TAG} you installed here,",
+                                  "open it with the line printed at the end of that install.",
+                                  'For an older version, first follow "How to upgrade" on the install page.',
+                                  "If unsure, stop and run nothing."])
         self.assertLessEqual(max(map(len, way_on)), 80)
         self.assertEqual((c.dest / "mine").read_text(), "keep")
         self.assertFalse(c.log.exists())
