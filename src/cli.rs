@@ -371,6 +371,33 @@ impl PasteCancel {
 /// the session, and for `pair accept --text` and `pair confirm --text`.
 pub const PASTED_AGAIN: &str = "No answer yet, so nothing is decided.\nType y if every digit is the same. n or Return cancels. [y/N]\n";
 
+/// How many reads [`drop_waiting`] makes at most: 64 KiB, more than a terminal holds.
+#[cfg(unix)]
+const DROP_READS: usize = 16;
+
+/// Reads and drops what the terminal holds now, without waiting for more. An escape
+/// sequence or Ctrl-D among it refuses the answer; so does a read that fails, and input
+/// that does not end: a pairing that is being stopped never waits for it.
+#[cfg(unix)]
+fn drop_waiting(mut input: impl std::io::Read) -> Result<(), Failure> {
+    let pasted = || answer_refused("the answer was pasted, not typed: type the answer yourself");
+    let mut chunk = [0u8; 4096];
+    for _ in 0..DROP_READS {
+        match input.read(&mut chunk) {
+            Ok(0) => return Err(answer_refused("no answer was typed")),
+            Ok(n) if chunk[..n].contains(&0x1b) => return Err(pasted()),
+            Ok(n) if chunk[..n].contains(&0x04) => {
+                return Err(answer_refused("no answer was typed"))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(answer_refused("no answer was typed")),
+        }
+    }
+    Err(pasted())
+}
+
 /// A code question's answer that decides nothing, and why.
 #[cfg(unix)]
 fn answer_refused(why: &str) -> Failure {
@@ -622,36 +649,13 @@ impl PasteTerminal {
                 if !self.say(again) {
                     Err(answer_refused("the question could not be shown again"))
                 } else {
-                    self.drop_waiting().and_then(|()| self.typed_line())
+                    drop_waiting(&self.input).and_then(|()| self.typed_line())
                 }
             }
             first => first,
         };
         discard_pending_input(self.fd());
         read
-    }
-
-    /// Reads and drops what the terminal holds now, without waiting for more. An escape
-    /// sequence or Ctrl-D among it refuses the answer; so does a read that fails.
-    fn drop_waiting(&self) -> Result<(), Failure> {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match std::io::Read::read(&mut (&self.input), &mut chunk) {
-                Ok(0) => return Err(answer_refused("no answer was typed")),
-                Ok(n) if chunk[..n].contains(&0x1b) => {
-                    return Err(answer_refused(
-                        "the answer was pasted, not typed: type the answer yourself",
-                    ))
-                }
-                Ok(n) if chunk[..n].contains(&0x04) => {
-                    return Err(answer_refused("no answer was typed"))
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(answer_refused("no answer was typed")),
-            }
-        }
     }
 
     /// One line as [`PasteTerminal::answer`] takes it, trimmed.
@@ -14818,6 +14822,46 @@ approve 1
             }
             assert!(!dir.join("config.json").exists(), "{case}");
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// What waits before the second code question is dropped, up to a bound: input that does
+    /// not end is refused, and never holds up a pairing that is being stopped.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_input_is_dropped_up_to_a_bound() {
+        /// Gives `reads` chunks of `byte`, then says that nothing waits.
+        struct Typed {
+            reads: usize,
+            byte: u8,
+            taken: usize,
+        }
+        impl std::io::Read for &mut Typed {
+            fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.taken < 1000, "the drop does not end");
+                self.taken += 1;
+                if self.taken > self.reads {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                chunk.fill(self.byte);
+                Ok(chunk.len())
+            }
+        }
+        for (reads, byte, dropped, taken) in [
+            (0, b'y', true, 1),
+            (3, b'y', true, 4),
+            (usize::MAX, b'y', false, DROP_READS),
+            (1, 0x1b, false, 1),
+            (1, 0x04, false, 1),
+        ] {
+            let mut typed = Typed {
+                reads,
+                byte,
+                taken: 0,
+            };
+            let case = format!("{reads} reads of {byte:#x}");
+            assert_eq!(drop_waiting(&mut typed).is_ok(), dropped, "{case}");
+            assert_eq!(typed.taken, taken, "{case}");
         }
     }
 }
