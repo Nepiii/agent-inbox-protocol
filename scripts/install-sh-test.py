@@ -337,8 +337,10 @@ class Refuses(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         first, *way_on = r.stderr.splitlines()
         self.assertTrue(first.endswith(" Nothing was installed. [destination-exists]"), r.stderr)
-        self.assertEqual(way_on, ["If you installed Agent Inbox here before,",
-                                  "open it with the line that install printed."])
+        self.assertEqual(way_on, [f"If you installed {TAG} here before,",
+                                  "open it with the line that install printed.",
+                                  'If it is an earlier version, first follow "How to upgrade" on the install page.'])
+        self.assertLessEqual(max(map(len, way_on)), 80)
         self.assertEqual((c.dest / "mine").read_text(), "keep")
         self.assertFalse(c.log.exists())
         self.assertFalse(c.ran_program())

@@ -119,9 +119,10 @@ dest="$HOME/aip"
 if [ -e "$dest" ] || [ -L "$dest" ]; then
     (stop destination-exists "$dest already exists. Nothing in it was changed.")
     # Only for a real folder, as an install makes it: it names no path and vouches for nothing,
-    # because what is in it was not looked at.
+    # because what is in it was not looked at. An earlier version is upgraded, not opened.
     if [ -d "$dest" ] && [ ! -L "$dest" ]; then
-        printf 'If you installed Agent Inbox here before,\nopen it with the line that install printed.\n' >&2
+        printf 'If you installed %s here before,\nopen it with the line that install printed.\n' "$TAG" >&2
+        printf 'If it is an earlier version, first follow "How to upgrade" on the install page.\n' >&2
     fi
     exit 1
 fi
