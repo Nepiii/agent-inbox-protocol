@@ -4620,7 +4620,8 @@ pub struct Terminal<R, W> {
     agent_asked: std::collections::VecDeque<(String, String)>,
     /// The question just given to the loop (its ID, text and validity in minutes): kept
     /// only once it is accepted.
-    asking: Option<(String, String, i64)>,
+    /// Its contact comes last.
+    asking: Option<(String, String, i64, String)>,
     /// The next `Done` answers an `ask`, whose own lines follow: it is not printed.
     quiet_done: bool,
     /// `inbox> ` is shown when the inbox waits for a command (Decision 015): on the
@@ -4632,7 +4633,12 @@ pub struct Terminal<R, W> {
     /// its outcome is said in the review's words when it is settled.
     deciding: Option<ItemKey>,
     /// Questions accepted by `ask` whose own line ("Asked sam. …") is not said yet.
-    asks_pending: std::collections::BTreeSet<String>,
+    asks_pending: std::collections::BTreeMap<String, OnTheWay>,
+    /// Replies approved here whose outcome is not said yet. A refusal or an edit that was
+    /// carried out takes one off; one that failed changes nothing.
+    approved: std::collections::BTreeMap<ItemKey, OnTheWay>,
+    /// The change to a reply just given to the loop, until its answer.
+    changing: Option<(ItemKey, Change)>,
     /// Until when the prompt waits for a command's own result line (a review decision's
     /// "Sent to ana.", an ask's "Asked sam. …"), so that it comes before the prompt. Bounded,
     /// so that a slow relay never leaves the window without a prompt.
@@ -4991,6 +4997,54 @@ fn run_help() -> String {
     text
 }
 
+/// What a command does to a held reply.
+enum Change {
+    Approve,
+    Decline,
+    Edit,
+}
+
+/// The owner's own question or approved reply that the relay has not taken yet, as far as
+/// this inbox knows.
+struct OnTheWay {
+    pairing_id: String,
+    since: tokio::time::Instant,
+    /// Said once that it cannot be confirmed yet.
+    told: bool,
+}
+
+/// How long nothing is said of a question or a reply that is not confirmed as sent.
+const UNCONFIRMED_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl OnTheWay {
+    fn now(pairing_id: &str) -> Self {
+        Self {
+            pairing_id: pairing_id.to_owned(),
+            since: tokio::time::Instant::now(),
+            told: false,
+        }
+    }
+}
+
+/// "Your inbox cannot yet confirm whether your question to sam was sent.": `what` is
+/// `question` or `reply`, `count` how many of them. A long name gets a line break, so that
+/// the line stays within 80 characters.
+fn unconfirmed(start: &str, what: &str, who: &str, count: usize) -> String {
+    let (what, was) = match count {
+        1 => (what.to_owned(), "was"),
+        n if what == "reply" => (format!("{n} replies"), "were"),
+        n => (format!("{n} {what}s"), "were"),
+    };
+    let first = format!("{start}Your inbox cannot yet confirm whether");
+    let rest = format!("your {what} to {who} {was} sent.");
+    let gap = if first.chars().count() + 1 + rest.chars().count() > 80 {
+        "\n  "
+    } else {
+        " "
+    };
+    format!("{first}{gap}{rest}")
+}
+
 /// The owner's input, a line at a time, with whether Return ended it. A call that is
 /// dropped loses nothing: what it read is kept for the next.
 struct OwnerLines<R> {
@@ -5061,7 +5115,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             prompt: false,
             prompted: PromptOnScreen::default(),
             deciding: None,
-            asks_pending: std::collections::BTreeSet::new(),
+            asks_pending: std::collections::BTreeMap::new(),
+            approved: std::collections::BTreeMap::new(),
+            changing: None,
             hold_prompt_until: None,
             reviewed: std::collections::BTreeSet::new(),
             bound: Vec::new(),
@@ -6105,7 +6161,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             self.asked_at.pop_front();
         }
         self.asked_at.push_back((id.clone(), now));
-        self.asking = Some((id, text.to_owned(), minutes));
+        self.asking = Some((id, text.to_owned(), minutes, pairing_id.clone()));
         self.quiet_done = true;
         Some(Command::Ask {
             pairing_id,
@@ -6119,8 +6175,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
         let waiting: Vec<&crate::release::HeldSummary> =
             held.iter().filter(|h| !h.decided).collect();
+        let unconfirmed = self.unconfirmed_at_quit(held);
         if waiting.is_empty() {
-            self.pending.push_back(Command::Stop);
+            if unconfirmed.is_empty() {
+                self.pending.push_back(Command::Stop);
+            } else {
+                self.ask_quit(&unconfirmed);
+            }
             return;
         }
         let mut whos: Vec<String> = Vec::new();
@@ -6145,8 +6206,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 )
             }
         };
+        if !unconfirmed.is_empty() {
+            let mut said = vec![format!("{first}.")];
+            said.extend(unconfirmed);
+            return self.ask_quit(&said);
+        }
         if self.said(format!(
             "{first}, or quit anyway? [y = quit / Return = stay]"
+        )) {
+            self.waiting = Some(Waiting::QuitConfirm);
+        }
+    }
+
+    /// Every statement, then one question: `y` quits, anything else stays.
+    fn ask_quit(&mut self, statements: &[String]) {
+        if self.said(format!(
+            "{}\n  Quit anyway? [y = quit / Return = stay]",
+            statements.join("\n")
         )) {
             self.waiting = Some(Waiting::QuitConfirm);
         }
@@ -6163,7 +6239,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.asking
                     .as_ref()
                     .filter(|(id, ..)| id == request_id)
-                    .map(|(_, text, _)| text.as_str())
+                    .map(|(_, text, ..)| text.as_str())
             });
         if let Some(text) = text {
             return Some(format!("\"{}\"", inert(text)));
@@ -6407,6 +6483,75 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     fn hold_prompt(&mut self) {
         self.hold_prompt_until =
             Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
+    /// When the next question or approved reply has waited long enough to be told as not
+    /// confirmed; never in the middle of a question asked here.
+    fn unconfirmed_due(&self) -> Option<tokio::time::Instant> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        self.asks_pending
+            .values()
+            .chain(self.approved.values())
+            .filter(|item| !item.told)
+            .map(|item| item.since + UNCONFIRMED_AFTER)
+            .min()
+    }
+
+    /// Says, once for each, which questions and approved replies the relay has not taken
+    /// yet. What is settled is no longer among them, whatever became of it.
+    fn tell_unconfirmed(&mut self) {
+        const RETRY: &str = "\n  Keep this inbox open. It can retry while the question is open.";
+        let due = |item: &mut OnTheWay| {
+            let due = !item.told && item.since.elapsed() >= UNCONFIRMED_AFTER;
+            item.told |= due;
+            due.then(|| item.pairing_id.clone())
+        };
+        let questions: Vec<String> = self.asks_pending.values_mut().filter_map(due).collect();
+        let replies: Vec<String> = self.approved.values_mut().filter_map(due).collect();
+        for pairing_id in questions {
+            let who = self.who(&pairing_id);
+            self.say(format!(
+                "{}{RETRY}\n  If you ask again, {who} may get it twice.",
+                unconfirmed("* ", "question", &who, 1)
+            ));
+        }
+        for pairing_id in replies {
+            let who = self.who(&pairing_id);
+            self.say(format!("{}{RETRY}", unconfirmed("* ", "reply", &who, 1)));
+        }
+    }
+
+    /// What `quit` could lose without a word: questions, and replies approved here that are
+    /// still on the desk (`held`), one statement for each contact and kind.
+    fn unconfirmed_at_quit(&self, held: &[crate::release::HeldSummary]) -> Vec<String> {
+        let questions = self.asks_pending.values().map(|item| &item.pairing_id);
+        let replies = held
+            .iter()
+            .filter(|h| h.decided && self.approved.contains_key(&h.key))
+            .map(|h| &h.key.pairing_id);
+        let mut said = Vec::new();
+        for (what, plural, of) in [
+            ("question", "questions", questions.collect::<Vec<_>>()),
+            ("reply", "replies", replies.collect()),
+        ] {
+            let mut counts = std::collections::BTreeMap::<&String, usize>::new();
+            for pairing_id in of {
+                *counts.entry(pairing_id).or_default() += 1;
+            }
+            for (pairing_id, count) in counts {
+                let (it, item) = match count {
+                    1 => ("it", format!("a {what}")),
+                    _ => ("they", plural.to_owned()),
+                };
+                said.push(format!(
+                    "{}\n  If you quit now, {it} may be lost.\n  Quitting cannot recall {item} already sent.",
+                    unconfirmed("", what, &self.who(pairing_id), count)
+                ));
+            }
+        }
+        said
     }
 
     /// Whether the prompt waits now: a result line is on its way and its time is not up.
@@ -6735,8 +6880,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // by the open questions (at most MAX_QUESTIONS); the hard limit below only
                 // guards that, forgetting the oldest kept first (its answer then names the
                 // request ID instead of the text).
-                if let Some((id, text, minutes)) = self.asking.take() {
-                    self.asks_pending.insert(id.clone());
+                if let Some((id, text, minutes, pairing_id)) = self.asking.take() {
+                    self.asks_pending
+                        .insert(id.clone(), OnTheWay::now(&pairing_id));
                     self.hold_prompt();
                     if self.asked_order.len() >= 64 {
                         if let Some(oldest) = self.asked_order.pop_front() {
@@ -7109,6 +7255,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Stop,
             /// The time the prompt waited for a result line is up.
             Tick,
+            /// A question or an approved reply is not confirmed as sent for a while.
+            Unconfirmed,
         }
         loop {
             if self.input_unusable {
@@ -7181,6 +7329,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             } else {
                 None
             };
+            let unconfirmed = self.unconfirmed_due();
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
                 tokio::select! {
@@ -7198,6 +7347,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                             None => std::future::pending::<()>().await,
                         }
                     } => Got::Tick,
+                    _ = async {
+                        match unconfirmed {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Got::Unconfirmed,
                     line = async {
                         match machine.as_mut() {
                             Some(machine) => machine.next_line().await.ok().flatten(),
@@ -7211,6 +7366,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     self.hold_prompt_until = None;
                     continue;
                 }
+                Got::Unconfirmed => {
+                    self.tell_unconfirmed();
+                    continue;
+                }
                 Got::Stop => {
                     self.stop = None;
                     return Some(Command::Stop);
@@ -7221,6 +7380,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     self.prompted.set(false);
                     self.line_ended = ended;
                     if let Some(command) = self.read(&line) {
+                        self.changing = match &command {
+                            Command::Approve { key, .. } => Some((key.clone(), Change::Approve)),
+                            Command::Decline { key, .. } => Some((key.clone(), Change::Decline)),
+                            Command::Edit { key, .. } => Some((key.clone(), Change::Edit)),
+                            _ => None,
+                        };
                         self.reply_to_machine = false;
                         return Some(command);
                     }
@@ -7238,6 +7403,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn answer(&mut self, outcome: Outcome) {
+        // An approval that was recorded is on its way from now on, until it is settled. What
+        // failed leaves an earlier approval, and its time, as they were.
+        match (self.changing.take(), &outcome) {
+            (Some((key, Change::Approve)), Outcome::Decided) => {
+                let item = OnTheWay::now(&key.pairing_id);
+                self.approved.entry(key).or_insert(item);
+            }
+            (Some((key, Change::Decline)), Outcome::Decided)
+            | (Some((key, Change::Edit)), Outcome::Edited { .. }) => {
+                self.approved.remove(&key);
+            }
+            _ => {}
+        }
         // A `review` decision that was recorded: nothing is said until it is settled
         // ([`Terminal::settled`]), which says what became of it.
         if let Some(key) = self.deciding.take() {
@@ -7264,6 +7442,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // A reply decided by `review`: its outcome in the review's words (golden path,
         // step 6), when it is one of the two the decision asked for.
         let decided = self.reviewed.remove(key);
+        self.approved.remove(key);
         if decided {
             let who = self.who(&key.pairing_id);
             match released {
@@ -7561,7 +7740,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 self.asking
                     .as_ref()
                     .filter(|(id, ..)| id == request_id)
-                    .map(|(_, _, minutes)| *minutes)
+                    .map(|(_, _, minutes, _)| *minutes)
             });
         let open = match minutes {
             Some(minutes) => format!("\n  It stays open for {}.", minutes_said(minutes)),
@@ -11914,6 +12093,252 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A question and an approved reply that the relay has not taken after 10 seconds are
+    /// told once each, while they can still be tried again: not before, not again, and not
+    /// once they are settled, whatever became of them.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_not_confirmed_as_sent_is_told_once() {
+        const QUESTION: &str = "* Your inbox cannot yet confirm whether your question to ana was sent.\n  Keep this inbox open. It can retry while the question is open.\n  If you ask again, ana may get it twice.\n";
+        const REPLY: &str = "* Your inbox cannot yet confirm whether your reply to ana was sent.\n  Keep this inbox open. It can retry while the question is open.\n";
+        let wait = |secs| std::time::Duration::from_secs(secs);
+        // Nothing more is typed: `next` waits, and says what falls due.
+        async fn idle(t: &mut Terminal<impl AsyncBufRead + Unpin, Shared>, secs: u64) {
+            let time = std::time::Duration::from_secs(secs);
+            assert!(tokio::time::timeout(time, t.next()).await.is_err());
+        }
+        // The program's own way in: `ask` is typed, and an approval is given.
+        let start = || async {
+            let (mut keys, input) = tokio::io::duplex(1024);
+            let out = Shared::default();
+            let mut t = Terminal::new(tokio::io::BufReader::new(input), out.clone());
+            t.contacts = named("", "ana").contacts.clone();
+            t.contacts_known = true;
+            tokio::io::AsyncWriteExt::write_all(&mut keys, b"ask ana When is it due?\n")
+                .await
+                .unwrap();
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("not asked: {}", out.text());
+            };
+            t.answer(Outcome::Done);
+            let id = message["messageId"].as_str().unwrap().to_owned();
+            let key = ItemKey::new("pairing-0001", "req-0001");
+            t.changing = Some((key.clone(), Change::Approve));
+            t.answer(Outcome::Decided);
+            (keys, t, out, id, key)
+        };
+        let (_keys, mut t, out, _, _) = start().await;
+        let before = out.text();
+        idle(&mut t, 9).await;
+        assert_eq!(out.text(), before, "told too early");
+        idle(&mut t, 2).await;
+        assert_eq!(out.text(), format!("{before}{QUESTION}{REPLY}"));
+        idle(&mut t, 600).await;
+        assert_eq!(
+            out.text(),
+            format!("{before}{QUESTION}{REPLY}"),
+            "told twice"
+        );
+
+        // Settled within the 10 seconds, in every way there is: never told.
+        for released in [
+            Released::Sent,
+            Released::Refused,
+            Released::Held,
+            Released::Uncertain,
+            Released::Discarded,
+        ] {
+            for ended in 0..4 {
+                let (_keys, mut t, out, id, key) = start().await;
+                t.settled(&key, released);
+                match ended {
+                    0 => t.committed("pairing-0001", &id),
+                    1 => t.uncertain("pairing-0001", &id, "its deadline passed"),
+                    2 => t.unsent("pairing-0001", &id, "its pairing is no longer active"),
+                    _ => t.question_closed("pairing-0001", &id, true),
+                }
+                idle(&mut t, 60).await;
+                assert!(!out.text().contains("cannot yet confirm"), "{}", out.text());
+            }
+        }
+
+        // Never in the middle of a question asked here; after it, at once.
+        let (_keys, mut t, out, _, _) = start().await;
+        t.waiting = Some(Waiting::QuitConfirm);
+        tokio::time::advance(wait(11)).await;
+        idle(&mut t, 60).await;
+        assert!(!out.text().contains("cannot yet confirm"), "{}", out.text());
+        t.waiting = None;
+        idle(&mut t, 1).await;
+        assert!(out.text().ends_with(&format!("{QUESTION}{REPLY}")));
+    }
+
+    /// An approved reply that the relay has not taken yet, changed again by a typed command:
+    /// a change that failed leaves it as it was, its time included; one that was carried out
+    /// (an edit, or a refusal in its place) ends both lines about it; so does its outcome,
+    /// also when it comes between the command and its answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_to_an_approved_reply_counts_only_when_it_was_done() {
+        const NOTICE: &str = "* Your inbox cannot yet confirm whether your reply to ana was sent.";
+        const AT_QUIT: &str = "\nYour inbox cannot yet confirm whether your reply to ana was sent.";
+        let failed = || Outcome::Failed("synthetic".into());
+        let edited = || Outcome::Edited { revision: 8 };
+        // The typed change, its outcome, whether the reply is settled before that outcome,
+        // and whether the reply is still on its way.
+        let cases: [(&str, &dyn Fn() -> Outcome, bool, bool); 8] = [
+            ("edit 1 9\nnew text\n", &failed, false, true),
+            ("edit 1 1\nnew text\n", &edited, false, false),
+            ("refuse 1 7\n", &failed, false, true),
+            ("refuse 1 7\n", &|| Outcome::Decided, false, false),
+            ("approve 1 7\n", &failed, false, true),
+            ("approve 1 7\n", &|| Outcome::Decided, false, true),
+            ("approve 1 7\n", &failed, true, false),
+            ("edit 1 9\nnew text\n", &failed, true, false),
+        ];
+        for (typed, outcome, settled, waits) in cases {
+            let case = format!("{typed:?} settled {settled} waits {waits}");
+            let (mut keys, input) = tokio::io::duplex(1024);
+            let out = Shared::default();
+            let mut t = Terminal::new(tokio::io::BufReader::new(input), out.clone());
+            t.contacts = named("", "ana").contacts.clone();
+            t.contacts_known = true;
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            t.answer(Outcome::Review(Box::new(review())));
+            let key = ItemKey::new("pairing-0001", "req-b1");
+            tokio::io::AsyncWriteExt::write_all(&mut keys, b"approve 1 7\n")
+                .await
+                .unwrap();
+            assert!(matches!(t.next().await, Some(Command::Approve { .. })));
+            t.answer(Outcome::Decided);
+            tokio::time::advance(std::time::Duration::from_secs(6)).await;
+
+            tokio::io::AsyncWriteExt::write_all(&mut keys, typed.as_bytes())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    t.next().await,
+                    Some(Command::Approve { .. } | Command::Decline { .. } | Command::Edit { .. })
+                ),
+                "{case}: {}",
+                out.text()
+            );
+            if settled {
+                t.settled(&key, Released::Sent);
+            }
+            t.answer(outcome());
+
+            // Before the 10 seconds: quit names it, or does not. Return stays.
+            tokio::io::AsyncWriteExt::write_all(&mut keys, b"quit\n")
+                .await
+                .unwrap();
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            let mut decided = summary("req-b1");
+            decided.decided = true;
+            t.answer(Outcome::Summary(vec![decided]));
+            assert_eq!(
+                out.text().contains(AT_QUIT),
+                waits,
+                "{case}: {}",
+                out.text()
+            );
+            assert!(!out.text().contains(NOTICE), "{case}: too early");
+            if waits {
+                tokio::io::AsyncWriteExt::write_all(&mut keys, b"\n")
+                    .await
+                    .unwrap();
+            } else {
+                assert!(matches!(t.next().await, Some(Command::Stop)), "{case}");
+            }
+            // 10 seconds after the approval, not after the change.
+            let left = std::time::Duration::from_millis(4100);
+            assert!(tokio::time::timeout(left, t.next()).await.is_err());
+            assert_eq!(out.text().contains(NOTICE), waits, "{case}: {}", out.text());
+        }
+    }
+
+    /// An approved reply that was edited waits for a decision again: `quit` names it as any
+    /// other undecided one, and not as one on its way.
+    #[tokio::test]
+    async fn an_edited_reply_is_undecided_again_at_quit() {
+        let mut t = named("approve 1 7\nedit 1 1\nnew text\nquit\n", "ana");
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(matches!(t.next().await, Some(Command::Approve { .. })));
+        t.answer(Outcome::Decided);
+        assert!(matches!(t.next().await, Some(Command::Edit { .. })));
+        t.answer(Outcome::Edited { revision: 8 });
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let out = printed(&t);
+        assert!(
+            out.ends_with("A reply to ana is waiting and will be dropped;\n  ana will not be told.\n  Review it first, or quit anyway? [y = quit / Return = stay]\n"),
+            "{out}"
+        );
+        assert!(!out.contains("cannot yet confirm"), "{out}");
+    }
+
+    /// `quit` names every question and approved reply that is not confirmed as sent, also
+    /// at once after it was given, then asks once. A refusal, and what is settled, never.
+    #[tokio::test]
+    async fn quit_warns_of_what_is_not_confirmed_as_sent() {
+        const ASK: &str = "\n  Quit anyway? [y = quit / Return = stay]\n";
+        let question = "Your inbox cannot yet confirm whether your question to ana was sent.\n  If you quit now, it may be lost.\n  Quitting cannot recall a question already sent.";
+        let reply = "Your inbox cannot yet confirm whether your reply to ana was sent.\n  If you quit now, it may be lost.\n  Quitting cannot recall a reply already sent.";
+        let questions = "Your inbox cannot yet confirm whether your 2 questions to ana were sent.\n  If you quit now, they may be lost.\n  Quitting cannot recall questions already sent.";
+        let waits = "A reply to ana is waiting and will be dropped;\n  ana will not be told.\n  Review it first.";
+        let decided = |id: &str| {
+            let mut s = summary(id);
+            s.decided = true;
+            s
+        };
+        for (asked, approved, held, said) in [
+            (1, true, vec![], vec![question]),
+            (0, true, vec![decided("req-a")], vec![reply]),
+            (1, true, vec![decided("req-a")], vec![question, reply]),
+            (2, false, vec![], vec![questions]),
+            (
+                1,
+                true,
+                vec![summary("req-w"), decided("req-a")],
+                vec![waits, question, reply],
+            ),
+            // Decided, but not approved here: a refusal on its way.
+            (0, false, vec![decided("req-a")], vec![]),
+            // Approved, and no longer on the desk.
+            (0, true, vec![], vec![]),
+        ] {
+            let mut t = named("quit\n\nquit\ny\n", "ana");
+            for n in 0..asked {
+                t.asks_pending
+                    .insert(format!("req-q{n}"), OnTheWay::now("pairing-0001"));
+            }
+            if approved {
+                t.changing = Some((ItemKey::new("pairing-0001", "req-a"), Change::Approve));
+                t.answer(Outcome::Decided);
+                t.out.clear();
+            }
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(held.clone()));
+            if !said.is_empty() {
+                assert_eq!(printed(&t), format!("{}{ASK}", said.join("\n")));
+                // Return stays; asked again, y quits.
+                assert!(matches!(t.next().await, Some(Command::Summary)));
+                t.answer(Outcome::Summary(held));
+            }
+            assert!(matches!(t.next().await, Some(Command::Stop)));
+        }
+        // The longest name still fits.
+        for what in ["question", "reply"] {
+            for count in [1, 64] {
+                within_80(unconfirmed("* ", what, &"a".repeat(32), count));
+            }
+        }
+        assert_eq!(
+            unconfirmed("* ", "question", "annamariabee-garden", 1),
+            "* Your inbox cannot yet confirm whether\n  your question to annamariabee-garden was sent."
+        );
     }
 
     /// `quit` with a reply waiting for review asks first: Return stays, `y` quits. With

@@ -1601,7 +1601,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Command(Some(command)) => {
                     // No command waits for the relay: it changes local state, and the
                     // hand-overs that follow from it are made by `settle`, beside
-                    // listening, on the next turn.
+                    // listening, on the next turn. What was settled in the meantime is told
+                    // first: a command's answer (quit's warning) may speak of what is not.
+                    tell_settled(&mut self.desk, console);
+                    self.tell_asks(console);
                     let outcome = self.execute(command).await;
                     console.names(&self.channel.peers());
                     console.without_asking(&self.bound_without_asking());
