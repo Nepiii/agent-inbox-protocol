@@ -2715,12 +2715,44 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         "{}",
         b.text()
     );
-    // Again, and this time the y is typed. Then Bob names the contact (Decision 015,
-    // 3): a malformed name and the reserved form are refused and asked again.
+    // The block pasted without a final line ending is taken at once, and the Return
+    // pressed after it out of habit lands on the question: asked once more. A second
+    // Return cancels.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    b.type_raw(&format!("\x1b[200~{}\x1b[201~", invite.join("\n")));
+    bt = b.wait_for(bt, "Is it the same, every digit? [y/n]").1;
+    b.type_line("");
+    bt = b.wait_for(bt, "n or Return cancels. [y/N]").1;
+    b.type_line("");
+    bt = b
+        .wait_for(bt, "The codes were not confirmed, so nothing was done")
+        .1;
+    bt = b
+        .wait_for(
+            bt,
+            "If you pressed Return by mistake, type accept, paste the same block and compare every digit again on the call.",
+        )
+        .1;
+    // After a typed n that is never offered: the codes may really differ. Nor was it after
+    // the answers refused above.
     b.type_line("accept");
     bt = b.wait_for(bt, "Paste the block you were sent").1;
     paste(&mut b, &invite);
-    bt = b.wait_for(bt, "Is it the same, every digit?").1;
+    bt = b.wait_for(bt, "Is it the same, every digit? [y/n]").1;
+    b.type_line("n");
+    bt = b
+        .wait_for(bt, "The codes were not confirmed, so nothing was done")
+        .1;
+    // Again, the same way, and this time the y is typed at the second asking. Then Bob
+    // names the contact (Decision 015, 3): a malformed name and the reserved form are
+    // refused and asked again.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    b.type_raw(&format!("\x1b[200~{}\x1b[201~", invite.join("\n")));
+    bt = b.wait_for(bt, "Is it the same, every digit? [y/n]").1;
+    b.type_line("");
+    bt = b.wait_for(bt, "n or Return cancels. [y/N]").1;
     b.type_line("y");
     bt = b.wait_for(bt, "What do you call this contact?").1;
     b.type_line("Alice Smith");
@@ -2730,6 +2762,12 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("alice");
     let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
     bt = next;
+    assert_eq!(
+        b.text().matches("If you pressed Return by mistake").count(),
+        1,
+        "{}",
+        b.text()
+    );
     assert!(
         b.text()
             .contains("You named this contact alice. Not paired yet: one more exchange."),
@@ -2738,7 +2776,24 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     );
     assert!(b.text().contains("Send alice this block"), "{}", b.text());
 
-    // Alice confirms with the second code.
+    // Alice confirms with the second code. First she presses Return twice: nothing is
+    // done, and the same block can be pasted again.
+    a.type_line("confirm");
+    at = a.wait_for(at, "Paste the block you were sent").1;
+    paste(&mut a, &acceptance);
+    at = a.wait_for(at, "Is it the same, every digit? [y/n]").1;
+    a.type_line("");
+    at = a.wait_for(at, "n or Return cancels. [y/N]").1;
+    a.type_line("");
+    at = a
+        .wait_for(at, "The codes were not confirmed, so nothing was done")
+        .1;
+    at = a
+        .wait_for(
+            at,
+            "If you pressed Return by mistake, type confirm, paste the same block",
+        )
+        .1;
     a.type_line("confirm");
     at = a.wait_for(at, "Paste the block you were sent").1;
     paste(&mut a, &acceptance);

@@ -2061,7 +2061,7 @@ fn a_front_that_refuses_this_address_is_said_to_refuse_it() {
 
 /// Runs the program on a pseudo-terminal with these variables: when it asks for a pasted
 /// block, `paste` is written in one go (as a terminal paste arrives); when it asks
-/// `[y/N]`, `answer` is typed. Returns the screen and the exit code (-1 if it had to be
+/// `[y/n]`, `answer` is typed; what follows a `|` in it answers the second asking, `[y/N]`. Returns the screen and the exit code (-1 if it had to be
 /// stopped).
 fn pasting_on_terminal(
     args: &[&str],
@@ -2092,7 +2092,8 @@ def marking(out):
     return marks and on > off
 def as_paste(text):
     return b"\x1b[200~" + text + b"\x1b[201~" if marking(seen) else text
-seen, pasted, answered, status, at_question = b"", False, False, None, None
+answers, prompts, marked = answer.split("|"), [b"[y/n]", b"[y/N]"], []
+seen, pasted, status = b"", False, None
 end = time.monotonic() + 30
 while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 0.2)
@@ -2108,8 +2109,10 @@ while time.monotonic() < end:
             time.sleep(0.2)
             os.write(fd, as_paste(paste))
             pasted = True
-        if pasted and not answered and b"[y/N]" in seen:
-            at_question = marking(seen)
+        at = len(marked)
+        if pasted and at < len(answers) and prompts[at] in seen:
+            marked.append(marking(seen))
+            answer = answers[at]
             if answer.startswith("paste:"):
                 # Pasted at once, the moment the question is shown.
                 os.write(fd, as_paste(answer[6:].encode() + b"\n"))
@@ -2119,7 +2122,6 @@ while time.monotonic() < end:
             else:
                 time.sleep(0.2)
                 os.write(fd, answer.encode() + b"\n")
-            answered = True
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
         status = st
@@ -2152,7 +2154,7 @@ if status is None:
 else:
     code = os.waitstatus_to_exitcode(status)
 sys.stdout.write(seen.decode("utf-8", "replace"))
-sys.stdout.write("\nMARKING-AT-QUESTION %s\n" % {True: "on", False: "off", None: "none"}[at_question])
+sys.stdout.write("\nMARKING-AT-QUESTION %s\n" % ("none" if not marked else "on" if all(marked) else "off"))
 sys.stdout.write("\nEXIT %d\n" % code)
 "#;
     let program = env!("CARGO_BIN_EXE_agent-inbox");
@@ -2252,7 +2254,7 @@ fn pairing_by_pasted_blocks() {
         "{screen}"
     );
     assert!(!screen.contains("Paste the invite block"), "{screen}");
-    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("[y/n]"), "{screen}");
     assert!(!screen.contains("pair: accepted"), "{screen}");
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
@@ -2265,7 +2267,7 @@ fn pairing_by_pasted_blocks() {
         screen.contains("this terminal does not mark a paste"),
         "{screen}"
     );
-    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("[y/n]"), "{screen}");
     // Text pasted with the block: refused as a whole, and the "y" answers nothing.
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
@@ -2275,7 +2277,7 @@ fn pairing_by_pasted_blocks() {
     );
     assert_ne!(code, 0, "{screen}");
     assert!(screen.contains("that is not an invite block"), "{screen}");
-    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("[y/n]"), "{screen}");
     assert!(!screen.contains("pair: accepted"), "{screen}");
     // A second block after the first: the same.
     let (screen, code) = pasting_on_terminal(
@@ -2285,7 +2287,7 @@ fn pairing_by_pasted_blocks() {
         "y",
     );
     assert_ne!(code, 0, "{screen}");
-    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("[y/n]"), "{screen}");
     // The block, then an answer pasted the moment the question shows: the terminal still
     // marks it (bracketed paste stays on from the block to the answer), so it is refused.
     // Nothing is accepted.
@@ -2296,7 +2298,7 @@ fn pairing_by_pasted_blocks() {
         "paste:y",
     );
     assert_ne!(code, 0, "{screen}");
-    assert!(screen.contains("[y/N]"), "{screen}");
+    assert!(screen.contains("[y/n]"), "{screen}");
     assert!(screen.contains("MARKING-AT-QUESTION on"), "{screen}");
     assert!(
         screen.contains("the answer was pasted, not typed"),
@@ -2324,6 +2326,65 @@ fn pairing_by_pasted_blocks() {
     assert!(screen.contains("the answer is too long"), "{screen}");
     assert!(!screen.contains("pair: accepted"), "{screen}");
 
+    // A Return pressed out of habit after the paste: asked once more. Whatever then is not
+    // a typed yes pairs nothing: a second Return, n, another word, a pasted y, Ctrl-D. A y
+    // that was already waiting when the second question was written does not count, nor
+    // does a paste of which the first part came before it.
+    for (answer, says) in [
+        ("|", ""),
+        ("   |  ", ""),
+        ("|n", ""),
+        ("|yes please", ""),
+        ("|paste:y", "the answer was pasted, not typed"),
+        ("|raw:y\u{4}", "no answer was typed"),
+        ("raw:\ny\n|n", ""),
+        ("raw:\ny|", ""),
+        ("raw:\n\u{1b}[200~y\n", "the answer was pasted, not typed"),
+    ] {
+        let (screen, code) = pasting_on_terminal(
+            &["--dir", &c, "pair", "accept", "--text"],
+            &env_of(&sc),
+            &invite,
+            answer,
+        );
+        assert_eq!(code, 1, "{answer:?}: {screen}");
+        assert_eq!(
+            screen.matches("No answer yet").count(),
+            1,
+            "{answer:?}: {screen}"
+        );
+        assert!(
+            screen.contains("MARKING-AT-QUESTION on"),
+            "{answer:?}: {screen}"
+        );
+        assert!(screen.contains(says), "{answer:?}: {screen}");
+        assert!(
+            screen.contains("the codes were not confirmed"),
+            "{answer:?}: {screen}"
+        );
+        assert!(!screen.contains("pair: accepted"), "{answer:?}: {screen}");
+        // The inbox's own commands are not named here.
+        assert!(
+            !screen.contains("If you pressed Return"),
+            "{answer:?}: {screen}"
+        );
+    }
+    // A typed n, or another word, is final: not asked again.
+    for answer in ["n", "no", "Y", "maybe"] {
+        let (screen, code) = pasting_on_terminal(
+            &["--dir", &c, "pair", "accept", "--text"],
+            &env_of(&sc),
+            &invite,
+            answer,
+        );
+        assert_eq!(code, 1, "{answer:?}: {screen}");
+        assert!(!screen.contains("No answer yet"), "{answer:?}: {screen}");
+        assert!(
+            screen.contains("the codes were not confirmed"),
+            "{answer:?}: {screen}"
+        );
+    }
+
     // Bob pastes it, wrapped as a chat app may (another width, line ends with \r\n);
     // the code he is shown is Alice's, and his yes accepts.
     let wrapped: String = {
@@ -2340,19 +2401,29 @@ fn pairing_by_pasted_blocks() {
         &["--dir", &b, "pair", "accept", "--text"],
         &env_of(&sb),
         &wrapped,
-        "y",
+        "|y",
     );
     assert_eq!(code, 0, "{screen}");
     assert!(screen.contains(&invite_code), "{invite_code} / {screen}");
     assert!(screen.contains("pair: accepted"), "{screen}");
     let acceptance = block_in(&screen, "AIP1-ACCEPTANCE");
 
-    // Alice pastes Bob's block back; her yes pairs them.
+    // Alice pastes Bob's block back and presses Return twice: nothing is done, and the
+    // same block can be pasted again.
     let (screen, code) = pasting_on_terminal(
         &["--dir", &a, "pair", "confirm", "--text"],
         &env_of(&sa),
-        &format!("{acceptance}\n"),
-        "y",
+        &acceptance,
+        "|",
+    );
+    assert_eq!(code, 1, "{screen}");
+    assert!(!screen.contains("pair: paired with"), "{screen}");
+    // Again: one stray Return, then her yes pairs them.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &a, "pair", "confirm", "--text"],
+        &env_of(&sa),
+        &acceptance,
+        "|y",
     );
     assert_eq!(code, 0, "{screen}");
     assert!(screen.contains("pair: paired with"), "{screen}");
@@ -2370,5 +2441,5 @@ fn pairing_by_pasted_blocks() {
         screen.contains("it is an invite, not an acceptance"),
         "{screen}"
     );
-    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("[y/n]"), "{screen}");
 }

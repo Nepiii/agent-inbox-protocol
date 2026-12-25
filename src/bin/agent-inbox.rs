@@ -525,6 +525,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             // its paste-marking mode (Decision 011, A); then the terminal is put back.
             let basis = match pasted.as_mut() {
                 Some(terminal) => {
+                    let check = check.after_paste();
                     cli::check_pairing(Kind::Invite, &bytes, check, mode, &mut |q| terminal.ask(q))
                 }
                 None => {
@@ -633,6 +634,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 .ok_or_else(|| Failure::refused("that is not an acceptance"))?;
             let basis = match pasted.as_mut() {
                 Some(terminal) => {
+                    let check = check.after_paste();
                     cli::check_pairing(Kind::Acceptance, &bytes, check, mode, &mut |q| {
                         terminal.ask(q)
                     })
