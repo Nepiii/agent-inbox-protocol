@@ -2599,6 +2599,20 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
         "a folder was made: {screen}"
     );
 
+    // Only what a stopped setup leaves there: no inbox either, so setup starts, in the same
+    // folder, and leaves it as it was.
+    let left = root.join("left");
+    let folder = left.join("agent-inbox");
+    std::fs::create_dir_all(folder.join("crypto")).unwrap();
+    std::fs::write(folder.join("agent.lock"), b"").unwrap();
+    let (screen, code) = bare_on_a_terminal(&left, &[], "keep its files?", "^D");
+    assert!(
+        screen.contains("You have no inbox yet. Let's make one."),
+        "{screen}"
+    );
+    assert_eq!(code, 1, "{screen}");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
     // Something at ~/agent-inbox that is not a finished inbox: refused before any
     // question, with what to do; nothing is changed.
     let refused = |home: &Path| {
@@ -2616,6 +2630,7 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     };
     let partial = root.join("partial");
     std::fs::create_dir_all(partial.join("agent-inbox/crypto")).unwrap();
+    std::fs::write(partial.join("agent-inbox/crypto/keys"), b"synthetic").unwrap();
     let err = refused(&partial);
     assert!(err.contains("not a finished inbox"), "{err}");
     assert!(err.contains(&format!("{program} setup")), "{err}");

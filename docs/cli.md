@@ -49,7 +49,8 @@ agent-inbox first-start                                     # run by the install
 ```
 
 The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
-nothing is there; if something is there that is not a finished inbox, it stops and says to
+nothing is there, or only what a `setup` that stopped before it made any key left; if
+something else is there that is not a finished inbox, it stops and says to
 run `setup`. With `--dir <folder>` and no command, it opens that inbox, as `run` does. `setup`
 ends by opening the inbox it made, in the same terminal.
 
@@ -70,7 +71,8 @@ ends by opening the inbox it made, in the same terminal.
     before the name and the passphrase. It is kept in memory only and sent only if the
     relay's registration asks for one (see "An invitation", under Secrets). If the relay
     asks and none was given, `setup` stops with nothing registered:
-    `This relay needs a relay invitation. Ask its operator for one, then run setup again. [registration-closed]`;
+    `This relay needs a relay invitation. Ask its operator for one. [registration-closed]`, then
+    the line to paste to start again; the same folder can be given again;
   - `Your name on the relay:`: lowercase letters, digits, `.`, `_` and `-`, not taken (if
     the relay does not say, `setup` says it could not check, and a taken name is then
     refused when the account is made);
@@ -120,9 +122,12 @@ ends by opening the inbox it made, in the same terminal.
   contacts. When `TMUX` or `STY` is set, the last line before the first `inbox>`, after an
   empty line, is `This looks like a shared terminal. If an agent can control this window, it can type approvals here.`
   It blocks nothing. A folder that already
-  holds an inbox is never touched: `setup` stops and says how to see it with `status`.
+  holds an inbox is never touched: `setup` stops and says how to see it with `status`. It
+  takes a new or empty folder, or one that holds no more than what a `setup` stopped before it
+  made any key leaves there: an `agent.lock` with nothing in it and an empty `crypto` folder.
   If it stops after the relay registered your name (the connection broke, for example),
-  that name stays taken: run `setup` again with a new folder and another name. Scripts
+  that name stays taken: run `setup` again, by the line it gives, with a new folder and
+  another name. Scripts
   use `init`.
 - `init --existing-account` (Decision 009) makes the inbox from an account that already
   exists on the relay, instead of registering one: for a relay whose operator made an
@@ -846,7 +851,8 @@ installed and the one line that opens the inbox. Then:
 
 - **It starts `setup`** only when all of this is so: standard input, output and error are this
   window's own terminal, and the program is in its foreground; none of the three secret variables
-  is set, not even to nothing; and nothing at all is at `~/agent-inbox`.
+  is set, not even to nothing; and nothing is at `~/agent-inbox`, or only what a `setup` that
+  stopped before it made any key left there.
 - **Otherwise it starts nothing** and exits 0. An inbox that is there is never opened: opening it
   makes it answer, and nobody asked for that yet.
 
@@ -932,7 +938,8 @@ are not in the table below):
 ## Error codes
 
 Each refusal the program prints carries one of these codes: in brackets after the message
-(`agent-inbox: … [relay-unreachable]`), except `other`, and as `code` in a `--json` failure.
+(`agent-inbox: … [relay-unreachable]`), or after its first line when the last one is a line to
+paste, except `other`, and as `code` in a `--json` failure.
 They are fixed, and the guide's troubleshooting table names them. The same list, with the
 steps and platforms a usage report may name, is
 [`docs/spec/v0.1/usage-codes.json`](spec/v0.1/usage-codes.json) (Decision 005); the
@@ -1036,8 +1043,8 @@ operator gives it to you; it is single-use and expires.
 - `setup` asks for it before the name, hidden (`Relay invitation (not shown as you
   paste it):`; Return alone if you were given none), keeps it in memory only and sends it only
   if the relay asks for one; a relay that asks when none was given stops `setup` with
-  `This relay needs a relay invitation. Ask its operator for one, then run setup again.`
-  (`registration-closed`). `init` asks for it only when the relay asks for one, at its
+  `This relay needs a relay invitation. Ask its operator for one.` (`registration-closed`) and
+  the line that starts it again. `init` asks for it only when the relay asks for one, at its
   terminal, hidden (`Invitation from the relay's operator (not shown):`), or takes it from `AGENT_INBOX_REGISTRATION_TOKEN`, taken out of the
   environment with the other two; with `--non-interactive` and no such variable, `init`
   stops before sending anything that carries an invitation.

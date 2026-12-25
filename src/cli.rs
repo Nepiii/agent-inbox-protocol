@@ -1928,8 +1928,10 @@ fn new_or_empty(dir: &Path) -> bool {
     }
 }
 
-/// Whether `dir` holds only what claiming a new store makes: `agent.lock` and an empty
-/// `crypto/` folder.
+/// Whether `dir` holds only what claiming a new store makes, both, either or neither: an
+/// `agent.lock` that is a regular file of no bytes (the lock never holds any; one with content
+/// is someone's data) and an empty `crypto/` folder. No link is followed, and what cannot be
+/// read is not that.
 fn only_claimed(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -1937,7 +1939,8 @@ fn only_claimed(dir: &Path) -> bool {
     entries.into_iter().all(|e| {
         let Ok(e) = e else { return false };
         match e.file_name().to_str() {
-            Some("agent.lock") => e.file_type().is_ok_and(|t| t.is_file()),
+            // The entry's own metadata: a link is not followed.
+            Some("agent.lock") => e.metadata().is_ok_and(|m| m.is_file() && m.len() == 0),
             Some("crypto") => {
                 e.file_type().is_ok_and(|t| t.is_dir())
                     && std::fs::read_dir(e.path()).is_ok_and(|mut c| c.next().is_none())
@@ -1945,6 +1948,17 @@ fn only_claimed(dir: &Path) -> bool {
             _ => false,
         }
     })
+}
+
+/// Whether `setup` may make its inbox in `dir`: a new folder, an empty one, or one that holds
+/// no more than what a `setup` that stopped before it made any key leaves behind
+/// ([`only_claimed`]). Never through a link. `setup` asks this at its folder question; its
+/// checks of the relay and the name, and the other questions, come after that and before the
+/// folder is claimed. The account is registered or logged in to, with those answers, only once
+/// the folder is claimed, and looked at again under its lock.
+pub fn open_to_setup(dir: &Path) -> bool {
+    new_or_empty(dir)
+        || (std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) && only_claimed(dir))
 }
 
 /// How `init` gets its account: a new one registered for this device, or one that already
@@ -2203,7 +2217,7 @@ async fn init_with(
             inert(&dir.to_string_lossy())
         ))
     };
-    if fresh && !new_or_empty(dir) {
+    if fresh && !open_to_setup(dir) {
         return changed();
     }
     // Nothing is asked of the relay, and nothing is read or written, before the
@@ -3042,7 +3056,7 @@ impl Secrets for SetupAnswers {
             })?,
             // Asked before the name (golden path, step 2), given only when the relay asks.
             Secret::RegistrationToken => self.invitation.take().ok_or_else(|| {
-                Failure::refused(SETUP_NEEDS_INVITATION).code("registration-closed")
+                Failure::refused(setup_needs_invitation()).code("registration-closed")
             })?,
         })
     }
@@ -3122,8 +3136,52 @@ pub const SETUP_RELAY_LINES: [&str; 2] = [
 ];
 
 /// `setup`'s refusal when the relay asked for a relay invitation and none was typed.
-pub const SETUP_NEEDS_INVITATION: &str =
-    "This relay needs a relay invitation. Ask its operator for one, then run setup again.";
+pub fn setup_needs_invitation() -> String {
+    format!(
+        "This relay needs a relay invitation. Ask its operator for one.\nThen paste this line to start again:\n{}",
+        setup_or_words()
+    )
+}
+
+/// `setup`'s refusal for `why`. Unless the relay refused the invitation, it may have registered
+/// the name before this stopped.
+pub fn setup_stopped(why: &str, code: &str) -> String {
+    if code == "invitation-refused" {
+        return format!(
+            "{why}\nThen paste this line to start again:\n{}",
+            setup_or_words()
+        );
+    }
+    let end = if why.ends_with('.') { "" } else { "." };
+    format!(
+        "{why}{end}\nIf the relay registered the name before this stopped, that name stays taken.\nTo start again with a new folder and another name, paste this line:\n{}",
+        setup_or_words()
+    )
+}
+
+/// The line that starts `setup`, from any window: the running program by its full path.
+fn setup_or_words() -> String {
+    match std::env::current_exe().ok().and_then(|p| shell_word(&p)) {
+        Some(program) => format!("  {program} setup"),
+        None => "  (the program, by its full path, then setup:\n  it cannot be shown as one line to paste)"
+            .to_owned(),
+    }
+}
+
+/// What the program prints for a refusal: the text, and its code in brackets unless it is
+/// `other`. A text that ends in a line to paste has the code on its first line instead, so
+/// that the last one can be pasted as it stands.
+pub fn refusal_text(message: &str, code: &str) -> String {
+    if code == "other" {
+        return format!("agent-inbox: {message}");
+    }
+    match message.split_once('\n') {
+        Some((first, rest)) if rest.lines().last().is_some_and(|l| l.starts_with("  ")) => {
+            format!("agent-inbox: {first} [{code}]\n{rest}")
+        }
+        _ => format!("agent-inbox: {message} [{code}]"),
+    }
+}
 
 /// A relay user name as `setup` takes it: 1 to 64 of lowercase letters, digits, `.`, `_`
 /// and `-` (a subset of what Matrix allows in a user ID's local part).
@@ -3190,7 +3248,8 @@ pub async fn setup_questions(
             );
             if let Some(line) = command_line(&path, "status") {
                 text.push_str(&format!(
-                    " To see it, run this line:\n  {line}\nTo start another one, run setup again and give a new folder."
+                    "\nTo see it, run this line:\n  {line}\nTo start another one, paste this line and give a new folder:\n{}",
+                    setup_or_words()
                 ));
             }
             return Err(Failure::refused(text).code("inbox-exists"));
@@ -3203,13 +3262,13 @@ pub async fn setup_questions(
             Err(e) => io.say(&format!(
                 "That folder cannot be checked ({e}): give another."
             )),
-            Ok(m) if m.is_dir() => match std::fs::read_dir(&path).map(|mut e| e.next().is_none()) {
-                Ok(true) => {
+            Ok(m) if m.is_dir() => {
+                if open_to_setup(&path) {
                     dir = Some(path);
                     break;
                 }
-                _ => io.say("That folder is not empty: give a new folder, or an empty one."),
-            },
+                io.say("That folder is not empty: give a new folder, or an empty one.");
+            }
             Ok(_) => io.say("That is not a folder: give a folder."),
         }
     }
@@ -3599,7 +3658,7 @@ pub fn whole_foreground_terminal() -> bool {
 /// How the installer's last screen ends ([`first_start`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstStart {
-    /// Nothing is in the default folder: setup starts.
+    /// Nothing is in the default folder, or only what a stopped setup left: setup starts.
     Setup,
     /// Something is there already, or could not be looked at: nothing starts.
     AlreadyThere,
@@ -3608,14 +3667,16 @@ pub enum FirstStart {
 }
 
 /// What the installer's `first-start` does. An inbox that is there is never opened by it:
-/// opening makes it answer, and nobody asked for that.
+/// opening makes it answer, and nobody asked for that. What a stopped setup left is no inbox
+/// ([`open_to_setup`]).
 pub fn first_start(terminal: bool, secrets: bool, dir: Option<&Path>) -> FirstStart {
     let Some(dir) = dir.filter(|_| terminal && !secrets) else {
         return FirstStart::Unattended;
     };
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FirstStart::Setup,
-        _ => FirstStart::AlreadyThere,
+    if open_to_setup(dir) {
+        FirstStart::Setup
+    } else {
+        FirstStart::AlreadyThere
     }
 }
 
@@ -10918,11 +10979,33 @@ mod tests {
         let Failure(why, exit, code) = answers.get(Secret::RegistrationToken).unwrap_err();
         assert_eq!(
             (why.as_str(), exit, code),
-            (SETUP_NEEDS_INVITATION, Exit::Refused, "registration-closed")
+            (
+                setup_needs_invitation().as_str(),
+                Exit::Refused,
+                "registration-closed"
+            )
+        );
+        let program = shell_word(&std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(
+            refusal_text(&why, code),
+            format!("agent-inbox: This relay needs a relay invitation. Ask its operator for one. [registration-closed]\nThen paste this line to start again:\n  {program} setup")
         );
         assert_eq!(
-            SETUP_NEEDS_INVITATION,
-            "This relay needs a relay invitation. Ask its operator for one, then run setup again."
+            refusal_text(&setup_stopped("Ask for a new one.", "invitation-refused"), "invitation-refused"),
+            format!("agent-inbox: Ask for a new one. [invitation-refused]\nThen paste this line to start again:\n  {program} setup")
+        );
+        assert_eq!(
+            refusal_text(&setup_stopped("the relay is gone", "other"), "other"),
+            format!("agent-inbox: the relay is gone.\nIf the relay registered the name before this stopped, that name stays taken.\nTo start again with a new folder and another name, paste this line:\n  {program} setup")
+        );
+        // A text that does not end in a line to paste: the code is at its end, as before.
+        assert_eq!(
+            refusal_text("one line", "busy"),
+            "agent-inbox: one line [busy]"
+        );
+        assert_eq!(
+            refusal_text("two\nlines", "busy"),
+            "agent-inbox: two\nlines [busy]"
         );
         // The golden path's order and words (step 2): the folder, the two lines on the relay,
         // its address, the relay invitation before the name, then the passphrase twice.
@@ -11079,7 +11162,7 @@ mod tests {
         );
         assert!(
             e.0.contains(&format!(
-                " To see it, run this line:\n  {line}\nTo start another one"
+                "; nothing was changed.\nTo see it, run this line:\n  {line}\nTo start another one, paste this line and give a new folder:\n"
             )),
             "{}",
             e.0
@@ -11320,6 +11403,34 @@ mod tests {
         .unwrap();
         assert!(!e.0.contains("no longer new or empty"), "{}", e.0);
         assert!(dir.join("agent.lock").exists(), "control: {}", e.0);
+        // What that left, with nothing else beside it, is open to a new setup: at its folder
+        // question, and again when the inbox is made.
+        std::fs::remove_file(dir.join("meanwhile")).unwrap();
+        assert!(dir.join("crypto").is_dir() && !new_or_empty(&dir));
+        let mut person = Person::new(&[""]);
+        let mut relay = Relay {
+            answers: false,
+            refuses: false,
+            taken: &[],
+            unknown: &[],
+        };
+        let _ = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home)).await;
+        assert!(
+            person.asked.len() == 2 && person.asked[1].starts_with("Relay address"),
+            "{:?}",
+            person.asked
+        );
+        let e = init_fresh(
+            &dir,
+            "http://127.0.0.1:9",
+            "carol",
+            "AGENTINBOX",
+            &mut secrets(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(!e.0.contains("no longer new or empty"), "{}", e.0);
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -11335,8 +11446,40 @@ mod tests {
         std::fs::write(home.join("crypto/store"), b"synthetic").unwrap();
         assert!(!only_claimed(&home), "a crypto folder with something in it");
         std::fs::remove_file(home.join("crypto/store")).unwrap();
+        // What a stopped setup leaves is open to the next one; not through a link, and not with
+        // a link in place of either.
+        assert!(open_to_setup(&home));
+        let link = home.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        assert!(!open_to_setup(&link), "a link to such a folder");
+        std::fs::remove_file(&link).unwrap();
+        for (name, target) in [("agent.lock", "/dev/null"), ("crypto", "/nonexistent")] {
+            let (path, aside) = (home.join(name), home.with_extension("aside"));
+            std::fs::rename(&path, &aside).unwrap();
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            assert!(!open_to_setup(&home), "{name} is a link");
+            std::fs::remove_file(&path).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+        }
+        assert!(open_to_setup(&home));
+        // A lock file with something in it is someone's data: refused beside the empty crypto/
+        // and alone, and left as it was. The empty crypto/ alone is a leftover too.
+        let lock = home.join("agent.lock");
+        std::fs::write(&lock, b"x").unwrap();
+        assert!(!only_claimed(&home) && !open_to_setup(&home), "beside");
+        std::fs::remove_dir(home.join("crypto")).unwrap();
+        assert!(!only_claimed(&home) && !open_to_setup(&home), "alone");
+        assert_eq!(std::fs::read(&lock).unwrap(), b"x");
+        std::fs::write(&lock, b"").unwrap();
+        assert!(open_to_setup(&home), "an empty lock file alone");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(home.join("crypto")).unwrap();
+        assert!(open_to_setup(&home), "an empty crypto/ alone");
+        std::fs::write(&lock, b"").unwrap();
         std::fs::write(home.join("meanwhile"), b"synthetic").unwrap();
         assert!(!only_claimed(&home), "another file");
+        assert!(!open_to_setup(&home), "another file");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -14557,6 +14700,36 @@ approve 1
             assert_eq!(files(dir), before);
         }
 
+        // A stopped setup's folder that another setup holds now: refused by the lock, for a new
+        // account and for an existing one, before the relay is asked to register or log in.
+        let held = claimed("held");
+        let holder = Claimed::new(&held, true).unwrap();
+        assert!(open_to_setup(&held));
+        let (relay, seen) = scripted_relay(answers());
+        let Failure(_, exit, code) = init_fresh(&held, &relay, "someone", "DEVICE", &mut Both)
+            .await
+            .expect_err("made an inbox in a held folder");
+        assert_eq!((exit, code), (Exit::Busy, "store-in-use"));
+        let Failure(_, exit, code) = init_existing_account(
+            &held,
+            &system_relay(&relay).unwrap(),
+            "@someone:relay.test",
+            &mut Both,
+            true,
+        )
+        .await
+        .expect_err("made an inbox in a held folder");
+        assert_eq!((exit, code), (Exit::Busy, "store-in-use"));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        // Control: let go, the same folder goes on, and the relay is asked.
+        drop(holder);
+        let _ = init_fresh(&held, &relay, "someone", "DEVICE", &mut Both).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
         // Control: a folder that was only claimed goes on, and the relay is asked.
         let only_claimed = claimed("only-claimed");
         let (relay, seen) = scripted_relay(answers());
@@ -15178,7 +15351,7 @@ approve 1
         assert_eq!(
             (text.as_str(), exit, code),
             (
-                "This relay needs a relay invitation. Ask its operator for one, then run setup again.",
+                setup_needs_invitation().as_str(),
                 Exit::Refused,
                 "registration-closed"
             )

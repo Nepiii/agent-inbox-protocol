@@ -74,7 +74,9 @@ POSIX shell script, reviewed with each release and kept in the repository (`scri
 - It says exactly what matched: "Built by the project's release workflow from commit …" only
   after a verified attestation; otherwise "Matches the SHA-256 pinned in the authenticated
   installer for <tag>", never claiming an attestation. A failed check stops with one line naming
-  it, in square brackets, and "nothing was installed".
+  it, in square brackets, and "nothing was installed". One refusal says more (from v0.2.1): when
+  `~/aip` is a real folder already, two more lines say that an earlier install is opened with the
+  line it printed. They name no path and claim nothing about what is in the folder.
 
 **3. The verified program installs itself.** The guarantees today's `install-release.py` gives
 (every folder above the destination owned by the person or root and writable by no one else, by
@@ -122,7 +124,8 @@ install (just before `Next: agent-inbox setup`); the program prints it when an i
 folder is gone, it runs the installed program by its full path (`agent-inbox first-start`,
 [cli.md](../cli.md)). The program prints the line to reopen first, and then starts `setup`, but
 only for a person at that terminal, with no secret in the environment, and with nothing in the
-default folder yet. It never opens an inbox that is there, gives no agent access, and never asks for
+default folder yet, or only what a `setup` that stopped before it made any key left there (an empty
+`agent.lock` and an empty `crypto` folder). It never opens an inbox that is there, gives no agent access, and never asks for
 a link. One consequence: the pasted command's last part, which sets PATH, runs only after that
 inbox closes, and not after Control-C; so none of these lines uses the short name `agent-inbox`.
 

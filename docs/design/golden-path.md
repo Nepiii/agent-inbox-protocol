@@ -149,8 +149,9 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   invitation is asked before the name and the passphrase, not after them. It is kept only in
   memory and sent only if this relay's registration asks for one, since `setup` cannot know
   that earlier. A relay that wanted one and got none stops `setup` with
-  `agent-inbox: This relay needs a relay invitation. Ask its operator for one, then run setup again. [registration-closed]`
-  (the word in square brackets comes last).
+  `agent-inbox: This relay needs a relay invitation. Ask its operator for one. [registration-closed]`
+  (the word in square brackets comes last in its line), then `Then paste this line to start again:`
+  and the line, with `setup`.
   Return alone at `Relay address:` chooses nothing: it says
   `Type the address you were given, like https://relay.example.org.` and asks again.
   The folder is asked first, with the suggested one in brackets, and Return takes it; a
