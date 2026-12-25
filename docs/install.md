@@ -1,6 +1,6 @@
 # Install from a release
 
-> **The current release is [v0.1.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.2)**, the 0.1 draft for a local pilot,
+> **The current release is [v0.2.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0)**, the 0.1 draft for a local pilot,
 > not for real data. To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
@@ -28,94 +28,141 @@ licence notices of the software built into it. All four builds are made by the r
 release workflow (`.github/workflows/release.yml`) on GitHub's hosted runners, from the
 commit the release tag points at, after that commit's tests have passed there.
 
-## The short way, for the step-by-step guide
+## v0.2.0: install in one line
 
 There are two ways to install, and you need only one:
-- **this short way**, which [your inbox, step by step](guide/start.md) expects. It checks that the
-  file is exactly the one whose SHA-256 is written on this page. It does **not** check the build
-  provenance attestation, which says where the file was built;
-- **steps 1 to 4 below**, with the GitHub CLI, which check the attestation too, before anything is
-  unpacked. Choose them from the start if you want that check.
+- **this one line**, which [your inbox, step by step](guide/start.md) expects. It downloads this version's
+  installer from agentinboxprotocol.com and runs it only if its SHA-256 is the one in the line. The
+  installer then checks the program's archive the same way, before anything is unpacked. Where the
+  program was built is checked too, but only if the GitHub CLI (2.49 or later) is signed in to
+  github.com;
+- **steps 1 to 4 below**, with the GitHub CLI, which always check where the program was built. Choose
+  them from the start if you want that check.
 
-**Do you have an earlier 0.1.x?** First read "Before you upgrade" in the
-[notes of v0.1.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.2): check your
-`auto` rules while your inbox is still closed, and note that `ask` is typed another way. The new
-program goes into a folder of its own; your inbox's folder is not touched.
+**Take the line from [this page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#v020-install-in-one-line)**, or from
+the message of an operator you trust, if you can verify that it came from them (ask them in a call, for
+example). The copy of this page on agentinboxprotocol.com is there to read and to
+compare, not to copy from: that site also serves the installer, so someone who changed the one could
+change the other.
+
+**Do you have an earlier 0.1.x?** Do not start here: read
+[How to upgrade](#how-to-upgrade-from-01x) first.
 
 You need a Mac with Apple silicon (macOS 14 or later), or Linux on x86_64 or 64-bit Arm with glibc
 2.35 or newer (Ubuntu 22.04, Debian 12, or later). On Alpine, or an older Linux on x86_64, these
-lines are not for you: take the static build, `agent-inbox-v0.1.2-linux-x86_64-musl.tar`, with
-steps 1 to 4 below. The lines use `curl`, `tar` and `mktemp`, and `shasum` on a
-Mac or `sha256sum` on Linux. They download into a temporary folder in your home
-folder, check the file there, unpack it, run the program once with `--help`, and only then put it
-in place as a new folder, `~/aip`.
+lines are not for you: take the static build, `agent-inbox-v0.2.0-linux-x86_64-musl.tar`, with
+steps 1 to 4 below. The line uses `curl` and `tar`, and `shasum` on a Mac or `sha256sum` on Linux.
 
-Copy all the lines for your computer, paste them into a terminal, and press Return. Nothing shows
-while it downloads (about 30 MB); it can take a minute or more.
+Copy the line for your computer, all of it, paste it into a terminal, and press Return. It is one long
+line. Nothing shows for a while as it downloads (about 30 MB).
 
-On a Mac with Apple silicon:
+**v0.2.0, on a Mac with Apple silicon:**
 
 ```
-NAME=agent-inbox-v0.1.2-macos-arm64.tar &&
-SUM=b5409238095332b2c3187dd98539cf4768d78e579ac6899c76e438192fbf7793 &&
-[ ! -e "$HOME/aip" ] && [ ! -L "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
-( GET="$(mktemp -d "$HOME/.aip-install.XXXXXX")" && trap 'rm -rf "$GET"' EXIT INT TERM HUP && cd "$GET" &&
-  curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$NAME" "https://github.com/Nepiii/agent-inbox-protocol/releases/download/v0.1.2/$NAME" &&
-  printf '%s  %s\n' "$SUM" "$NAME" | shasum -a 256 --check &&
-  mkdir -m 700 aip && tar -xf "$NAME" -C aip && aip/agent-inbox --help > /dev/null &&
-  { mv -n aip "$HOME/"; [ ! -e aip ] || { echo "Not put in place: $HOME/aip"; false; }; } ) &&
-export PATH="$HOME/aip:$PATH" && printf '%s\n' "$HOME/aip/agent-inbox"
+( s=$(curl -q --proto '=https' --proto-redir '=https' -fsSL https://agentinboxprotocol.com/install-v0.2.0) && [ "$(printf '%s\n' "$s" | shasum -a 256 | cut -c 1-64)" = 5c92c0d4b80dc552f0cc6ce89e7475864099fd336b5369926fc5ca41b9defa32 ] || { echo 'agent-inbox install: the installer did not download, or does not match its SHA-256. Nothing was run. [installer]' >&2; exit 1; }; sh -c "$s" aip-install ) && export PATH="$HOME/aip:$PATH"
 ```
 
-On Linux:
+**v0.2.0, on Linux (x86_64 or 64-bit Arm):**
 
 ```
-case "$(uname -m)" in
-  x86_64) SUM=d6d374dc5066201b7e601da7d1dba944d728fb2dcd89ac356aa9efd5067e2e17 ;;
-  aarch64) SUM=996c33b587f8a5b30437ff39c67851ffaab9106539b7056221ab9ef327169713 ;;
-  *) SUM=none ;;
-esac
-NAME="agent-inbox-v0.1.2-linux-$(uname -m).tar" &&
-[ ! -e "$HOME/aip" ] && [ ! -L "$HOME/aip" ] || { echo "File exists: $HOME/aip"; false; } &&
-( GET="$(mktemp -d "$HOME/.aip-install.XXXXXX")" && trap 'rm -rf "$GET"' EXIT INT TERM HUP && cd "$GET" &&
-  curl -q --proto '=https' --proto-redir '=https' -fsSL -o "$NAME" "https://github.com/Nepiii/agent-inbox-protocol/releases/download/v0.1.2/$NAME" &&
-  printf '%s  %s\n' "$SUM" "$NAME" | sha256sum --check &&
-  mkdir -m 700 aip && tar -xf "$NAME" -C aip && aip/agent-inbox --help > /dev/null &&
-  { mv -n aip "$HOME/"; [ ! -e aip ] || { echo "Not put in place: $HOME/aip"; false; }; } ) &&
-export PATH="$HOME/aip:$PATH" && printf '%s\n' "$HOME/aip/agent-inbox"
+( s=$(curl -q --proto '=https' --proto-redir '=https' -fsSL https://agentinboxprotocol.com/install-v0.2.0) && [ "$(printf '%s\n' "$s" | sha256sum | cut -c 1-64)" = 5c92c0d4b80dc552f0cc6ce89e7475864099fd336b5369926fc5ca41b9defa32 ] || { echo 'agent-inbox install: the installer did not download, or does not match its SHA-256. Nothing was run. [installer]' >&2; exit 1; }; sh -c "$s" aip-install ) && export PATH="$HOME/aip:$PATH"
 ```
 
-It worked if the last two lines are the file's name with `OK`, and the program's full path. The
-short name `agent-inbox` works in that window; the full path works in any window. Nothing on your
-computer is changed but the new folder.
+**It worked only if you see `Installed.` and, as the last line, the full path to your program.** The
+program is in a new folder, `~/aip`. The short name `agent-inbox` works in that window; the full path
+works in any window. No start-up file and no setting is changed.
 
-Each step runs only if the one before it worked. **If the last line is not the program's path,
-stop.** Run nothing from this try, and leave any `~/aip` as it is. Then look at the last message:
+Otherwise stop, and run nothing from this try. If it ends with a word in square brackets, the program
+was not installed. If somebody gave you the line, do not run it again: send them that word. If you took
+the line from this page, the word says what to do:
 
-- `File exists`: there is a `~/aip` already, and it was not changed. Look at what it holds before
-  you decide anything about it.
-- `FAILED`: the file is not the one this page names, and it was not unpacked. Paste the lines again.
-  If it happens twice, tell us privately, as [SECURITY.md](../SECURITY.md) says, not in a public
-  issue: someone may have changed the file on its way to you.
-- A message of `curl`: the download failed. Check your connection, and paste the lines again.
-- `Not put in place`: something came into `~/aip` meanwhile, or the folder could not be made. What
-  is there was not changed.
-- Anything else: a later step stopped, and the message says which. If it is about the program
-  itself, see what you need, above; on x86_64 Linux, the static build may run.
+- `[destination-exists]`: there is a `~/aip` already, and nothing in it was changed. If you know that it
+  is v0.2.0, which you installed yourself, even a moment ago, and `~/aip` is a real folder, not a link or
+  a file, you have the program already: paste the full line printed at the end of the install that worked,
+  with your usual `--dir` if you use one. It opens your inbox, or, if you have none yet, starts making
+  one or says how to go on. If it is an earlier version, see
+  [How to upgrade](#how-to-upgrade-from-01x). If you do not know, stop, and run nothing from it.
+- `[download]`: the program did not download. Check your connection, and paste the line again.
+- `[installer]`: the installer did not download, or is not the one this line names. Nothing was run.
+  Check your connection and that you copied the whole line, then paste it again, once.
+- `[github-cli-too-old]`: update your GitHub CLI, then paste the line again.
+- `[platform]`, `[root]`, `[home]`, `[no-hash-tool]` or `[parent-unsafe]`: the message before the word
+  says what to change. If you cannot tell what to do, open an issue on GitHub with the word and the
+  version only, not your folder names.
+- `[checksum]`, `[attestation]`, `[member-digest]` or `[identity-changed]`, `[installer]` a second time, or
+  anything that makes you think somebody changed a file: do not run it again. Tell us privately, as
+  [SECURITY.md](../SECURITY.md) says, not in a public issue.
+- Any other word: do not run it again. If the message before it does not tell you what to do, tell us
+  privately too.
 
-The new folder is put in place whole, or not at all. The lines remove their temporary folder, a
-hidden one in your home folder whose name starts with `.aip-install.`, also when a step fails, or
-when you stop them or close the window. If one ever stays, nothing uses it.
+If the message names a folder that was left behind, leave that folder as it is.
 
-The checksum shows that the file is the one this page names. To check also where it was built, use
-steps 1 to 4 instead; they need the GitHub CLI.
+## How to upgrade from 0.1.x
+
+These are the steps of the [notes of v0.2.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0), where you also find
+what was tried and what is different to type or read.
+
+Your inbox's folder is not touched. The new program goes to `~/aip`, and the installer changes
+nothing that is already there: with a `~/aip` in place it stops with `[destination-exists]`. So an
+old program in `~/aip` has to be moved aside first. If yours is in another folder, skip step 3.
+
+**Coming from v0.1.1 or older?** Do this after step 1 below, before you move anything. With the inbox
+closed, look at your `auto` rules with your **old** program, as steps 2 and 3 of "How to upgrade" in the
+[notes of v0.1.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.2) show. An `auto`
+rule can match more questions than before, so once the inbox is open again it can send facts it did
+not send before. If you are unsure, leave the inbox closed. And never type the old
+`ask <peer> <type> <project>` line again: the new program sends those words to the other person as
+your question.
+
+1. Close your inbox: type `quit` in its window. Until step 4 is done, start nothing from `~/aip`
+   or `~/aip-old`, but for the check of your rules above and what step 4 says if the install stops.
+2. On [this page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#v020-install-in-one-line),
+   find the line labelled v0.2.0 for your computer. If there is none, move nothing.
+3. Move the old program to `~/aip-old`. Copy all these lines, paste them in one go, press Return:
+
+   ```
+   (
+     a="$HOME/aip" && b="$HOME/aip-old" &&
+     [ -d "$a" ] && [ ! -L "$a" ] && cd -P "$a" &&
+     [ -f agent-inbox ] && [ ! -L agent-inbox ] &&
+     [ -f THIRD-PARTY-NOTICES ] && [ ! -L THIRD-PARTY-NOTICES ] &&
+     names=$(LC_ALL=C /bin/ls -1Aq .) &&
+     [ "$names" = "$(printf 'THIRD-PARTY-NOTICES\nagent-inbox')" ] &&
+     [ ! -e "$b" ] && [ ! -L "$b" ] &&
+     /bin/mv -n "$a" "$b" &&
+     [ . -ef "$b" ] && [ ! -L "$b" ] &&
+     [ ! -e "$a" ] && [ ! -L "$a" ] &&
+     echo "Moved: ~/aip-old"
+   ) || echo "Stop here."
+   ```
+
+   Go on only if you see `Moved: ~/aip-old`. If you see `Stop here.`, look at both folders before you
+   do anything else: the last checks come after the move, so the folder may have been moved already.
+   The lines look only at names and kinds of files, not at what is in them. They move nothing if
+   `~/aip` holds anything but the program and its notices, or if there is a `~/aip-old` already.
+4. Paste the install line. Go on only if you see `Installed.` and, as the last line, the full path to
+   your program, with no error. (`Installed.` is the install line's answer:
+   unpacking an archive by hand does not print it.) If the install stops before you open the inbox
+   with 0.2.0, leave the inbox closed unless your old program was v0.1.2. For v0.1.2 only: if step
+   3 printed `Moved: ~/aip-old`, use `~/aip-old/agent-inbox` with your usual options; if you
+   skipped step 3, use your original v0.1.2 path. Close the inbox again before you retry step 4.
+5. Open the inbox you have. Do **not** type `agent-inbox setup`, though the installer names it: that
+   makes a new inbox. If you always opened yours with no `--dir`, type `~/aip/agent-inbox`. Otherwise
+   use the line you always used, with `~/aip/agent-inbox` as its program, and leave `--dir` and the
+   folder as they are, wherever they stand in it: with v0.1.1 it was
+   `agent-inbox --dir <directory> run`. Your passphrase is the same; an inbox made with v0.1.1 or older
+   may ask for its relay password too. If it says `You have no inbox yet`, press Control-C and make no
+   new one: check the folder in the line you always used.
+
+There is nothing to convert. Going back to an older version after 0.2.0 has opened an inbox was not
+tried.
 
 ## 1. Download
 
 With the [GitHub CLI](https://cli.github.com/), for example for Linux:
 
 ```
-TAG=v0.1.2   # the release you are installing
+TAG=v0.2.0   # the release you are installing
 gh release download "$TAG" --repo Nepiii/agent-inbox-protocol \
   --pattern "agent-inbox-$TAG-linux-x86_64.tar" --pattern SHA256SUMS
 ```
@@ -166,7 +213,8 @@ third step on (the program is already built).
 **On macOS**, the program is not signed or notarized. A tar downloaded with a web browser
 is marked as downloaded, and macOS will refuse to open the program it holds; one
 downloaded with `gh` or `curl` is not marked. With steps 1 to 4, check the checksum and the
-attestation before you unpack; the short way checks the SHA-256 written on this page instead.
+attestation before you unpack; the one line checks the installer's SHA-256, and the
+installer the archive's.
 
 ## What a release is, and is not
 

@@ -15,15 +15,22 @@ before anything is published.
 
 | Version | Security fixes |
 |---|---|
-| The latest 0.1.x release | Yes, in a new 0.1.x release |
-| Older 0.1.x releases | No: install the latest one |
+| The latest 0.2.x release | Yes, in a new 0.2.x release |
+| Older 0.2.x releases | No: install the latest one |
+| 0.1.x, all releases | No fixes for new reports after this policy change (see below): upgrade to the latest 0.2.x release |
 | `main` | Yes; reports against it are welcome |
 
-The latest release is [v0.1.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.2).
-If you have v0.1.0 or v0.1.1, upgrade: see the
-[upgrade notice](https://github.com/Nepiii/agent-inbox-protocol/issues/279).
+The latest release is [v0.2.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0).
+If you have any 0.1.x, upgrade: the steps are under "How to upgrade" in its notes, and you keep your
+inbox's folder. If you have v0.1.0 or v0.1.1, read the
+[upgrade notice](https://github.com/Nepiii/agent-inbox-protocol/issues/279) too.
 
-Version 0.1 is a draft for a local pilot, not for real data (see the
-[limits](docs/guide/limits.md)); a fix is made on `main` and released as the next 0.1.x.
+**What changed on 2026-12-25.** Until this change, this page promised fixes for the latest 0.1.x release, in
+a new 0.1.x release. For reports received before this change took effect, we will still provide any
+promised fix for the latest 0.1.x in a new 0.1.x release.
+
+These releases are a draft for a local pilot, not for real data (see the
+[limits](docs/guide/limits.md)). A fix is made on `main` and released as the next 0.2.x, and as a new
+0.1.x too where the paragraph above says so.
 How to check that a release was built by this repository's release workflow from its tag
 is in [Install from a release](docs/install.md).

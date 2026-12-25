@@ -2,7 +2,8 @@
 
 Status: **accepted** (2026-12-11): the Product Lead's decision, after review-security's security
 design sign-off; both implementations (the installer, and the program's `self-install`) are
-reviewed separately before rollout. Issue #238 (the 0.2 gate: a Mac newcomer to a first answered
+reviewed separately before rollout. **Amended 2026-12-25** (below: "Amendment: where the line is
+given"). Issue #238 (the 0.2 gate: a Mac newcomer to a first answered
 question in under 15 minutes, one install command, provenance still checked). Synthetic data only.
 
 ## The problem
@@ -169,3 +170,29 @@ On the user's path, apart from the source tests and CI:
 
 The program's own lean path (#238: one terminal, contacts by name, plain ask and approve), which
 is build-protocol's; the guide's rewrite to design-ux's golden path.
+
+## Amendment: where the line is given (2026-12-25)
+
+The Product Lead's decision, with review-security's conditions. Where this section and the text above
+differ, this section holds.
+
+**What changed.** A release's text is never edited after publication, so that it can be compared with its
+file in `docs/releases/`. The line pins the installer's SHA-256, and the installer pins the archives, which exist
+only after the tag is built. So the release's text cannot hold the line. **Its source is now
+[`docs/install.md`](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md) on GitHub**, or, as before, the
+operator's message through an authenticated channel.
+
+**What stays.** The line does not come from the site that serves the installer. The site shows the same page as a copy,
+labelled as one, and the guide links to GitHub in full.
+
+**What is lost.** A release's text is bound to its tag; a page on `main` is not. Whoever can change `main` can change
+the line. The page is a changeable index: only the version in the line's address and the SHA-256 in it are
+fixed.
+
+**So, for each release:**
+- a section that names the version, kept when later versions are added; each line is labelled with its version, which
+  is also in its address (`install-<tag>`);
+- a reader takes only the line labelled with the version they want. If there is none, they wait, and never take another
+  version's;
+- a line on `main` is public at once. So the installer is served first; then both exact lines are checked
+  independently against the tag, the commit, the four archives and the served bytes; only then are they merged.
