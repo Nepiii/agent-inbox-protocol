@@ -36,6 +36,14 @@ name = "self_install"
 required-features = ["test-support"]
 
 [[test]]
+name = "answerer"
+required-features = ["test-support"]
+
+[[test]]
+name = "answerer_box"
+required-features = ["test-support"]
+
+[[test]]
 name = "soak"
 required-features = ["test-support", "soak"]
 

@@ -6,39 +6,76 @@
 //! never in the usage or the documented command line.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+#[cfg(feature = "test-support")]
+use std::os::fd::AsRawFd;
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+#[cfg(feature = "test-support")]
 use std::os::unix::process::CommandExt;
+#[cfg(feature = "test-support")]
 use std::path::Path;
+use std::process::ExitStatus;
+#[cfg(feature = "test-support")]
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use super::serve::{serve, ModelRoute};
+#[cfg(feature = "test-support")]
+use super::serve::serve;
+use super::serve::ModelRoute;
 use super::snapshot::Snapshot;
-use super::wire::{self, Reply, Request, Sentence, Span};
-use super::{Bounds, Ended, Outcome};
+use super::wire::{self, FrameError, ProbeReport, Readiness, Reply, Request, Sentence, Span};
+#[cfg(feature = "test-support")]
+use super::Outcome;
+use super::{Bounds, Ended, Profile};
 
 /// The internal argument that starts the answerer mode.
 pub const ANSWERER_ARG: &str = "__answerer";
 
-/// How one question run ended, and the answerer process it ran in (already reaped).
+/// How one question run ended, and the process it ran in (already reaped).
 #[derive(Debug)]
 pub struct Run {
-    pub outcome: Outcome,
-    /// The answerer's process ID, if it was started.
+    pub outcome: super::Outcome,
+    /// The process the inbox started, if it started one: bubblewrap for the box (the
+    /// answerer runs inside it), or the answerer itself on the test-only unboxed path.
     pub pid: Option<u32>,
+    /// How that process ended. bubblewrap reports the answerer's exit code, or 128 plus
+    /// the signal that ended it.
+    pub status: Option<ExitStatus>,
+    /// Every process of the question is gone, and with them the box's scratch folder.
+    pub torn_down: bool,
 }
 
-/// Test-only switches for [`ask_with_hooks`].
-#[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Default)]
-pub struct TestHooks {
-    /// The answerer writes the descriptors it holds when it starts, before it closes any,
-    /// to this file: one line per descriptor, its number, a tab, and (on Linux) what it is.
-    pub report_fds: Option<std::path::PathBuf>,
-    /// One step of the descriptor boundary between fork and exec fails, as its system
-    /// call would.
-    pub fail: Option<BoundaryStep>,
+/// Runs one question: starts the answerer in the closed box and serves it (Decision 017,
+/// layer 2).
+///
+/// On Linux the answerer runs only inside the full profile ([`super::launch`]); when that
+/// cannot run, nothing is started and the outcome is [`super::Outcome::BoxUnavailable`].
+/// On any other system the outcome is always `BoxUnavailable`: there is no path to an
+/// answerer without its box.
+pub fn ask(
+    profile: &Profile,
+    question: &str,
+    snapshot: &Snapshot,
+    route: &mut dyn ModelRoute,
+    still_admitted: &mut dyn FnMut() -> bool,
+    bounds: &Bounds,
+) -> Run {
+    #[cfg(target_os = "linux")]
+    {
+        super::launch::ask_boxed(profile, question, snapshot, route, still_admitted, bounds)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (profile, question, snapshot, route, still_admitted, bounds);
+        Run {
+            outcome: super::Outcome::BoxUnavailable {
+                why: super::Unavailable::System,
+            },
+            pid: None,
+            status: None,
+            torn_down: true,
+        }
+    }
 }
 
 /// A step of the descriptor boundary between fork and exec.
@@ -50,25 +87,20 @@ pub enum BoundaryStep {
     ClearSocket,
 }
 
-#[cfg(feature = "test-support")]
-type Hooks = TestHooks;
-
-#[cfg(not(feature = "test-support"))]
-#[derive(Default)]
-struct Hooks {
-    _none: (),
-}
-
-/// Starts `program` as the answerer for one question and serves it.
+/// The answerer without its box, for the protocol's own tests only: never in a normal
+/// build.
 ///
-/// The child gets one end of a new socketpair, at the descriptor number named by `--fd`,
-/// and nothing else: standard input, output and error are `/dev/null`, and between fork
-/// and exec every descriptor from 3 up is made close-on-exec, then only the socket is made
-/// inheritable again; if either step fails, nothing is started. The answerer also closes
-/// any other descriptor it finds. The environment is empty and the working folder is `/`.
-/// When the question ends, for any reason, the socket is closed and the child is killed
-/// and reaped; the wall-clock limit is `bounds.total_time` from the start.
-pub fn ask(
+/// Starts `program` as the answerer with one end of a new socketpair, at the descriptor
+/// number named by `--fd`, and nothing else: standard input, output and error are
+/// `/dev/null`, and between fork and exec every descriptor from 3 up is made
+/// close-on-exec, then only the socket is made inheritable again ([`Boundary`]); if either
+/// step fails, nothing is started. The answerer also closes any other descriptor it finds.
+/// The environment is empty and the working folder is `/`. It waits for the answerer's
+/// readiness before sending anything. When the question ends, for any reason, the socket is
+/// closed and the child is killed and reaped; the wall-clock limit is `bounds.total_time`
+/// from the start.
+#[cfg(feature = "test-support")]
+pub fn ask_unboxed(
     program: &Path,
     question: &str,
     snapshot: &Snapshot,
@@ -76,18 +108,19 @@ pub fn ask(
     still_admitted: &mut dyn FnMut() -> bool,
     bounds: &Bounds,
 ) -> Run {
-    start(
+    ask_with_hooks(
         program,
         question,
         snapshot,
         route,
         still_admitted,
         bounds,
-        &Hooks::default(),
+        &super::TestHooks::default(),
     )
 }
 
-/// [`ask`], with the test-only switches of `hooks`.
+/// [`ask_unboxed`], with the test-only switches of `hooks` that apply to it: `report_fds`
+/// and `fail`.
 #[cfg(feature = "test-support")]
 pub fn ask_with_hooks(
     program: &Path,
@@ -96,7 +129,7 @@ pub fn ask_with_hooks(
     route: &mut dyn ModelRoute,
     still_admitted: &mut dyn FnMut() -> bool,
     bounds: &Bounds,
-    hooks: &TestHooks,
+    hooks: &super::TestHooks,
 ) -> Run {
     start(
         program,
@@ -109,10 +142,18 @@ pub fn ask_with_hooks(
     )
 }
 
-/// The descriptor boundary, applied in the child between fork and exec: the only
-/// descriptors that cross exec are 0, 1, 2 (set up by `Command`) and `socket`.
-struct Boundary {
-    socket: RawFd,
+/// The descriptor boundary of every process the inbox starts for an answerer, applied in
+/// the child between fork and exec: the only descriptors that cross exec are 0, 1, 2 (set
+/// up by `Command`) and the ones it keeps: the answerer's socket and, for bubblewrap, its
+/// `--info-fd` pipe and the verified program it binds (`--ro-bind-fd`, [`Boundary::binding`]).
+/// Any error fails the spawn.
+#[cfg_attr(
+    not(any(target_os = "linux", feature = "test-support")),
+    allow(dead_code)
+)]
+pub(super) struct Boundary {
+    /// The descriptors made inheritable again, the socket first; -1 for none.
+    keep: [RawFd; 3],
     /// Room for the list of the child's open descriptors, allocated before the fork.
     #[cfg(target_os = "macos")]
     list: Vec<libc::proc_fdinfo>,
@@ -120,15 +161,36 @@ struct Boundary {
     fail: Option<BoundaryStep>,
 }
 
+#[cfg_attr(
+    not(any(target_os = "linux", feature = "test-support")),
+    allow(dead_code)
+)]
 impl Boundary {
-    fn new(socket: RawFd, _hooks: &Hooks) -> io::Result<Boundary> {
+    /// A boundary that keeps `socket` (if any) and `extra` (if any).
+    pub(super) fn new(socket: Option<RawFd>, extra: Option<RawFd>) -> io::Result<Boundary> {
         Ok(Boundary {
-            socket,
+            keep: [socket.unwrap_or(-1), extra.unwrap_or(-1), -1],
             #[cfg(target_os = "macos")]
             list: fd_list_room()?,
             #[cfg(feature = "test-support")]
-            fail: _hooks.fail,
+            fail: None,
         })
+    }
+
+    /// The boundary also keeps `program`: the descriptor of the verified program, which
+    /// bubblewrap binds into the box (`--ro-bind-fd`) and closes before it starts the
+    /// answerer.
+    #[cfg(target_os = "linux")]
+    pub(super) fn binding(mut self, program: RawFd) -> Boundary {
+        self.keep[2] = program;
+        self
+    }
+
+    /// Test-only: `step` fails, as its system call would.
+    #[cfg(feature = "test-support")]
+    pub(super) fn failing(mut self, step: Option<BoundaryStep>) -> Boundary {
+        self.fail = step;
+        self
     }
 
     /// Whether a test made `step` fail.
@@ -144,17 +206,22 @@ impl Boundary {
 
     /// Runs in the child between fork and exec, so it makes only async-signal-safe system
     /// calls and allocates nothing. An error fails the spawn.
-    fn apply(&mut self) -> io::Result<()> {
+    pub(super) fn apply(&mut self) -> io::Result<()> {
         self.mark_all()?;
-        // The socket only: inheritable again.
-        let fd = if self.fails(BoundaryStep::ClearSocket) {
-            -1
-        } else {
-            self.socket
-        };
-        // SAFETY: fcntl on a descriptor number; a bad one fails with EBADF.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
-            return Err(io::Error::last_os_error());
+        // The kept descriptors only: inheritable again.
+        for (i, keep) in self.keep.into_iter().enumerate() {
+            if keep < 0 {
+                continue;
+            }
+            let fd = if i == 0 && self.fails(BoundaryStep::ClearSocket) {
+                -1
+            } else {
+                keep
+            };
+            // SAFETY: fcntl on a descriptor number; a bad one fails with EBADF.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
@@ -262,6 +329,7 @@ fn open_fds(room: &mut [libc::proc_fdinfo]) -> io::Result<&[libc::proc_fdinfo]> 
     Ok(&room[..got as usize / each])
 }
 
+#[cfg(feature = "test-support")]
 fn start(
     program: &Path,
     question: &str,
@@ -269,12 +337,15 @@ fn start(
     route: &mut dyn ModelRoute,
     still_admitted: &mut dyn FnMut() -> bool,
     bounds: &Bounds,
-    hooks: &Hooks,
+    hooks: &super::TestHooks,
 ) -> Run {
-    let deadline = Instant::now() + bounds.total_time;
+    let started = Instant::now();
+    let deadline = started + bounds.total_time;
     let ended = |why| Run {
         outcome: Outcome::Ended(why),
         pid: None,
+        status: None,
+        torn_down: true,
     };
     // Both ends are close-on-exec; between fork and exec, every descriptor of the child
     // from 3 up is made close-on-exec, then only its copy of its own end inheritable.
@@ -295,13 +366,13 @@ fn start(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(feature = "test-support")]
     if let Some(report) = &hooks.report_fds {
         command.arg("--report-fds").arg(report);
     }
-    let Ok(mut boundary) = Boundary::new(fd, hooks) else {
+    let Ok(boundary) = Boundary::new(Some(fd), None) else {
         return ended(Ended::StartFailed);
     };
+    let mut boundary = boundary.failing(hooks.fail);
     // SAFETY: the closure runs in the child between fork and exec; Boundary::apply makes
     // only async-signal-safe system calls and writes only memory it owns, allocated
     // before the fork.
@@ -315,58 +386,263 @@ fn start(
         Err(_) => return ended(Ended::StartFailed),
     };
     let pid = child.id();
-    let outcome = serve(
-        &mut ours,
-        question,
-        snapshot,
-        route,
-        still_admitted,
-        bounds,
-        deadline,
-    );
+    let ready_by = deadline.min(started + bounds.ready_time);
+    let outcome = match await_ready(&mut ours, ready_by) {
+        Err(why) => Outcome::Ended(why),
+        // Unboxed, the answerer is given no probes and must report none.
+        Ok(Some(_)) => Outcome::Ended(Ended::ReadyMalformed),
+        Ok(None) => serve(
+            &mut ours,
+            question,
+            snapshot,
+            route,
+            still_admitted,
+            bounds,
+            deadline,
+        ),
+    };
     drop(ours);
     // One process per question: whatever happened, it does not outlive the question. A
     // child that has already exited is only reaped.
     let _ = child.kill();
-    let _ = child.wait();
+    let status = child.wait().ok();
     Run {
         outcome,
         pid: Some(pid),
+        status,
+        torn_down: status.is_some(),
     }
 }
 
-/// The answerer's internal mode: `args` are what follows [`ANSWERER_ARG`], exactly
-/// `--fd <n>`. It closes every descriptor except 0, 1, 2 and `n`, refuses to run unless
-/// `n` is a Unix stream socket, then runs the answerer loop on it.
-pub fn run_answerer(args: &[String]) -> Result<(), String> {
-    let (n, _report) = match args {
-        [flag, n] if flag == "--fd" => (n, None::<&String>),
-        #[cfg(feature = "test-support")]
-        [flag, n, report_flag, report] if flag == "--fd" && report_flag == "--report-fds" => {
-            (n, Some(report))
+/// Waits until `deadline` for the answerer's first frame, which must be its readiness.
+/// Nothing is sent before it. Returns the probes it reported.
+///
+/// The stream is made nonblocking and the frame is read by the one `deadline`, however it
+/// trickles in ([`wire::read_frame_by`]).
+pub(super) fn await_ready(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<Option<ProbeReport>, Ended> {
+    if Instant::now() >= deadline {
+        return Err(Ended::ReadyTimedOut);
+    }
+    stream
+        .set_nonblocking(true)
+        .map_err(|_| Ended::ReadyMissing)?;
+    let body = match wire::read_frame_by(stream, deadline) {
+        Ok(body) => body,
+        Err(FrameError::TimedOut) => return Err(Ended::ReadyTimedOut),
+        Err(FrameError::Oversized) => return Err(Ended::ReadyMalformed),
+        Err(FrameError::Closed | FrameError::Truncated | FrameError::Io(_)) => {
+            return Err(Ended::ReadyMissing)
         }
-        _ => return Err("usage: __answerer --fd <n>".into()),
     };
-    let fd = n
-        .parse::<RawFd>()
-        .ok()
-        .filter(|v| *v > 2 && v.to_string() == *n)
-        .ok_or("--fd needs a descriptor number above 2")?;
+    match serde_json::from_slice::<Readiness>(&body) {
+        Ok(Readiness::Ready { probes }) => Ok(probes),
+        Err(_) => Err(Ended::ReadyMalformed),
+    }
+}
+
+/// Where the box's scratch folder is, inside the box.
+pub(super) const BOX_SCRATCH: &str = "/scratch";
+/// Where the answerer's program is, inside the box.
+#[cfg(target_os = "linux")]
+pub(super) const BOX_PROGRAM: &str = "/answerer";
+
+/// The answerer's arguments.
+#[derive(Debug, Default)]
+struct Args {
+    /// The socket; `None` in the check mode.
+    fd: Option<RawFd>,
+    /// `--check`: confine, then exit 0, with no socket and no question. The inbox runs
+    /// it to learn whether the full profile can run here.
+    check: bool,
+    scratch: Option<String>,
+    canary: Option<String>,
+    write_dir: Option<String>,
+    loopback: Option<u16>,
+    exec: Option<String>,
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    tests: Vec<String>,
+    /// Test-only `--report-fds <file>`: the descriptors held at the first instruction.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    report_fds: Option<String>,
+}
+
+const USAGE: &str = "usage: __answerer (--fd <n> | --check) [--scratch <dir>] \
+[--canary <file> --write-dir <dir> --loopback <port> --exec <program>]";
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut a = Args::default();
+    let rest = match args {
+        [flag, n, rest @ ..] if flag == "--fd" => {
+            a.fd = Some(
+                n.parse::<RawFd>()
+                    .ok()
+                    .filter(|v| *v > 2 && v.to_string() == *n)
+                    .ok_or("--fd needs a descriptor number above 2")?,
+            );
+            rest
+        }
+        [flag, rest @ ..] if flag == "--check" => {
+            a.check = true;
+            rest
+        }
+        _ => return Err(USAGE.into()),
+    };
+    if rest.len() % 2 != 0 {
+        return Err(USAGE.into());
+    }
+    for pair in rest.chunks(2) {
+        let (key, value) = (pair[0].as_str(), pair[1].clone());
+        let once = |slot: &mut Option<String>| {
+            if slot.replace(value.clone()).is_some() {
+                return Err(format!("{key} is given twice"));
+            }
+            Ok(())
+        };
+        match key {
+            "--scratch" => once(&mut a.scratch)?,
+            "--canary" => once(&mut a.canary)?,
+            "--write-dir" => once(&mut a.write_dir)?,
+            "--exec" => once(&mut a.exec)?,
+            "--loopback" => {
+                let port = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0 && p.to_string() == value)
+                    .ok_or("--loopback needs a port")?;
+                if a.loopback.replace(port).is_some() {
+                    return Err("--loopback is given twice".into());
+                }
+            }
+            #[cfg(feature = "test-support")]
+            "--test" => a.tests.push(value),
+            #[cfg(feature = "test-support")]
+            "--report-fds" => once(&mut a.report_fds)?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let probes = [
+        a.canary.is_some(),
+        a.write_dir.is_some(),
+        a.loopback.is_some(),
+        a.exec.is_some(),
+    ];
+    if probes.iter().any(|p| *p) && !probes.iter().all(|p| *p) {
+        return Err("the probes need --canary, --write-dir, --loopback and --exec".into());
+    }
+    if a.check && probes[0] {
+        return Err(USAGE.into());
+    }
+    Ok(a)
+}
+
+/// The answerer's internal mode: `args` are what follows [`ANSWERER_ARG`]. It closes every
+/// descriptor except 0, 1, 2 and the socket, refuses to run unless that is a Unix stream
+/// socket, confines itself and runs the probes (on Linux), reports ready, and only then
+/// reads the question and runs the answerer loop.
+pub fn run_answerer(args: &[String]) -> Result<(), String> {
+    let a = parse(args)?;
     #[cfg(feature = "test-support")]
-    if let Some(report) = _report {
+    if let Some(report) = &a.report_fds {
         report_fds(Path::new(report))?;
     }
-    close_others(fd)?;
-    check_socket(fd)?;
-    // SAFETY: `fd` is open (check_socket) and nothing else in this process owns it.
-    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
-    // Not inherited by anything this process could start; if that cannot be made so,
-    // the answerer does not run.
-    // SAFETY: plain fcntl on an open descriptor.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-        return Err("could not make the socket close-on-exec".into());
+    #[cfg(feature = "test-support")]
+    let mut acts = super::testacts::Acts::parse(&a.tests)?;
+    #[cfg(feature = "test-support")]
+    acts.at_start();
+    // With no socket (the check mode), "keep" a number no descriptor can have.
+    close_others(a.fd.unwrap_or(RawFd::MAX))?;
+    let mut stream = match a.fd {
+        Some(fd) => {
+            check_socket(fd)?;
+            // SAFETY: `fd` is open (check_socket) and nothing else in this process owns it.
+            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            // Not inherited by anything this process could start; if that cannot be made
+            // so, the answerer does not run.
+            // SAFETY: plain fcntl on an open descriptor.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err("could not make the socket close-on-exec".into());
+            }
+            Some(stream)
+        }
+        None => None,
+    };
+    #[cfg(feature = "test-support")]
+    let skip_landlock = acts.skip_landlock;
+    #[cfg(not(feature = "test-support"))]
+    let skip_landlock = false;
+    #[cfg(target_os = "linux")]
+    let mut probes = {
+        use super::confine;
+        confine::no_new_privs()?;
+        if !skip_landlock {
+            confine::landlock(a.scratch.as_deref())?;
+        }
+        let targets = match (&a.canary, &a.write_dir, a.loopback, &a.exec) {
+            (Some(canary), Some(write_dir), Some(loopback), Some(exec)) => {
+                Some(confine::ProbeTargets {
+                    canary: canary.clone(),
+                    write_dir: write_dir.clone(),
+                    loopback,
+                    exec: exec.clone(),
+                })
+            }
+            _ => None,
+        };
+        let mut report = targets.as_ref().map(confine::probe_before_filter);
+        #[cfg(feature = "test-support")]
+        acts.before_filter();
+        confine::install(&confine::worker_filter())?;
+        if let Some(r) = report.as_mut() {
+            r.socket = confine::probe_socket();
+        }
+        confine::install(&confine::seal_filter())?;
+        report
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut probes: Option<ProbeReport> = {
+        let _ = skip_landlock;
+        #[cfg(feature = "test-support")]
+        acts.before_filter();
+        None
+    };
+    #[cfg(feature = "test-support")]
+    acts.fake(&mut probes);
+    let Some(mut stream) = stream.take() else {
+        // The check mode: confined, nothing more to do.
+        return Ok(());
+    };
+    #[cfg(feature = "test-support")]
+    if let Some(done) = acts.instead_of_ready(&mut stream) {
+        return done;
     }
-    answer_loop(&mut stream)
+    let ready = Readiness::Ready {
+        probes: probes.take(),
+    };
+    wire::write_frame(&mut stream, &ready.to_bytes()).map_err(|_| "the inbox is gone")?;
+    let question = match receive(&mut stream)? {
+        Reply::Question { text } => text,
+        _ => return Err("the inbox did not send the question first".into()),
+    };
+    #[cfg(feature = "test-support")]
+    if let Some(report) = acts.after_question() {
+        return send(
+            &mut stream,
+            &Request::Answer {
+                sentences: vec![Sentence {
+                    text: report,
+                    cites: vec![Span {
+                        entry: 0,
+                        first: 1,
+                        last: 1,
+                    }],
+                }],
+            },
+        );
+    }
+    answer_loop(&mut stream, &question)
 }
 
 /// Test-only: writes the descriptors this process holds, before it closes any.
@@ -569,16 +845,12 @@ fn words_of(question: &str) -> Vec<String> {
 /// The answerer for this layer: deterministic, with no model of its own. It lists the
 /// snapshot, searches the question's words, consults the model about the best spans, and
 /// answers with those spans quoted and cited.
-fn answer_loop(stream: &mut UnixStream) -> Result<(), String> {
-    let question = match receive(stream)? {
-        Reply::Question { text } => text,
-        _ => return Err("the inbox did not send the question first".into()),
-    };
+fn answer_loop(stream: &mut UnixStream, question: &str) -> Result<(), String> {
     send(stream, &Request::List {})?;
     let Reply::List { .. } = receive(stream)? else {
         return Err("the inbox did not list the snapshot".into());
     };
-    let words = words_of(&question);
+    let words = words_of(question);
     let mut spans: Vec<Span> = Vec::new();
     if !words.is_empty() {
         send(stream, &Request::Search { words })?;

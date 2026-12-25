@@ -75,6 +75,11 @@ jobs:
       - name: Agent build and tests on that commit (scripts/rust-check.sh)
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Ubuntu 22.04's bubblewrap is 0.6.1, older than the 0.8 the closed answerer box
+          # needs (--disable-userns): here each box test asserts that exact refusal, with
+          # nothing started, instead of running the box (tests/answerer_box.rs,
+          # require_box). The box itself is proven by CI on the newer image.
+          AIP_BOX_EXPECT: unavailable:bubblewrap-too-old
         run: scripts/rust-check.sh
 
       - name: Linux release program checks (scripts/linux-release-check.sh)
