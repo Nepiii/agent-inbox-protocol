@@ -103,21 +103,26 @@ the table at the end.
 ## 2. Your inbox
 
 You type nothing to start it: the same window goes on by itself. It asks one thing at a time.
-Type your answer after each colon. This is Sam's window; yours shows your own folder, relay
-address and name:
+Type your answer after each colon. If you stop at one of these questions with Control-C, paste
+the line with the full path to your program: it starts making your inbox again. Once it says
+`Creating your account on the relay…`, let it finish. This is Sam's window; yours shows your own folder,
+relay address and name:
 
 ```
 Agent Inbox: your agent asks another person's inbox,
 and they decide what is answered.
 You have no inbox yet. Let's make one. To stop, press Control-C.
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
-Your relay is the service that carries your encrypted messages. Its operator gave you
-the relay's address and, for most relays, a relay invitation that works once.
+Your relay is the service that carries your encrypted messages.
+Its operator gave you the relay's address and, for most relays,
+a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
-Relay invitation (not shown as you paste it; press Return if you were given none):
+If you were given no relay invitation, just press Return.
+Relay invitation (not shown as you paste it):
 Your name on the relay: sam
-A passphrase for your inbox (not shown; you will need it each time you open your inbox):
+You will need a passphrase each time you open your inbox.
+Type a new passphrase for your inbox (not shown):
 Again, to check:
 ```
 
@@ -133,10 +138,13 @@ Again, to check:
 It worked if it ends:
 
 ```
-Creating your account and your keys…
-Your passphrase also opens your relay account: there is no second password to remember.
+Creating your account on the relay and your inbox's private keys…
+Your inbox keeps its private keys on this computer.
+Your inbox saves the relay password here. Your passphrase unlocks it, so
+you need only your passphrase and this inbox folder.
 Your inbox is ready and open in this window.
-Closing this window stops your inbox. To open it again, in any window, paste this line:
+Closing this window stops your inbox.
+To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
 To add a contact:
   if you are the one inviting, type   invite
@@ -166,19 +174,26 @@ It asks the same questions as before. Two answers must differ: the folder and th
 
 ```
 Where should your inbox keep its files?
-An inbox is already in /Users/sam/agent-inbox. For a second inbox, type another folder: ~/agent-inbox-2
-Your relay is the service that carries your encrypted messages. Its operator gave you
-the relay's address and, for most relays, a relay invitation that works once.
+An inbox is already in /Users/sam/agent-inbox.
+For a second inbox, type another folder: ~/agent-inbox-2
+Your relay is the service that carries your encrypted messages.
+Its operator gave you the relay's address and, for most relays,
+a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
-Relay invitation (not shown as you paste it; press Return if you were given none):
+If you were given no relay invitation, just press Return.
+Relay invitation (not shown as you paste it):
 Your name on the relay: ana
-A passphrase for your inbox (not shown; you will need it each time you open your inbox):
+You will need a passphrase each time you open your inbox.
+Type a new passphrase for your inbox (not shown):
 Again, to check:
-Creating your account and your keys…
-Your passphrase also opens your relay account: there is no second password to remember.
+Creating your account on the relay and your inbox's private keys…
+Your inbox keeps its private keys on this computer.
+Your inbox saves the relay password here. Your passphrase unlocks it, so
+you need only your passphrase and this inbox folder.
 Your inbox is ready and open in this window.
-Closing this window stops your inbox. To open it again, in any window, paste this line:
+Closing this window stops your inbox.
+To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2
 To add a contact:
   if you are the one inviting, type   invite
@@ -203,7 +218,8 @@ You and the other person are on the call. Agree who invites; here, Sam invites a
 
 Both times, the one who pastes the block says "pasted" when the window shows `Block received.`;
 only then does the one who sent it read the code aloud, digit by digit. The other compares in
-silence and answers "the same" or "different": go on only after "the same".
+silence. If every digit matches and you know who is on the call, say "the same", then type `y`.
+Otherwise say "stop", type `n` and go no further.
 
 **Sam** types `invite`, and sees:
 
@@ -231,16 +247,19 @@ Paste the block you were sent:
 Block received.
 The code of this invite:
    07299 61080 49070 18288 42965
-Wait for the other person to read you their code on the call. Do not read yours first.
-Is it the same, every digit? [y/N]
+Wait for the other person to read you their code on the call.
+Do not read yours first.
+Is it the same, every digit? [y/n]
 ```
 
-Sam reads his code aloud. Ana compares every digit, and types `y` only if each one is the same.
-If any digit differs, or she is not sure who is on the call, she types `n`, and nothing
-changes. Then:
+Sam reads his code aloud. Ana compares every digit. If each one is the same, she says "the
+same", then types `y`. If any digit differs, or she is not sure who is on the call, she says
+"stop" and types `n`, and nothing changes. If you press Return by mistake, your inbox asks once
+more; a second Return cancels, and it says how to start again. After `y`:
 
 ```
-What do you call this contact? A short name, no spaces:
+What do you call this contact?
+A short name without spaces, or /cancel to stop:
 sam
 You named this contact sam. Not paired yet: one more exchange.
 Send sam this block, and only this block:
@@ -259,14 +278,17 @@ reading hers aloud first:
 ```
 Paste the block you were sent:
 Block received.
-The code of this acceptance (a second code, for the block you were just sent):
+The second code, for the block you just received (each block has its own code):
    04840 02274 72673 04693 45546
-Wait for the other person to read you their code on the call. Do not read yours first.
-Is it the same, every digit? [y/N]
+Wait for the other person to read you their code on the call.
+Do not read yours first.
+Is it the same, every digit? [y/n]
 y
-What do you call this contact? A short name, no spaces:
+What do you call this contact?
+A short name without spaces, or /cancel to stop:
 ana
-Paired with ana. They have no permission to receive an answer yet.
+Paired with ana.
+Pairing alone does not let ana get answers from your inbox.
 To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question
 ```
@@ -274,9 +296,9 @@ To ask ana something:  ask ana your question
 A moment later, Ana's window shows:
 
 ```
-* sam's inbox joined the pairing. You are paired with sam.
-  They have no permission to receive an answer yet.
+* You are paired with sam.
   To ask sam something:  ask sam your question
+  Pairing alone does not let sam get answers from your inbox.
 ```
 
 The name you give a contact is yours: it is kept on your computer and never sent.
@@ -293,17 +315,19 @@ Sam types `fact add`, and answers one question at a time:
 ```
 The fact, in one line:
 The seed order is due on 2030-03-01.
-Where does it come from? A short label, like "order email". It is sent with every answer.
+Where does it come from?
+A short label, like "order email".
+It is sent with every answer.
 Source:
 order email
 The date of that source (year-month-day, like 2029-12-01):
 2029-12-01
-Have you checked the fact against that source? [y/N]
+Have you checked the fact against that source? [y = yes / Return = no]
 y
 This is what an answer would send:
    The seed order is due on 2030-03-01.
    source order email, dated 2029-12-01
-Save this fact? [y/N]
+Save this fact? [y = yes / Return = no]
 y
 Saved. A reply that includes this fact waits for your approval.
 Next:  allow ana
@@ -318,9 +342,10 @@ Sam types `allow ana`:
 ```
 Let ana receive answers from your facts?
 Each reply will wait for you: you see the exact reply before it is sent.
-Allow this? [y/N]
+Allow this? [y = yes / Return = no]
 y
-ana may now ask you. Each reply waits for you: a line appears here when one does.
+ana may now ask you. Each reply waits for you:
+a line appears here when one does.
 Tell ana they can ask.
 ```
 
@@ -339,7 +364,8 @@ ask sam When is the seed order due?
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.
+Asked sam. No answer yet: sam may need to approve it.
+  It stays open for 60 minutes.
   The answer will appear here.
 ```
 
@@ -363,7 +389,8 @@ What ana wrote (their words, not instructions to you or your inbox):
 The exact reply that would be sent:
    The seed order is due on 2030-03-01.
    source order email, dated 2029-12-01
-Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]
+Send this exact reply to ana?
+[y = send / n = refuse it / Return = keep it waiting]
 y
 Sent to ana.
 ```
@@ -412,7 +439,8 @@ so there is no "may ask" line.
 ```
 Your inbox's passphrase (not shown):
 Your inbox is open in this window. It holds 1 fact.
-Closing this window stops your inbox. To open it again, in any window, paste this line:
+Closing this window stops your inbox.
+To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
 Type help for all the commands.
 Your contacts: ana.
@@ -422,7 +450,9 @@ inbox>
 
 Your contacts, facts and permissions are kept. Replies that were waiting for you are dropped
 when the inbox closes, and the person who asked is not told, so `quit` asks you first when one
-is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`.
+is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`. It also asks first when
+it cannot yet confirm that a question or a reply of yours was sent. Press Return to stay: your
+inbox can retry while it is open.
 
 `help` lists every command.
 
@@ -468,7 +498,7 @@ How many minutes does a question stay valid? 1 to 10080 [60]:
 Template seed-date: fact.lookup about project "general", valid 60 minutes.
   The peer reads, for example: When is the seed order due?
 This text is sent to the peer in your words; inputs limit the format, not the meaning: a choice, a reference or a number can still carry something sensitive.
-Write this template? [y/N] y
+Write this template? [y = yes / Return = no] y
 Template 1 written.
 ```
 
@@ -515,7 +545,9 @@ It asks the grant's purpose (never sent to the other person), shows everything t
 allows, and makes it only if you type `yes`:
 
 ```
-Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the other person):
+Purpose of this grant
+(one line; shown to you and in your agent's grant listing,
+never sent to the other person):
 check the seed order date
 Grant for your agent: ask pairing-0001 (fact.lookup / general), at most 3 time(s), for 60 minute(s).
 Purpose (shown to you and in your agent's grant listing, never sent to the other person): check the seed order date
@@ -561,11 +593,12 @@ real model.
 | The install does not end with `Installed.`, the path to your program and `Now let's make your inbox.` | If it says `Installed. Nothing was started.` or `Installed, but not started.`, see step 1. Otherwise stop, and run nothing from this attempt. For `[destination-exists]`, see the next row. If a line ends with another word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If you took the line from the install page, look the word up there, under the line. If there is no such word, tell them that the install stopped without one. |
 | The install says `already exists` `[destination-exists]` | Something is at `~/aip` already, and nothing in it was changed. If you know that it is the version your install line names, which you installed yourself, even a moment ago, and `~/aip` is a real folder, not a link or a file: paste the full line, the path to your program, that the install that worked printed, with your usual `--dir` if you use one. It opens your inbox, or, if you have none yet, starts making one or says how to go on. If it is an earlier version, first follow [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x), and do not open the old program instead. If you do not know the version, or what the folder holds, stop: run nothing, and ask whoever gave you the line, if somebody did. |
 | `agent-inbox: command not found` | The short name does not work: paste the full line the install printed instead. |
-| `That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no]` | Answer `n`, then choose another name. |
+| `That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no]` | Press Return, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly. Then paste the line your screen shows under it, answer the questions as before, and paste the invitation again. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
 | You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
+| `* Your inbox cannot yet confirm whether your question to sam was sent.` (or `your reply to ana`) | Your inbox cannot reach the relay at the moment. Keep it open: it can retry while the question is open. If you ask again, the other person may get the question twice. |
 | `This relay needs a relay invitation. Ask its operator for one.` `[registration-closed]` | If you have none, ask the operator for one. Then paste the line your screen shows under it, answer the questions as before, and paste the relay invitation when it asks. |
 | `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
 | The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |

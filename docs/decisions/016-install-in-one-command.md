@@ -75,8 +75,10 @@ POSIX shell script, reviewed with each release and kept in the repository (`scri
   after a verified attestation; otherwise "Matches the SHA-256 pinned in the authenticated
   installer for <tag>", never claiming an attestation. A failed check stops with one line naming
   it, in square brackets, and "nothing was installed". One refusal says more (from v0.2.1): when
-  `~/aip` is a real folder already, two more lines say that an earlier install is opened with the
-  line it printed. They name no path and claim nothing about what is in the folder.
+  `~/aip` is a real folder already, four more lines say that this same version, if the person
+  knows that is what it is, is opened with the line its install printed; that an older one is
+  upgraded first; and to run nothing if unsure. They name no path and claim nothing about what is
+  in the folder.
 
 **3. The verified program installs itself.** The guarantees today's `install-release.py` gives
 (every folder above the destination owned by the person or root and writable by no one else, by
