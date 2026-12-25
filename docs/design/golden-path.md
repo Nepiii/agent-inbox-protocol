@@ -292,7 +292,8 @@ Do not read yours first.
 Is it the same, every digit? [y/n] y
 What do you call this contact?
 A short name without spaces, or /cancel to stop: ana
-Paired with ana. Pairing alone does not let ana get answers from your inbox.
+Paired with ana.
+Pairing alone does not let ana get answers from your inbox.
 To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question
 ```
@@ -548,7 +549,8 @@ To let ana ask, with each reply waiting for you:
 when Sam had not allowed ana at all; and
 
 ```
-Nothing was allowed, and nothing changed. Some replies to ana can still go out without asking you.
+Nothing was allowed, and nothing changed.
+Some replies to ana can still go out without asking you.
 Type  rules  to see which permissions are in force.
 ```
 
