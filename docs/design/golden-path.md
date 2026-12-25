@@ -119,20 +119,24 @@ Sees, one question at a time, and types the part after each colon:
 
 ```
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
-Your relay is the service that carries your encrypted messages. Its operator gave you
-the relay's address and, for most relays, a relay invitation that works once.
+Your relay is the service that carries your encrypted messages.
+Its operator gave you the relay's address and, for most relays,
+a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
-Relay invitation (not shown as you paste it; press Return if you were given none):
+If you were given no relay invitation, just press Return.
+Relay invitation (not shown as you paste it):
 Your name on the relay: sam
-A passphrase for your inbox (not shown; you will need it each time you open your inbox):
+You will need a passphrase each time you open your inbox.
+Type a new passphrase for your inbox (not shown):
 Again, to check:
 Creating your account on the relay and your inbox's private keys…
 Your inbox keeps its private keys on this computer.
 Your inbox saves the relay password here. Your passphrase unlocks it, so
 you need only your passphrase and this inbox folder.
 Your inbox is ready and open in this window.
-Closing this window stops your inbox. To open it again, in any window, paste this line:
+Closing this window stops your inbox.
+To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
 
 To add a contact:
@@ -197,12 +201,14 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   asked is not told:
 
   ```
-  A reply to ana is waiting and will be dropped; ana will not be told.
+  A reply to ana is waiting and will be dropped;
+    ana will not be told.
     Review it first, or quit anyway? [y = quit / Return = stay]
   ```
 
   With several, the first line counts them and names the contacts
-  (`2 replies to ana are waiting and will be dropped; ana will not be told.`). The question
+  (`2 replies to ana are waiting and will be dropped;
+    ana will not be told.`). The question
   is asked only when `quit` is typed. A closed window, or the end of input, stops the inbox
   at once, since nothing can be asked then.
 - **Opening it again, as the program prints it from v0.2.1:**
@@ -210,7 +216,8 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   ```
   Your inbox's passphrase (not shown):
   Your inbox is open in this window. It holds 1 fact.
-  Closing this window stops your inbox. To open it again, in any window, paste this line:
+  Closing this window stops your inbox.
+  To open it again, in any window, paste this line:
     /Users/sam/aip/agent-inbox
   Type help for all the commands.
   Your contacts: ana.
@@ -251,10 +258,13 @@ She pastes it, and sees:
 ```
 The code of this invite:
    41207 88310 05592 77146 30981
-Wait for the other person to read you their code on the call. Do not read yours first.
+Wait for the other person to read you their code on the call.
+Do not read yours first.
 Is it the same, every digit? [y/n] y
-(If any digit differs, or you are not sure who is on the call, answer n and stop.)
-What do you call this contact? sam
+(If any digit differs, or you are not sure who is on the call,
+answer n and stop.)
+What do you call this contact?
+A short name, no spaces: sam
 You named this contact sam. Not paired yet: one more exchange.
 
 Send sam this block, and only this block:
@@ -278,9 +288,11 @@ He pastes it, and sees:
 ```
 The second code, for the block you just received (each block has its own code):
    63310 20954 71188 04426 59017
-Wait for the other person to read you their code on the call. Do not read yours first.
+Wait for the other person to read you their code on the call.
+Do not read yours first.
 Is it the same, every digit? [y/n] y
-What do you call this contact? ana
+What do you call this contact?
+A short name, no spaces: ana
 Paired with ana. Pairing alone does not let ana get answers from your inbox.
 To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question
@@ -323,7 +335,9 @@ Sam types `fact add`, and sees and answers:
 
 ```
 The fact, in one line: The seed order is due on 2030-03-01.
-Where does it come from? A short label, like "order email". It is sent with every answer.
+Where does it come from?
+A short label, like "order email".
+It is sent with every answer.
 Source: order email
 The date of that source (year-month-day, like 2029-12-01): 2029-12-01
 Have you checked the fact against that source? [y = yes / Return = no] y
@@ -341,7 +355,8 @@ Sam types `allow ana`, and sees:
 Let ana receive answers from your facts?
 Each reply will wait for you: you see the exact reply before it is sent.
 Allow this? [y = yes / Return = no] y
-ana may now ask you. Each reply waits for you: a line appears here when one does.
+ana may now ask you. Each reply waits for you:
+a line appears here when one does.
 Tell ana they can ask.
 ```
 
@@ -374,7 +389,8 @@ ask sam When is the seed order due?
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.
+Asked sam. No answer yet: sam may need to approve it.
+  It stays open for 60 minutes.
   The answer will appear here.
 inbox>
 ```
@@ -399,7 +415,8 @@ If no answer comes before the question's time is over, Ana's window says so, and
 about why (not opened, not approved and closed look the same to her, and should):
 
 ```
-* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).
+* Your question to sam "When is the seed order due?" got no answer before
+  its time ran out (60 minutes).
   Ask again if you still need it.
 ```
 
@@ -408,7 +425,8 @@ what to do, without the question's words, which he was never asked to review:
 
 ```
 * A question from ana was refused: you have not allowed ana to get answers.
-  To allow it, with each reply waiting for you:  allow ana
+  To allow it, with each reply waiting for you:
+    allow ana
 ```
 
 - The prompt waits for a command's own line ("Asked sam…", and in step 6 "Sent to ana."), for
@@ -446,7 +464,8 @@ The exact reply that would be sent:
    The seed order is due on 2030-03-01.
    source order email, dated 2029-12-01
 
-Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting] y
+Send this exact reply to ana?
+[y = send / n = refuse it / Return = keep it waiting] y
 Sent to ana.
 ```
 
@@ -498,9 +517,11 @@ These are the only facts it could receive, each with the source details shown:
       source order email, dated 2029-12-01
 That is all of it: 1 fact.
 
-Replies with these facts can go out without asking you again, as often as ana asks.
-Only these facts, as shown. A fact you add or change later waits for you, as now, until you
-allow it here again.
+Replies with these facts can go out without asking you again,
+as often as ana asks.
+Only these facts, as shown.
+A fact you add or change later waits for you, as now,
+until you allow it here again.
 To go back to reviewing each reply:  allow ana
 
 Type y to allow automatic replies for these facts.
@@ -521,13 +542,15 @@ when each reply to ana already waited for Sam;
 
 ```
 Nothing was allowed. ana still gets no answers from you.
-To let ana ask, with each reply waiting for you:  allow ana
+To let ana ask, with each reply waiting for you:
+  allow ana
 ```
 
 when Sam had not allowed ana at all; and
 
 ```
-Nothing was allowed, and nothing changed. Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.
+Nothing was allowed, and nothing changed. Some replies to ana can still go out without asking you.
+Type  rules  to see which permissions are in force.
 ```
 
 when some replies to ana could already go out this way.
