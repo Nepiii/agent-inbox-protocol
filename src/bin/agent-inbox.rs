@@ -679,11 +679,11 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 // The account exists (Decision 009, 2b): nothing is registered, the login
                 // is for exactly the ID the person gave, and a refusal says itself what
                 // became of the device it logged in.
-                eprintln!("Logging in to your account and making your keys…");
+                eprintln!("{}\n{}", cli::LOGGING_IN_LINE, cli::KEYS_HERE_LINE);
                 let relay = cli::system_relay(&relay)?;
                 cli::init_existing_account(&dir, &relay, &account, &mut answers, true).await?;
             } else {
-                eprintln!("Creating your account and your keys…");
+                eprintln!("{}\n{}", cli::CREATING_LINE, cli::KEYS_HERE_LINE);
                 cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
                     .await
                     .map_err(|Failure(why, exit, code)| {

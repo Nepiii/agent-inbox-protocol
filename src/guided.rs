@@ -733,7 +733,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
             n + 1,
             describe_rule(&rules[n], &peers)
         ));
-        if !yes(io, "Replace it? [y/N] ")? {
+        if !yes(io, "Replace it? [y = yes / Return = no] ")? {
             return nothing(io);
         }
     }
@@ -742,13 +742,19 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
         rule.require_reviewed = true;
         if yes(
             io,
-            "Also answer automatically from facts you have NOT checked against their source? [y/N] ",
+            "Also answer automatically from facts you have NOT checked against their source? [y = yes / Return = no] ",
         )? {
             rule.require_reviewed = false;
         }
         show_disclosure(io, &rule, &peers, &facts);
-        if !yes(io, "Let answers to this peer leave without you? [y/N] ")? {
-            if !yes(io, "Write it as needs-approval instead? [y/N] ")? {
+        if !yes(
+            io,
+            "Let answers to this peer leave without you? [y = yes / Return = no] ",
+        )? {
+            if !yes(
+                io,
+                "Write it as needs-approval instead? [y = yes / Return = no] ",
+            )? {
                 return nothing(io);
             }
             rule.decision = Decision::NeedsApproval;
@@ -757,7 +763,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
     }
 
     io.say(&format!("The rule: {}.", describe_rule(&rule, &peers)));
-    if !yes(io, "Write this rule? [y/N] ")? {
+    if !yes(io, "Write this rule? [y = yes / Return = no] ")? {
         return nothing(io);
     }
 
@@ -909,7 +915,7 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
     };
     let reviewed = yes(
         io,
-        "Have you checked this statement against its source? [y/N] ",
+        "Have you checked this statement against its source? [y = yes / Return = no] ",
     )?;
     let synonyms: Vec<String> = loop {
         let answer = ask(
@@ -989,10 +995,10 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
             peer_name(&r.peer, &peers)
         ));
     }
-    if !automatic.is_empty() && !yes(io, "Continue? [y/N] ")? {
+    if !automatic.is_empty() && !yes(io, "Continue? [y = yes / Return = no] ")? {
         return nothing(io);
     }
-    if !yes(io, "Write this fact? [y/N] ")? {
+    if !yes(io, "Write this fact? [y = yes / Return = no] ")? {
         return nothing(io);
     }
 
@@ -1259,7 +1265,7 @@ pub fn template_add(dir: &Path, io: &mut dyn SetupIo) -> Result<(), Failure> {
         for line in describe_template(n + 1, &current) {
             io.say(&line);
         }
-        if !yes(io, "Replace it? [y/N] ")? {
+        if !yes(io, "Replace it? [y = yes / Return = no] ")? {
             return nothing(io);
         }
     }
@@ -1340,7 +1346,7 @@ pub fn template_add(dir: &Path, io: &mut dyn SetupIo) -> Result<(), Failure> {
         ));
     }
     io.say("This text is sent to the peer in your words; inputs limit the format, not the meaning: a choice, a reference or a number can still carry something sensitive.");
-    if !yes(io, "Write this template? [y/N] ")? {
+    if !yes(io, "Write this template? [y = yes / Return = no] ")? {
         return nothing(io);
     }
 
@@ -1506,7 +1512,10 @@ pub fn rule_remove(
         index + 1,
         describe_rule(&rules[index], &peers)
     ));
-    if !yes(io, &format!("Remove rule {}? [y/N] ", index + 1))? {
+    if !yes(
+        io,
+        &format!("Remove rule {}? [y = yes / Return = no] ", index + 1),
+    )? {
         return nothing(io);
     }
     if read_snapshot(dir, RULES)? != before {
@@ -1538,7 +1547,10 @@ pub fn fact_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), Fail
             index + 1
         )),
     }
-    if !yes(io, &format!("Remove entry {}? [y/N] ", index + 1))? {
+    if !yes(
+        io,
+        &format!("Remove entry {}? [y = yes / Return = no] ", index + 1),
+    )? {
         return nothing(io);
     }
     if read_snapshot(dir, FACTS)? != before {
@@ -1588,7 +1600,10 @@ pub fn template_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), 
             None
         }
     };
-    if !yes(io, &format!("Remove entry {}? [y/N] ", index + 1))? {
+    if !yes(
+        io,
+        &format!("Remove entry {}? [y = yes / Return = no] ", index + 1),
+    )? {
         return nothing(io);
     }
     if read_snapshot(dir, TEMPLATES)? != before {
