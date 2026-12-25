@@ -1,5 +1,5 @@
 """The guide's step 1 (docs/guide/start.md) says what the installer says, and the install page's
-short way (docs/install.md) installs only what it pins.
+lines (docs/install.md) run only the installer they pin.
 
 Step 1 is the one-command installer's (scripts/install.sh, Decision 016). Words written by hand
 on a page drift from what the program prints, so:
@@ -9,13 +9,17 @@ on a page drift from what the program prints, so:
 - the page says when to go on (Installed. and the path), and otherwise to run nothing: an
   interrupted install prints no error of its own;
 - the page promises no start-up file change and names no PATH line.
-The short way is the install page's own, for the release the site names as current:
-- each block pins its own file of that release by the SHA-256 written on the page (never one
-  downloaded with the file), checks it before it unpacks, and prints the program's path last;
-  run here on synthetic files, it installs only that file, and nothing at all when a step fails;
+The install page has a section for each version, "v<version>: install in one line":
+- each line is the composer's (scripts/install-compose.py), for the installer this repository serves
+  for that version (site/public/install-v<version>.txt), by that file's SHA-256, and says which
+  version and computer it is for;
+- run here on synthetic installers, a line runs only the installer it names;
+- the page's upgrade steps are those of the release's notes;
 - the pages name one current release.
+What the installer itself does is tested in install-sh-test.py.
 """
 import hashlib
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -46,8 +50,25 @@ def printed():
     return lines
 
 
-def short_way():
-    return INSTALL[INSTALL.index("## The short way, for the step-by-step guide"):INSTALL.index("## 1. Download")]
+def composer():
+    spec = importlib.util.spec_from_file_location("install_compose", ROOT / "scripts/install-compose.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+COMPOSER = composer()
+LABELS = {"Mac": "on a Mac with Apple silicon", "Linux": "on Linux (x86_64 or 64-bit Arm)"}
+
+
+def versions():
+    """Each version's section of the install page, by its tag."""
+    parts = re.split(r"(?m)^## ", INSTALL)[1:]
+    return {m.group(1): part for part in parts if (m := re.match(r"(v\d+\.\d+\.\d+): install in one line\n", part))}
+
+
+def served(tag):
+    return ROOT / f"site/public/install-{tag}.txt"
 
 
 class Step1(unittest.TestCase):
@@ -89,132 +110,77 @@ class Step1(unittest.TestCase):
                       "with no error.** Otherwise stop, and run nothing from this attempt.", body)
         self.assertNotIn("Nothing else to install", PAGE)
 
-    def test_each_block_pins_its_own_file_and_checks_it_before_it_unpacks(self):
-        mac, linux = blocks(short_way())
-        self.assertIn(f"NAME=agent-inbox-{CURRENT}-macos-arm64.tar &&\nSUM=", mac)
-        self.assertIn(f'NAME="agent-inbox-{CURRENT}-linux-$(uname -m).tar" &&', linux)
-        pins = re.findall(r"SUM=([0-9a-f]{64}) &&", mac) + re.findall(r"  (?:x86_64|aarch64)\) SUM=([0-9a-f]{64}) ;;", linux)
-        self.assertEqual(len(pins), 3, "a platform without its pinned SHA-256")
-        self.assertEqual(len(set(pins)), 3, "two platforms with one SHA-256")
-        for block, check in ((mac, "shasum -a 256 --check"), (linux, "sha256sum --check")):
-            order = [block.index(x) for x in ('[ ! -e "$HOME/aip" ]', "curl -q --proto '=https' --proto-redir '=https' -fsSL", check, "mkdir -m 700 aip", "tar -xf",
-                                              "--help", 'mv -n aip "$HOME/"; [ ! -e aip ] ||', "export PATH=", "printf '%s\\n' \"$HOME/aip")]
-            self.assertEqual(order, sorted(order))
-        self.assertNotIn("SHA256SUMS", short_way())
-        self.assertNotIn("--ignore-missing", short_way())
-        self.assertIn("does **not** check the build\nprovenance attestation", short_way().replace("\n  ", "\n"))
-        self.assertNotRegex(short_way(), r"rm -r (~|\"?\$HOME)", "the page never tells anyone to delete ~/aip")
+    def test_each_version_has_the_composers_lines_for_the_installer_served(self):
+        self.assertIn(CURRENT, versions())
+        self.assertEqual({f"install-{tag}.txt" for tag in versions()}, {f.name for f in (ROOT / "site/public").glob("install-*")})
+        for tag, section in versions().items():
+            with self.subTest(tag):
+                sha = hashlib.sha256(served(tag).read_bytes()).hexdigest()
+                lines = {n: COMPOSER.COMMAND.format(tag=tag, sha=sha, tool=tool) for n, tool in COMPOSER.TOOLS.items()}
+                self.assertEqual(blocks(section), [line + "\n" for line in lines.values()])
+                for n, line in lines.items():
+                    self.assertIn(f"**{tag}, {LABELS[n]}:**\n\n```\n{line}\n```\n", section)
+        self.assertEqual(len(re.findall(r"/install-v\d", INSTALL)), 2 * len(versions()), "an install line outside its version's section")
 
-    def run_block(self, block, system, machine, pin=None, serve=True, program="#!/bin/sh\nexit 0\n", before=None, during=":", mv=None):
-        """The page's own block, in a synthetic home, with a synthetic release and a curl that
-        serves it from a folder. Returns the lines printed, and the home."""
+    def test_the_page_sends_the_reader_to_github_for_the_line(self):
+        for tag, section in versions().items():
+            anchor = f"{tag}: install in one line".replace(".", "").replace(":", "").replace(" ", "-")
+            self.assertIn(f"/blob/main/docs/install.md#{anchor})**", section)
+            self.assertIn("not to copy from", section)
+
+    def run_line(self, line, installer, pinned):
+        """The page's own line, in a synthetic home, with a curl that prints `installer`."""
         home = Path(tempfile.mkdtemp(prefix="aip-step1-"))
         self.addCleanup(shutil.rmtree, home)
-        tools, release = home / "tools", home / "release"
-        for d in (tools, release):
-            d.mkdir()
-        name = f"agent-inbox-{CURRENT}-{'macos-arm64' if system == 'Darwin' else 'linux-' + machine}.tar"
-        for f, text in (("agent-inbox", program), ("THIRD-PARTY-NOTICES", "synthetic\n")):
-            (release / f).write_text(text)
-            (release / f).chmod(0o755)
-        subprocess.run(["tar", "-cf", name, "agent-inbox", "THIRD-PARTY-NOTICES"], cwd=release, check=True)
-        digest = hashlib.sha256((release / name).read_bytes()).hexdigest()
-        (tools / "uname").write_text(f"#!/bin/sh\necho {machine}\n")
-        (tools / "curl").write_text(f'#!/bin/sh\ntouch "{home}/asked"\n{during}\n'
-                                    'for a; do last=$a; done\nwhile [ "$1" != -o ]; do shift; done\n'
-                                    f'[ -f "{release}/${{last##*/}}" ] || exit 22\ncp "{release}/${{last##*/}}" "$2"\n')
+        tools = home / "tools"
+        tools.mkdir()
+        (home / "installer").write_text(installer)
+        (tools / "curl").write_text(f'#!/bin/sh\ncat "{home}/installer"\n')
         (tools / "shasum").write_text('#!/bin/sh\nshift 2\nexec sha256sum "$@"\n')
-        if mv:
-            (tools / "mv").write_text(mv)
         for t in tools.iterdir():
             t.chmod(0o755)
-        if not serve:
-            (release / name).unlink()
-        if before:
-            before(home)
-        # Each platform's own pin is replaced by the synthetic file's, never another's.
-        want = pin or digest
-        block = re.sub(r"(?m)^SUM=[0-9a-f]{64}", f"SUM={want}", block) if system == "Darwin" else re.sub(
-            rf"(?m)^  {machine}\) SUM=[0-9a-f]{{64}}", f"  {machine}) SUM={want}", block)
-        out = subprocess.run(["bash"], input=block, text=True, capture_output=True, cwd=home, timeout=30,
-                             env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"}).stdout
-        return out.replace(str(home), "/Users/sam").splitlines(), home, name
+        line, n = re.subn(r"= [0-9a-f]{64} \]", f"= {hashlib.sha256(pinned.encode()).hexdigest()} ]", line)
+        self.assertEqual(n, 1)
+        ran = subprocess.run(["bash"], input=line + 'echo "path: $PATH"\n', text=True, capture_output=True, cwd=home, timeout=30,
+                             env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"})
+        return (home / "ran").exists(), f"path: {home}/aip:" in ran.stdout, ran.stderr
 
-    def no_leftovers(self, home):
-        self.assertEqual([x.name for x in home.iterdir() if x.name.startswith(".aip-install")], [], "the temporary folder stayed")
+    def test_a_line_runs_only_the_installer_it_names(self):
+        good, bad = 'touch "$HOME/ran"\n', 'touch "$HOME/ran" # changed\n'
+        for tag, section in versions().items():
+            for line in blocks(section):
+                with self.subTest(tag=tag, line=line[-40:]):
+                    self.assertEqual(self.run_line(line, good, good), (True, True, ""))
+                    for wrong in (bad, ""):
+                        ran, path, err = self.run_line(line, wrong, good)
+                        self.assertEqual((ran, path), (False, False))
+                        self.assertIn("Nothing was run. [installer]", err)
+                    stops = good + "exit 1\n"
+                    self.assertEqual(self.run_line(line, stops, stops)[:2], (True, False), "PATH changed after a stop")
 
-    def test_a_folder_made_meanwhile_is_left_as_it_is(self):
-        out, home, _ = self.run_block(blocks(short_way())[1], "Linux", "aarch64",
-                                      during='mkdir "$HOME/aip" && echo mine > "$HOME/aip/mine"')
-        self.assertEqual(out[-1], "Not put in place: /Users/sam/aip")
-        self.assertEqual([x.name for x in (home / "aip").iterdir()], ["mine"])
-        self.no_leftovers(home)
+    def test_the_upgrade_steps_are_the_notes(self):
+        notes = (ROOT / f"docs/releases/{CURRENT}.md").read_text()
+        def code(text, start, end):
+            part = text[text.index(start):]
+            return re.findall(r"(?ms)^   ```\n(.*?)^   ```$", part[:part.index(end)])
+        own = code(INSTALL, "## How to upgrade from 0.1.x", "There is nothing to convert.")
+        self.assertEqual(own, code(notes, "**How to upgrade**", "There is nothing to convert."))
+        self.assertTrue(own)
 
-    def test_an_empty_folder_made_meanwhile_is_left_as_it_is(self):
-        for system, machine, n in self.CASES:
-            with self.subTest(machine):
-                out, home, _ = self.run_block(blocks(short_way())[n], system, machine,
-                                              during='mkdir -m 751 "$HOME/aip" && ls -di "$HOME/aip" > "$HOME/before"')
-                self.assertEqual(out[-1], "Not put in place: /Users/sam/aip")
-                self.assertEqual(int((home / "before").read_text().split()[0]), (home / "aip").stat().st_ino)
-                self.assertEqual((home / "aip").stat().st_mode & 0o777, 0o751)
-                self.assertEqual(list((home / "aip").iterdir()), [])
-                self.no_leftovers(home)
-
-    def test_a_link_to_nowhere_is_left_as_it_is(self):
-        for label, how in {"before": {"before": lambda home: (home / "aip").symlink_to(home / "gone")},
-                           "meanwhile": {"during": 'ln -s "$HOME/gone" "$HOME/aip"'}}.items():
-            with self.subTest(label):
-                out, home, _ = self.run_block(blocks(short_way())[1], "Linux", "aarch64", **how)
-                self.assertEqual(out[-1], ("File exists" if label == "before" else "Not put in place") + ": /Users/sam/aip")
-                self.assertTrue((home / "aip").is_symlink())
-                self.assertFalse((home / "gone").exists())
-                self.no_leftovers(home)
-
-    CASES = (("Darwin", "arm64", 0), ("Linux", "x86_64", 1), ("Linux", "aarch64", 1))
-
-    def test_the_blocks_install_the_file_they_pin(self):
-        for system, machine, n in self.CASES:
-            with self.subTest(machine):
-                out, home, name = self.run_block(blocks(short_way())[n], system, machine)
-                self.assertEqual(out, [f"{name}: OK", "/Users/sam/aip/agent-inbox"])
-                self.assertEqual(sorted(x.name for x in (home / "aip").iterdir()), ["THIRD-PARTY-NOTICES", "agent-inbox"])
-                self.assertEqual((home / "aip").stat().st_mode & 0o777, 0o700)
-                self.no_leftovers(home)
-
-    def test_nothing_is_installed_when_a_step_fails(self):
-        for system, machine, n in self.CASES:
-            for label, how in {"another file's SHA-256": {"pin": "0" * 64}, "no such file": {"serve": False},
-                               "the program does not run": {"program": "#!/bin/sh\nexit 1\n"},
-                               "the last step, putting it in place": {"mv": "#!/bin/sh\nexit 1\n"},
-                               "the last step skipped, though it says it worked": {"mv": "#!/bin/sh\nexit 0\n"}}.items():
-                with self.subTest(machine=machine, case=label):
-                    out, home, _ = self.run_block(blocks(short_way())[n], system, machine, **how)
-                    self.assertFalse((home / "aip").exists())
-                    self.assertNotIn("/Users/sam/aip/agent-inbox", out)
-                    self.no_leftovers(home)
-
-    def test_the_page_s_own_pins_refuse_a_file_they_do_not_name(self):
-        for system, machine, n in self.CASES:
-            block = blocks(short_way())[n]
-            own = re.search(r"SUM=([0-9a-f]{64})" if system == "Darwin" else rf"{machine}\) SUM=([0-9a-f]{{64}})", block).group(1)
-            out, home, name = self.run_block(block, system, machine, pin=own)
-            self.assertIn(f"{name}: FAILED", out)
-            self.assertFalse((home / "aip").exists())
-
-    def test_an_existing_folder_is_left_as_it_is(self):
-        def keep(home):
-            (home / "aip").mkdir()
-            (home / "aip/mine").write_text("mine")
-        out, home, _ = self.run_block(blocks(short_way())[1], "Linux", "aarch64", before=keep)
-        self.assertEqual(out, ["File exists: /Users/sam/aip"])
-        self.assertEqual([x.name for x in (home / "aip").iterdir()], ["mine"])
-        self.assertFalse((home / "asked").exists(), "it downloaded before it looked")
-        self.no_leftovers(home)
-
-    def test_another_computer_gets_nothing(self):
-        out, home, _ = self.run_block(blocks(short_way())[1], "Linux", "riscv64")
-        self.assertFalse((home / "aip").exists())
+    def test_the_stops_named_are_printed_and_the_serious_ones_stay_private(self):
+        program = (ROOT / "src/selfinstall.rs").read_text()
+        table = program[:program.index("pub const MEMBERS")]
+        printed_words = set(re.findall(r"\bstop ([a-z-]+) ", INSTALLER)) | set(re.findall(r'^ +\(?"([a-z]+(?:-[a-z]+)+)",', table, re.M)) | {"installer"}
+        serious = {"checksum", "attestation", "member-digest", "identity-changed"}
+        self.assertLessEqual(serious, printed_words)
+        for section in versions().values():
+            self.assertLessEqual(set(re.findall(r"`\[([a-z-]+)\]`", section)), printed_words)
+            items = [" ".join(x.split()) for x in re.findall(r"(?ms)^- (`\[.*?|Any other word.*?)(?=^- |\n\n)", section)]
+            for word in serious:
+                (item,) = [x for x in items if f"`[{word}]`" in x]
+                self.assertIn("Tell us privately", item, word)
+            (public,) = [x for x in items if "open an issue on GitHub" in x]
+            self.assertEqual(set(re.findall(r"`\[([a-z-]+)\]`", public)), {"platform", "root", "home", "no-hash-tool", "parent-unsafe"})
 
     def test_one_current_release(self):
         for path in ("README.md", "SECURITY.md", "docs/guide/README.md", "docs/guide/limits.md"):
