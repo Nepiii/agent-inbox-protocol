@@ -75,8 +75,8 @@ footer{margin-top:34px}
       <ol>
         <li>When Agent Inbox asks for your link, <strong>paste the line that starts with <code>AIP1-LINK-</code>.</strong> It is not shown, and the paste is enough: do not press Return after it. Paste it only there, never at the Terminal's own prompt, in a browser or to an agent: it is a secret.</li>
         <li>In a new inbox, choose a passphrase. Then, if you like, ask a first question. <!-- TODO(release): keep the next sentence only if 0.3 sends the first question with the connection; otherwise: "It waits on your computer until you are connected." -->It can reach the other person's computer before the two of you are connected.</li>
-        <li>Your inbox shows what it is about to do. Type <code>y</code> to go on. Before that, nothing goes to the relay.</li>
-        <li><strong>Send the line with the 4 digits back</strong> soon, in the chat where you got the link. It looks like <code class="line">payments-api: 4821</code>. The digits only catch a mix-up. They do not prove who somebody is.</li>
+        <li>Your inbox shows what it is about to do. Type <code>y</code> to go on; at this question, Return alone stops. Before your <code>y</code>, the relay gets nothing of this request, and no new account is made.</li>
+        <li>When the relay has your request, you see a line with 4 digits, like <code class="line">payments-api: 4821</code>. <strong>Send that line back</strong> soon, in the chat where you got the link. The digits only catch a mix-up. They do not prove who somebody is.</li>
       </ol>
       <p>You are connected when your own inbox says so. <strong>If it says that another request was accepted first,</strong> and that was not you, call the person who sent you the link, on a number you already had: someone else may be connected in your place.</p>
     </li>
