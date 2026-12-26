@@ -1606,12 +1606,14 @@ def forget_previous(manifest: Manifest, prev: str) -> None:
 
 def files_to_restore(manifest: Manifest) -> list[str]:
     """Every file rollback would put back, all checked before anything is stopped or replaced: the
-    kept file and what it replaces must be recorded as this command's, and plain files."""
+    kept file, what it replaces, and each file whose mode and owner rollback sets again must be
+    recorded as this command's, and plain files."""
     paths = [p for p in manifest.data["committed"] if p != f"{ETC}/Caddyfile"]  # the front is rendered
     paths += [p for p in (f"{LIB}/tuwunel", f"{LIB}/caddy") if p not in paths]
     restore = [p for p in paths if os.path.lexists(at(p + ".prev"))]
     problems = []
-    for path in [*(p + ".prev" for p in restore), *restore, f"{ETC}/Caddyfile"]:
+    set_again = [p for p in manifest.data["committed"] if p in FILE_MODES]
+    for path in dict.fromkeys([*(p + ".prev" for p in restore), *restore, *set_again, f"{ETC}/Caddyfile"]):
         if not os.path.lexists(at(path)):
             continue
         if not manifest.owns("paths", path):

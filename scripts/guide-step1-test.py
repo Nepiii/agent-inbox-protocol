@@ -228,6 +228,14 @@ class Step1(unittest.TestCase):
         for path in ("site/src/lib/site.ts", "site/src/lib/docs-map.ts", "site/src/pages/index.astro"):
             self.assertEqual(set(re.findall(r"v\d+\.\d+\.\d+", (ROOT / path).read_text())), {CURRENT}, path)
 
+    def test_no_page_says_that_nothing_is_released(self):
+        pages = [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / "docs/install.md", *(ROOT / "docs/guide").glob("*.md"),
+                 *(ROOT / "site/src").rglob("*.ts"), *(ROOT / "site/src").rglob("*.astro")]
+        self.assertGreater(len(pages), 20)
+        for page in pages:
+            text = " ".join(page.read_text().split())
+            self.assertNotRegex(text, r"Not released yet|(?i:no release has been|nothing has been released)", page)
+
     def test_no_start_up_file_and_no_path_line(self):
         self.assertIn("No start-up file and no setting is changed", step1())
         self.assertNotIn("export PATH", PAGE)
