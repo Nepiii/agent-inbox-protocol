@@ -15,6 +15,10 @@ use std::{
     io::BufReader,
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
 };
 
 use common::{
@@ -2968,6 +2972,149 @@ fn somebody_new_connects_with_nothing_but_the_link() {
     );
     s.type_line("quit");
     s.wait_for(sat, "Your inbox is closed.");
+}
+
+/// A way to the relay that can break: once `breaks` is set, the first registration with an
+/// invitation still arrives, its answer is lost, and nothing gets through any more until
+/// `breaks` is taken back. The address, and the number of such registrations.
+struct Way {
+    base: String,
+    breaks: Arc<AtomicBool>,
+    invited: Arc<AtomicUsize>,
+}
+
+impl Way {
+    fn to(relay: &str) -> Way {
+        use std::io::{Read, Write};
+        let relay = relay.strip_prefix("http://").unwrap().to_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (breaks, invited) = (Arc::default(), Arc::default());
+        let way = Way {
+            base,
+            breaks: Arc::clone(&breaks),
+            invited: Arc::clone(&invited),
+        };
+        let broken = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(mut client) = client else { continue };
+                if !breaks.load(SeqCst) {
+                    broken.store(false, SeqCst);
+                } else if broken.load(SeqCst) {
+                    continue;
+                }
+                let Ok(mut server) = std::net::TcpStream::connect(&relay) else {
+                    continue;
+                };
+                let (mut from, mut back) =
+                    (server.try_clone().unwrap(), client.try_clone().unwrap());
+                let lost = Arc::new(AtomicBool::new(false));
+                let losing = Arc::clone(&lost);
+                let broken_now = Arc::clone(&broken);
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 16 * 1024];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        // The relay has answered, so the account is made.
+                        if losing.load(SeqCst) {
+                            broken_now.store(true, SeqCst);
+                            break;
+                        }
+                        if back.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = back.shutdown(std::net::Shutdown::Both);
+                });
+                let (breaks, invited) = (Arc::clone(&breaks), Arc::clone(&invited));
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 16 * 1024];
+                    let mut seen = Vec::new();
+                    while let Ok(n @ 1..) = client.read(&mut buffer) {
+                        seen.extend_from_slice(&buffer[..n]);
+                        let stage = b"m.login.registration_token";
+                        if seen.windows(stage.len()).any(|w| w == stage) {
+                            seen.clear();
+                            invited.fetch_add(1, SeqCst);
+                            lost.store(breaks.load(SeqCst), SeqCst);
+                        }
+                        if server.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        way
+    }
+}
+
+/// Decision 017, "Making the account": the relay makes the account, its answer is lost, and the
+/// program is stopped before it could find out. The next opening finds the account by its login,
+/// without the invitation, and goes on to the request the one yes covered.
+#[test]
+fn an_account_whose_answer_was_lost_is_found_at_the_next_opening() {
+    const TOKEN: &str = "synthetic-invitation-lost-0001";
+    let root = scratch("cli-setup-lost");
+    let relay = common::start_relay_by_invitation("cli-setup-lost-relay", TOKEN);
+    let way = Way::to(&relay.base);
+    let sam = Owner::new(&root, "sam");
+    let init = ["init", "--relay", &way.base, "--user", "sam"];
+    let mut command = sam.command(&init);
+    command.env("AGENT_INBOX_REGISTRATION_TOKEN", TOKEN);
+    sam.once_as(command, &init, "");
+    let api = root.join("payments-api");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::write(api.join("README.md"), "Amounts are in cents.\n").unwrap();
+    let (mut s, at, message) = shared_with(&sam, &way.base, TOKEN, &api, "ana");
+    s.type_line("quit");
+    s.wait_for(at, "Your inbox is closed.");
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let good = format!("\x1b[200~{}\n\x1b[201~", message.join("\n"));
+    let passphrase = "synthetic setup passphrase";
+    let before = way.invited.load(SeqCst);
+    way.breaks.store(true, SeqCst);
+    let screen = on_a_terminal_at(
+        &root,
+        &home,
+        "setup",
+        &[
+            "No link: press Return.",
+            &good,
+            "Go on? [y = yes / Return = stop]",
+            "y",
+            "Type a new passphrase for your inbox",
+            passphrase,
+            "Again, to check",
+            passphrase,
+            "or Return to skip:",
+            "",
+            "Return = no]",
+            "y",
+            "I don't know yet whether your account was made.",
+            "\x03",
+        ],
+    );
+    assert!(!screen.contains("Your account is made."), "{screen}");
+    assert_eq!(way.invited.load(SeqCst) - before, 1, "{screen}");
+
+    let mut ana = Command::new(program());
+    ana.arg("--dir")
+        .arg(home.join("agent-inbox"))
+        .arg("run")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AGENT_INBOX_STORE_PASSPHRASE", passphrase);
+    way.breaks.store(false, SeqCst);
+    let mut a = Running::start_on_terminal(ana);
+    let mut at = a.wait_for(0, "Your account is made.").1;
+    at = a.wait_for(at, "Send this to Sam").1;
+    a.type_line("quit");
+    a.wait_for(at, "Your inbox is closed.");
+    assert_eq!(way.invited.load(SeqCst) - before, 1);
 }
 
 /// Decision 017: two people with inboxes of their own connect through a link, in two real
