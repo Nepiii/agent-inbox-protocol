@@ -942,6 +942,8 @@ pub struct Agent<T: Transport> {
     /// When rooms that are being made for a link are gone on with.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pauses: links::Pauses,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    clock: links::Clock,
     /// What happened to links since the owner was last told.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     link_news: Vec<crate::share::acts::LinkNews>,
@@ -1215,6 +1217,8 @@ impl<T: Transport> Agent<T> {
             arrivals: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             pauses: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            clock: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             link_news: Vec::new(),
             staged: Arc::default(),
@@ -2214,16 +2218,16 @@ impl<T: Transport> Agent<T> {
     /// equals the owner-supplied pin is verified (signed with this agent's user-signing
     /// key). Later calls never verify anything; they only confirm nothing has changed.
     async fn bind(&self, pin: &Pin, establish: bool) -> Result<(), AgentError> {
-        self.bind_while(pin, establish, &|| true).await.map(drop)
+        self.bind_while(pin, establish, &|_| true).await.map(drop)
     }
 
-    /// [`Agent::bind`], signing only if `on` still holds once the relay has answered. False,
-    /// and nothing signed, if it does not.
+    /// [`Agent::bind`], going on only while `on` holds: it is asked after the relay's answers,
+    /// and after the signing, just before the signature is handed over. False if it did not.
     async fn bind_while(
         &self,
         pin: &Pin,
         establish: bool,
-        on: &(dyn Fn() -> bool + Sync),
+        on: &(dyn Fn(&'static str) -> bool + Sync),
     ) -> Result<bool, AgentError> {
         let user =
             UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
@@ -2237,17 +2241,20 @@ impl<T: Transport> Agent<T> {
             let identity = self.peer_identity(&user, pin).await?;
             self.pinned_device(&user, pin, false).await?;
             if !identity.is_verified() {
-                if !on() {
+                if !on("the peer's keys") {
                     return Ok(false);
                 }
                 let request = identity.verify().await.map_err(crypto_err)?;
                 let body = serde_json::to_value(&request.signed_keys).map_err(crypto_err)?;
+                if !on("signing") {
+                    return Ok(false);
+                }
                 self.upload_signatures(body).await?;
                 self.refresh_peer(&user, pin).await?;
             }
         }
         self.check_bound(&user, pin).await?;
-        Ok(on())
+        Ok(on("the binding"))
     }
 
     /// The peer's identity as the library holds it, if its master key is the pinned one.
