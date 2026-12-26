@@ -12,6 +12,336 @@ from primary sources (kernel documentation, man pages, Apple's documentation and
 forums, the bubblewrap, Codex, Chromium and Bazel sources) with local probes, and the connector
 facts from the vendors' own documentation, read 2026-12-20. Synthetic names only.
 
+## Amendment 1 (2026-12-25): the first 0.3, "share a project"
+
+Decided by the Product Lead on 2026-12-25. It says what the first 0.3 is. **Where it differs from the text below, it holds.**
+What it defers stays below as the design for later, and no code of it is built or merged for the first 0.3.
+
+### The outcome
+
+Sam shares a project folder with Ana by one private message. Ana's inbox and her coding agent ask it questions. Sam's inbox finds
+passages by plain word search, Sam picks, sees exactly the text that leaves, and says yes. Ana gets the project's own words with
+the file and the lines. No model writes or chooses anything on Sam's side.
+
+**The promise** (the project's owner, 2026-12-25): "Your project answers, and you approve each reply. Your agent can help prepare the answers in
+advance." An agent that answers by itself comes later.
+
+**When it works:** "Once you have opened it and let it keep running, your inbox works while your computer is awake and online." After a restart it has to be opened again. A
+question waits up to 7 days. Every answer needs Sam's yes in the inbox window.
+
+**What may go through it.** This is a first trial of a draft protocol that nobody outside the project has reviewed. So:
+
+- Sam's screen, when sharing: "Share only material you have permission to publish. Nothing confidential yet."
+- Ana's screen, when connecting and again when she lets an agent ask: "Ask only what you could publish. Put nothing confidential in your questions, including
+  those your agent sends."
+- It holds for names, paths, the example, a page an agent prepared, questions and Sam's own lines: no confidential, personal, credential or customer
+  material. The link itself is a secret all the same.
+- **The limits, in the docs in these terms:** the relay sees accounts, times and sizes; whoever receives text can keep it or pass it on; agents and the companies that
+  run their models may see it; no filter and no prompt of ours enforces confidentiality, and no text of ours says so.
+
+### What holds, what is replaced, what waits
+
+| Part of this decision | In the first 0.3 |
+|---|---|
+| The snapshot, its staging, consent and removal (layer 1) | holds, with "Which files" and "How the copy is made" below |
+| The link's text form, what is pinned, never echoed (layer 1) | holds, with two members added |
+| Guest accounts and batches of guest invitations | holds |
+| The connect envelope, authentication first, room setup (layer 1) | holds, with "Connecting" below |
+| The guest's account creation ("The requester's side") | holds; no name and no daily number is asked |
+| The closed box (layer 2) and the model (layer 3) | **wait** |
+| The output check (layer 4) | replaced by "An answer is a quote" below; "Rechecked at release" holds |
+| Sending without asking, and its rules | **wait**; every answer waits for Sam |
+| The inbox with no window open | replaced by "With the window closed" below |
+| The connector (door 2) | **waits** |
+
+### Which files
+
+- Two choices: **README and docs**, or **files chosen by name**. README and docs means, in the chosen folder: files whose name starts
+  with `README` or `CHANGELOG`, and text files (`.md`, `.txt`, `.rst`, `.adoc`) anywhere under `docs` or `doc`.
+- **No other program runs to list files**, git included: a folder's own settings can make git start programs.
+- Never offered, also when chosen by name: names that begin with a dot, and names like those of secrets (`*.pem`, `*.key`, `*.p12`,
+  `*.pfx`, `id_rsa*`, `id_ed25519*`, `credentials*`, `secrets*`; the list is code and is tested). The screen says that a secret written
+  inside another file is not noticed, and that the owner reads the list.
+- **A page the owner's agent prepared.** Before sharing, the owner may have their own coding agent write one new file, `ANSWERS.md`, with a fixed prompt the inbox
+  prints. Only the names of the chosen files change in it; it holds nothing from a guest or from the inbox. The inbox starts no agent.
+  - Before the prompt is shown, the screen says that the agent, and the company that runs its model, may see the chosen files, even if nothing is then shared.
+  - **The agent works in a copy that the inbox makes**, not in the project: a new folder under `~/agent-inbox-prepare/`, readable by this user only, with the chosen files as staged and nothing
+    else. Its name is generated and does not depend on the project's name. Nothing is ever written into an existing folder. `ANSWERS.md` is reserved: if a chosen file would have that path, this step is not offered.
+  - The inbox takes back one file, `ANSWERS.md`: a regular file directly in that folder, no link, at most 256 KiB, UTF-8. It ignores every other change there. Nothing is copied to the project.
+  - After Sam's decision the inbox removes the copies it made there that are still the same files, unchanged, and the folder if it is then empty. What was changed or replaced it never removes; it names whatever it leaves.
+  - The copy keeps the task small. It does not confine the agent, which can still read what this user can. No screen says otherwise.
+  - **Its whole text is shown** before the yes, each answer beside the line it names, and any text that is not in that form too. Sam is asked to look for private details and for wrong answers. The inbox checks that this file and line exist, looking only at files the manifest names, says where they do
+    not, and says that it did not check whether the answers are right. A yes is offered only after the last one was shown.
+  - Those exact bytes are staged and bound by the yes like any file; a change needs the whole reading and a new yes. It is a source of its own: a file it names is not shared by being named. The manifest marks it, and every quote
+    from it says so ("prepared with sam's agent").
+
+### How the copy is made
+
+Layer 1's rules hold. This says how they are met, and what they do not catch.
+
+- **Each part of a path is opened by itself**, from the descriptor of the folder above it, with `O_NOFOLLOW`; `fstat` on what was opened decides. No path of more than one part is ever given to the
+  system, so `openat2` would add nothing and is not used, on Linux either.
+- **A file is read from the checked descriptor, never past the limit**, into memory. `fstat` before and after must agree. The bytes that were read are hashed and written; the finished copy is
+  read back from the disk and checked against its manifest before it is offered.
+- **A change is seen by size, modification time and change time.** Where the file system's clock is coarse, a rewrite with as many bytes, in the same tick as the last change, can be missed. The copy is still
+  exactly what the owner is shown and says yes to.
+- **A hard link is copied like any other file.** The link count can say that a file has another name, not where. When the count of the open source file was above 1, before or after it was read, the
+  inbox names that file before the yes, says that it does not know where the other names are, and offers to choose again. It looks for no other name. Some file systems report one name
+  even where there are more, so silence proves nothing: the docs say so, and no screen gives an all-clear.
+- **The device test** runs the same check on a device of the system's own (`/dev/null`): it is opened to see what it is, not read, and listed as left out.
+
+### The message and the welcome page
+
+- **One private message** holds: what it is, one example if the owner chose one, the address of a welcome page, and the link as text to
+  paste (`AIP1-LINK-…`). It holds no shell command. The link is a secret, and the screen says to send it to that one person only.
+- **The page's address carries nothing about the link**: no secret, no name, no fragment. The page is static, reads no input, runs no outside
+  script and measures nobody. It says what Agent Inbox is and where the install line is.
+- The link is pasted only at the inbox's own prompt, which does not show it.
+- **The example** is a quote from the admitted snapshot. After Sam has seen the whole question, the quote, its source and who the message is for, it gets one fresh yes of its own, on a screen
+  that says: whoever can read that chat reads this, before any digits are compared. Skipping leaves out all of it, the question too. It is recorded as prepared for a
+  chat, not as sent: the inbox cannot know whether Sam pasted it.
+- The link gains two members, `project` and `from`, each 1 to 64 characters: what Sam called the project and themself. They are Sam's words, shown
+  as such with control characters escaped, and decide nothing. `project` becomes Ana's name for the contact; she is asked only if
+  she already has that name.
+
+### Connecting: four digits and the first question
+
+**The digits catch a mix-up. They prove no identity**, and no screen says "verified": the contact stays "linked".
+
+- Ana's inbox draws four digits (0000 to 9999, uniform, from the operating system's random source) once per connect attempt, and shows them
+  once its envelope is with the relay. Ana sends them in the chat where the message came from. Sam types them.
+- The envelope carries the digits and, if Ana asked one, her first question. Both are inside the Olm encryption to the pinned owner device.
+- **The first question is one fixed object:** canonical JSON (RFC 8785) with exactly these members: `asked_at` and `until` (UTC, whole seconds, `YYYY-MM-DDTHH:MM:SSZ`; `until` is exactly
+  7 days later), `id` (128 random bits, 32 lower-case hex digits), `text` (1 to 2,000 characters; no control character but the line feed) and `v` (the number 1). At most
+  8,400 bytes. A missing, unknown or repeated member, another type, other bytes than the canonical ones, or a larger object: the envelope fails authentication. Later questions
+  use the same object.
+- **The MAC covers both.** The canonical input has twelve fields: the ten named below, then the digits, then the SHA-256 of the question object's bytes in lower-case hex. Both are
+  empty (length 0) in every message that is not `aip1/link/connect`; the second is empty when there is no question. So the digits and the question are bound to this link, account,
+  device, key and attempt. This is the only form: the ten-field input was never released and is refused. Test vectors, valid and invalid, are kept in the repository and used by
+  both sides' tests.
+- **The attempt is saved before it is sent, and never changes.** Ana's inbox writes the connect ID, digits and question object, sealed, and flushes; every repeat is made from that record.
+  Further questions wait in Ana's inbox until she is connected. So Ana types the first question before she connects. Before her yes she sees it, who gets it, and that it reaches
+  Sam's computer before the digits are compared.
+- The envelope of full size (a 2,000-character question at its largest in UTF-8, really encrypted) must first be shown to pass the relay and to be kept by Sam's inbox. Until that is shown,
+  the first question is not put in the envelope: it waits in Ana's inbox until she is connected.
+
+**A new state between "live" and "used".** The first authenticated envelope for a live link makes the link **claimed**, by that tuple alone, in one
+store transaction: tuple, connect ID, digits, question (sealed) and three tries, none of which a later envelope can change. Until the digits match:
+
+- the inbox sends nobody anything about this link: no acknowledgment, no refusal, no room. (It goes on asking the relay for what is new, which the relay can see);
+- the question is not searched for, not shown, and not counted. Sam's window says that somebody used the link and whether they asked;
+- in the authentication step below, a claimed link counts among those whose secret is held. A repeat from the same tuple and attempt changes nothing; one from the same tuple with other
+  contents, and any other tuple, change nothing either. All get silence, and none reopens an ended claim. `links` counts only other tuples as "someone else tried
+this link", never an exact repeat.
+
+| Link, on Sam's side | Next |
+|---|---|
+| live | claimed (first authenticated envelope); ended (`stop`, `until` passed) |
+| claimed | used (the digits match); ended (three wrong entries, 24 hours after it was first shown, `stop`, `until` passed) |
+| used | as below in this decision |
+| ended | the secret, the digits and any question held are deleted; silence |
+
+- **The digits end 24 hours after Sam's inbox first shows the claim**, and never later than the link's `until`. Until it is shown, the claim waits with the
+  link: Sam's computer may be asleep when Ana connects. The screen names that end. The end is computed from the time of the first showing, and both are written and flushed before the claim is shown, once, and kept across
+  restarts; if it cannot be written, the claim is not shown. The notice without a window shows no claim and starts nothing.
+- One claimant, digits used once, and no new digits for the same link: after the end Sam makes a new link.
+- **Three tries in all, across restarts.** A try is used by four digits that do not match. Under the link's lock, the comparison's outcome and the tries left are written in one commit, and only then
+  shown. An empty line leaves it for later; anything else that is not four digits asks again. Neither uses one. If the commit fails, no outcome is shown and the inbox stops.
+- The comparison takes the same time for every entry. The digits work once.
+- **At the match, under the same lock, everything is checked again:** the 24 hours and `until`, that the link was not stopped, that the snapshot and the grant are the ones the yes named, and
+  that the relay's current answer for the pinned account, device and key is still the one claimed. If any fails, the link is not used.
+- **A match is one commit in the encrypted store:** link used, contact, room setup, digits deleted, the first question admitted once, through the ordinary checks for repeats, the day's number and
+  its end. A question that ended meanwhile becomes a count only; the contact is made all the same. Other files of the inbox that name the contact are written from this record, and completed
+  from it at the next start. Only after the commit does the inbox send the acknowledgment and make the room.
+- **What this does not stop:** whoever uses the link first claims it. If that was not Ana, her digits do not match, Sam ends the link and makes
+  another. Someone who can read and write as Ana in that chat passes the check.
+
+### A question
+
+- **One text**, at most 2,000 characters. What Ana approved, what travels, what Sam reads and what the search uses are the same text. There is no second field for search words, and no
+  program adds anything after her yes. It is data: matched against the snapshot's words, never read as anything else.
+- **Typed in the inbox:** Ana sees the final text and who gets it, then says yes. If words were added to help the search, they are part of that text.
+- **Sent by an agent:** off until Ana turns it on for this share, on a screen that says: the whole text is the agent's and leaves without her reading it; any program on this
+  computer that reaches the inbox can ask, not only her agent; how many a day; how to stop it. The tool's description tells the agent to put common other words for the
+  question's own terms into the question, and never to take words from the workspace. That is guidance to a model, not a control.
+- **It ends 7 days after it was asked**, by a time it carries. Both screens show that end.
+- **20 a day, by the day it was asked** (UTC), and **at most 40 waiting** on one link. The day comes from the asker's clock and can be wrong or
+  made up, so Sam's inbox accepts only days from 7 days back until now (with today's allowance for clocks), and the 40 is the limit
+  that holds whatever is claimed. Ana's inbox keeps both numbers too and does not send what would pass them. One that arrives beyond
+  them is dropped with one fixed refusal, and Sam sees a count.
+- **A question that ended before Sam saw it is shown to Sam as a count**, and never its text. Ana's inbox says from its own clock that it ended.
+- **Ana's inbox keeps her own question**, sealed, until its answer has been shown to her there or it has ended.
+- **No receipt when Sam's inbox takes a question in.** Ana's side knows: with the relay; answered; nothing shared answers it; no answer; ended. After the end it says "No answer
+  arrived before" and the time: not that nobody answered, and not that the question never arrived.
+
+### An answer is a quote
+
+- The inbox searches the admitted snapshot only and shows up to five passages. Sam picks one or more, searches again with their own words, says "no"
+  in one of two ways, writes one line (both below), or leaves it for later. The number of hits, or that there were none, is told to nobody else.
+- **How often the search finds it** (test of 2026-12-25): with synonyms written into the question, the right passage was among the first five for 30 of 38 questions the documents
+  answer, 79%, in each of two runs; without synonyms 63%. The limits: 38 questions, two public projects, and a model judged the passages, not a person. It is measured
+  again with the first real pair.
+- What leaves is the passages' exact bytes, read from the snapshot through the check against the manifest, with the file's path inside the
+  share, the lines and the snapshot's date. No sentence is written by the program or a model. Sam cannot edit it.
+- At most 5 passages and 8,000 characters in one answer, and one file line is never cut.
+- **When nothing in the files answers, Sam may write one line instead**: at most 300 characters, no line break, no control characters. It is a kind of answer of its own,
+  never mixed with a quote. The message says so in a field of its kind, and Ana's inbox and her agent's result mark it with fixed words of the
+  program: written by Sam, not from the files. It carries no file, line or date. The program never fills it in, and never proposes it because a search found nothing. It is a choice of its own.
+- **Every answer takes its own yes**, a line of Sam's too, given after the exact text was shown in full. The screen names the recipient and the project; for a line it
+  also says: "Written by you, outside the shared files. Only send what you could publish." Return skips.
+- **Two ways of "no"**, each a fixed message that Ana's agent can tell from the other, and each with Sam's yes: *nothing in what was shared answers this*, and *no answer*,
+  without a reason. The first is Sam's judgement: the program never sends or suggests it because a search found nothing.
+- "Rechecked at release" (layer 4) holds as written.
+
+### Waiting questions are kept
+
+Before this amendment a question that the inbox had taken in lived in memory only: closing the window lost it, and the asker was never told. A crash at the wrong moment lost it too, because the
+replay mark is written first, and in another file than the encrypted store. For a share that is a failure, so the order changes.
+
+**Taking in a question from a connected contact:**
+1. decrypt it, and check it as today and as above, its replay mark included;
+2. in one commit in the encrypted store: the sealed question with its encryption session and message index, its question ID as known for that contact, its count against the day and the 40, and its
+   place among the waiting questions; flush;
+3. write the replay mark;
+4. only when 2 and 3 are done for everything in a sync answer, write the new sync position.
+
+- **If any write fails, that sync stops there.** No later message is taken in, so no higher index can move the mark past a question that was not kept.
+- **After a crash, the store's record leads.** At the next start, before the relay is asked, the inbox repairs a missing mark from the record itself, and does not depend on the encryption library decrypting the
+  message again. The relay's answer is then asked for from the old position.
+- **A repeat only repairs.** A question ID already known for that contact is not counted again, not shown again, and does not bring back a question that was answered, ended or deleted. The IDs are kept
+  at least until the question's end and 30 days more.
+- This path is not enabled until crash tests with the real library, with several messages in one sync answer, have shown it.
+
+**Taking in a connect envelope** is different: it is an Olm message, and the encryption library uses up the key for it before the inbox can save anything. After a crash there, that message cannot be read
+again. Ana's inbox repeats its saved attempt, each time freshly encrypted, until it is acknowledged or ends. **So recovery depends on Ana's inbox running and reaching the relay again before the end.** If it
+does not, her screen says not connected yet, and then that the link has ended. Both orders are to be shown with the encryption library itself, by stopping the program at each step.
+
+**Two things are recorded apart: what Sam decided, and what became of the message.** This holds for every kind of answer: quotes, Sam's line, and both ways of "no".
+
+| Record | States |
+|---|---|
+| decision | waiting; decided (the kind, the exact payload and its digest, the recipient's account and device, a send ID); ended without a decision |
+| delivery, once decided | ready (never handed over); handed (written and flushed before the send call); confirmed (the relay's success for this send ID); unknown (handed, no confirmation); withdrawn (proven never handed, and no longer allowed) |
+
+- **After a crash or a restart, every `handed` record without a confirmation becomes `unknown` first**, before anything is sent.
+- **A yes is not lost by a restart.** This replaces two rules of the "sent" record below, which were made for sending without asking: there, a restart withdraws what was prepared, and a retry needs that
+  mode to be on. Here a record that is `ready` stays ready after a restart, and no mode is involved.
+- **Before every send, first or repeated, "Rechecked at release" is run in full**, for this payload and this recipient. If it fails, `ready` becomes `withdrawn`; `unknown` stays unknown and is not sent again.
+- **Unknown: look first.** The inbox looks for its own message with that send ID. Found: `confirmed`. Not found: it may be sent again only with the same payload, recipient, device, send ID and
+  transaction ID, at most until the question's end and never later than 24 hours after the decision, and only on a relay where a repeat was shown to make no second message, across a restart of
+  the program too. Elsewhere it stays `unknown`.
+- **Unknown is never shown as sent or as not sent**, also after `stop` or the end: "may have been sent".
+- **What is deleted, and when:**
+
+| | Texts (question, Sam's line, passages) | Kept 30 days, without text |
+|---|---|---|
+| ended without a decision, or the link stopped before one | at that moment | that one ended, and when |
+| confirmed; withdrawn | at that moment | kind, file and lines, time, what became of it |
+| unknown | the question at its end; the payload when it is confirmed or can no longer be sent again | the same, as "may have been sent" |
+
+- **Everything unresolved counts against the 40:** waiting, ready, handed, and unknown while it can still be sent again.
+- What ended while the inbox was closed is deleted and counted at the next start, before the relay is asked anything.
+
+### With the window closed
+
+- When the owner closes the window, by command or with the mouse, the inbox can go on without one, if the owner said yes to that before. **It is the same process:** it gives up the terminal and
+  keeps the lock and the open store. No passphrase is passed on or stored.
+- **Closing and stopping are two things.** Closing leaves it running where the owner agreed, and says so. Stopping ends it, from the window or by a command in any terminal.
+- **It decides nothing.** It takes questions in, shows the notice, and finishes deliveries that have their yes, each rechecked. It cannot give a yes, change a share, or show a question.
+- **It has two local doors, both sockets in the inbox's own folder** (0700, the other side's user checked), and nothing else:
+  - the **control** door knows two words, stop and hand over. It gives no text and no counts;
+  - the **agent** door is the one that exists today. On Ana's side it carries her agent's questions and answers, for the shares where she turned that on. It cannot decide or stop anything.
+  - The limit, said once: a program of the same user can stop the inbox, as it can end any process of that user. It gains no text and no yes by it.
+- **Opening the inbox while it runs without a window:**
+  1. the new window asks for the hand-over. The running one takes nothing new in, finishes or records what is in hand, flushes, closes the store and gives up the lock. It keeps its key
+     and the connection to the new window;
+  2. the new window takes the lock, asks the passphrase and opens the store. When it is open it says so, and the old one ends;
+  3. a wrong passphrase, or a closed or crashed new window: the new one gives up the lock. The old one may take it back within 2 minutes of giving it up. Before going on it checks that it is the same store, that
+     the owner's consent to run without a window still stands, and reads the present state: what was stopped or ended meanwhile stays so;
+  4. **2 minutes are a hard end.** If the old one does not hold the lock by then, it clears its key and exits. It never forces the lock, and does not try again later.
+  - An explicit stop, or a log-out, wins over going on, at every step.
+  - It is not promised that the inbox always goes on. If neither process runs in the end, the inbox is closed, as after a restart, and has to be opened.
+  - At no time do two processes have the store open; the lock decides, not the messages. If the old one crashes, the lock is free and the new window goes on by itself.
+- **The notice** is one fixed sentence: "Agent Inbox: something is waiting for you." It has no name, no text and no number, and it opens nothing.
+- **It works only** where the owner agreed, while that process runs unlocked, the computer is awake and the relay can be reached. After a restart or a log-out nothing runs until the owner has opened the
+  inbox once. The screens say so.
+- `background on`, the system service and deciding through a socket, below, wait with the rest.
+
+### Seen on the test relay, 2026-12-25
+
+Tuwunel 2.1.0, the pinned one, with synthetic accounts. It covers part of two checks under "To verify before building":
+
+- **A first message without a shared room.** Device keys and a one-time key for an account that shares no room could be asked for; a made-up message of 8,000 characters, not encrypted, reached its device after
+  that device had been away and the relay had been restarted, and was gone after the next sync; no room or invitation was made.
+- **Guest invitations.** Ten single-use ones issued in one go, each with the relay's own end 30 days away; a client can ask whether one is valid without using it; three were used, one after another: each made one account, and
+  one of them, tried again, was refused; a 20-second one was refused after its end, and a deleted one after deletion. Issuing and deleting need the relay's console, which stops the relay
+  for a moment (Decision 008), so batches are made ahead.
+
+Not shown: any other relay, a wait of days, an encrypted envelope of full size, and an invitation whose use was interrupted. So the account's recovery steps ("Making the account", below) stay a
+condition, and the other checks stay open. Each is a test in
+the pull request that depends on it.
+
+### Tests before the code merges, added to those below
+
+- **Files:** a folder whose git settings name a program: it is not run; each never-offered name refused, also chosen by name; `ANSWERS.md`
+  shown whole before the yes; changed after it was shown: a new yes; a generated folder name already taken: another one, nothing overwritten; a chosen file named `ANSWERS.md`: the step not offered; a copy changed, or replaced by another file or a link: not removed; `ANSWERS.md` as a link, a folder, too large or not UTF-8: refused; other files added, changed or
+  removed in the copy: no effect on the share, and none of them deleted; a source line that does
+  not exist is named; a quote from it carries its mark on both sides, and a file it names cannot be quoted unless shared.
+- **Questions:** the text approved, sent, shown to Sam and searched is the same, byte for byte; an agent's question before Ana turned that on, or after she turned
+  it off: not sent; the first question the same.
+- **Two ways of "no":** each arrives as itself in Ana's inbox and in her agent's result; a search without hits sends neither.
+- **Digits:** right at the first, second and third try; three wrong: ended, the secret, digits and question gone; a stop between writing a try and
+  showing its answer: the try is used; tries kept across restarts; a claim first shown days after it was made: its digits work for 24 hours from then, across a
+  restart, and never past `until`; shown twice: the first time counts; an empty line and letters use none; the try cannot be written: not
+  compared; leading zeros.
+- **Before the match:** no reply of the program and no room action, checked at the relay; no search ran; a second claimant, and the first one again: silence, one
+  claim.
+- **The MAC:** changed digits, another question, a question added or removed, a ten-field input, a question object that is not canonical, has an unknown or repeated member, another `until` or too many bytes: silence; the shared test vectors.
+- **A changed repeat** of the claimed attempt, before and after the claim ended: nothing replaced, nothing reopened.
+- **At the match:** the end passed, the link stopped, the snapshot updated, the device's key changed just before: not used; the first question already ended: contact made, count only.
+- **The match:** stopped before and after the transaction: never a contact without its question, never the question twice.
+- **Taking in:** with the real encryption library, several messages in one sync answer, stopped before the first save and after every step, and each write made to fail: every question kept once and counted once, its mark repaired
+  from the record; none skipped by a higher index; a repeat of an answered, ended or deleted question brings nothing back. For an envelope: repeated by Ana and then kept once; Ana not back before the end: pending, then ended.
+- **Every kind of answer, both "no" included:** stopped before and after `handed`, during and after the send; the repeat is the same bytes and the same transaction; the relay holds one message; a relay not shown to do
+  that: no repeat; `unknown` through `stop`, the end and a restart; each text gone when the table says.
+- **Kept questions:** the window closed, the program killed and the computer restarted with a question waiting, approved, and handed over: none lost, none
+  sent twice, none sent without its yes; the store cannot be written: the relay still has it.
+- **Time:** three days of 20 questions arriving at once: all taken up to 40 waiting; a day in the future, a day 8 days back; an end passed while closed:
+  counted, text gone; a question left at the relay for its full 7 days, once, in real time.
+- **Sam's line:** shown whole and approved before it leaves; marked as Sam's in the inbox and in the agent's result, also when its text looks like a quote with a file
+  name; a line break, a control character or 301 characters: refused; a message with both a line and a quote: refused by the receiver.
+- **Quotes:** the sent bytes equal the file's lines; a snapshot changed after the pick: nothing sent; control characters in a passage or a file
+  name are inert on both screens; no hits: nothing leaves until Sam says so.
+- **Without a window:** each door refuses the other's words and everything else; closed by command and with the mouse; the hand-over with a right and a wrong passphrase, a new window killed at each step, the old
+  process killed at each step: never two with the store open, and nothing lost; a hung new window, two new windows at once, a lost "it is open", a stop in the middle, another store in its place, consent withdrawn: at 2 minutes the old one
+  holds the lock or is gone, its key cleared; the window takes over with a question waiting and one being sent; the notice is the same
+  bytes for every arrival.
+
+### Order of the first 0.3
+
+Nothing of it merges before v0.2.1 is released.
+
+0. this amendment;
+1. the snapshot: staging, reading, search;
+2. `share`: the list, the yes, the message, `stop`;
+3. connecting, Sam's side;
+4. connecting, Ana's side, from the installer's first question;
+5. waiting questions kept in the store;
+6. questions and quotes;
+7. Ana's agent asks;
+8. the inbox without a window.
+
+**Before the first invitation, all of these have been shown;** until then every test uses made-up material:
+
+- 1 to 8 are in, and their tests pass, with both roles from end to end; every approval and every retry is rechecked at release; expiry and `stop` work at both ends;
+- the snapshot and what it admits are checked; the invitation controls, an interrupted use of an invitation among them, and the pinned connection are
+  tested on the relay the trial uses;
+- what is kept is private to the user on both computers, and no log holds a link, a question, an answer or a file's text;
+- a person, the project's owner first, has gone through every screen on a real Mac.
+
+A trial starts from a clean folder that holds only what may be published, and Sam reads the list and any prepared page as staged. A whole private workspace is not something
+to share.
+
 ## The outcome
 
 Sam shares a link with Ana. Ana's agent connects through MCP and asks in its own words. What
