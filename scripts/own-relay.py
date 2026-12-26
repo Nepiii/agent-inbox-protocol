@@ -935,14 +935,15 @@ def status(host: Host, quiet: bool = False) -> bool:
         invites = read_json(INVITES, {"entries": [], "at": None})
         open_now = [e for e in invites["entries"] if usable(e)]
         if reg == "off":
-            check(True, "registration: off")
+            check(True, f"registration: {registration_now(False)}")
         elif reg == "on":
             if open_now:
-                check(True, f"registration: on, {len(open_now)} invitation(s) unused when last "
+                check(True, f"registration: {registration_now(True)}, {len(open_now)} invitation(s) unused when last "
                             f"listed ({invites['at']}); run invites for current uses")
             else:
-                check(True, "registration: on, no usable invitation, but the static token still "
-                            "permits registration until it is turned off: run invites or uninvite")
+                check(True, f"registration: {registration_now(True)}, no usable invitation" + (
+                    "" if guard_closure() else ", but the static token still permits registration "
+                    "until it is turned off: run invites or uninvite"))
         else:
             check(False, f"registration: the relay did not answer ({reg})")
         check(backend_federation_closed(), "federation: closed")
@@ -1022,6 +1023,29 @@ def guard_state() -> str:
         return "open"
     except OSError:
         return "unreadable"
+
+
+def guard_closure() -> str | None:
+    """Why nobody can register now, whatever the relay's own setting says; None if the guard lets
+    registrations through (or this relay is from before the guard)."""
+    if before_the_guard():
+        return None
+    return {
+        "open": None,
+        "not activated": "not activated yet: registration-activate opens it",
+        "quarantine": "quarantined: registration-reopen, once you have read what it says",
+        "inflight": "a registration is in progress, or was cut off: look again in a few minutes",
+        "not initialized": "its state is missing: registration-reopen",
+    }.get(guard_state(), "its state cannot be read")
+
+
+def registration_now(on: bool) -> str:
+    """Registration as people meet it, then the relay's own setting behind the guard."""
+    why = guard_closure()
+    setting = "on" if on else "off"
+    if why:
+        return f"CLOSED by the guard, nobody can register ({why}). The relay's own setting behind it is {setting}"
+    return setting
 
 
 def backend(path: str, body: bytes | None = None, timeout: float = 5) -> tuple[int, dict]:
@@ -1509,12 +1533,43 @@ def confirm_firewall(nonce: str) -> None:
     say("confirmed: a new SSH connection reached the server through the new firewall")
 
 
+def keep_previous(manifest: Manifest, path: str) -> None:
+    """Keep what is at `path` as `path`.prev for rollback: whole or not at all. The copy gets its
+    name only once it is complete and synced, so a command killed meanwhile leaves no half of one."""
+    prev = at(path + ".prev")
+    manifest.own("paths", path + ".prev")
+    fd, tmp = tempfile.mkstemp(dir=prev.parent, prefix=f".{prev.name}.")
+    try:
+        with open(at(path), "rb") as src, os.fdopen(fd, "wb") as dst:
+            st = os.fstat(src.fileno())
+            shutil.copyfileobj(src, dst, 1 << 20)
+            dst.flush()
+            os.fchmod(dst.fileno(), st.st_mode & 0o7777)
+            if os.geteuid() == 0:
+                os.fchown(dst.fileno(), st.st_uid, st.st_gid)
+            os.fsync(dst.fileno())
+        os.replace(tmp, prev)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def drop_older_files(manifest: Manifest) -> None:
+    """Before a new change, with the last one committed: what it kept for rollback is of no more
+    use, and must not be mixed into the rollback of this one."""
+    if not incomplete():
+        for path in manifest.data["paths"]:
+            if path.endswith(".prev"):
+                at(path).unlink(missing_ok=True)
+
+
 def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries: bool,
              access: dict | None = None) -> None:
     """Mark, prove stopped, swap (owned paths only), commit, start, check live (Decision 008)."""
     files = {k: v for k, v in files.items() if not k.startswith("_")}
     for path in files:
         owned_or_absent(manifest, path)
+    drop_older_files(manifest)
     marker(MARK_INCOMPLETE, True)
     stop_services(host)
     stop_stray_consoles(host)  # before any binary is replaced, while they still read as they are
@@ -1522,19 +1577,14 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
         if not at(path).exists():
             manifest.own("paths", path)
         elif at(path).read_bytes() != content.encode():
-            manifest.own("paths", path + ".prev")
-            shutil.copy2(at(path), at(path + ".prev"))
-            st = os.stat(at(path))
-            if os.geteuid() == 0:
-                os.chown(at(path + ".prev"), st.st_uid, st.st_gid)
+            keep_previous(manifest, path)
         write_file(path, content, mode, owner, group)
     if binaries:
         for b in ("tuwunel", "caddy"):
             dest = f"{LIB}/{b}"
             owned_or_absent(manifest, dest)
             if at(dest).exists():
-                manifest.own("paths", dest + ".prev")
-                shutil.copy2(at(dest), at(dest + ".prev"))
+                keep_previous(manifest, dest)
             else:
                 manifest.own("paths", dest)
             install_binary(stage / b, at(dest))
@@ -1897,6 +1947,9 @@ def invitations_blocked() -> str | None:
     if not activated():
         return ("registration is fenced until protected registration is activated "
                 "(registration-activate): nothing was issued and nothing was changed")
+    if os.path.lexists(at(f"{GUARD}/quarantine")):
+        return ("registration is quarantined (registration-reopen): nothing was issued and nothing "
+                "was changed")
     return None
 
 
@@ -1916,7 +1969,7 @@ def guard_refuses_a_token_elsewhere() -> bool:
         conn.close()
 
 
-def cmd_registration_activate(host: Host) -> None:
+def cmd_registration_activate(host: Host, confirm=input) -> None:
     """The explicit transition to guarded registration: from here on, invitations can be made and
     used. Only when everything the guard depends on is shown live; otherwise nothing changes."""
     with Lock():
@@ -1930,6 +1983,15 @@ def cmd_registration_activate(host: Host) -> None:
         if state != "not activated" or any(os.path.lexists(at(f"{GUARD}/{n}")) for n in ("quarantine", "inflight")):
             raise Stop("the guard has an unsettled state: run registration-reopen first. Registration "
                        "stays fenced; nothing was changed")
+        listed = read_json(INVITES, {"entries": [], "at": None})
+        n = len([e for e in listed["entries"] if usable(e)])
+        say("registration-activate: an invitation made earlier, unused and not expired, becomes usable again, "
+            "with the same expiry and number of uses")
+        say(f"registration-activate: {n} such invitation{'' if n == 1 else 's'} when last listed "
+            f"({listed['at'] + ' UTC' if listed['at'] else 'never'}). To see them now, run invites; to cancel "
+            "one, uninvite <handle>. Both work before this step")
+        if confirm("Type activate to go on: ").strip() != "activate":
+            raise Stop("not confirmed: registration stays fenced; nothing was changed")
         proven, lines = live_identity(host)
         if not proven:
             raise Stop("not everything is proven live (" + "; ".join(line for line in lines if "NOT proven" in line
@@ -1939,6 +2001,7 @@ def cmd_registration_activate(host: Host) -> None:
         if not guard_refuses_a_token_elsewhere():
             raise Stop("the running guard does not refuse a registration token outside registration: "
                        "registration stays fenced; nothing was changed")
+        Manifest().own("paths", ACTIVATION)
         write_file(ACTIVATION, "protected registration, activated by own-relay.py\n", 0o644, "root", "root")
         sync_dir(at(ETC))
         if guard_state() != "open":
@@ -2146,9 +2209,10 @@ def cmd_invites(host: Host) -> None:
     if tokens is None:
         raise Stop(NOT_READ)
     for e in kept:
-        state = "usable" if usable(e) else "used or expired"
+        state = ("used or expired" if not usable(e) else "usable" if not guard_closure()
+                 else "unused, and not usable while registration is closed")
         say(f"invites: {e['handle']}  used {e['uses']}/{e['max']}  expires {e['expires']} UTC  ({state})")
-    say(f"invites: registration {'on' if on else 'off'}")
+    say(f"invites: registration {registration_now(on)}")
 
 
 def cmd_uninvite(host: Host, wanted: str) -> None:
@@ -2177,7 +2241,7 @@ def cmd_uninvite(host: Host, wanted: str) -> None:
         raise Stop(f"{wanted}: the relay {answer}, and that could not be checked:\n{NOT_READ}. See it with:\n{SEE}")
     if token in left:
         raise Stop(f"{wanted} was NOT cancelled: the relay still lists it")
-    say(f"uninvite: {wanted} revoked; registration {'on' if on else 'off'}")
+    say(f"uninvite: {wanted} revoked; registration {registration_now(on)}")
 
 
 ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+")
@@ -2523,6 +2587,19 @@ def teardown(host: Host, confirm=input) -> bool:
         return _teardown_locked(host, manifest)
 
 
+def remove_leftovers(manifest: Manifest) -> None:
+    """What a command killed mid-way left of its own: staging folders, and the temporary copy
+    (.<name>.<8 random characters>, as tempfile names it) beside a file it owns."""
+    for stage in at(STATE).glob("aip-relay-stage-*"):
+        if stage.is_dir() and not stage.is_symlink():
+            shutil.rmtree(stage, ignore_errors=True)
+    for path in {*manifest.data["paths"], *STATE_FILES, ACTIVATION}:
+        p = at(path)
+        for tmp in p.parent.glob(f".{p.name}.*") if p.parent.is_dir() else []:
+            if re.fullmatch(r"[a-z0-9_]{8}", tmp.name[len(p.name) + 2:]) and tmp.is_file() and not tmp.is_symlink():
+                tmp.unlink(missing_ok=True)
+
+
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     removed, failed = [], []
     stop_services(host)  # raises before anything is destroyed: manifest and firewall untouched
@@ -2550,9 +2627,12 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
             removed.append(str(d))
         except OSError:
             failed.append(str(d))
+    remove_leftovers(manifest)
     left = []
     kept = []
-    for path in sorted(manifest.data["paths"], key=len, reverse=True):
+    for path in sorted([*manifest.data["paths"], *([] if ACTIVATION in manifest.data["paths"] else [ACTIVATION])], key=len, reverse=True):
+        if path == STATE:
+            continue  # last, below: its own records are still in it
         p = at(path)
         try:
             if p.is_dir() and not p.is_symlink():

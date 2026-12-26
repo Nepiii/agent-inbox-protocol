@@ -371,6 +371,11 @@ class GuardWiring(unittest.TestCase):
         shutil.rmtree(r.at(r.GUARD))
         self.assertRegex(self.invite_attempt(), "state is missing.*nothing was issued")
 
+    def test_a_quarantine_blocks_invitations_before_any_change(self):
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "guard_initialized": True}), 0o600)
+        self.quarantine()
+        self.assertRegex(r.invitations_blocked(), "quarantined .registration-reopen.*nothing was changed")
+
     def test_an_activation_the_guard_could_have_written_does_not_count(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
         self.activate()
@@ -402,11 +407,12 @@ class GuardWiring(unittest.TestCase):
         self.assertIn("stays fenced", lines[-1])
         self.assertNotIn("open again", lines[-1])
 
-    def run_activation(self, proven=(True, []), status=True, refuses=True):
+    def run_activation(self, proven=(True, []), status=True, refuses=True, answer="activate"):
         with mock.patch.multiple(r, live_identity=lambda h: proven, status=lambda h, quiet=False: status,
                                  guard_refuses_a_token_elsewhere=lambda: refuses, ACTIVATION_OWNER=os.getuid()):
             r.at(r.ETC).mkdir(parents=True, exist_ok=True)
-            r.cmd_registration_activate(FakeHost({}))
+            self.asked = []
+            r.cmd_registration_activate(FakeHost({}), lambda q: self.asked.append(q) or answer)
             return r.guard_state()
 
     def test_activation_opens_registration_only_when_everything_is_proven(self):
@@ -421,6 +427,25 @@ class GuardWiring(unittest.TestCase):
         self.assertEqual(self.run_activation(), "open")
         self.assertEqual(r.at(r.ACTIVATION).stat().st_mode & 0o777, 0o644)
         self.assertEqual(self.run_activation(proven=(False, [])), "open", "a second run changes nothing")
+
+    def test_activation_says_first_that_earlier_invitations_work_again(self):
+        r.at(r.ACTIVATION).unlink(missing_ok=True)
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.write_file(r.INVITES, json.dumps({"at": "2026-12-26 10:00:00", "entries": [
+            {"handle": "aa", "uses": 0, "max": 1, "expires": "2099-01-01 00:00:00"},
+            {"handle": "bb", "uses": 1, "max": 1, "expires": "2099-01-01 00:00:00"}]}), 0o600)
+        before = r.at(r.INVITES).read_text()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), \
+                self.assertRaisesRegex(r.Stop, "not confirmed.*nothing was changed"):
+            self.run_activation(answer="yes")
+        for words in ("usable again", "1 such invitation", "2026-12-26 10:00:00", "uninvite", "same expiry"):
+            self.assertIn(words, said.getvalue())
+        self.assertFalse(r.at(r.ACTIVATION).exists())
+        self.assertEqual(self.run_activation(), "open")
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(r.at(r.INVITES).read_text(), before)
+        self.assertIn(r.ACTIVATION, r.Manifest().data["paths"], "teardown knows the file")
 
     def test_activation_never_skips_an_unsettled_exchange(self):
         r.at(r.ACTIVATION).unlink(missing_ok=True)
@@ -1025,6 +1050,55 @@ class Faults(unittest.TestCase):
             r.apply_firewall(host, files, stage)
         self.assertIn("may have run first", str(cm.exception))
         self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists())
+
+    def test_a_kept_previous_file_is_whole_or_absent(self):
+        import shutil
+        r.write_file(f"{r.LIB}/tuwunel", "the good program", 0o755)
+        m, good = r.Manifest(), r.at(f"{r.LIB}/tuwunel")
+
+        def cut(src, dst, *a):
+            dst.write(src.read(3))
+            dst.flush()
+            raise KeyboardInterrupt  # the command is killed while it copies
+        with mock.patch.object(shutil, "copyfileobj", cut), self.assertRaises(KeyboardInterrupt):
+            r.keep_previous(m, f"{r.LIB}/tuwunel")
+        self.assertFalse(r.at(f"{r.LIB}/tuwunel.prev").exists(), "half a copy would be rolled back over the good one")
+        self.assertEqual(good.read_text(), "the good program")
+        r.keep_previous(m, f"{r.LIB}/tuwunel")
+        self.assertEqual(r.at(f"{r.LIB}/tuwunel.prev").read_text(), "the good program")
+        self.assertEqual(r.at(f"{r.LIB}/tuwunel.prev").stat().st_mode & 0o777, 0o755)
+
+    def test_a_committed_install_leaves_no_older_file_for_a_later_rollback(self):
+        r.write_file(f"{r.LIB}/tuwunel.prev", "two versions ago", 0o755)
+        m = r.Manifest()
+        m.own("paths", f"{r.LIB}/tuwunel.prev")
+        r.marker(r.MARK_INCOMPLETE, True)
+        r.drop_older_files(m)
+        self.assertTrue(r.at(f"{r.LIB}/tuwunel.prev").exists(), "an unfinished change still needs its own")
+        r.marker(r.MARK_INCOMPLETE, False)
+        r.drop_older_files(m)
+        self.assertFalse(r.at(f"{r.LIB}/tuwunel.prev").exists())
+
+    def test_teardown_leaves_nothing_after_activation_or_an_install_cut_off(self):
+        import shutil
+        shutil.rmtree(r.ROOT, ignore_errors=True)
+        m = r.Manifest()
+        for path in (r.ETC, r.LIB, f"{r.LIB}/tuwunel", f"{r.ETC}/relay.toml"):
+            m.own("paths", path)
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        r.write_file(r.ACTIVATION, "synthetic", 0o644)
+        r.write_file(f"{r.LIB}/.tuwunel._d95j3mh", "half a copy", 0o600)
+        r.write_file(f"{r.STATE}/aip-relay-stage-qotbmxd7/tuwunel", "staged", 0o600)
+        self.assertTrue(r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
+                                   confirm=lambda _: "relay.example.org"))
+        for path in (r.ETC, r.LIB, r.STATE):
+            self.assertFalse(r.at(path).exists(), f"{path} is still there: the next install would be refused")
+        r.Manifest().own("paths", r.LIB)
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        r.write_file(f"{r.LIB}/.someone.else", "not ours", 0o600)
+        r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=lambda _: "relay.example.org")
+        self.assertTrue(r.at(f"{r.LIB}/.someone.else").exists(), "someone else's file stays")
+        shutil.rmtree(r.at(r.LIB))
 
     def test_teardown_holds_the_lock_while_it_reads_and_asks(self):
         r.Manifest().own("paths", f"{r.ETC}/x")
@@ -1819,6 +1893,23 @@ class Faults(unittest.TestCase):
             self.assertNotIn(untrue, out.getvalue())
         return code, out.getvalue(), r.at(f"{r.ETC}/relay.toml").read_text() != "as it was", fake
 
+    def test_a_closed_guard_is_named_wherever_registration_is(self):
+        wanted = r.handle("other")
+        for state, why in (("not activated", "registration-activate opens it"), ("quarantine", "registration-reopen"),
+                           ("not initialized", "registration-reopen"), ("inflight", "in progress"), ("unreadable", "cannot be read")):
+            with self.subTest(state), mock.patch.multiple(r, guard_state=lambda: state, before_the_guard=lambda: False):
+                for command in (["invites"], ["uninvite", wanted]):
+                    code, out, decided, fake = self.listed(command, ["earlier", "other"])
+                    self.assertEqual(code, 0, "listing and cancelling work while it is closed")
+                    self.assertRegex(out, f"registration CLOSED by the guard, nobody can register .*{why}")
+                    self.assertIn("own setting behind it is on", out)
+                    self.assertNotIn("(usable)", out)
+                    self.assertNotIn("registration on", out)
+        with mock.patch.multiple(r, guard_state=lambda: "open", before_the_guard=lambda: False):
+            code, out, _, _ = self.listed(["invites"], ["earlier"])
+        self.assertIn("(usable)", out)
+        self.assertIn("registration on", out)
+
     def test_invites_decides_nothing_from_a_list_it_does_not_understand(self):
         code, out, decided, _ = self.listed(["invites"], ["earlier"], lists={0: lambda t: "synthetic"})
         self.assertEqual((code, decided), (1, False))
@@ -1827,7 +1918,8 @@ class Faults(unittest.TestCase):
     def test_uninvite_cancels_one_it_is_sure_of_and_checks_it(self):
         both, wanted = ["earlier", "other"], r.handle("other")
         command = ["uninvite", wanted]
-        code, out, decided, fake = self.listed(command, both)
+        with mock.patch.multiple(r, guard_state=lambda: "open"):
+            code, out, decided, fake = self.listed(command, both)
         self.assertEqual((code, decided, list(fake.relay)), (0, True, ["earlier"]))
         self.assertIn(f"{wanted} revoked; registration on", out)
         # A list that is short, though the wanted one is in it: nothing is cancelled.

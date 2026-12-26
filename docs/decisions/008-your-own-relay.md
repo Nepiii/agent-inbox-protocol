@@ -218,16 +218,32 @@ would restart it (`open`, `restrict`, `start`, `rollback`, `invite`, `invites`, 
 `disable`) refuse before changing anything. `stop` still stops it, and the newer `start` then refuses:
 use the older one, or upgrade. To upgrade, run `install` from the newer clone. It keeps the accounts, the
 open invitations and the access mode; registration is then closed until `registration-activate`.
+That step makes every earlier invitation that is unused and not expired usable again, with the same
+expiry and number of uses. It says so and asks before it goes on. See them first with `invites`, and
+cancel any you do not want with `uninvite`: both work before activation.
 
 ### Registration's states
 
-There is no background process. Registration's state changes only when the operator runs a
-command, and `status` says which of these holds:
+Two things decide whether someone can register: the relay's own setting, and (coming in 0.3) the
+guard in front of it. **While the guard is closed, nobody can register, whatever the setting says.**
+`status`, `invites` and `uninvite` then say `CLOSED by the guard`, why, and name the relay's setting
+only as what is behind it. The guard is closed:
+
+- before `registration-activate`;
+- in a quarantine. This is the one change that needs no command: the guard closes registration by
+  itself when it cannot tell how one ended, and only `registration-reopen` opens it again;
+- when its state is missing or cannot be read.
+
+While it is closed, `invites` still lists what exists and `uninvite` still cancels; neither changes
+the expiry or the number of uses of any other invitation.
+
+The relay's own setting changes only when the operator runs a command. With the guard open, `status`
+says which of these holds:
 
 | State | `registration.enable` | What `status` says |
 |---|---|---|
 | No invitation was ever made, or the last open one was revoked by `uninvite` | `false` | `registration: off` |
-| At least one invitation is unused and unexpired | `true` | `registration: on, N usable invitation(s)` |
+| At least one invitation is unused and unexpired | `true` | `registration: on, N invitation(s) unused when last listed` |
 | Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation, but the static token still permits registration until it is turned off: run invites or uninvite` |
 
 In the third state, a used or expired invitation is refused, but registration is still on, so
