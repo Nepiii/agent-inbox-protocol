@@ -1,4 +1,6 @@
-use super::super::tests::{days, now, origin, owner, share, with_guests, yes, Place as Disk, KEY};
+use super::super::tests::{
+    days, now, origin, owner, share, with_guests, yes, Place as Disk, KEY, MASTER,
+};
 use super::*;
 
 const RELAY: &str = "https://relay.example.org";
@@ -15,6 +17,7 @@ fn device(name: &str, device: &str) -> Device {
                 "AAAA"
             },
         ),
+        master: MASTER.into(),
     }
 }
 
@@ -399,6 +402,58 @@ fn the_place_is_by_account_device_and_key() {
     }
 }
 
+/// Each of a contact's four pins alone: the claim is no longer hers.
+#[test]
+fn every_pin_counts_on_its_own() {
+    let p = Disk::new("claim-pins");
+    let ana = contact("ana", "ana", How::Linked);
+    let other = |key: &str| key.replacen("AAAA", "BBBB", 1).replacen("IIII", "JJJJ", 1);
+    let who = &ana.who;
+    for (what, claimant) in [
+        (
+            "device",
+            Device {
+                device: "OTHER".into(),
+                ..who.clone()
+            },
+        ),
+        (
+            "key",
+            Device {
+                key: other(&who.key),
+                ..who.clone()
+            },
+        ),
+        (
+            "master",
+            Device {
+                master: other(&who.master),
+                ..who.clone()
+            },
+        ),
+    ] {
+        for typed in ["ana", "ana-m"] {
+            let mut shares = with_guests(1);
+            share(&mut shares, &p, &p.staged(), typed).unwrap();
+            let by = Claimant {
+                who: claimant.clone(),
+                connect: "a".repeat(32),
+            };
+            claim(&mut shares, 0, &by, std::slice::from_ref(&ana));
+            let id = shares.all()[0].id().to_owned();
+            let look = shares.look(&id, std::slice::from_ref(&ana), now());
+            let why = Misfit::Device("ana".into());
+            let typed = typed.to_owned();
+            assert_eq!(look, Look::Misfit { typed, why }, "{what}");
+        }
+        // And a request is only taken from the very device it names.
+        let mut shares = one(&p);
+        let e = request(&shares, 0, &by("ana", "DEV1", 'a'), false);
+        let taken = shares.take(&e, &claimant, &[], now());
+        assert_eq!(taken, Taken::Silence { changed: false }, "{what}");
+    }
+}
+
 #[test]
 fn a_link_for_a_contact_fits_only_that_contact() {
     let p = Disk::new("claim-bound");
@@ -410,6 +465,7 @@ fn a_link_for_a_contact_fits_only_that_contact() {
         user: ana.who.user.clone(),
         device: ana.who.device.clone(),
         key: ana.who.key.clone(),
+        master: ana.who.master.clone(),
     };
     let relay = origin();
     let agreed = Yes {

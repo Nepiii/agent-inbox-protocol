@@ -76,6 +76,7 @@ impl Bound {
             user: self.user.clone(),
             device: self.device.clone(),
             key: self.key.clone(),
+            master: self.master.clone(),
         }
     }
 }

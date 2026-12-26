@@ -17,8 +17,10 @@ import sys
 
 FILE = pathlib.Path(__file__).resolve().parent.parent / "tests/vectors/link-messages-v1.json"
 LABELS = {k: "aip1/link/" + k for k in ("connect", "accept", "refuse", "room")}
-FIELDS = ("relay", "owner", "owner_device", "owner_key", "link", "user", "device", "key",
-          "connect", "room", "digits", "question")
+FIELDS = ("relay", "owner", "owner_device", "owner_key", "owner_master", "link", "user",
+          "device", "key", "master", "connect", "room", "digits", "question")
+# Forms that were never released.
+TWELVE = tuple(f for f in FIELDS if f not in ("owner_master", "master"))
 
 
 def canonical(value):
@@ -48,7 +50,8 @@ def mac_input(kind, message, fields=FIELDS, version=1, label=None):
 
 LINK = {
     "v": 1, "relay": "https://relay.example.org", "owner": "@sam:relay.example.org",
-    "device": "SYNTHETICSAM", "key": b64(filled(1)), "link": "1" * 32,
+    "device": "SYNTHETICSAM", "key": b64(filled(1)), "master": b64(filled(3)),
+    "link": "1" * 32,
     "secret": b64(filled(7), base64.urlsafe_b64encode), "invite": "",
     "until": "2030-03-17T17:46:40Z", "project": "payments-api", "from": "sam",
 }
@@ -58,8 +61,10 @@ QUESTION = {"asked_at": "2030-03-10T17:46:40Z", "id": "3" * 32, "until": "2030-0
 
 def message(kind, **changes):
     m = {"v": 1, "relay": LINK["relay"], "owner": LINK["owner"], "owner_device": LINK["device"],
-         "owner_key": LINK["key"], "link": LINK["link"], "user": "@ana:relay.example.org",
-         "device": "SYNTHETICANA", "key": b64(filled(2)), "connect": "2" * 32,
+         "owner_key": LINK["key"], "owner_master": LINK["master"], "link": LINK["link"],
+         "user": "@ana:relay.example.org",
+         "device": "SYNTHETICANA", "key": b64(filled(2)),
+         "master": b64(filled(4)), "connect": "2" * 32,
          "room": "", "digits": "", "question": ""}
     if kind == "connect":
         m["digits"] = "0482"
@@ -94,15 +99,16 @@ def vectors():
 
     # Changed after the proof was made: each field alone.
     other = {"relay": "https://other.example.org", "owner": "@bo:relay.example.org",
-             "owner_device": "OTHER", "owner_key": b64(filled(9)), "link": "4" * 32,
+             "owner_device": "OTHER", "owner_key": b64(filled(9)),
+             "owner_master": b64(filled(9)), "link": "4" * 32,
              "user": "@bo:relay.example.org", "device": "OTHER", "key": b64(filled(9)),
-             "connect": "4" * 32, "digits": "0483", "question": ""}
+             "master": b64(filled(9)), "connect": "4" * 32, "digits": "0483", "question": ""}
     for field, value in other.items():
         m = sealed("connect", message("connect", question=question))
         m[field] = value
         invalid("changed: " + field, "connect", m)
     # A right proof by somebody who has the link, over names that are not this link's.
-    for field in ("relay", "owner", "owner_device", "owner_key", "link"):
+    for field in ("relay", "owner", "owner_device", "owner_key", "owner_master", "link"):
         invalid("made for another " + field, "connect",
                 sealed("connect", message("connect", **{field: other[field]})))
     m = sealed("connect", message("connect"))
@@ -116,7 +122,17 @@ def vectors():
 
     # Another encoding under the right key.
     m = message("connect")
-    invalid("ten fields", "connect", sealed("connect", m, fields=FIELDS[:10]))
+    invalid("ten fields", "connect", sealed("connect", m, fields=TWELVE[:10]))
+    invalid("twelve fields", "connect", sealed("connect", message("connect"), fields=TWELVE))
+    turned = FIELDS[:3] + ("owner_master", "owner_key") + FIELDS[5:]
+    invalid("the owner's two keys in the other order", "connect",
+            sealed("connect", message("connect"), fields=turned))
+    for field in ("owner_master", "master", "key"):
+        short = message("connect", **{field: b64(filled(4))[:-1]})
+        invalid("a shortened " + field, "connect", sealed("connect", short))
+        m = sealed("connect", message("connect"))
+        del m[field]
+        invalid("without " + field, "connect", m)
     turned = ("owner",) + ("relay",) + FIELDS[2:]
     invalid("two fields in another order", "connect", sealed("connect", message("connect"), fields=turned))
     invalid("version 2 in the proof", "connect", sealed("connect", message("connect"), version=2))

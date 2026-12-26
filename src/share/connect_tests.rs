@@ -57,7 +57,7 @@ fn the_shared_vectors_hold() {
         }
     }
     let invalid = all["invalid"].as_array().unwrap();
-    assert!(invalid.len() >= 41);
+    assert!(invalid.len() >= 59);
     for case in invalid {
         let json = text(case, "message");
         assert!(!right(kind(case), json, &link), "{}", text(case, "name"));

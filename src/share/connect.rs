@@ -2,7 +2,7 @@
 //! layer 1, "First contact", and amendment 1, "Connecting").
 //!
 //! All four have one form and one MAC: HMAC-SHA256, keyed with the link's secret, over the
-//! message's label, a version and twelve fields, each with its length before it. So nothing
+//! message's label, a version and fourteen fields, each with its length before it. So nothing
 //! in one can be changed, moved to another field, or used as another of the four.
 //!
 //! The digits and the first question are only in the first message, and are secrets of the
@@ -198,13 +198,15 @@ pub fn text_fits(text: &str) -> bool {
         && !text.chars().any(|c| c.is_control() && c != '\n')
 }
 
-/// One device of one account, as pinned: its whole key.
+/// One device of one account, as pinned: its whole key, and the account's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
     pub user: String,
     pub device: String,
     pub key: String,
+    /// The account's master key.
+    pub master: String,
 }
 
 /// Who claims a link, and with which attempt: what a claimed link belongs to.
@@ -225,10 +227,12 @@ pub struct Envelope {
     owner: String,
     owner_device: String,
     owner_key: String,
+    owner_master: String,
     link: String,
     user: String,
     device: String,
     key: String,
+    master: String,
     connect: String,
     /// Empty but in [`Kind::Room`].
     room: String,
@@ -304,10 +308,12 @@ impl Envelope {
             owner: link.owner().to_owned(),
             owner_device: link.device().to_owned(),
             owner_key: link.key().to_owned(),
+            owner_master: link.master().to_owned(),
             link: link.id().to_owned(),
             user: by.who.user.clone(),
             device: by.who.device.clone(),
             key: by.who.key.clone(),
+            master: by.who.master.clone(),
             connect: by.connect.clone(),
             room: room.to_owned(),
             digits,
@@ -342,7 +348,9 @@ impl Envelope {
             && link::invitation_fits(&e.owner_device)
             && link::invitation_fits(&e.device)
             && link::key(&e.owner_key)
+            && link::key(&e.owner_master)
             && link::key(&e.key)
+            && link::key(&e.master)
             && is_id(&e.link)
             && is_id(&e.connect)
             && (if kind == Kind::Room {
@@ -367,6 +375,7 @@ impl Envelope {
             && self.owner == link.owner()
             && self.owner_device == link.device()
             && self.owner_key == link.key()
+            && self.owner_master == link.master()
             && self.link == link.id();
         let Some(mac) = decode_base64url(self.mac.as_bytes()) else {
             return false;
@@ -385,7 +394,7 @@ impl Envelope {
         Some(mac)
     }
 
-    /// What the MAC covers: the label, the version, the twelve fields.
+    /// What the MAC covers: the label, the version, the fourteen fields.
     fn input(&self, kind: Kind) -> Vec<u8> {
         let question = if self.question.is_empty() {
             String::new()
@@ -400,10 +409,12 @@ impl Envelope {
             &self.owner,
             &self.owner_device,
             &self.owner_key,
+            &self.owner_master,
             &self.link,
             &self.user,
             &self.device,
             &self.key,
+            &self.master,
             &self.connect,
             &self.room,
             &self.digits,
@@ -426,6 +437,7 @@ impl Envelope {
                 user: self.user.clone(),
                 device: self.device.clone(),
                 key: self.key.clone(),
+                master: self.master.clone(),
             },
             connect: self.connect.clone(),
         }
