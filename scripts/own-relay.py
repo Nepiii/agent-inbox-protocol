@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -349,6 +350,37 @@ def parse_tokens(text: str) -> list[dict]:
     flat = re.sub(r"\s*\n\s*", " ", text)
     return [{"token": m.group(1), "uses": int(m.group(2)), "max": int(m.group(3)),
              "expires": m.group(4)} for m in LISTED_RE.finditer(flat)]
+
+
+FOUND_RE = re.compile(r"Found (\d+) registration tokens?:(.*)")
+ITEM_RE = re.compile(r"(\S+) --- (?:Token defined in config file|Token used (\d+) times\. "
+                     r"(?:Never expires|Expires after (\d+) uses(?: or in [^(]*\(([0-9-]+ [0-9:]+)\))?"
+                     r"|Expires in [^(]*\(([0-9-]+ [0-9:]+)\))\.?)")
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s*\n\s*", " ", text).strip()
+
+
+def inventory(text: str) -> dict[str, dict] | None:
+    """Every token of a `token list` answer, or None unless all of it is understood and it holds
+    exactly as many as it says. So an empty list and an answer that is none are never confused."""
+    m = FOUND_RE.fullmatch(flat(text))
+    if not m:
+        return None
+    first, *items = m.group(2).split("• ")
+    found = [ITEM_RE.fullmatch(i.strip()) for i in items]
+    if first.strip() or None in found or len(found) != int(m.group(1)):
+        return None
+    tokens = {f.group(1): {"token": f.group(1), "uses": int(f.group(2) or 0),
+                           "max": int(f.group(3)) if f.group(3) else None,
+                           "expires": f.group(4) or f.group(5)} for f in found}
+    return tokens if len(tokens) == len(found) else None
+
+
+def limited(tokens: dict[str, dict]) -> list[dict]:
+    """Those with both a number of uses and an end: the invitations, as `invites` lists them."""
+    return [e for e in tokens.values() if e["max"] is not None and e["expires"]]
 
 
 def usable(entry: dict, now: float | None = None) -> bool:
@@ -1606,9 +1638,13 @@ class AdminOp:
         return self
 
     def console(self, commands: list[str]) -> list[str]:
+        return self.talk(lambda command: [command(c) for c in commands])
+
+    def talk(self, with_console):
+        """One console run; what is asked can depend on what was answered."""
         console = Console(str(at(f"{ETC}/relay.toml")))
         try:
-            outputs = [console.command(c) for c in commands]
+            outputs = with_console(console.command)
             code = console.shutdown()
         finally:
             console.kill()  # idempotent: a no-op after a clean shutdown
@@ -1621,9 +1657,11 @@ class AdminOp:
         commit_and_start(self.host)
 
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is not None:
+        if exc_type is not None and incomplete():
             say("the operation stopped part-way: the relay stays down until install, rollback "
                 "or a successful rerun")
+        elif exc_type is not None and not stopped():
+            say("the change is made; whether the relay is running again was not seen: check status")
         self.lock.__exit__(None, None, None)
         return False
 
@@ -1667,9 +1705,11 @@ def cmd_invite(host: Host, days: int) -> None:
 
 
 MOST_IN_BATCH = 20  # each is a console command of its own, and the relay is stopped meanwhile
+READER_RE = re.compile(r"[A-Za-z0-9._~-]{1,64}")  # what an inbox takes as an invitation
 NONE_MADE = "No invitation was made."
-SOME_MADE = ("Some invitations may have been made. No block is shown. See them:\n"
-             "  sudo python3 -I scripts/own-relay.py invites\nand cancel those that are not wanted.")
+SEE = "  sudo python3 -I scripts/own-relay.py invites"
+CANCEL = "and cancel those that are not wanted, with uninvite."
+MAYBE_MADE = "Some invitations may have been made. No block is shown."
 
 
 def when(expires: str) -> time.struct_time:
@@ -1693,27 +1733,47 @@ def invitation_block(name: str, entries: list[dict]) -> str:
     return "\n".join(["AIP1-INVITATIONS", *lines, "AIP1-END"])
 
 
-def issue_batch(op: AdminOp, count: int, days: int) -> list[dict]:
-    """Exactly `count` new invitations, or none: a short batch is cancelled in the same stop."""
-    # The list before and after says what is new, whatever the answers in between looked like.
-    out = op.console(["token list", *[f"token issue --once --max-age {days}d"] * count, "token list"])
-    old = {e["token"] for e in parse_tokens(out[0])}
-    entries = parse_tokens(out[-1])
-    new = [e for e in entries if e["token"] not in old]
-    said = [ISSUED_RE.search(re.sub(r"\s*\n\s*", " ", o)) for o in out[1:-1]]
-    whole = (len(new) == count and {m and m.group(1) for m in said} == {e["token"] for e in new}
-             and all(e["max"] == 1 and usable(e) for e in new))
-    if not whole and new:
-        out = op.console([*[f"token revoke {e['token']}" for e in new], "token list"])
-        entries = parse_tokens(out[-1])
-    record_invites(entries)
-    set_registration(any(usable(e) for e in entries))
-    op.commit()
-    if whole:
-        return new
-    left = {e["token"] for e in new} & {e["token"] for e in entries}
-    unseen = any(m and m.group(1) not in {e["token"] for e in new} for m in said)
-    raise Stop(SOME_MADE if left or unseen else NONE_MADE)
+class BatchRun:
+    """One batch at the relay's console. `result` says how it went, and `tokens` is the relay's
+    whole list afterwards if it was understood, else None: then nothing is decided from it."""
+
+    def __init__(self, count: int, days: int):
+        self.count, self.days = count, days
+        self.begun = False  # an issue command was sent: from then on something may exist
+        self.result, self.tokens, self.new = "unread", None, []
+
+    def __call__(self, command) -> None:
+        before = inventory(command("token list"))
+        if before is None:
+            return  # nothing was issued, and nothing is changed
+        said = {}  # only what the relay itself named as made for us is ever revoked
+        self.begun = True
+        for _ in range(self.count):
+            m = ISSUED_RE.match(flat(command(f"token issue --once --max-age {self.days}d")))
+            if not m or m.group(1) in before or m.group(1) in said:
+                break
+            said[m.group(1)] = {"token": m.group(1), "uses": int(m.group(2)), "max": int(m.group(3)),
+                                "expires": m.group(4)}
+        after = inventory(command("token list"))
+        if (after is not None and len(said) == self.count and self.kept(before, after)
+                and set(after) - set(before) == set(said)
+                and all(after[t] == e and READER_RE.fullmatch(t) and e["uses"] == 0 and e["max"] == 1
+                        and usable(e) for t, e in said.items())):
+            self.result, self.tokens, self.new = "whole", after, list(said.values())
+            return
+        for token in said:
+            command(f"token revoke {token}")
+        left = inventory(command("token list"))
+        if left is None or not set(left) <= set(before) or not self.kept(before, left):
+            self.result = "unsure"
+            return
+        self.result, self.tokens = "cancelled" if said else "none", left
+
+    @staticmethod
+    def kept(before: dict, now: dict) -> bool:
+        """Every earlier token is there as it was; one that is over may be gone."""
+        return all(now.get(t) == e or (t not in now and e["expires"] and not usable({**e, "max": e["uses"] + 1}))
+                   for t, e in before.items())
 
 
 def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
@@ -1734,26 +1794,57 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
     if yes.strip().lower() not in ("y", "yes"):
         print(NONE_MADE, flush=True)
         return
-    begun = False
+    run = BatchRun(count, days)
     try:
         with AdminOp(host) as op:
-            begun = True
-            new = issue_batch(op, count, days)
-        if not stopped():  # stopped by the operator before: it stays so
-            if backend_registration() != "on":
-                raise Stop("registration did not turn on: check status")
+            op.talk(run)
+            if run.tokens is not None:
+                record_invites(limited(run.tokens))
+                set_registration(any(usable(e) for e in limited(run.tokens)))
+            op.commit()
+    except (Stop, OSError, KeyboardInterrupt) as exc:
+        if not run.begun:
+            raise
+        # While the relay is down `invites` refuses: bringing it back comes first.
+        # `install` first: `rollback` restores the files from before the last change, and after
+        # an upgrade those are an older relay's.
+        first = (f"The relay is down. Bring it back first, with the addresses you gave at first:\n"
+                 f"  sudo python3 -I scripts/own-relay.py install {name} --ssh-from <address>\n"
+                 "If that does not work (it can bring back an older version of the relay):\n"
+                 "  sudo python3 -I scripts/own-relay.py rollback" if incomplete()
+                 else "Check first that the relay is running, with status.")
+        text = (f"{exc}\n" if str(exc) else "") + (
+            f"{MAYBE_MADE}\n{first}\nThen see them:\n{SEE}\n{CANCEL}")
+        if isinstance(exc, KeyboardInterrupt):
+            say(f"stopped: {text}")
+            raise
+        raise Stop(text) from None
+    # From here on the operation is over and the relay is as it was: running, or stopped by the
+    # operator before.
+    if run.result == "unread":
+        raise Stop(f"{NONE_MADE} The relay's list of invitations could not be read.")
+    if run.result == "none":
+        raise Stop(f"{NONE_MADE} The relay did not make any.")
+    if run.result == "cancelled":
+        raise Stop("The relay did not make all of them. Those it made are cancelled. No block is\n"
+                   "shown. You can run the command again.")
+    if run.result == "unsure":
+        raise Stop(f"{MAYBE_MADE} See them:\n{SEE}\n{CANCEL}")
+    block = invitation_block(name, run.new)
+    these = "\n".join(f"  sudo python3 -I scripts/own-relay.py uninvite {handle(e['token'])}" for e in run.new)
+    try:
+        if not stopped() and backend_registration() != "on":
+            raise Stop(f"The {count} invitations were made, but registration did not turn on. No block is\n"
+                       f"shown. Check status. Then cancel these {count}, and make a new block:\n{these}")
+        if not stopped():
             print("The relay is running again.", flush=True)
-    except (Stop, OSError) as exc:
-        if begun and str(exc) not in (SOME_MADE, NONE_MADE):
-            raise Stop(f"{exc}\n{SOME_MADE}") from None
-        raise
-    print(f"""
+        print(f"""
 {count} invitations, in one block. It is shown only once.
 Whoever has it can make up to {count} accounts on this relay. Send it privately
 to the one person who will share projects, never to a group or an agent.
 If that is you, copy it into your own inbox.
 
-{invitation_block(name, new)}
+{block}
 
 Copy all of it, from AIP1-INVITATIONS to AIP1-END.
 In Agent Inbox, type:  add invitations   and paste it there.
@@ -1761,15 +1852,31 @@ When it says "Saved in your inbox", clear this screen and your clipboard.
 
 To see which are unused:  sudo python3 -I scripts/own-relay.py invites
 To cancel one:            sudo python3 -I scripts/own-relay.py uninvite <handle>""", flush=True)
+    except (OSError, KeyboardInterrupt) as exc:
+        # None, part or all of it is on the screen, and it can't be shown again.
+        with contextlib.suppress(OSError):
+            print(f"\nThe {count} invitations were made, but the block may not be shown whole.\n"
+                  f"If AIP1-END is missing, don't use it: cancel these {count}, then make a new block.\n"
+                  f"{these}", file=sys.stderr, flush=True)
+        if isinstance(exc, OSError):  # what is still held for it can't be written either
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.__stdout__.fileno())
+        raise SystemExit(130 if isinstance(exc, KeyboardInterrupt) else 1) from None
+
+
+NOT_READ = "the relay's list of invitations could not be read: registration is left as it was"
 
 
 def cmd_invites(host: Host) -> None:
     with AdminOp(host) as op:
-        entries = parse_tokens(op.console(["token list"])[0])
-        kept = record_invites(entries)
-        on = any(usable(e) for e in entries)
-        set_registration(on)
+        tokens = inventory(op.console(["token list"])[0])
+        if tokens is not None:
+            entries = limited(tokens)
+            kept = record_invites(entries)
+            on = any(usable(e) for e in entries)
+            set_registration(on)
         op.commit()
+    if tokens is None:
+        raise Stop(NOT_READ)
     for e in kept:
         state = "usable" if usable(e) else "used or expired"
         say(f"invites: {e['handle']}  used {e['uses']}/{e['max']}  expires {e['expires']} UTC  ({state})")
@@ -1787,11 +1894,15 @@ def cmd_uninvite(host: Host, wanted: str) -> None:
         out = op.console([f"token revoke {token}", "token list"])
         if "revoked successfully" not in out[0]:
             raise Stop("the relay did not revoke it")
-        entries = parse_tokens(out[1])
-        record_invites(entries)
-        on = any(usable(e) for e in entries)
-        set_registration(on)
+        left = inventory(out[1])
+        if left is not None:
+            entries = limited(left)
+            record_invites(entries)
+            on = any(usable(e) for e in entries)
+            set_registration(on)
         op.commit()
+    if left is None:
+        raise Stop(f"{wanted} revoked, but {NOT_READ}")
     say(f"uninvite: {wanted} revoked; registration {'on' if on else 'off'}")
 
 

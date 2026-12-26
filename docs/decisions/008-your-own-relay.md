@@ -184,8 +184,11 @@ seconds each; `invite --batch` for longer (20 invitations took 38 seconds on a t
 - `invite` prints the token once, to the terminal only (refused if standard output is not a
   terminal), never in a log, a file or a command line.
 - `invite --batch` prints its block under the same rules. The block names the relay, the first
-  end the relay gave and the tokens. It is all or nothing: if the relay made fewer than were
-  asked for, those are revoked and no block is printed. If that is not certain, it says so.
+  end the relay gave and the tokens. It is all or nothing. The relay's list must be understood
+  in full, with as many tokens as it says, before anything is made and again afterwards. If the
+  relay made fewer than were asked for, those it named as made are revoked, no earlier one is
+  touched, and no block is printed. If it is not certain what exists, it says so, and
+  registration stays as it was.
 - A token is single-use and expires; it is not bound to a person. Whoever has it can make one
   account until it is used or expires. Give it as you would a password.
 - Using, revoking or letting a token expire does **not** remove the account made with it, or
