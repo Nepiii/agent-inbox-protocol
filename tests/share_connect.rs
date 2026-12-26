@@ -255,7 +255,10 @@ async fn an_account_with_another_device_by_then_is_not_connected() {
     let second = login_second_device(&ana.account, "SECONDDEVICE").await;
     let _second = RawDevice::new(second).await;
     let text = window(&sam, "digits payments-api\n0482\nlinks\n", |_| {}).await;
-    assert!(text.contains("has another device or key now."), "{text}");
+    assert!(
+        text.contains("has another device or key now than"),
+        "{text}"
+    );
     assert!(text.contains("Your files stay ready for ana"), "{text}");
     assert!(text.contains("no working link"), "{text}");
     let shares = sam.agent.shares().await.unwrap();

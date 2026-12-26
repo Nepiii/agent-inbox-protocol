@@ -173,17 +173,22 @@ pub fn late(about: About<'_>) -> String {
 
 /// The account that asked has another device or key by now.
 pub fn gone(about: About<'_>) -> String {
-    over(
-        "The account that used the link has another device or key now.",
-        about,
-    )
+    let name = about.typed;
+    fit(&format!(
+        "The account that used the link has another device or key now than it had then.\n\
+         This link has ended. Nobody was connected.\n\n\
+         Call {name} on a number you already had, even if {name} wrote to you about it, before \
+         you make a new link.\n{}{}",
+        ready(about),
+        stop(about)
+    ))
 }
 
 /// The relay could not say whether the claim still stands.
 pub fn unsure() -> String {
     fit(
         "The relay gave no clear answer, so this could not be checked. Nobody is connected yet, \
-         and this used no try.\nType the digits again, or later. (Return = later)  ",
+         and this used no try.\nType the 4 digits again. (Return = later)  ",
     )
 }
 
@@ -374,6 +379,9 @@ mod tests {
                 "{text}"
             );
         }
+        let text = gone(about);
+        assert!(!text.contains("  new link"), "{text}");
+        assert!(text.find("Call ana").unwrap() < text.find("  stop").unwrap());
         let text = misfit(about, &Misfit::Theirs("ben".into()), &has);
         assert!(text.find("call ana").unwrap() < text.find("new link").unwrap());
     }
