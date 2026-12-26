@@ -243,11 +243,21 @@ pub fn revoked(name: &str, projects: &[String]) -> String {
     ))
 }
 
-/// The contact's device or key is another now.
-pub fn changed(name: &str, projects: &[String]) -> String {
+/// The contact's device or key is another now, so all with this contact has ended. `listed`:
+/// the contact stands in the list, and its name is free only after `retire`.
+pub fn changed(name: &str, projects: &[String], listed: bool) -> String {
+    let afresh = if listed {
+        format!(
+            "\nIf it really is {name}'s new device, you can start afresh:\n  retire {name}\nand \
+             then share again, as with someone new."
+        )
+    } else {
+        String::new()
+    };
     fit(&format!(
-        "{name}'s device or key is not the one you connected. Ended with it: {}.\nCall {name} \
-         on a number you already had, before you share again.",
+        "{name}'s device or key is not the one you connected. Ended with it: {}.\nWhat {name} \
+         already received stays with {name}.\nCall {name} on a number you already had, even if \
+         {name} wrote to you about it.{afresh}",
         projects.join(", ")
     ))
 }
@@ -393,7 +403,8 @@ mod tests {
         ] {
             texts.push(misfit(about, &why(name.into()), has));
         }
-        texts.extend([used(about), revoked(name, has), changed(name, has)]);
+        texts.extend([used(about), revoked(name, has), changed(name, has, true)]);
+        texts.push(changed(name, has, false));
         texts.extend([unmade(about), connected(project, name, false)]);
         texts.push(connected(project, name, true));
         let ends = [

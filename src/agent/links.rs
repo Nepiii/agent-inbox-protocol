@@ -362,11 +362,17 @@ impl<T: Transport> Agent<T> {
         if let Some(contact) = contact {
             let projects = shares.end_contact(&contact, End::Changed);
             self.set_shares(&shares).await?;
+            let theirs = |p: &Pairing| {
+                let link = p.linked.as_ref();
+                link.is_some_and(|l| l.relay == contact.relay) && p.pin == pin_of(&contact.who)
+            };
+            let listed = self.state.pairings.values().any(theirs);
             if !projects.is_empty() {
                 self.link_news.push(LinkNews::Ended {
                     name: contact.name,
                     projects,
                     why: End::Changed,
+                    listed,
                 });
             }
         }
@@ -410,7 +416,7 @@ impl<T: Transport> Agent<T> {
             .state
             .pairings
             .values()
-            .filter(|p| p.state == PairingState::Active)
+            .filter(|p| p.state != PairingState::Revoked)
             .filter(|p| p.linked.as_ref().is_some_and(|l| !live(&l.share)))
             .map(|p| p.id.clone())
             .collect();
@@ -452,6 +458,7 @@ impl<T: Transport> Agent<T> {
             name: contact.name,
             projects,
             why: End::Revoked,
+            listed: true,
         });
         Ok(())
     }

@@ -7816,7 +7816,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 if peers.is_empty() {
                     self.say(NO_CONTACTS);
                 }
+                let mut named: Vec<String> = Vec::new();
                 for peer in peers {
+                    // One contact, also with a room for each project it is given.
+                    if let Some(name) = &peer.name {
+                        if named.contains(name) {
+                            continue;
+                        }
+                        named.push(name.clone());
+                    }
                     let id = inert(&peer.pairing_id);
                     let name = match &peer.name {
                         Some(name) => format!("{name}: {id}"),
@@ -8615,6 +8623,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     (Some(name), "awaiting-room") => live.push(format!(
                         "{name} (confirmed here; waiting to join the pairing)"
                     )),
+                    // One contact, also with a room for each project it is given.
+                    (Some(name), _) if live.contains(name) => {}
                     (Some(name), _) => live.push(name.clone()),
                     (None, _) => unnamed.push(inert(&p.pairing_id)),
                 }
@@ -8716,7 +8726,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 name,
                 projects,
                 why: End::Changed,
-            } => self.say(format!("* {}", digits::changed(&name, &projects))),
+                listed,
+            } => self.say(format!("* {}", digits::changed(&name, &projects, listed))),
             LinkNews::Ended { name, projects, .. } => self.say(digits::revoked(&name, &projects)),
         }
     }

@@ -3810,7 +3810,17 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     }
 
     fn suspended(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.suspensions)
+        let mut told = std::mem::take(&mut self.suspensions);
+        // With a contact a link made, everything ends, and that is told as one
+        // (`link_news`).
+        let linked = |id: &str| {
+            self.state
+                .pairings
+                .get(id)
+                .is_some_and(|p| p.linked.is_some())
+        };
+        told.retain(|(id, _)| !linked(id));
+        told
     }
 
     fn joined(&mut self) -> Vec<String> {

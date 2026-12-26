@@ -23,6 +23,11 @@ async fn share(sam: &Party, whom: &str) -> Link {
 }
 
 async fn share_named(sam: &Party, project: &str, whom: &str) -> Link {
+    say_yes(sam, agree(sam, project, whom).await).await
+}
+
+/// Up to the owner's yes: an invitation, and the copy.
+async fn agree(sam: &Party, project: &str, whom: &str) -> Agreed {
     let now = OffsetDateTime::now_utc();
     // Its own for each test: they run at the same time.
     let inbox = sam.dir.file_name().unwrap().to_str().unwrap();
@@ -35,7 +40,7 @@ async fn share_named(sam: &Party, project: &str, whom: &str) -> Link {
     sam.agent.share(act, now).await.unwrap();
     let staged =
         agent_inbox::share::copy::stage(&folder, &Choice::ReadmeAndDocs, &sam.dir).unwrap();
-    let agreed = Agreed {
+    Agreed {
         project: project.into(),
         folder: format!("/synthetic/{project}"),
         whom: whom.into(),
@@ -44,7 +49,12 @@ async fn share_named(sam: &Party, project: &str, whom: &str) -> Link {
         digest: staged.snapshot.digest().to_owned(),
         revision: staged.revision,
         until,
-    };
+    }
+}
+
+/// The yes to exactly this copy.
+async fn say_yes(sam: &Party, agreed: Agreed) -> Link {
+    let now = OffsetDateTime::now_utc();
     let relay = agent_inbox::relay::Origin::parse(&sam.account.base).unwrap();
     let act = Act::Share {
         agreed,
@@ -442,6 +452,17 @@ async fn after_the_digits_the_two_get_one_room_and_are_connected_when_ana_is_in_
         }
     }
     assert_eq!(why, Some(agent_inbox::share::record::End::Changed));
+    // Told once, with the way on, and the contact is ended: its name can be freed.
+    let news = agent_inbox::owner::Channel::link_news(&mut sam.agent);
+    let ended = agent_inbox::share::acts::LinkNews::Ended {
+        name: "ana".into(),
+        projects: vec!["payments-api".into()],
+        why: agent_inbox::share::record::End::Changed,
+        listed: true,
+    };
+    assert_eq!(news.last(), Some(&ended));
+    assert!(agent_inbox::owner::Channel::suspended(&mut sam.agent).is_empty());
+    sam.agent.retire("pairing-0001").unwrap();
 }
 
 /// The owner's loop does not wait for news from the relay: Ana, who is there, is told at once.
@@ -532,6 +553,7 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
         name: "anna".into(),
         projects: vec!["payments-api".into(), "design-notes".into()],
         why: agent_inbox::share::record::End::Revoked,
+        listed: true,
     };
     assert_eq!(Channel::link_news(&mut sam.agent), [ended]);
     let mut sam = restart(sam).await;
@@ -574,6 +596,53 @@ async fn a_room_whose_answer_was_lost_is_found_and_never_made_twice() {
     sam.agent.sync_once(0).await.unwrap();
     assert_eq!(step(&sam).await, Step::Ready { room });
     assert_eq!(count(&sam, Method::Post, "/createRoom"), 1);
+}
+
+/// Ana's request arrives while Sam is choosing files for somebody else: the copy that waits
+/// for the yes is still there when Sam gives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_does_not_take_away_a_copy_that_waits_for_the_yes() {
+    let mut sam = party("staging", "sam").await;
+    let ana = person("staging", "ana").await;
+    let link = share(&sam, "ana").await;
+    let agreed = agree(&sam, "design-notes", "bo").await;
+    let content = request(&link, who(&ana).await);
+    send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(claimed(&sam).await);
+    say_yes(&sam, agreed).await;
+}
+
+/// What is said in the room before the owner's inbox calls it connected reaches nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_said_in_the_room_before_it_is_ready_is_taken_in() {
+    use agent_inbox::share::setup::Step;
+    let (mut sam, ana, link, _) = matched("early").await;
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut None).await;
+    let room = join(&ana, &link, &got).await;
+    // The relay does not say yet that she joined.
+    sam.tap.rewrite(|path, answer| {
+        if path.ends_with("/state") {
+            for event in answer.as_array_mut().into_iter().flatten() {
+                let whose = event["state_key"].as_str().unwrap_or_default();
+                if event["type"] == "m.room.member" && whose.contains("ana") {
+                    event["content"]["membership"] = json!("invite");
+                }
+            }
+        }
+    });
+    let path = format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/synthetic");
+    let body = json!({ "msgtype": "m.text", "body": "Synthetic." });
+    ana.tap.call(Method::Put, &path, Some(body)).await.unwrap();
+    assert!(sam.agent.sync_once(0).await.unwrap().is_empty());
+    assert!(matches!(step(&sam).await, Step::Announced { .. }));
+    assert_eq!(sam.agent.pairing_room("pairing-0001"), None);
+    assert_eq!(sam.agent.pairing_state("pairing-0001"), None);
+    sam.tap.clear_rewrite();
+    let mut sam = restart(sam).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert_eq!(step(&sam).await, Step::Ready { room });
 }
 
 /// Every step's request fails once; after a restart the same operation goes on.
