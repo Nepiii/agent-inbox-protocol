@@ -11,6 +11,22 @@ use agent_inbox::pairtext;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Decision 017, layer 2: the answerer of a shared link, started by the inbox itself
+    // with one inherited socket. An internal argument, never in the usage: its own path,
+    // taken before anything else, it reads no variable, file or terminal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if args.first().map(String::as_str) == Some(agent_inbox::answerer::ANSWERER_ARG) {
+        return match agent_inbox::answerer::run_answerer(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("agent-inbox: answerer: {why}\n").as_bytes(),
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     // The bridge for an agent harness (docs/spec/v0.1/agent-requester.md, section 4) is
     // its own path, taken before anything of the owner's, and before any credential is
     // looked at: it reads no secret variable, opens no owner directory or store, and
