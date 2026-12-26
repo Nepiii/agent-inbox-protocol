@@ -268,8 +268,9 @@ Keep to this order. The first step needs your keys, so delete nothing before the
 one inbox, do steps 1 and 2 for each.
 
 1. **End your connections**, in your inbox's window.
-   - `stop` and the project's name ends one project, whether you share it or were sent a link to it. The other
-     person gets no message about it: if they should know, tell them yourself.
+   - `stop` and the project's name ends one project, whether you share it or were sent a link to it. It ends in
+     your inbox: what was already sent may still reach the other person. They get no message about it: if they
+     should know, tell them yourself.
    - `revoke` and the person's name ends everything with that person.
 
    Your account on the relay remains until the relay's operator removes it.
