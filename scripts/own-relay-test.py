@@ -1571,28 +1571,97 @@ class Faults(unittest.TestCase):
         out = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout
         self.assertNotIn(f"{fake} -c /dev/null", out, "its process is gone")
 
-    def test_rollback_restores_each_file_with_its_own_mode(self):
-        cfg = f"{r.ETC}/relay.toml"
-        r.write_file(cfg, "new", 0o640)
-        r.write_file(cfg + ".prev", "old", 0o600)  # as a copy that lost its owner and mode
+    CFG, FRONT_CFG, RELAY, CADDY = f"{r.ETC}/relay.toml", f"{r.ETC}/Caddyfile", f"{r.LIB}/tuwunel", f"{r.LIB}/caddy"
+
+    def unfinished_change(self, kept):
+        """An unfinished change that kept `kept`, all recorded, as install leaves it when killed."""
+        import shutil
+        shutil.rmtree(r.ROOT, ignore_errors=True)
         r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted",
                                            "allow": ["192.0.2.7/32"]}), 0o600)
         m = r.Manifest()
-        m.data["committed"][cfg] = "x"
+        for path in (self.CFG, self.FRONT_CFG, self.RELAY, self.CADDY, *(p + ".prev" for p in kept)):
+            m.own("paths", path)
+            r.write_file(path, "old" if path.endswith(".prev") else "new", 0o600)
+        m.data["committed"] = {self.CFG: "x", self.FRONT_CFG: "x"}
         m.save()
         r.marker(r.MARK_INCOMPLETE, True)
-        for name in ("validate_front", "validate_relay", "commit_and_start", "stop_stray_consoles"):
-            self.addCleanup(setattr, r, name, getattr(r, name))
-        r.validate_front = lambda *a: None
-        r.validate_relay = lambda *a: None
-        r.commit_and_start = lambda h: None
-        r.stop_stray_consoles = lambda h: None
-        r.at(f"{r.LIB}").mkdir(parents=True, exist_ok=True)
-        r.at(f"{r.ETC}/firewall.nft").write_text("x")
         r.write_file(r.UNITS["aip-relay-guard.service"], "synthetic\n", 0o644)  # installed by this version
-        r.cmd_rollback(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
-        self.assertEqual(r.at(cfg).read_text(), "old")
-        self.assertEqual(r.at(cfg).stat().st_mode & 0o777, 0o640, "its mode re-applied")
+
+    def roll_back(self, stop=lambda h: None):
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
+        nothing = lambda *a: None
+        with mock.patch.multiple(r, validate_front=nothing, validate_relay=nothing, commit_and_start=nothing,
+                                 stop_stray_consoles=nothing, stop_services=stop):
+            r.cmd_rollback(host)
+
+    def test_rollback_restores_each_file_with_its_own_mode(self):
+        self.unfinished_change([self.CFG, self.RELAY])
+        self.roll_back()
+        self.assertEqual(r.at(self.CFG).read_text(), "old")
+        self.assertEqual(r.at(self.CFG).stat().st_mode & 0o777, 0o640, "its mode re-applied")
+        self.assertEqual(r.at(self.RELAY).read_text(), "old")
+        self.assertEqual(r.at(self.CADDY).read_text(), "new", "nothing was kept for it")
+        for path in (self.CFG, self.RELAY):
+            self.assertFalse(r.Manifest().owns("paths", path + ".prev"), "gone: a later file there is not ours")
+
+    def test_rollback_refuses_an_unrecorded_or_odd_kept_file_before_any_change(self):
+        def tree():
+            return {str(p): (p.lstat().st_mode, os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None)
+                    for p in sorted(r.ROOT.rglob("*")) if p not in (r.at(r.LOCK), r.at(r.LOCK).parent)}
+
+        def unrecorded(path):
+            r.write_file(path, "theirs", 0o600)
+
+        def link(path):
+            r.Manifest().own("paths", path)
+            r.at(path).unlink(missing_ok=True)
+            r.at(path).symlink_to("nowhere")
+
+        def folder(path):
+            r.Manifest().own("paths", path)
+            r.at(path).mkdir()
+
+        def target_not_ours(path):
+            m = r.Manifest()
+            m.data["paths"].remove(path)
+            m.save()
+
+        prev = ".prev"
+        for name, kept, make, path, why in (
+                ("configuration", [], unrecorded, self.CFG + prev, "not recorded"),
+                ("binary", [], unrecorded, self.RELAY + prev, "not recorded"),
+                ("binary after a good configuration", [self.CFG], unrecorded, self.RELAY + prev, "not recorded"),
+                ("second binary after good ones", [self.CFG, self.RELAY], unrecorded, self.CADDY + prev, "not recorded"),
+                ("dangling link", [self.CFG], link, self.RELAY + prev, "not a plain file"),
+                ("folder", [self.CFG], folder, self.CADDY + prev, "not a plain file"),
+                ("what it would replace", [self.CFG, self.RELAY], target_not_ours, self.RELAY, "not recorded")):
+            with self.subTest(name):
+                self.unfinished_change(kept)
+                make(path)
+                before = tree()
+
+                def stopped_too_early(host):
+                    raise AssertionError("services were stopped before the refusal")
+                with self.assertRaisesRegex(r.Stop, f"nothing was changed:\n  {path} is {why}"):
+                    self.roll_back(stopped_too_early)
+                self.assertEqual(tree(), before)
+                self.assertTrue(r.incomplete())
+
+    def test_rollback_reads_its_record_under_the_lock(self):
+        self.unfinished_change([self.RELAY])
+        case, real = self, r.Lock
+
+        class Late(real):
+            def __enter__(self):
+                got = super().__enter__()
+                m = r.Manifest()  # what a command that held the lock until now recorded
+                m.data["paths"].remove(case.RELAY + ".prev")
+                m.save()
+                return got
+        with mock.patch.object(r, "Lock", Late), self.assertRaisesRegex(r.Stop, "nothing was changed"):
+            self.roll_back()
+        self.assertEqual(r.at(self.RELAY + ".prev").read_text(), "old")
 
     def test_install_clears_its_own_stale_staging_folder_only(self):
         host = self.fresh_install_fakes()

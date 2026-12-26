@@ -1597,13 +1597,40 @@ def keep_previous(manifest: Manifest, path: str) -> None:
         raise
 
 
+def forget_previous(manifest: Manifest, prev: str) -> None:
+    """Once a kept file is gone its name is nobody's: a later file there is not this command's."""
+    if manifest.owns("paths", prev):
+        manifest.data["paths"].remove(prev)
+        manifest.save()
+
+
+def files_to_restore(manifest: Manifest) -> list[str]:
+    """Every file rollback would put back, all checked before anything is stopped or replaced: the
+    kept file and what it replaces must be recorded as this command's, and plain files."""
+    paths = [p for p in manifest.data["committed"] if p != f"{ETC}/Caddyfile"]  # the front is rendered
+    paths += [p for p in (f"{LIB}/tuwunel", f"{LIB}/caddy") if p not in paths]
+    restore = [p for p in paths if os.path.lexists(at(p + ".prev"))]
+    problems = []
+    for path in [*(p + ".prev" for p in restore), *restore, f"{ETC}/Caddyfile"]:
+        if not os.path.lexists(at(path)):
+            continue
+        if not manifest.owns("paths", path):
+            problems.append(f"{path} is not recorded as this command's")
+        elif at(path).is_symlink() or not at(path).is_file():
+            problems.append(f"{path} is not a plain file")
+    if problems:
+        raise Stop("rollback refused, nothing was changed:\n  " + "\n  ".join(problems)
+                   + "\nLook at each one and move it elsewhere, then run rollback again")
+    return restore
+
+
 def drop_older_files(manifest: Manifest) -> None:
     """Before a new change, with the last one committed: what it kept for rollback is of no more
     use, and must not be mixed into the rollback of this one."""
     if not incomplete():
-        for path in manifest.data["paths"]:
-            if path.endswith(".prev"):
-                at(path).unlink(missing_ok=True)
+        for path in [p for p in manifest.data["paths"] if p.endswith(".prev")]:
+            at(path).unlink(missing_ok=True)
+            forget_previous(manifest, path)
 
 
 def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries: bool,
@@ -1838,30 +1865,24 @@ def cmd_start(host: Host) -> None:
 def cmd_rollback(host: Host) -> None:
     """Back to the previous files, with the front re-rendered from the stored access mode and
     everything validated offline before the commit."""
-    manifest = Manifest()
     with Lock():
+        manifest = Manifest()
         if not incomplete():
             raise Stop("nothing to roll back: no unfinished change")
         require_guard()
+        restore = files_to_restore(manifest)
         stop_services(host)
         stop_stray_consoles(host)
         a = access_state()
-        restored = []
-        for path in list(manifest.data["committed"]):
-            prev = at(path + ".prev")
-            if prev.exists() and path != f"{ETC}/Caddyfile":
-                os.replace(prev, at(path))
-                restored.append(path)
+        for path in restore:
+            os.replace(at(path + ".prev"), at(path))
+            forget_previous(manifest, path + ".prev")
+        for path in manifest.data["committed"]:
             if path in FILE_MODES and at(path).exists():  # the owner a .prev copy may have lost
                 mode, owner, group = FILE_MODES[path]
                 os.chmod(at(path), mode)
                 if os.geteuid() == 0:
                     shutil.chown(at(path), owner, group)
-        for b in ("tuwunel", "caddy"):
-            prev = at(f"{LIB}/{b}.prev")
-            if prev.exists():
-                os.replace(prev, at(f"{LIB}/{b}"))
-                restored.append(f"{LIB}/{b}")
         # The front always follows the stored mode, never an older file.
         write_file(f"{ETC}/Caddyfile", render_caddyfile(a["name"], a), 0o644, "root", "root")
         stage = staging_folder()
@@ -1879,7 +1900,7 @@ def cmd_rollback(host: Host) -> None:
                 manifest.data["committed"][path] = sha256_file(at(path))
         manifest.save()
         host.systemctl("daemon-reload")
-        say("rollback: restored " + (", ".join(restored) or "nothing older") + "; the front follows "
+        say("rollback: restored " + (", ".join(restore) or "nothing older") + "; the front follows "
             f"the stored mode ({a['mode']})")
         commit_and_start(host)
 

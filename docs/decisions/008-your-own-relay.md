@@ -67,10 +67,14 @@ certificate store. It records each one before making it.
   manifest: another relay, another Caddy, a unit or user of the same name, another nftables
   table that filters input, `ufw` or `firewalld` active. It changes nothing in that case.
 - `teardown`, or `install` after a partial failure, works from the manifest only. It never
-  removes anything that is not listed. Coming in 0.3: temporary copies are made only in folders of the
+  removes anything that is not listed. Coming in 0.3: temporary copies are made in folders of the
   command's own (`.tmp`, listed before they are made), so what an interrupted command left there is known
-  to be its own. Anything else in its folders is kept and named, whatever it is called. That includes
-  what an interrupted 0.2.x command left: look at it, and remove it yourself.
+  to be its own. Only before those folders exist, or for a file on another disk, is a temporary copy made
+  beside its target; if the command is killed then, that copy is not listed. Anything not listed in its
+  folders is kept and named, whatever it is called. That includes what an interrupted 0.2.x command left:
+  look at it, and remove it yourself.
+- Coming in 0.3: `rollback` puts back only files that are listed, and plain files. It checks all of them
+  before it stops or replaces anything; one that is not listed makes it refuse, with nothing changed.
 
 ## What `install` does, in order
 
