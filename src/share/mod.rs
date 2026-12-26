@@ -5,6 +5,7 @@
 //! - [`choose`]: which files are offered, and which names never are.
 //! - [`connect`]: the messages that connect one person through a link, and their proof.
 //! - [`copy`]: the copy, made once from the owner's folder and never written again.
+//! - [`digits`]: the screens when somebody has used a link.
 //! - [`invitations`]: the block of relay invitations its operator gives an owner.
 //! - [`link`]: the line of text that carries a share to one person.
 //! - [`message`]: the text the owner sends to that person, with an example if they want one.
@@ -23,6 +24,7 @@ pub mod arrivals;
 pub mod choose;
 pub mod connect;
 pub mod copy;
+pub mod digits;
 mod fs;
 pub mod invitations;
 pub mod link;
