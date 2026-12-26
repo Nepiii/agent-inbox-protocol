@@ -512,11 +512,14 @@ class Logs(GuardCase):
         self.call(target="/_matrix/client/v3/register?kind=user")
         self.call("GET", f"/_matrix/client/v1/register/m.login.registration_token/validity?token={MARKER}")
         self.call(target=f"/_matrix/client/v3/register?token={MARKER}")
+        end = time.monotonic() + 10
+        while len(self.lines) < 3 and time.monotonic() < end:
+            time.sleep(0.01)  # a line is written after its answer is sent
+        self.assertEqual(len(self.lines), 3)
         text = "\n".join(self.lines)
         self.assertNotIn(MARKER, text)
         self.assertNotIn("kind", text)
         self.assertNotIn("application/json", text)
-        self.assertEqual(len(self.lines), 3)
 
 
 if __name__ == "__main__":
