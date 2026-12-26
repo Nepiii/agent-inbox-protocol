@@ -8,8 +8,8 @@ use time::OffsetDateTime;
 use super::connect::Digits;
 use super::link::Link;
 use super::record::{
-    same_project, Bound, Contact, End, Entered, Look, Owner, Refused, Share, Shares, Shown, Unused,
-    Yes,
+    same_project, Bound, Contact, End, Entered, Look, Lost, Owner, Refused, Share, Shares, Shown,
+    Unused, Yes,
 };
 use super::talk::Agreed;
 use crate::relay::Origin;
@@ -89,6 +89,8 @@ pub struct Row {
     /// The copy's own name: what tells two shares apart. Not shown.
     pub revision: String,
     pub ended: Option<End>,
+    /// Why its last link is over, if the share goes on without one.
+    pub lost: Option<Lost>,
 }
 
 /// How far the link of a share has come.
@@ -104,6 +106,28 @@ pub enum LinkState {
     Connected,
     /// It is over; the share goes on without one.
     None,
+}
+
+/// What happened to a link without the owner doing anything just then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkNews {
+    /// Somebody used it; its digits can be typed. `opening`: it waited while the inbox was
+    /// closed.
+    Used { row: Row, opening: bool },
+    /// The room is ready. `known`: the contact was connected before, by another share.
+    Connected {
+        project: String,
+        name: String,
+        known: bool,
+    },
+    /// The link ended, and the share goes on without one.
+    Over(Row),
+    /// All shares with this contact ended.
+    Ended {
+        name: String,
+        projects: Vec<String>,
+        why: End,
+    },
 }
 
 impl Row {
@@ -122,6 +146,7 @@ impl Row {
             },
             revision: share.revision().to_owned(),
             ended: share.ended(),
+            lost: share.lost(),
         }
     }
 }

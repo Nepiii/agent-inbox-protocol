@@ -104,6 +104,15 @@ impl Setup {
         same && next
     }
 
+    /// The relay said itself that it did not make the room: it may be asked again.
+    pub fn not_made(&mut self) -> bool {
+        let asked = matches!(self.step, Step::InFlight { .. });
+        if asked {
+            self.step = Step::NotSent {};
+        }
+        asked
+    }
+
     /// The room was looked for long enough: the relay's answer stays unknown.
     pub fn given_up(&self, now: OffsetDateTime) -> bool {
         matches!(self.step, Step::InFlight { since } if now >= since + SEARCH)

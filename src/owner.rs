@@ -126,8 +126,17 @@ pub trait Channel: Outbox {
     }
     /// Gives a pairing the owner's own name for its contact (Decision 015, 3): local, never
     /// sent.
-    fn name_pairing(&mut self, _pairing_id: &str, _name: &str) -> Result<(), String> {
-        Err("this inbox cannot name contacts".to_owned())
+    fn name_pairing(
+        &mut self,
+        _pairing_id: &str,
+        _name: &str,
+    ) -> impl Future<Output = Result<(), String>> {
+        async { Err("this inbox cannot name contacts".to_owned()) }
+    }
+    /// What happened to the links since this was last called (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
+        Vec::new()
     }
 }
 
@@ -778,6 +787,9 @@ pub trait Console {
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
+    /// Something happened to a link the owner made (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self, _news: crate::share::acts::LinkNews) {}
     /// A reply was sent without asking the owner, under a binding of the facts it carries
     /// (answering without asking). Called in place of [`Console::settled`] for it.
     fn sent_without_asking(&mut self, key: &ItemKey) {
@@ -1464,6 +1476,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (pairing_id, reason) in self.channel.suspended() {
                 console.suspended(&pairing_id, &reason);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            for news in self.channel.link_news() {
+                console.link_news(news);
+            }
             self.tell_asks(console);
             for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
                 tell_refused(console, &key, scope, no_rule);
@@ -1907,7 +1923,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
                 match self.channel.accept(&invite).await {
                     Ok((pairing_id, acceptance)) => {
-                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        let named = self.channel.name_pairing(&pairing_id, &name).await.is_ok();
                         Outcome::Accepted(pairing_id, named.then_some(name), Box::new(acceptance))
                     }
                     Err(e) => Outcome::Failed(e),
@@ -1919,7 +1935,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
                 match self.channel.confirm(&acceptance).await {
                     Ok(pairing_id) => {
-                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        let named = self.channel.name_pairing(&pairing_id, &name).await.is_ok();
                         Outcome::Confirmed(pairing_id, named.then_some(name))
                     }
                     Err(e) => Outcome::Failed(e),
@@ -2033,7 +2049,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Err(e) => Outcome::Failed(e),
             },
             Command::Rename { pairing_id, name } => {
-                match self.channel.name_pairing(&pairing_id, &name) {
+                match self.channel.name_pairing(&pairing_id, &name).await {
                     Ok(()) => Outcome::Done,
                     Err(e) => Outcome::Failed(e),
                 }

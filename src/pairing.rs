@@ -99,6 +99,19 @@ pub struct Pairing {
     /// never sent. Absent for a pairing made before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_on: Option<String>,
+    /// Set when this pairing was made by a link and not by comparing codes (Decision 017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Linked>,
+}
+
+/// Which share a pairing by a link belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Linked {
+    /// The share's own ID.
+    pub share: String,
+    /// The relay the link named: the pin holds for an account there.
+    pub relay: String,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

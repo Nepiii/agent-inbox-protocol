@@ -6,6 +6,9 @@
 //! key fingerprints with the owner's out-of-band pin. It never handles private keys,
 //! signatures or ciphertext internals.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod links;
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -936,6 +939,12 @@ pub struct Agent<T: Transport> {
     /// What strangers sent lately, counted.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     arrivals: crate::share::arrivals::Arrivals,
+    /// When rooms that are being made for a link are gone on with.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pauses: links::Pauses,
+    /// What happened to links since the owner was last told.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    link_news: Vec<crate::share::acts::LinkNews>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1191,6 +1200,10 @@ impl<T: Transport> Agent<T> {
             joined: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             arrivals: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            pauses: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            link_news: Vec::new(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1201,6 +1214,17 @@ impl<T: Transport> Agent<T> {
         agent.prune_outgoing().await?;
         // The state file exists from the first moment the key store does.
         agent.save()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(shares) = agent.shares().await {
+            // Read again when they are looked at: what is over by then says so.
+            let waiting = shares.all().iter().filter(|s| s.claimed());
+            agent.link_news = waiting
+                .map(|s| crate::share::acts::LinkNews::Used {
+                    row: crate::share::acts::Row::of(s),
+                    opening: true,
+                })
+                .collect();
+        }
         Ok(Loaded(agent))
     }
 
@@ -1940,7 +1964,21 @@ impl<T: Transport> Agent<T> {
     }
 
     /// P7: effective at once, with no cooperation from the peer or the relay.
+    /// For a contact made by a link, all of its shares end with it, and every pairing they
+    /// had (Decision 017).
     pub async fn revoke(&mut self, pairing_id: &str) -> Result<(), AgentError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.state.pairings.contains_key(pairing_id) {
+            self.end_shares_with(pairing_id).await?;
+            for id in self.same_person(pairing_id) {
+                self.stop_pairing(&id).await?;
+            }
+            return Ok(());
+        }
+        self.stop_pairing(pairing_id).await
+    }
+
+    async fn stop_pairing(&mut self, pairing_id: &str) -> Result<(), AgentError> {
         let pairing = self
             .state
             .pairings
@@ -1974,36 +2012,63 @@ impl<T: Transport> Agent<T> {
     /// pairing this agent keeps; it is stored with the pairing, locally, and never sent.
     /// Nothing else about the pairing changes.
     pub fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
-        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
-        if self
-            .state
-            .pairings
-            .values()
-            .any(|p| p.id != pairing_id && p.name.as_deref() == Some(name))
-        {
-            return Err(AgentError::Name(format!(
-                "{name} is already the name of another contact"
-            )));
-        }
+        self.name_free(pairing_id, name)?;
         if self.halted.load(Ordering::Relaxed) {
             return Err(AgentError::Halted);
         }
-        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+        if !self.state.pairings.contains_key(pairing_id) {
             return Err(AgentError::Name("no such pairing".into()));
-        };
-        let before = pairing.name.replace(name.to_owned());
+        }
+        // A person whom links connected may have several, one for each share.
+        let mut before = Vec::new();
+        for id in self.same_person(pairing_id) {
+            if let Some(pairing) = self.state.pairings.get_mut(&id) {
+                before.push((id, pairing.name.replace(name.to_owned())));
+            }
+        }
         // As every state write: if it fails, the agent stops (save). The name it tried is
         // taken back out of memory at once, so that it is never shown, resolved or written
         // by a later write of this session: the owner was told it failed. What the file
         // holds (the write may have got as far as replacing it) is what the inbox has when
         // it is opened again.
         if let Err(e) = self.save() {
-            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
-                pairing.name = before;
+            for (id, name) in before {
+                if let Some(pairing) = self.state.pairings.get_mut(&id) {
+                    pairing.name = name;
+                }
             }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Whether this contact can have this name: a proper one, and no other contact's.
+    fn name_free(&self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
+        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
+        let same = self.same_person(pairing_id);
+        let taken = |p: &Pairing| !same.contains(&p.id) && p.name.as_deref() == Some(name);
+        if self.state.pairings.values().any(taken) {
+            return Err(AgentError::Name(format!(
+                "{name} is already the name of another contact"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The pairings with the same person that links made, this one among them. For a pairing
+    /// by codes, itself alone.
+    fn same_person(&self, pairing_id: &str) -> Vec<String> {
+        let Some(this) = self.state.pairings.get(pairing_id) else {
+            return Vec::new();
+        };
+        let Some(link) = &this.linked else {
+            return vec![pairing_id.to_owned()];
+        };
+        let same = |p: &&Pairing| {
+            p.pin == this.pin && p.linked.as_ref().is_some_and(|l| l.relay == link.relay)
+        };
+        let all = self.state.pairings.values().filter(same);
+        all.map(|p| p.id.clone()).collect()
     }
 
     /// After a batch was taken in: each pairing whose pinned account was seen joining its
@@ -2042,9 +2107,17 @@ impl<T: Transport> Agent<T> {
             }
             Some(_) => {}
         }
-        let retired = self.state.pairings.remove(pairing_id);
-        if let Some(room) = retired.and_then(|p| p.room_id) {
-            self.state.used_rooms.insert(room);
+        // All of a person's together, so that the name is free then. One that a stop left
+        // active is no reason to keep the others: it is revoked at the next pass.
+        for id in self.same_person(pairing_id) {
+            let over = |p: &Pairing| p.state == PairingState::Revoked;
+            if !self.state.pairings.get(&id).is_some_and(over) {
+                continue;
+            }
+            let retired = self.state.pairings.remove(&id);
+            if let Some(room) = retired.and_then(|p| p.room_id) {
+                self.state.used_rooms.insert(room);
+            }
         }
         self.save()
     }
@@ -2081,6 +2154,7 @@ impl<T: Transport> Agent<T> {
                 name: None,
                 awaiting_peer,
                 paired_on: Some(today()),
+                linked: None,
             },
         );
         self.save()?;
@@ -2739,8 +2813,12 @@ impl<T: Transport> Agent<T> {
         use crate::share::{connect::Device, record::Contact, record::How};
         let contact = |p: &Pairing| Contact {
             name: p.name.clone().unwrap_or_else(|| p.id.clone()),
-            // Paired by codes, so no link's relay is compared with it.
-            relay: String::new(),
+            // Paired by codes: no link's relay is compared with it.
+            relay: p
+                .linked
+                .as_ref()
+                .map(|l| l.relay.clone())
+                .unwrap_or_default(),
             who: Device {
                 user: p.pin.user_id.clone(),
                 device: p.pin.device_id.clone(),
@@ -2749,10 +2827,21 @@ impl<T: Transport> Agent<T> {
             },
             how: match p.state {
                 PairingState::Revoked => How::Ended,
+                _ if p.linked.is_some() => How::Linked,
                 _ => How::Coded,
             },
         };
-        self.state.pairings.values().map(contact).collect()
+        let mut all: Vec<_> = self.state.pairings.values().map(contact).collect();
+        // One room for each share, but one contact: what is live counts before what ended.
+        all.sort_by_key(|c: &Contact| c.how == How::Ended);
+        let mut seen = Vec::new();
+        all.retain(|c| {
+            let linked = !c.relay.is_empty();
+            let again = linked && seen.contains(&(c.relay.clone(), c.who.clone()));
+            seen.push((c.relay.clone(), c.who.clone()));
+            !again
+        });
+        all
     }
 
     /// While someone can come by a link: asks the relay for the keys of the accounts that
@@ -2822,7 +2911,9 @@ impl<T: Transport> Agent<T> {
     /// sender's, with one device, the one that sent this, and all four values the relay's now.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn take_connects(&mut self, direct: &[ProcessedToDeviceEvent]) -> Result<(), AgentError> {
+        use crate::share::acts::{LinkNews, Row};
         use crate::share::connect::{Envelope, Kind};
+        use crate::share::record::Taken;
         for event in direct {
             let ProcessedToDeviceEvent::Decrypted {
                 raw,
@@ -2861,11 +2952,35 @@ impl<T: Transport> Agent<T> {
                 continue;
             }
             let before = shares.clone();
-            // The answers to a request that comes again are a later part.
-            let _ = shares.take(&envelope, &who, &self.contacts(), OffsetDateTime::now_utc());
+            let taken = shares.take(&envelope, &who, &self.contacts(), OffsetDateTime::now_utc());
             if shares != before {
                 // No copy is tidied away here: the owner may be choosing files just now.
                 self.set_shares(&shares).await?;
+            }
+            // A stranger's messages were counted when they came in; a contact's are here.
+            let contact = |p: &Pairing| p.pin.user_id == who.user;
+            if self.state.pairings.values().any(contact)
+                && !self
+                    .arrivals
+                    .admit(user.as_str(), std::time::Instant::now())
+            {
+                continue;
+            }
+            match taken {
+                Taken::Again(share) => self.answer_again(&share).await?,
+                Taken::Refuse(refusal) => self.refuse_link(&refusal).await?,
+                Taken::Claimed => {
+                    let of_link = |s: &&crate::share::record::Share| {
+                        s.any_link().is_some_and(|l| l.id() == envelope.link_id())
+                    };
+                    let row = shares.all().iter().find(of_link).map(Row::of);
+                    let news = row.map(|row| LinkNews::Used {
+                        row,
+                        opening: false,
+                    });
+                    self.link_news.extend(news);
+                }
+                Taken::Silence { .. } => {}
             }
         }
         Ok(())
@@ -2942,6 +3057,13 @@ impl<T: Transport> Agent<T> {
         }
 
         self.join_awaited_rooms().await?;
+        // Before the rooms are read: what is said right after a join has its pairing then.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.connect_rooms(|room| {
+            v.pointer("/rooms/join")
+                .is_some_and(|j| j.get(room).is_some())
+        })
+        .await?;
 
         let mut received = Vec::new();
         let joined = v
@@ -3519,13 +3641,33 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         act: crate::share::acts::Act,
         now: OffsetDateTime,
     ) -> Result<crate::share::acts::Done, String> {
-        Agent::share(self, act, now)
+        use crate::share::{acts::Done, record::Entered};
+        let done = Agent::share(self, act, now)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if matches!(&done, Done::Entered(_, Entered::Matched { .. })) {
+            // At once, not when the relay next has news. The match is committed whatever
+            // comes of this, and what fails now is gone on with after the next news.
+            let _ = self.connect_rooms(|_| false).await;
+        }
+        Ok(done)
     }
 
-    fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+    async fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.name_free(pairing_id, name)
+                .map_err(|e| e.to_string())?;
+            self.rename_shares_with(pairing_id, name)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
+        std::mem::take(&mut self.link_news)
     }
 
     fn line(&self) -> RelayLine<T> {

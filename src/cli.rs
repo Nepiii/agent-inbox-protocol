@@ -4460,6 +4460,18 @@ pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
             );
         }
     }
+    // Links that ended while nobody looked, each share going on without one.
+    let Ok(shares) = agent.shares().await else {
+        return;
+    };
+    for share in shares.late() {
+        let row = crate::share::acts::Row::of(share);
+        if tell(&lost_text(&row)).is_err() {
+            return;
+        }
+        let told = Act::Told(vec![(row.revision, None)]);
+        let _ = agent.share(told, OffsetDateTime::now_utc()).await;
+    }
 }
 
 /// The session's refusal when the inbox is already open elsewhere (`store-in-use`).
@@ -5361,6 +5373,16 @@ struct Message {
     row: crate::share::acts::Row,
     link: Box<crate::share::Link>,
     example: Option<crate::share::message::Example>,
+}
+
+/// Why a link is over that ended without the owner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lost_text(row: &crate::share::acts::Row) -> String {
+    use crate::share::{digits, record::Lost};
+    match row.lost {
+        Some(Lost::Room) => digits::unmade(about(row)),
+        _ => digits::late(about(row)),
+    }
 }
 
 /// What a digits screen names of a share.
@@ -8665,6 +8687,38 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             inert(reason),
             who = self.who(pairing_id),
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self, news: crate::share::acts::LinkNews) {
+        use crate::share::{
+            acts::{Act, LinkNews},
+            digits,
+            record::End,
+        };
+        match news {
+            // Nothing is being typed yet: the question itself.
+            LinkNews::Used { row, opening: true } => {
+                let act = Act::Digits {
+                    project: row.project,
+                    whom: Some(row.whom),
+                };
+                self.pending.push_back(Command::Share(Box::new(act)));
+            }
+            LinkNews::Used { row, .. } => self.say(format!("* {}", digits::used(about(&row)))),
+            LinkNews::Connected {
+                project,
+                name,
+                known,
+            } => self.say(format!("* {}", digits::connected(&project, &name, known))),
+            LinkNews::Over(row) => self.link_over(&row, format!("* {}", lost_text(&row))),
+            LinkNews::Ended {
+                name,
+                projects,
+                why: End::Changed,
+            } => self.say(format!("* {}", digits::changed(&name, &projects))),
+            LinkNews::Ended { name, projects, .. } => self.say(digits::revoked(&name, &projects)),
+        }
     }
 
     /// Never question or answer text (agent requester H5, AR8): the contact, the owner's

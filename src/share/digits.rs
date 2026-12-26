@@ -221,6 +221,37 @@ pub fn connected(project: &str, name: &str, known: bool) -> String {
     fit(&format!("{what}: linked, not verified."))
 }
 
+/// Somebody used a link just now. A question over what the owner may be typing would take
+/// that away, so this only says how to answer.
+pub fn used(about: About<'_>) -> String {
+    fit(&format!(
+        "Someone used the link to {} you made for {}.\nTo type the digits:\n  digits {} {}",
+        about.project, about.typed, about.project, about.typed
+    ))
+}
+
+/// The owner ended a contact, and with it what they shared. `projects` may be empty.
+pub fn revoked(name: &str, projects: &[String]) -> String {
+    let with = if projects.is_empty() {
+        String::new()
+    } else {
+        format!(" Ended with it: {}.", projects.join(", "))
+    };
+    fit(&format!(
+        "{name} is no longer connected.{with}\nWhat {name} already received stays with {name}.\n\
+         To free the name:\n  retire {name}"
+    ))
+}
+
+/// The contact's device or key is another now.
+pub fn changed(name: &str, projects: &[String]) -> String {
+    fit(&format!(
+        "{name}'s device or key is not the one you connected. Ended with it: {}.\nCall {name} \
+         on a number you already had, before you share again.",
+        projects.join(", ")
+    ))
+}
+
 /// The relay never said whether it made the room.
 pub fn unmade(about: About<'_>) -> String {
     fit(&format!(
@@ -362,6 +393,7 @@ mod tests {
         ] {
             texts.push(misfit(about, &why(name.into()), has));
         }
+        texts.extend([used(about), revoked(name, has), changed(name, has)]);
         texts.extend([unmade(about), connected(project, name, false)]);
         texts.push(connected(project, name, true));
         let ends = [

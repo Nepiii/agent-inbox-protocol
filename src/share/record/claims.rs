@@ -315,6 +315,16 @@ impl Shares {
         })
     }
 
+    /// The relay refused to make the room and said so. See [`Setup::not_made`].
+    pub fn not_made(&mut self, share: &str, operation: &str) -> bool {
+        self.shares.iter_mut().any(|s| match &mut s.state {
+            State::Used { setup, .. } if s.id == share && setup.operation() == operation => {
+                setup.not_made()
+            }
+            _ => false,
+        })
+    }
+
     /// Ends the links whose room never showed itself. The shares stay.
     pub fn give_up(&mut self, now: OffsetDateTime) -> bool {
         let lost = |s: &Share| s.setup().is_some_and(|w| w.given_up(now));

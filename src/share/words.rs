@@ -175,6 +175,9 @@ pub fn ended_lines(ended: &[Row]) -> String {
                 "{project} for {whom} has ended: the copy on this computer was changed after you\n\
                  said yes. Share it again to go on.\n"
             ),
+            Some(End::Changed) => format!(
+                "{project} for {whom} has ended:\n{whom}'s device or key is not the one you connected.\n"
+            ),
             _ => format!(
                 "{project} for {whom} has ended: {} was its last day.\n",
                 day(row.until)
@@ -290,6 +293,7 @@ mod tests {
             },
             revision: "synthetic".into(),
             ended: None,
+            lost: None,
         }
     }
 

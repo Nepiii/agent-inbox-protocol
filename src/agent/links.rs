@@ -1,0 +1,525 @@
+//! Making the room for two people a link connects, on the owner's side (Decision 017): each
+//! step is committed in the record of shares before what follows it is done, so a stop at any
+//! moment goes on where it was, with one contact and one room.
+//!
+//! The record of shares is the truth. The pairing is made from it once the room is ready, and
+//! again at the next pass if the program stopped between the two writes. Before that there is
+//! no pairing, so nothing can be asked or answered in the room.
+
+use std::time::Instant;
+
+use super::*;
+use crate::pairing::Linked;
+use crate::share::acts::{LinkNews, Row};
+use crate::share::connect::{Device, Envelope, Kind};
+use crate::share::record::{Contact, End, How, Lost, Share, Shares};
+use crate::share::setup::Step;
+
+/// The creation content's member with the operation's ID.
+const OPERATION: &str = "aip1.operation";
+/// The first pause before something is tried again; each next one is twice as long.
+const FIRST_PAUSE: Duration = Duration::from_secs(5);
+const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
+
+/// When each unfinished operation is tried again. In memory: a restart tries at once.
+#[derive(Default)]
+pub(super) struct Pauses(BTreeMap<String, (Instant, Duration)>);
+
+impl Pauses {
+    fn due(&self, operation: &str, now: Instant) -> bool {
+        self.0.get(operation).is_none_or(|(at, _)| *at <= now)
+    }
+
+    fn wait(&mut self, operation: &str, now: Instant) {
+        let last = self.0.get(operation).map(|(_, pause)| *pause);
+        let pause = last.map_or(FIRST_PAUSE, |p| (p * 2).min(LONGEST_PAUSE));
+        self.0.insert(operation.to_owned(), (now + pause, pause));
+    }
+
+    fn forget(&mut self, operation: &str) {
+        self.0.remove(operation);
+    }
+}
+
+/// What one look at the room's members said.
+enum Members {
+    Alone,
+    Invited,
+    Joined,
+    /// Somebody who is neither of the two.
+    Stranger,
+}
+
+impl<T: Transport> Agent<T> {
+    /// Takes every room that is being made as far as it goes now. `news`: whether this batch
+    /// from the relay says something about a room; that room is looked at without a pause,
+    /// and a relay that fails then fails the batch, so that nothing said in the room between
+    /// the join and the pairing is lost.
+    pub(super) async fn connect_rooms(
+        &mut self,
+        news: impl Fn(&str) -> bool,
+    ) -> Result<(), AgentError> {
+        let now = OffsetDateTime::now_utc();
+        let mut shares = self.shares().await?;
+        if shares.give_up(now) {
+            self.set_shares(&shares).await?;
+            // Said again at the next opening if it is not told now.
+            let over = shares.late().filter(|s| s.lost() == Some(Lost::Room));
+            self.link_news
+                .extend(over.map(|s| LinkNews::Over(Row::of(s))));
+        }
+        let open: Vec<Share> = shares
+            .connecting()
+            .filter(|s| s.until() > now)
+            .cloned()
+            .collect();
+        for share in open {
+            let Some(setup) = share.setup() else { continue };
+            let operation = setup.operation().to_owned();
+            let named = setup.step().room().is_some_and(&news);
+            if !named && !self.pauses.due(&operation, Instant::now()) {
+                continue;
+            }
+            match self.connect_one(share.id(), &operation).await {
+                Ok(true) => self.pauses.forget(&operation),
+                Ok(false) => self.pauses.wait(&operation, Instant::now()),
+                Err(
+                    e @ (AgentError::Transport(_)
+                    | AgentError::Protocol(_)
+                    | AgentError::BindingFailed(
+                        BindFailure::IncompleteKeyQuery | BindFailure::RejectedKeyAnswer,
+                    )),
+                ) => {
+                    self.pauses.wait(&operation, Instant::now());
+                    if named {
+                        return Err(e);
+                    }
+                }
+                // Not the account, device and keys the digits were for.
+                Err(AgentError::BindingFailed(_)) => self.end_linked(share.id()).await?,
+                Err(e) => return Err(e),
+            }
+        }
+        self.pairings_from_shares().await
+    }
+
+    /// Goes on with one room until it is ready (true) or has to wait (false).
+    async fn connect_one(&mut self, id: &str, operation: &str) -> Result<bool, AgentError> {
+        loop {
+            // Read again at every step: what is stopped meanwhile takes no other.
+            let shares = self.shares().await?;
+            let Some(share) = shares.all().iter().find(|s| s.id() == id) else {
+                return Ok(true);
+            };
+            let (Some(setup), Some(link), Some(by)) =
+                (share.setup(), share.any_link(), share.used_by())
+            else {
+                return Ok(true);
+            };
+            if setup.operation() != operation {
+                return Ok(true);
+            }
+            let pin = pin_of(&by.who);
+            let peer = UserId::parse(&by.who.user)
+                .map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
+            let next = match setup.step().clone() {
+                Step::Ready { .. } => return Ok(true),
+                Step::NotSent {} => {
+                    self.bind(&pin, true).await?;
+                    let accept = Envelope::answer(link, by, true);
+                    let accept = accept.map_err(|_| AgentError::Protocol("link answer"))?;
+                    self.send_sealed(&pin, true, Kind::Accept, &accept).await?;
+                    let since = OffsetDateTime::now_utc();
+                    if !self.step(id, operation, Step::InFlight { since }).await? {
+                        return Ok(true);
+                    }
+                    match self.make_room(operation).await {
+                        Ok(room) => Step::Created { room },
+                        Err(AgentError::Transport(TransportError::Status {
+                            status: 429,
+                            body,
+                        })) if body["errcode"] == "M_LIMIT_EXCEEDED" => {
+                            // The relay says itself that it did nothing.
+                            let mut shares = self.shares().await?;
+                            if shares.not_made(id, operation) {
+                                self.set_shares(&shares).await?;
+                            }
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Step::InFlight { .. } => match self.find_room(operation).await? {
+                    Some(room) => Step::Created { room },
+                    None => return Ok(false),
+                },
+                Step::Created { room } => {
+                    self.bind(&pin, false).await?;
+                    match self.members(&room, &peer).await? {
+                        Members::Stranger => return self.end_linked(id).await.map(|()| true),
+                        Members::Invited | Members::Joined => {}
+                        Members::Alone => {
+                            let path = format!("{CS}/rooms/{}/invite", enc(&room));
+                            let body = json!({ "user_id": peer });
+                            self.transport.call(Method::Post, &path, Some(body)).await?;
+                        }
+                    }
+                    Step::Invited { room }
+                }
+                Step::Invited { room } => {
+                    self.bind(&pin, false).await?;
+                    let named = Envelope::room(link, by, &room);
+                    let named = named.map_err(|_| AgentError::Protocol("link room"))?;
+                    self.send_sealed(&pin, true, Kind::Room, &named).await?;
+                    Step::Announced { room }
+                }
+                Step::Announced { room } => {
+                    match self.members(&room, &peer).await? {
+                        Members::Stranger => return self.end_linked(id).await.map(|()| true),
+                        Members::Alone | Members::Invited => return Ok(false),
+                        Members::Joined => {}
+                    }
+                    self.bind(&pin, false).await?;
+                    Step::Ready { room }
+                }
+            };
+            if !self.step(id, operation, next).await? {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Commits one step. False if the share ended meanwhile.
+    async fn step(&self, id: &str, operation: &str, to: Step) -> Result<bool, AgentError> {
+        let mut shares = self.shares().await?;
+        let went = shares.step(id, operation, to);
+        if went {
+            self.set_shares(&shares).await?;
+        }
+        Ok(went)
+    }
+
+    /// Asks the relay for the room, once. It gets no name and no topic (M1), and nobody is
+    /// invited yet; encryption is on from the first event.
+    async fn make_room(&self, operation: &str) -> Result<String, AgentError> {
+        let body = json!({
+            "preset": "private_chat",
+            "creation_content": { OPERATION: operation },
+            "initial_state": [{
+                "type": "m.room.encryption",
+                "state_key": "",
+                "content": { "algorithm": "m.megolm.v1.aes-sha2" }
+            }]
+        });
+        let path = format!("{CS}/createRoom");
+        let made = self.transport.call(Method::Post, &path, Some(body)).await?;
+        let room = made["room_id"].as_str().unwrap_or_default();
+        if RoomId::parse(room).is_err() || self.room_was_used(room) {
+            return Err(AgentError::Protocol("createRoom"));
+        }
+        Ok(room.to_owned())
+    }
+
+    /// Looks among the joined rooms for the one with this operation's ID, made by this
+    /// account. That none is there proves nothing.
+    async fn find_room(&self, operation: &str) -> Result<Option<String>, AgentError> {
+        let path = format!("{CS}/joined_rooms");
+        let joined = self.transport.call(Method::Get, &path, None).await?;
+        let rooms = joined["joined_rooms"].as_array();
+        for room in rooms.into_iter().flatten().filter_map(Value::as_str) {
+            if RoomId::parse(room).is_err() || self.room_was_used(room) {
+                continue;
+            }
+            let events = self.room_state(room).await?;
+            let made = events.iter().any(|e| {
+                e["type"] == "m.room.create"
+                    && e["sender"] == self.user_id.as_str()
+                    && e["content"][OPERATION] == operation
+            });
+            if made {
+                return Ok(Some(room.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn room_state(&self, room: &str) -> Result<Vec<Value>, AgentError> {
+        let path = format!("{CS}/rooms/{}/state", enc(room));
+        match self.transport.call(Method::Get, &path, None).await? {
+            Value::Array(events) => Ok(events),
+            _ => Err(AgentError::Protocol("room state")),
+        }
+    }
+
+    async fn members(&self, room: &str, peer: &UserId) -> Result<Members, AgentError> {
+        let mut found = Members::Alone;
+        for event in self.room_state(room).await? {
+            if event["type"] != "m.room.member" {
+                continue;
+            }
+            let who = event["state_key"].as_str().unwrap_or_default();
+            let membership = event["content"]["membership"].as_str();
+            match membership {
+                Some("join" | "invite" | "knock") if who == self.user_id.as_str() => {}
+                Some("join") if who == peer.as_str() => found = Members::Joined,
+                Some("invite") if who == peer.as_str() => found = Members::Invited,
+                Some("join" | "invite" | "knock") => return Ok(Members::Stranger),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Seals one message for exactly the pinned device and hands it to the relay. `trusted`:
+    /// the account's identity was verified here, as it is for whom the digits matched.
+    async fn send_sealed(
+        &self,
+        pin: &Pin,
+        trusted: bool,
+        kind: Kind,
+        envelope: &Envelope,
+    ) -> Result<(), AgentError> {
+        let user =
+            UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
+        let device = if trusted {
+            self.check_bound(&user, pin).await?
+        } else {
+            self.pinned_device(&user, pin, false).await?
+        };
+        let missing = self
+            .machine
+            .get_missing_sessions([user.as_ref()].into_iter());
+        if let Some((txn, request)) = missing.await.map_err(crypto_err)? {
+            let body = json!({ "one_time_keys": request.one_time_keys, "timeout": 10_000 });
+            let path = format!("{CS}/keys/claim");
+            let v = self.transport.call(Method::Post, &path, Some(body)).await?;
+            let response: claim_keys::v3::Response = typed(&v)?;
+            self.machine
+                .mark_request_as_sent(&txn, &response)
+                .await
+                .map_err(crypto_err)?;
+        }
+        let content: Value = serde_json::from_str(&envelope.json())
+            .map_err(|_| AgentError::Protocol("link message"))?;
+        // Which device it is was settled above; the library is not asked to choose one.
+        let sealed = device
+            .encrypt_event_raw(kind.label(), &content, CollectStrategy::AllDevices)
+            .await
+            .map_err(crypto_err)?;
+        let path = format!(
+            "{CS}/sendToDevice/m.room.encrypted/{}",
+            enc(ruma::TransactionId::new().as_str())
+        );
+        let body = json!({ "messages": { user.as_str(): { &pin.device_id: sealed } } });
+        self.transport.call(Method::Put, &path, Some(body)).await?;
+        Ok(())
+    }
+
+    /// The same request came again: the other side has not heard the answer, or not the room.
+    /// Both are said again; nothing is made again. What fails is said at its next request.
+    pub(super) async fn answer_again(&mut self, id: &str) -> Result<(), AgentError> {
+        let shares = self.shares().await?;
+        let Some(share) = shares.all().iter().find(|s| s.id() == id) else {
+            return Ok(());
+        };
+        let (Some(setup), Some(link), Some(by)) =
+            (share.setup(), share.any_link(), share.used_by())
+        else {
+            return Ok(());
+        };
+        let pin = pin_of(&by.who);
+        let mut said = Vec::new();
+        // Before the first step the accept was not sent yet, and the pass sends it.
+        if !matches!(setup.step(), Step::NotSent {}) {
+            said.push((Kind::Accept, Envelope::answer(link, by, true)));
+        }
+        if let Step::Announced { room } | Step::Ready { room } = setup.step() {
+            said.push((Kind::Room, Envelope::room(link, by, room)));
+        }
+        for (kind, envelope) in said {
+            let Ok(envelope) = envelope else { continue };
+            if !passing(self.send_sealed(&pin, true, kind, &envelope).await)? {
+                break;
+            }
+        }
+        self.pauses.forget(setup.operation());
+        Ok(())
+    }
+
+    /// Tells one who came too late that the link is used: the fixed refusal, to the device
+    /// that asked.
+    pub(super) async fn refuse_link(&self, refusal: &Envelope) -> Result<(), AgentError> {
+        let pin = pin_of(&refusal.by().who);
+        let sent = self.send_sealed(&pin, false, Kind::Refuse, refusal).await;
+        passing(sent).map(drop)
+    }
+
+    /// The account, device or keys of a share's person are not the ones that were connected,
+    /// or somebody else is in the room: every share with that person ends.
+    async fn end_linked(&mut self, id: &str) -> Result<(), AgentError> {
+        let mut shares = self.shares().await?;
+        let contact = shares.all().iter().find(|s| s.id() == id).and_then(linked);
+        if let Some(contact) = contact {
+            let projects = shares.end_contact(&contact, End::Changed);
+            self.set_shares(&shares).await?;
+            if !projects.is_empty() {
+                self.link_news.push(LinkNews::Ended {
+                    name: contact.name,
+                    projects,
+                    why: End::Changed,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings the pairings in line with the record of shares: a share whose room is ready has
+    /// one; a linked pairing that was halted ends the shares with that person, and one whose
+    /// share is over is revoked.
+    async fn pairings_from_shares(&mut self) -> Result<(), AgentError> {
+        let shares = self.shares().await?;
+        for (share, room) in ready(&shares) {
+            let has = |p: &Pairing| p.linked.as_ref().is_some_and(|l| l.share == share.id());
+            if self.state.pairings.values().any(has) {
+                continue;
+            }
+            let Some(contact) = linked(share) else {
+                continue;
+            };
+            let known = self.state.pairings.values().any(|p| {
+                p.linked.is_some()
+                    && p.state == PairingState::Active
+                    && p.pin.user_id == contact.who.user
+            });
+            self.add_linked(&contact, share.id(), room)?;
+            self.link_news.push(LinkNews::Connected {
+                project: share.project().to_owned(),
+                name: contact.name,
+                known,
+            });
+        }
+        let halted: Vec<String> = self.linked_where(|p| {
+            matches!(p.state, PairingState::Suspended(_)).then(|| p.linked.as_ref().unwrap())
+        });
+        for id in halted {
+            self.end_linked(&id).await?;
+        }
+        let shares = self.shares().await?;
+        let live = |id: &str| ready(&shares).any(|(s, _)| s.id() == id);
+        let over: Vec<String> = self
+            .state
+            .pairings
+            .values()
+            .filter(|p| p.state == PairingState::Active)
+            .filter(|p| p.linked.as_ref().is_some_and(|l| !live(&l.share)))
+            .map(|p| p.id.clone())
+            .collect();
+        for id in over {
+            self.stop_pairing(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// The contact of a pairing a link made.
+    fn linked_contact(&self, pairing_id: &str) -> Option<Contact> {
+        let pairing = self.state.pairings.get(pairing_id)?;
+        Some(Contact {
+            name: pairing.name.clone()?,
+            relay: pairing.linked.as_ref()?.relay.clone(),
+            who: Device {
+                user: pairing.pin.user_id.clone(),
+                device: pairing.pin.device_id.clone(),
+                key: pairing.pin.device_key.clone(),
+                master: pairing.pin.master_key.clone(),
+            },
+            how: How::Linked,
+        })
+    }
+
+    /// Before a contact is ended: all it can use ends in the record of shares, which is the
+    /// truth. If the program stops here, the pairings follow at the next pass.
+    pub(super) async fn end_shares_with(&mut self, pairing_id: &str) -> Result<(), AgentError> {
+        let Some(contact) = self.linked_contact(pairing_id) else {
+            return Ok(());
+        };
+        let mut shares = self.shares().await?;
+        let before = shares.clone();
+        let projects = shares.end_contact(&contact, End::Revoked);
+        if shares != before {
+            self.set_shares(&shares).await?;
+        }
+        self.link_news.push(LinkNews::Ended {
+            name: contact.name,
+            projects,
+            why: End::Revoked,
+        });
+        Ok(())
+    }
+
+    /// Before a contact gets another name: its shares have it first.
+    pub(super) async fn rename_shares_with(
+        &mut self,
+        pairing_id: &str,
+        name: &str,
+    ) -> Result<(), AgentError> {
+        let Some(contact) = self.linked_contact(pairing_id) else {
+            return Ok(());
+        };
+        let mut shares = self.shares().await?;
+        shares.rename(&contact, name);
+        self.set_shares(&shares).await
+    }
+
+    fn linked_where<'a>(
+        &'a self,
+        which: impl Fn(&'a Pairing) -> Option<&'a Linked>,
+    ) -> Vec<String> {
+        let linked = self.state.pairings.values().filter(|p| p.linked.is_some());
+        linked.filter_map(which).map(|l| l.share.clone()).collect()
+    }
+
+    /// Unlike a pairing by codes, a person may have several of these: one room for each share.
+    fn add_linked(&mut self, who: &Contact, share: &str, room: &str) -> Result<(), AgentError> {
+        self.state.counter += 1;
+        let id = format!("pairing-{:04}", self.state.counter);
+        self.state.pairings.insert(
+            id.clone(),
+            Pairing {
+                id,
+                pin: pin_of(&who.who),
+                room_id: Some(room.to_owned()),
+                state: PairingState::Active,
+                replay_marks: BTreeMap::new(),
+                shared_session: None,
+                key_share_open: false,
+                name: Some(who.name.clone()),
+                awaiting_peer: false,
+                paired_on: Some(today()),
+                linked: Some(Linked {
+                    share: share.to_owned(),
+                    relay: who.relay.clone(),
+                }),
+            },
+        );
+        self.save()
+    }
+}
+
+/// Whom a used share is with.
+fn linked(share: &Share) -> Option<Contact> {
+    let who: Device = share.used_by()?.who.clone();
+    Some(Contact {
+        name: share.whom().to_owned(),
+        relay: share.any_link()?.relay().to_owned(),
+        who,
+        how: How::Linked,
+    })
+}
+
+/// The shares whose room is ready, with it.
+fn ready(shares: &Shares) -> impl Iterator<Item = (&Share, &str)> {
+    shares.all().iter().filter_map(|s| match s.setup()?.step() {
+        Step::Ready { room } => Some((s, room.as_str())),
+        _ => None,
+    })
+}
