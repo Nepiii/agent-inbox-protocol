@@ -287,6 +287,7 @@ class GuardWiring(unittest.TestCase):
         return calls
 
     def activate(self):
+        r.Manifest().own("paths", r.ACTIVATION)  # as registration-activate records it
         r.at(r.ACTIVATION).write_text("1\n")
         os.chmod(r.at(r.ACTIVATION), 0o644)
 
@@ -348,7 +349,7 @@ class GuardWiring(unittest.TestCase):
 
     def invite_attempt(self):
         """invite through the real AdminOp: the refusal must come before its first change."""
-        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": [],
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [r.ACTIVATION], "units": [], "users": [],
                                              "guard_initialized": True}), 0o600)
         self.addCleanup(setattr, r, "Console", r.Console)
         r.Console = lambda *a, **k: (_ for _ in ()).throw(AssertionError("console reached"))
@@ -372,9 +373,20 @@ class GuardWiring(unittest.TestCase):
         self.assertRegex(self.invite_attempt(), "state is missing.*nothing was issued")
 
     def test_a_quarantine_blocks_invitations_before_any_change(self):
-        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "guard_initialized": True}), 0o600)
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "guard_initialized": True}), 0o600)
         self.quarantine()
         self.assertRegex(r.invitations_blocked(), "quarantined .registration-reopen.*nothing was changed")
+
+    def test_an_activation_file_nobody_recorded_is_refused_and_kept(self):
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "guard_initialized": True}), 0o600)
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.write_file(r.ACTIVATION, "someone's", 0o644)
+        self.assertRegex(r.invitations_blocked(), "not made by registration-activate.*nothing was changed")
+        with self.assertRaisesRegex(r.Stop, "not made by registration-activate.*Nothing was changed"):
+            self.run_activation()
+        with self.assertRaisesRegex(r.Stop, "registration-activated exists and is not this command's"):
+            r.check_conflicts(FakeHost({("id", "-u"): (1, "")}), r.Manifest())
+        self.assertEqual(r.at(r.ACTIVATION).read_text(), "someone's")
 
     def test_an_activation_the_guard_could_have_written_does_not_count(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
@@ -1079,26 +1091,78 @@ class Faults(unittest.TestCase):
         r.drop_older_files(m)
         self.assertFalse(r.at(f"{r.LIB}/tuwunel.prev").exists())
 
-    def test_teardown_leaves_nothing_after_activation_or_an_install_cut_off(self):
+    def torn_down(self):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=lambda _: "relay.example.org")
+        return ok, said.getvalue()
+
+    def own_folders(self):
+        """A server this command installed, cut off while it copied, with registration activated."""
         import shutil
         shutil.rmtree(r.ROOT, ignore_errors=True)
         m = r.Manifest()
-        for path in (r.ETC, r.LIB, f"{r.LIB}/tuwunel", f"{r.ETC}/relay.toml"):
+        r.ensure_state(m)
+        with mock.patch.object(r.os, "geteuid", lambda: 1):
+            r.ensure_dirs(m)
+        for path in (f"{r.LIB}/tuwunel", f"{r.ETC}/relay.toml", r.ACTIVATION):
             m.own("paths", path)
+            r.write_file(path, "synthetic", 0o600)
         r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
-        r.write_file(r.ACTIVATION, "synthetic", 0o644)
-        r.write_file(f"{r.LIB}/.tuwunel._d95j3mh", "half a copy", 0o600)
-        r.write_file(f"{r.STATE}/aip-relay-stage-qotbmxd7/tuwunel", "staged", 0o600)
-        self.assertTrue(r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
-                                   confirm=lambda _: "relay.example.org"))
+        cut = [r.temp_folder(r.at(p)) / ".half.d95j3mhx" for p in (f"{r.LIB}/tuwunel", f"{r.ETC}/relay.toml", r.ACCESS)]
+        for path in cut:
+            path.write_text("half a copy")
+        (r.staging_folder() / "tuwunel").write_text("staged")
+        return m, cut
+
+    def test_every_temporary_copy_is_made_in_a_recorded_folder(self):
+        m, cut = self.own_folders()
+        self.assertEqual([str(p.parent) for p in cut], [str(r.at(d)) for d in (r.TEMP_DIRS[1], r.TEMP_DIRS[2], r.TEMP_DIRS[0])])
+        for folder in (*r.TEMP_DIRS, r.ROLLBACKS):
+            self.assertIn(folder, r.Manifest().data["paths"])
+        unit = r.at(r.UNITS["aip-relay.service"])
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(r.temp_folder(unit), r.at(r.TEMP_DIRS[2]))
+
+    def test_teardown_leaves_nothing_after_activation_or_an_install_cut_off(self):
+        self.own_folders()
+        ok, said = self.torn_down()
+        self.assertTrue(ok)
+        self.assertNotIn("kept", said)
         for path in (r.ETC, r.LIB, r.STATE):
             self.assertFalse(r.at(path).exists(), f"{path} is still there: the next install would be refused")
-        r.Manifest().own("paths", r.LIB)
-        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
-        r.write_file(f"{r.LIB}/.someone.else", "not ours", 0o600)
-        r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=lambda _: "relay.example.org")
-        self.assertTrue(r.at(f"{r.LIB}/.someone.else").exists(), "someone else's file stays")
-        shutil.rmtree(r.at(r.LIB))
+
+    def test_what_only_looks_like_ours_survives_install_and_teardown_and_is_named(self):
+        m, cut = self.own_folders()
+        theirs = [f"{r.LIB}/.tuwunel.abcdefgh", f"{r.ETC}/.relay.toml.abcdefgh", f"{r.STATE}/.owned.json.abcdefgh",
+                  f"{r.STATE}/aip-relay-stage-abcdefgh/their file", f"{r.STATE}/firewall-rollback-0011223344556677.nft",
+                  "/usr/local/lib/.aip-relay.abcdefgh", "/etc/.aip-relay.abcdefgh", "/var/lib/.aip-relay.abcdefgh"]
+        for path in theirs:
+            r.at(path).parent.mkdir(parents=True, exist_ok=True)
+            r.at(path).write_text("theirs")
+        r.empty_temp_folders(m)
+        self.assertFalse(any(p.exists() for p in cut), "an install empties its own folders")
+        self.assertEqual(set(r.unlisted(m)), {*theirs[:3], f"{r.STATE}/aip-relay-stage-abcdefgh", theirs[4]})
+        ok, said = self.torn_down()
+        self.assertTrue(ok)
+        for path in theirs:
+            self.assertEqual(r.at(path).read_text(), "theirs", f"{path} was changed")
+        for name in (".tuwunel.abcdefgh", ".relay.toml.abcdefgh", ".owned.json.abcdefgh", "aip-relay-stage-abcdefgh", "firewall-rollback-0011223344556677.nft"):
+            self.assertIn(name, said)
+        self.assertFalse(r.at(f"{r.LIB}/tuwunel").exists())
+
+    def test_a_folder_or_kept_file_nobody_recorded_is_refused_before_any_change(self):
+        for path in (*r.TEMP_DIRS, r.ROLLBACKS, f"{r.LIB}/tuwunel.prev", f"{r.ETC}/relay.toml.prev"):
+            with self.subTest(path):
+                m, _ = self.own_folders()
+                m.data["paths"] = [p for p in m.data["paths"] if p != path]
+                m.save()
+                r.at(path).mkdir(exist_ok=True)
+                (r.at(path) / "theirs").write_text("theirs")
+                with self.assertRaisesRegex(r.Stop, f"{path} exists and is not this command's"):
+                    r.check_conflicts(FakeHost({("id", "-u"): (1, "")}), m)
+                r.empty_temp_folders(m)
+                self.assertTrue((r.at(path) / "theirs").exists())
 
     def test_teardown_holds_the_lock_while_it_reads_and_asks(self):
         r.Manifest().own("paths", f"{r.ETC}/x")
@@ -1530,18 +1594,20 @@ class Faults(unittest.TestCase):
         self.assertEqual(r.at(cfg).read_text(), "old")
         self.assertEqual(r.at(cfg).stat().st_mode & 0o777, 0o640, "its mode re-applied")
 
-    def test_install_clears_a_stale_staging_folder(self):
+    def test_install_clears_its_own_stale_staging_folder_only(self):
         host = self.fresh_install_fakes()
-        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "nft": False, "packages": [], "paths": [],
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "nft": False, "packages": [], "paths": [r.STATE, r.TEMP_DIRS[0]],
                                              "units": [], "users": []}), 0o600)
-        stale = r.at(f"{r.STATE}/aip-relay-stage-old1")
-        (stale / "x").parent.mkdir(parents=True)
-        (stale / "x").write_text("left by a killed run")
+        stale, theirs = r.at(f"{r.TEMP_DIRS[0]}/aip-relay-stage-old1"), r.at(f"{r.STATE}/aip-relay-stage-old1")
+        for folder in (stale, theirs):
+            folder.mkdir(parents=True)
+            (folder / "x").write_text("synthetic")
         args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
                               "allow_from": ["192.0.2.7/32"]})()
         with self.assertRaises(r.Stop):
             r.install(host, args)
         self.assertFalse(stale.exists())
+        self.assertTrue((theirs / "x").exists(), "not recorded as ours: kept")
 
     def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
         old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}

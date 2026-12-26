@@ -67,7 +67,10 @@ certificate store. It records each one before making it.
   manifest: another relay, another Caddy, a unit or user of the same name, another nftables
   table that filters input, `ufw` or `firewalld` active. It changes nothing in that case.
 - `teardown`, or `install` after a partial failure, works from the manifest only. It never
-  removes anything that is not listed.
+  removes anything that is not listed. Coming in 0.3: temporary copies are made only in folders of the
+  command's own (`.tmp`, listed before they are made), so what an interrupted command left there is known
+  to be its own. Anything else in its folders is kept and named, whatever it is called. That includes
+  what an interrupted 0.2.x command left: look at it, and remove it yourself.
 
 ## What `install` does, in order
 

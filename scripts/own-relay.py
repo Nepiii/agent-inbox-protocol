@@ -90,6 +90,8 @@ GUARD = "/var/lib/aip-relay/guard"      # the guard's state, its user only
 GUARD_SCRIPT = f"{LIB}/relay-guard.py"
 ACTIVATION = f"{ETC}/registration-activated"  # root's: the guard reads it and cannot write it
 ACTIVATION_OWNER = 0
+TEMP_DIRS = (f"{STATE}/.tmp", f"{LIB}/.tmp", f"{ETC}/.tmp")  # this command's temporary files, by disk
+ROLLBACKS = f"{STATE}/.rollback"        # the firewall's previous rules, while a change is unconfirmed
 CONFIRM_POST = tuple(f"/_matrix/client/{v}/{p}" for v in ("r0", "v3") for p in (  # relay-guard.py's AUTH_POST
     "account/password", "account/deactivate", "account/3pid/add", "delete_devices",
     "keys/device_signing/upload")) + (
@@ -562,13 +564,41 @@ def owned_or_absent(manifest: "Manifest", path: str) -> None:
                    f"listed in {MANIFEST}, for teardown)")
 
 
+def temp_folder(target: Path) -> Path:
+    """Where a temporary copy for `target` is made: this command's own folder for them on the same
+    disk (TEMP_DIRS: recorded before it is made, and emptied or removed whole, so that a copy left
+    by a killed command is known to be ours). Before that folder exists: beside the target."""
+    for base, folder in ((at(LIB), TEMP_DIRS[1]), (at("/etc"), TEMP_DIRS[2]), (at(STATE), TEMP_DIRS[0])):
+        own = at(folder)
+        if target.is_relative_to(base) and own.is_dir() and not own.is_symlink() \
+                and own.stat().st_dev == target.parent.stat().st_dev:
+            return own
+    return target.parent
+
+
+def staging_folder() -> Path:
+    own = at(TEMP_DIRS[0])
+    return Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=own if own.is_dir() else at(STATE)))
+
+
+def empty_temp_folders(manifest: "Manifest") -> None:
+    """Before an install: what a killed command left in the folders for temporary files."""
+    for folder in TEMP_DIRS:
+        p = at(folder)
+        if manifest.owns("paths", folder) and p.is_dir() and not p.is_symlink():
+            for item in p.iterdir():
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+
+
 def install_binary(src: Path, dest: Path) -> None:
-    """Copy a staged binary into place: a fresh, exclusively created temporary file in the
-    destination's own folder (so no existing path is written through, and the final rename
-    stays on one file system), the program mode, synced, then one rename. On failure the
-    temporary file is removed; a crash can leave only a random-named file inside the command's
-    own folder, which teardown removes with it."""
-    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
+    """Copy a staged binary into place: a fresh, exclusively created temporary file on the same
+    file system (so no existing path is written through, and the final rename is one step), the
+    program mode, synced, then one rename. On failure the temporary file is removed; a crash can
+    leave it only in the folder for temporary files, which install empties and teardown removes."""
+    fd, tmp = tempfile.mkstemp(dir=temp_folder(dest), prefix=f".{dest.name}.")
     try:
         with open(src, "rb") as source:
             while True:
@@ -598,11 +628,11 @@ def install_binary(src: Path, dest: Path) -> None:
 
 def write_file(path: str, content: str | bytes, mode: int, owner: str | None = None,
                group: str | None = None) -> None:
-    """Atomic: a temporary file beside it, synced, then one rename."""
+    """Atomic: a temporary file on the same disk, synced, then one rename."""
     target = at(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode() if isinstance(content, str) else content
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    fd, tmp = tempfile.mkstemp(dir=temp_folder(target), prefix=f".{target.name}.")
     try:
         os.fchmod(fd, mode)
         if (owner or group) and os.geteuid() == 0:  # main() refuses non-root; tests run unprivileged
@@ -918,6 +948,8 @@ def status(host: Host, quiet: bool = False) -> bool:
         got = sha256_file(at(path)) if at(path).exists() else "missing"
         check(got == digest, f"{path}: {'as committed' if got == digest else 'changed since install'}")
     if not old:
+        check(not activation_unlisted(), "activation: " + ("not made by registration-activate: remove "
+              f"{ACTIVATION}" if activation_unlisted() else "as recorded"))
         gstate = guard_state()
         check(gstate in ("open", "not activated"), "registration guard: " + {
             "open": "open (one registration at a time)",
@@ -1006,6 +1038,11 @@ def activated() -> bool:
     except OSError:
         return False
     return _stat.S_ISREG(st.st_mode) and st.st_uid == ACTIVATION_OWNER and not st.st_mode & 0o022
+
+
+def activation_unlisted() -> bool:
+    """The activation file is there, but registration-activate did not record making it."""
+    return os.path.lexists(at(ACTIVATION)) and not Manifest().owns("paths", ACTIVATION)
 
 
 def guard_state() -> str:
@@ -1139,9 +1176,12 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
     problems = []
     if at(STATE).exists() and not at(MANIFEST).exists():
         problems.append(f"{STATE} exists without this command's manifest")
-    for path in (DATA, FRONT, GUARD, LIB, ETC, JOURNAL_CONF, *UNITS.values(),
+    for path in (DATA, FRONT, GUARD, LIB, ETC, *TEMP_DIRS, ROLLBACKS, ACTIVATION, JOURNAL_CONF, *UNITS.values(),
                  f"{ETC}/relay.toml", f"{ETC}/Caddyfile", f"{ETC}/firewall.nft",
-                 f"{LIB}/tuwunel", f"{LIB}/caddy", GUARD_SCRIPT):
+                 f"{LIB}/tuwunel", f"{LIB}/caddy", GUARD_SCRIPT,
+                 *(f"{path}.prev" for path in (f"{ETC}/relay.toml", f"{ETC}/Caddyfile", f"{ETC}/firewall.nft",
+                                               f"{LIB}/tuwunel", f"{LIB}/caddy", GUARD_SCRIPT, JOURNAL_CONF,
+                                               *UNITS.values()))):
         if (at(path).exists() or at(path).is_symlink()) and not manifest.owns("paths", path):
             problems.append(f"{path} exists and is not this command's")
     for user in USERS:
@@ -1283,7 +1323,9 @@ def ensure_state(manifest: Manifest) -> None:
 def ensure_dirs(manifest: Manifest) -> None:
     for path, mode, owner in ((STATE, 0o711, "root"), (DATA, 0o700, "aip-relay"),
                               (FRONT, 0o700, "aip-relay-front"), (GUARD, 0o700, "aip-relay-guard"),
-                              (LIB, 0o755, "root"), (ETC, 0o755, "root")):
+                              (LIB, 0o755, "root"), (ETC, 0o755, "root"),
+                              (TEMP_DIRS[0], 0o711, "root"), (TEMP_DIRS[1], 0o700, "root"),
+                              (TEMP_DIRS[2], 0o700, "root"), (ROLLBACKS, 0o700, "root")):
         p = at(path)
         if p.exists() or p.is_symlink():
             if not manifest.owns("paths", path):
@@ -1466,7 +1508,7 @@ def apply_firewall(host: Host, files: dict, stage: Path) -> None:
         f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n"
     nonce = secrets.token_hex(8)
     unit = f"aip-relay-fw-rollback-{nonce}"
-    keep = f"{STATE}/firewall-rollback-{nonce}.nft"
+    keep = f"{ROLLBACKS if at(ROLLBACKS).is_dir() else STATE}/firewall-rollback-{nonce}.nft"
     write_file(keep, rollback, 0o600)
     host.run(["systemd-run", "--unit", unit, "--on-active", f"{CONFIRM_SECONDS}s",
               "--timer-property=AccuracySec=1s", nft, "-f", str(at(keep))])
@@ -1537,8 +1579,9 @@ def keep_previous(manifest: Manifest, path: str) -> None:
     """Keep what is at `path` as `path`.prev for rollback: whole or not at all. The copy gets its
     name only once it is complete and synced, so a command killed meanwhile leaves no half of one."""
     prev = at(path + ".prev")
+    owned_or_absent(manifest, path + ".prev")
     manifest.own("paths", path + ".prev")
-    fd, tmp = tempfile.mkstemp(dir=prev.parent, prefix=f".{prev.name}.")
+    fd, tmp = tempfile.mkstemp(dir=temp_folder(prev), prefix=f".{prev.name}.")
     try:
         with open(at(path), "rb") as src, os.fdopen(fd, "wb") as dst:
             st = os.fstat(src.fileno())
@@ -1701,12 +1744,12 @@ def install(host: Host, args) -> None:
     say(f"installing at clone {head}: https://{name} ({', '.join(addresses)}), access {access['mode']}")
     with Lock():
         ensure_state(manifest)
-        for old in at(STATE).glob("aip-relay-stage-*"):  # left by a run killed mid-way
-            if old.is_dir() and not old.is_symlink():
-                shutil.rmtree(old)
         ensure_users(host, manifest)
         ensure_dirs(manifest)
-        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        empty_temp_folders(manifest)
+        for path in unlisted(manifest):
+            say(f"install: left as it is, not recorded as this command's: {path}")
+        stage = staging_folder()
         try:
             stage_binaries(stage, arch)
             invites = read_json(INVITES, {"entries": []})
@@ -1735,7 +1778,7 @@ def set_access(host: Host, access: dict) -> None:
             raise Stop("an unfinished change: run install or rollback first")
         require_guard()
         content = render_caddyfile(access["name"], access)
-        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        stage = staging_folder()
         try:
             os.chmod(stage, 0o755)
             (stage / "Caddyfile").write_text(content)
@@ -1821,7 +1864,7 @@ def cmd_rollback(host: Host) -> None:
                 restored.append(f"{LIB}/{b}")
         # The front always follows the stored mode, never an older file.
         write_file(f"{ETC}/Caddyfile", render_caddyfile(a["name"], a), 0o644, "root", "root")
-        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        stage = staging_folder()
         try:
             os.chmod(stage, 0o755)
             shutil.copy2(at(f"{ETC}/Caddyfile"), stage / "Caddyfile")
@@ -1944,6 +1987,9 @@ def invitations_blocked() -> str | None:
     if not at(f"{GUARD}/initialized").is_file():
         return ("the registration guard's state is missing: registration stays closed "
                 "(registration-reopen): nothing was issued and nothing was changed")
+    if activation_unlisted():
+        return (f"{ACTIVATION} exists and was not made by registration-activate: nothing was issued "
+                "and nothing was changed")
     if not activated():
         return ("registration is fenced until protected registration is activated "
                 "(registration-activate): nothing was issued and nothing was changed")
@@ -1976,6 +2022,9 @@ def cmd_registration_activate(host: Host, confirm=input) -> None:
         if incomplete() or stopped():
             raise Stop("the relay is not running as installed: run install, rollback or start first")
         require_guard()
+        if activation_unlisted():
+            raise Stop(f"{ACTIVATION} exists and was not made by registration-activate: remove it first. "
+                       "Nothing was changed")
         state = guard_state()
         if state == "open":
             say("registration-activate: already activated; nothing was changed")
@@ -2271,7 +2320,7 @@ def cmd_disable(host: Host, account: str) -> None:
 
 # ---------------------------------------------------------------- teardown
 
-WHOLE_DIRS = (DATA, FRONT, GUARD)  # the only folders removed with everything in them
+WHOLE_DIRS = (DATA, FRONT, GUARD, *TEMP_DIRS, ROLLBACKS)  # the only folders removed with everything in them
 
 STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE,
                f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
@@ -2587,17 +2636,14 @@ def teardown(host: Host, confirm=input) -> bool:
         return _teardown_locked(host, manifest)
 
 
-def remove_leftovers(manifest: Manifest) -> None:
-    """What a command killed mid-way left of its own: staging folders, and the temporary copy
-    (.<name>.<8 random characters>, as tempfile names it) beside a file it owns."""
-    for stage in at(STATE).glob("aip-relay-stage-*"):
-        if stage.is_dir() and not stage.is_symlink():
-            shutil.rmtree(stage, ignore_errors=True)
-    for path in {*manifest.data["paths"], *STATE_FILES, ACTIVATION}:
-        p = at(path)
-        for tmp in p.parent.glob(f".{p.name}.*") if p.parent.is_dir() else []:
-            if re.fullmatch(r"[a-z0-9_]{8}", tmp.name[len(p.name) + 2:]) and tmp.is_file() and not tmp.is_symlink():
-                tmp.unlink(missing_ok=True)
+def unlisted(manifest: Manifest) -> list[str]:
+    """What is in this command's folders and is not recorded as its own. Never removed: a name
+    that looks like one of ours is no proof."""
+    known = {*manifest.data["paths"], *STATE_FILES}
+    pending = read_json(f"{STATE}/firewall-pending", None) or {}
+    known.add(pending.get("rollback_file"))
+    return [f"{folder}/{item.name}" for folder in (STATE, LIB, ETC) if at(folder).is_dir()
+            for item in sorted(at(folder).iterdir()) if f"{folder}/{item.name}" not in known]
 
 
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
@@ -2627,10 +2673,9 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
             removed.append(str(d))
         except OSError:
             failed.append(str(d))
-    remove_leftovers(manifest)
     left = []
     kept = []
-    for path in sorted([*manifest.data["paths"], *([] if ACTIVATION in manifest.data["paths"] else [ACTIVATION])], key=len, reverse=True):
+    for path in sorted(manifest.data["paths"], key=len, reverse=True):
         if path == STATE:
             continue  # last, below: its own records are still in it
         p = at(path)
@@ -2646,7 +2691,7 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
                         if any(f"{path}/{n}" in left for n in inside):
                             left.append(path)  # one of its own entries failed: retried with it
                             continue
-                        kept.append(f"{path} (holds what this command did not make: {', '.join(inside)})")
+                        kept.append(f"{path} (holds what is not recorded as this command's: {', '.join(inside)})")
                         continue
                     p.rmdir()
             elif p.exists() or p.is_symlink():
@@ -2675,23 +2720,24 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     for k in kept:
         say(f"teardown: kept {k}")
     if failed:
-        manifest.data.update(paths=left, users=left_users)
+        manifest.data.update(paths=[*left, STATE], users=left_users)
         at(STATE).mkdir(parents=True, exist_ok=True)
         manifest.save()
         for f in failed:
             say(f"teardown: NOT removed: {f}")
         say(f"teardown: partial; what is left is listed in {MANIFEST}: run teardown again")
         return False
+    if pending and pending.get("rollback_file") and Path(pending["rollback_file"]).parent == Path(STATE):
+        at(pending["rollback_file"]).unlink(missing_ok=True)  # named by this command's own record
     for path in STATE_FILES:
         at(path).unlink(missing_ok=True)
-    for f in at(STATE).glob("firewall-rollback-*.nft") if at(STATE).exists() else []:
-        f.unlink()
     try:
         if at(STATE).exists():
             at(STATE).rmdir()
             removed.append(STATE)
     except OSError:
-        say(f"teardown: {STATE} holds files this command did not make; they were left")
+        say(f"teardown: kept {STATE} (holds what is not recorded as this command's: "
+            + ", ".join(sorted(x.name for x in at(STATE).iterdir())) + ")")
     say(f"teardown: {LOCK} stays (an empty lock file in /run, gone at the next reboot)")
     say("teardown: not removed here, and yours to remove at the provider: the server, its disks, "
         "snapshots and backups, its reserved address, the DNS record, and the provider's own logs. "
