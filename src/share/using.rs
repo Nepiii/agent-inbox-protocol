@@ -48,6 +48,8 @@ pub struct Using {
     /// What the project is called here.
     called: String,
     step: Step,
+    /// Whether a Return alone was asked about once.
+    asked: bool,
 }
 
 pub enum Next {
@@ -156,6 +158,7 @@ impl Using {
             called: link.project().to_owned(),
             beside,
             link,
+            asked: false,
             step: Step::Sender,
         };
         (using, text)
@@ -194,6 +197,14 @@ impl Using {
                 }
                 (self.called, self.step) = (name.to_owned(), Step::Question);
                 Next::Known
+            }
+            // The paste ends by itself, and Return is pressed after it out of habit.
+            Step::Sender if line.trim().is_empty() && !std::mem::replace(&mut self.asked, true) => {
+                self.step = Step::Sender;
+                ask(
+                    format!("{ONLY_RETURN}\nGo on? [y = yes / Return = stop]"),
+                    true,
+                )
             }
             Step::Sender => Next::Stop(fit(&format!(
                 "Stopped. This inbox hasn't used the link, and nobody was told.\nAsk {} another \
@@ -338,7 +349,10 @@ pub(super) fn capital(name: &str) -> String {
 /// What is asked before the paste.
 pub const ASK: &str = "Paste the link you were sent. It is not shown.\n\
                        Never give a link to an agent.\n\
-                       Paste it, then press Return (only Return = stop):";
+                       Paste it here (only Return = stop):";
+
+/// A Return alone where one may have been pressed out of habit, after a paste.
+pub const ONLY_RETURN: &str = "That was only Return: nothing is decided yet.";
 
 pub const NOT_WHOLE: &str = "This is not a whole link. Nothing was used.\n\
                              Copy it again, from AIP1-LINK to its last character.";
@@ -470,7 +484,8 @@ pub fn waiting(project: &str, from: &str, digits: &str, ends: Option<&str>) -> S
     let mut text = format!(
         "The relay has your request.\nSend this to {from}, in the chat where you got the link:\n  \
          {project}: {digits}\n\nNot connected yet: {from} types them when they next open their \
-         inbox."
+         inbox.\nStill not connected a day after you sent them? Call {from} on a number you \
+         already had."
     );
     if let Some(ends) = ends {
         text.push_str(&format!("\nYour question ends {ends}."));

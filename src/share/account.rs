@@ -4,6 +4,9 @@
 //! every opening of the inbox can find out whether the account was made, by logging in to it,
 //! and no answer that was lost can leave an account behind that nobody can use.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
@@ -103,6 +106,14 @@ impl Account {
         joining.is_some_and(|j| j.question.take().is_some())
     }
 
+    /// How long to wait before the relay is asked again: `wait`, but not past the end of the
+    /// first question, which is deleted then.
+    pub fn next_look(&self, wait: Duration, now: OffsetDateTime) -> Duration {
+        let question = self.joining.as_ref().and_then(Joining::question);
+        let left = question.and_then(|q| Duration::try_from(q.until() - now).ok());
+        left.map_or(wait, |left| wait.min(left))
+    }
+
     pub fn set(&mut self, state: State) {
         self.state = state;
         match state {
@@ -119,6 +130,43 @@ pub struct Wanted<'a> {
     pub user_id: &'a str,
     pub device_id: &'a str,
     pub password: &'a str,
+}
+
+/// The link's invitation, and until when it may make an account. `now` is asked again before
+/// every request that registers.
+pub struct Invite<'a> {
+    pub code: Option<&'a str>,
+    pub until: Option<OffsetDateTime>,
+    pub now: &'a (dyn Fn() -> OffsetDateTime + Sync),
+}
+
+impl Invite<'_> {
+    fn live(&self) -> bool {
+        self.code.is_some() && self.until.is_some_and(|until| (self.now)() < until)
+    }
+}
+
+/// The relay, for a registration that ends with its link: each request that registers is held
+/// back from that moment on, whichever stage it is for.
+struct WhileLive<'a, T> {
+    relay: &'a T,
+    invite: &'a Invite<'a>,
+    held_back: AtomicBool,
+}
+
+impl<T: Transport> Transport for WhileLive<'_, T> {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, TransportError> {
+        if path == format!("{CS}/register") && !self.invite.live() {
+            self.held_back.store(true, Ordering::Relaxed);
+            return Err(TransportError::Unreachable("the link has ended".into()));
+        }
+        self.relay.call(method, path, body).await
+    }
 }
 
 /// Gives the invitation, and nothing else, when the relay asks for one.
@@ -164,12 +212,12 @@ fn is_wanted(answer: &Value, wanted: &Wanted<'_>) -> bool {
 
 /// One attempt to get from `Prepared` or `Unknown` to an answer. `Prepared` becomes `Unknown`
 /// in the store before this is called: from the first byte sent, the account may exist.
-/// `invite`: `None` once the link has ended. Then no account is made any more; one that an
-/// earlier try made is still found. `sent`: a registration may have been sent before.
+/// Once the link has ended, no account is made any more, also in the middle of a registration;
+/// one that an earlier try made is still found. `sent`: a registration may have been sent before.
 pub async fn settle(
     relay: &impl Transport,
     wanted: &Wanted<'_>,
-    invite: Option<&str>,
+    invite: &Invite<'_>,
     sent: bool,
 ) -> State {
     if sent {
@@ -179,14 +227,19 @@ pub async fn settle(
             None => return State::Unknown,
         }
     }
-    let Some(invite) = invite else {
+    if !invite.live() {
         return State::Refused;
-    };
+    }
     let name = wanted.user_id.trim_start_matches('@').split(':').next();
     let name = name.unwrap_or_default();
     let (password, device) = (wanted.password, wanted.device_id);
-    let mut invite = Invitation(Some(invite));
-    match register_account(relay, name, password, device, &mut invite).await {
+    let gate = WhileLive {
+        relay,
+        invite,
+        held_back: AtomicBool::new(false),
+    };
+    let mut code = Invitation(invite.code);
+    match register_account(&gate, name, password, device, &mut code).await {
         Ok(registered) if is_wanted(&registered.answer, wanted) => State::Made,
         // An answer that names another account settles nothing about this one.
         Ok(_) => State::Unknown,
@@ -199,6 +252,8 @@ pub async fn settle(
         },
         Err(_) => match logs_in(relay, wanted).await {
             Some(true) => State::Made,
+            // Everything sent before the link ended was answered, and made no account.
+            Some(false) if gate.held_back.load(Ordering::Relaxed) => State::Refused,
             _ => State::Unknown,
         },
     }
@@ -252,6 +307,13 @@ mod tests {
         let joining = Joining::new(link, "payments-api".into(), Some(&question));
         let mut account = Account::prepared(joining);
         assert!(!account.forget(ends - time::Duration::nanoseconds(1)));
+        // The wait for the relay ends with it as well.
+        let look = |before| {
+            let wait = account.next_look(Duration::from_secs(300), ends - before);
+            wait.as_secs()
+        };
+        assert_eq!(look(time::Duration::hours(1)), 300);
+        assert_eq!(look(time::Duration::seconds(7)), 7);
         assert!(account.forget(ends) && !account.forget(ends));
         let stored = String::from_utf8(account.bytes()).unwrap();
         assert!(!stored.contains("refund"), "{stored}");

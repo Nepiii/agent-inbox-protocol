@@ -1441,7 +1441,16 @@ impl Session {
         check_relay_binding(&loaded, &relay).await?;
         // An inbox that keeps its password (Decision 015, 1): the kept one, checked against
         // this account and relay before anything is sent; otherwise nothing is used.
-        let kept = if config.account_password_kept {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let refused = {
+            use crate::share::account::State;
+            let account = loaded.new_account().await?;
+            account.is_some_and(|a| a.state() == State::Refused)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let refused = false;
+        // None while a link's account was refused: it is made with the next link's.
+        let kept = if config.account_password_kept && !refused {
             let record = loaded
                 .account_password_record()
                 .await
@@ -2562,6 +2571,10 @@ async fn settle_account(
         match account.state() {
             State::Made => break,
             State::Refused => {
+                // The refused try's password was never an account's. Here, so that a stop
+                // between the two writes leaves it only until the next opening.
+                local.loaded.forget_account_password().await?;
+                local.kept = None;
                 let _ = writeln!(output, "{}", using::NO_ACCOUNT);
                 let joining = match new_link.as_mut() {
                     Some(ask) => ask(&config.user_id)?,
@@ -2571,7 +2584,6 @@ async fn settle_account(
                     let text = using::ask_for_another(&reopen_or_words(dir));
                     return Err(Failure::refused(text).code("invitation-refused"));
                 };
-                // A new password: the refused try's was never an account's, and is gone.
                 let password = generate_account_password();
                 let record = kept_password_record(config, &password.0)?;
                 account = Account::prepared(joining);
@@ -2592,20 +2604,22 @@ async fn settle_account(
                     device_id: &config.device_id,
                     password: &password.0,
                 };
-                // Read again for each try: a link that has ended makes no account.
-                let now = OffsetDateTime::now_utc();
                 let link = account.joining().map(|j| &j.link);
-                let invite = link
-                    .filter(|l| l.until().is_some_and(|u| now < u))
-                    .and_then(|l| l.invite());
-                let state = account::settle(&anonymous, &wanted, invite, sent).await;
+                let invite = account::Invite {
+                    code: link.and_then(|l| l.invite()),
+                    until: link.and_then(|l| l.until()),
+                    now: &OffsetDateTime::now_utc,
+                };
+                let state = account::settle(&anonymous, &wanted, &invite, sent).await;
                 if state == State::Unknown {
                     if !said {
                         let _ = writeln!(output, "{}", using::NOT_KNOWN);
                         said = true;
                     }
                     wait = waits.next().unwrap_or(wait);
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    let wait = std::time::Duration::from_secs(wait);
+                    let wait = account.next_look(wait, OffsetDateTime::now_utc());
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 account.set(state);
@@ -3138,6 +3152,11 @@ pub trait SetupIo {
     /// The same for a secret: not shown.
     fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String>;
     fn say(&mut self, line: &str);
+    /// [`SetupIo::ask`] for a yes: whatever was typed before the question was shown answers
+    /// nothing. If that can't be made sure, this is an error, and so it is by default.
+    fn ask_fresh(&mut self, _prompt: &str) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// The link the person was sent, pasted and not shown, after `prompt`; `None` for Return
     /// alone. A way to ask that has no such paste never has one.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3268,10 +3287,23 @@ pub fn link_questions(
     }
     let (mut using, mut text) = Using::start(link, Account::New(account.to_owned()), None);
     let mut between = Some(between);
+    // Whether the link came from who it names, and the last yes, are decided on what is on the
+    // screen: never by what was typed before.
+    let mut fresh = true;
     loop {
-        let line = io.ask(&format!("{text} ")).map_err(stopped)?;
+        let prompt = format!("{text} ");
+        let line = if fresh {
+            io.ask_fresh(&prompt)
+        } else {
+            io.ask(&prompt)
+        };
+        let line = line.map_err(stopped)?;
+        fresh = false;
         text = match using.answer(&line, OffsetDateTime::now_utc()) {
-            Next::Ask { text, .. } => text,
+            Next::Ask { text, fresh: yes } => {
+                fresh = yes;
+                text
+            }
             Next::Known => {
                 if let Some(between) = between.take() {
                     between(io)?;
@@ -3298,11 +3330,18 @@ pub fn link_questions(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pasted_link(io: &mut impl SetupIo, prompt: &str) -> Result<Option<crate::share::Link>, Failure> {
     let stopped = |_: std::io::Error| Failure::refused("setup: stopped; nothing was made");
-    for _ in 0..SETUP_TRIES {
+    // The paste ends by itself. A Return pressed after it out of habit is no "no link".
+    let mut habit = false;
+    let mut tries = 0;
+    while tries < SETUP_TRIES {
         match io.ask_link(prompt).map_err(stopped)? {
+            None if std::mem::take(&mut habit) => io.say(crate::share::using::ONLY_RETURN),
             None => return Ok(None),
             Some(AskedLink::Link(link)) => return Ok(Some(*link)),
-            Some(AskedLink::Not(why)) => io.say(&why),
+            Some(AskedLink::Not(why)) => {
+                io.say(&why);
+                (habit, tries) = (true, tries + 1);
+            }
         }
     }
     fail(format!(
@@ -3611,7 +3650,7 @@ fn setup_from_link(
             .is_ok_and(|o| crate::share::link::written(&o) == link.relay());
         if same {
             return Err(Failure::refused(format!(
-                "You have an inbox on this link's relay already, in {}.\nThe link was not used. To use it there, open that inbox and type  connect:\n{}",
+                "You have an inbox on this link's relay already, in {}.\nThe link was not used. Open that inbox:\n{}\nThere, type  connect  and paste the link again.",
                 inert(&default.to_string_lossy()),
                 reopen_or_words(default)
             ))
@@ -3923,16 +3962,16 @@ pub fn relay_wait_lines(wait_ms: Option<u64>, dir: &Path) -> String {
 }
 
 /// The first line of an inbox opened again: what it holds. When saved fact records were
-/// left out, how many, then the command that lists them with the reason for each.
-pub fn open_lines(facts: usize, rejected: usize, dir: &Path) -> Vec<String> {
+/// left out, how many, then the command that lists them with the reason for each. With
+/// `links`, no facts are nothing to say: the inbox is there for them.
+pub fn open_lines(facts: usize, rejected: usize, links: bool, dir: &Path) -> Vec<String> {
     let holds = match facts {
-        0 => "no facts yet".to_owned(),
-        1 => "1 fact".to_owned(),
-        n => format!("{n} facts"),
+        0 if links => String::new(),
+        0 => " It holds no facts yet.".to_owned(),
+        1 => " It holds 1 fact.".to_owned(),
+        n => format!(" It holds {n} facts."),
     };
-    let mut lines = vec![format!(
-        "Your inbox is open in this window. It holds {holds}."
-    )];
+    let mut lines = vec![format!("Your inbox is open in this window.{holds}")];
     match rejected {
         0 => return lines,
         1 => lines.push("1 saved fact could not be read and was left out.".to_owned()),
@@ -4089,21 +4128,19 @@ pub struct TerminalSetup {
 
 impl TerminalSetup {
     /// After a question is on the screen, before its answer is read.
-    fn ready(&self, tty: &std::fs::File) -> std::io::Result<()> {
+    fn ready(&self, tty: &std::fs::File, fresh: bool) -> std::io::Result<()> {
         #[cfg(unix)]
-        if self.fresh {
+        if fresh {
             use std::os::fd::AsRawFd;
             if !discarded_waiting_input(tty.as_raw_fd()) {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        let _ = tty;
+        let _ = (tty, fresh);
         Ok(())
     }
-}
 
-impl SetupIo for TerminalSetup {
-    fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
+    fn line(&self, prompt: &str, fresh: bool) -> std::io::Result<String> {
         use std::io::BufRead;
         let tty = std::fs::OpenOptions::new()
             .read(true)
@@ -4111,16 +4148,26 @@ impl SetupIo for TerminalSetup {
             .open("/dev/tty")?;
         (&tty).write_all(prompt.as_bytes())?;
         (&tty).flush()?;
-        self.ready(&tty)?;
+        self.ready(&tty, fresh)?;
         let mut line = String::new();
         if std::io::BufReader::new(&tty).read_line(&mut line)? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         Ok(line.trim_end_matches(['\r', '\n']).to_owned())
     }
+}
+
+impl SetupIo for TerminalSetup {
+    fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
+        self.line(prompt, self.fresh)
+    }
+
+    fn ask_fresh(&mut self, prompt: &str) -> std::io::Result<String> {
+        self.line(prompt, true)
+    }
 
     fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
-        prompt_without_echo_then(prompt, |tty| self.ready(tty))
+        prompt_without_echo_then(prompt, |tty| self.ready(tty, self.fresh))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5003,7 +5050,11 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     } else {
         // The facts it holds, and the records left out with the command that shows which
         // (its position and reason; the record itself is never printed).
-        for line in open_lines(facts.len(), rejected.len(), &dir) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let links = joining.is_some() || agent.has_links().await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let links = false;
+        for line in open_lines(facts.len(), rejected.len(), links, &dir) {
             let _ = writeln!(output, "{line}");
         }
     }
@@ -5877,7 +5928,7 @@ impl Message {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ShareKnown {
     live: Vec<crate::share::acts::Row>,
-    contacts: Vec<String>,
+    contacts: Vec<crate::share::record::Contact>,
     folder: String,
     guests: usize,
     from: Option<String>,
@@ -5913,12 +5964,19 @@ impl crate::share::talk::Known for ShareKnown {
         if let Some(row) = self.live.iter().find(same) {
             return Whom::Shared(row.until);
         }
-        // Every contact there is today was paired by comparing codes.
-        if self.contacts.iter().any(|c| c == name) {
-            Whom::Coded
-        } else {
-            Whom::New
-        }
+        self.contact(name).map_or(Whom::New, |c| match c.how {
+            crate::share::record::How::Linked => Whom::Linked,
+            crate::share::record::How::Coded => Whom::Coded,
+            crate::share::record::How::Ended => Whom::Ended,
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ShareKnown {
+    /// Who the name meant when the questions began: the live one comes first.
+    fn contact(&self, name: &str) -> Option<&crate::share::record::Contact> {
+        self.contacts.iter().find(|c| c.name == name)
     }
 }
 
@@ -7610,6 +7668,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     live,
                     unused,
                     from,
+                    contacts,
                     ended: over,
                     ..
                 },
@@ -7630,11 +7689,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     guests: unused.0,
                     from,
                     account: self.share_name.clone(),
-                    contacts: self
-                        .contacts
-                        .iter()
-                        .filter_map(|p| p.name.clone())
-                        .collect(),
+                    contacts,
                     folder: folder.to_string_lossy().into_owned(),
                 };
                 let Some((inbox, _)) = &self.share_from else {
@@ -7864,13 +7919,21 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Next::Agreed(agreed) => {
                 let (_, relay) = self.share_from.clone()?;
+                // The person the screen named, and nobody who has the name by now.
+                let bound = match &self.sharing {
+                    Some(Sharing::Talk(_, known)) if agreed.connected => {
+                        let contact = known.contact(&agreed.whom);
+                        contact.map(|c| Box::new(crate::share::record::Bound::to(c)))
+                    }
+                    _ => None,
+                };
                 self.sharing = Some(Sharing::Commit {
                     revision: agreed.revision.clone(),
                     digest: agreed.digest.clone(),
                 });
                 return Some(Command::Share(Box::new(crate::share::acts::Act::Share {
                     agreed,
-                    bound: None,
+                    bound,
                     relay,
                 })));
             }
@@ -10432,6 +10495,10 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
     }
     Ok((dir, invocation, mode))
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "cli_link_tests.rs"]
+mod link_tests;
 
 #[cfg(test)]
 mod tests {
@@ -13797,21 +13864,25 @@ mod tests {
     fn the_opening_line_says_what_the_inbox_holds() {
         let dir = Path::new("/synthetic/inbox");
         assert_eq!(
-            open_lines(0, 0, dir),
+            open_lines(0, 0, false, dir),
             ["Your inbox is open in this window. It holds no facts yet."]
         );
         assert_eq!(
-            open_lines(1, 0, dir),
+            open_lines(0, 0, true, dir),
+            ["Your inbox is open in this window."]
+        );
+        assert_eq!(
+            open_lines(1, 0, true, dir),
             ["Your inbox is open in this window. It holds 1 fact."]
         );
         assert_eq!(
-            open_lines(2, 0, dir),
+            open_lines(2, 0, false, dir),
             ["Your inbox is open in this window. It holds 2 facts."]
         );
         let facts = command_line(dir, "facts").unwrap();
         assert!(facts.ends_with(" --dir /synthetic/inbox facts"), "{facts}");
         assert_eq!(
-            open_lines(1, 1, dir),
+            open_lines(1, 1, false, dir),
             [
                 "Your inbox is open in this window. It holds 1 fact.".to_owned(),
                 "1 saved fact could not be read and was left out.".to_owned(),
@@ -13819,7 +13890,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            open_lines(0, 2, dir)[1],
+            open_lines(0, 2, true, dir)[1],
             "2 saved facts could not be read and were left out."
         );
     }
@@ -14690,15 +14761,18 @@ mod tests {
             relay,
             "@sam:relay.example.org",
         );
-        t.contacts = vec![crate::owner::Peer {
-            projects: None,
-            pairing_id: "pairing-0001".into(),
-            name: Some("coded".into()),
-            user_id: "@synthetic:relay.example.org".into(),
-            state: "active",
-            paired_on: None,
-        }];
         let key = "A".repeat(43);
+        let coded = crate::share::record::Contact {
+            name: "coded".into(),
+            relay: String::new(),
+            who: crate::share::connect::Device {
+                user: "@synthetic:relay.example.org".into(),
+                device: "SYNTHETICPEER".into(),
+                key: key.clone(),
+                master: key.clone(),
+            },
+            how: crate::share::record::How::Coded,
+        };
         let me = acts::Me {
             inbox: &inbox,
             user: "@sam:relay.example.org",
@@ -14706,7 +14780,7 @@ mod tests {
             key: &key,
             master: &key,
             from: "sam",
-            contacts: &[],
+            contacts: &[coded],
         };
         while let Some(command) = t.next().await {
             let Command::Share(act) = command else {

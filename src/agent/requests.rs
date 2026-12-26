@@ -233,6 +233,13 @@ impl<T: Transport> Agent<T> {
     }
 
     /// What waits to be connected, with its digits, for the opening of the inbox.
+    /// Whether anything was shared by a link here, either way.
+    pub async fn has_links(&self) -> Result<bool, AgentError> {
+        let made = self.state.pairings.values().any(|p| p.linked.is_some());
+        let asked = !self.attempts().await?.all().is_empty();
+        Ok(made || asked || !self.shares().await?.all().is_empty())
+    }
+
     pub async fn waits_for(&self) -> Result<String, AgentError> {
         let mut lines = self.lines().await?;
         lines.retain(|l| !l.connected);

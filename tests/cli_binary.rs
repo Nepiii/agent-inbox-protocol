@@ -1555,7 +1555,8 @@ while time.monotonic() < end:
         if chunk:
             seen += chunk
     if answered < len(steps) and seen.count(steps[answered][0]) > [s[0] for s in steps[:answered]].count(steps[answered][0]):
-        time.sleep(0.1)
+        # A question for a yes takes nothing typed before it is shown whole.
+        time.sleep(0.3)
         # "^D" is the end of input (Ctrl-D), sent on its own.
         reply = steps[answered][1]
         os.write(fd, b"\x04" if reply == b"^D" else reply if reply[:1] == b"\x1b" else reply + b"\n")
@@ -2815,6 +2816,19 @@ fn shared_with(
     at = s.wait_for(at, "Saved in your inbox.").1;
     // Sam's name is asked for with the first share alone.
     let named = std::fs::read_dir(sam.dir.join("shares")).is_ok();
+    let (at, message) = share_folder(&mut s, at, folder, whom, named);
+    (s, at, message)
+}
+
+/// The same in a window that is open: `share`, up to the message.
+fn share_folder(
+    s: &mut Running,
+    mut at: usize,
+    folder: &Path,
+    whom: &str,
+    named: bool,
+) -> (usize, Vec<String>) {
+    let from = s.text().len();
     s.type_line(&format!("share {}", folder.display()));
     at = s.wait_for(at, "[Return = 1]").1;
     s.type_line("");
@@ -2833,10 +2847,9 @@ fn shared_with(
         at = s.wait_for(at, says).1;
     }
     let screen = s.text();
-    let start = screen.find(&format!("Paste this to {whom}, privately:"));
-    let message = screen[start.unwrap()..].lines().map(str::to_owned);
-    let message = message.collect();
-    (s, at, message)
+    let start = screen[from..].find(&format!("Paste this to {whom}, privately:"));
+    let message = screen[from + start.unwrap()..].lines().map(str::to_owned);
+    (at, message.collect())
 }
 
 fn link_in(message: &[String]) -> &str {
@@ -2879,11 +2892,17 @@ fn somebody_new_connects_with_nothing_but_the_link() {
     let passphrase = "synthetic setup passphrase";
     // Stopped at the first question: the relay heard nothing, and nothing was made.
     let (first, go_on) = ("No link: press Return.", "Go on? [y = yes / Return = stop]");
-    let screen = on_a_terminal_at(&root, &home, "setup", &[first, &good, go_on, ""]);
+    // A Return after the paste, out of habit, is asked about once; so is one after a link that
+    // was cut.
+    let cut = good.replacen("AIP1-LINK-", "AIP1-LIN-", 1);
+    let typed = [first, &cut, first, "", first, &good, go_on, "", go_on, ""];
+    let screen = on_a_terminal_at(&root, &home, "setup", &typed);
     assert!(
         screen.contains("hasn't used the link, and nobody was told"),
         "{screen}"
     );
+    let habit = "That was only Return: nothing is decided yet.";
+    assert_eq!(screen.matches(habit).count(), 2, "{screen}");
     assert!(!home.join("agent-inbox").exists(), "{screen}");
 
     let (skip, words, yes) = (
@@ -2891,6 +2910,25 @@ fn somebody_new_connects_with_nothing_but_the_link() {
         "press Return to skip:",
         "Return = no]",
     );
+    // Typed too early, with the answer before it, a y is no yes.
+    let typed = [
+        first,
+        &good,
+        go_on,
+        "y",
+        "Type a new passphrase for your inbox",
+        passphrase,
+        "Again, to check",
+        passphrase,
+        skip,
+        "\ny",
+        yes,
+        "",
+    ];
+    let screen = on_a_terminal_at(&root, &home, "setup", &typed);
+    assert!(screen.contains("Nothing was made or sent"), "{screen}");
+    assert!(!home.join("agent-inbox").exists(), "{screen}");
+
     let screen = on_a_terminal_at(
         &root,
         &home,
@@ -2960,6 +2998,52 @@ fn somebody_new_connects_with_nothing_but_the_link() {
     at = a.wait_for(at, "You are connected to payments-api").1;
     a.type_line("links");
     at = a.wait_for(at, "payments-api    connected").1;
+
+    // A second project for the same person, by the name she has: no invitation is needed, and
+    // none is left. She pastes the link in her window, and presses Return after it.
+    let (next, message) = share_folder(&mut s, sat, &folder("design-notes"), "ana", true);
+    sat = next;
+    let link = agent_inbox::share::using::read(link_in(&message).as_bytes(), true).unwrap();
+    assert_eq!(link.invite(), None);
+    a.type_line("connect");
+    at = a.wait_for(at, "Paste it here (only Return = stop):").1;
+    a.type_raw(&pasted(&message));
+    at = a.wait_for(at, go_on).1;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.type_line("");
+    at = a.wait_for(at, habit).1;
+    at = a.wait_for(at, go_on).1;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.type_line("y");
+    at = a.wait_for(at, skip).1;
+    a.type_line("");
+    at = a.wait_for(at, yes).1;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.type_line("y");
+    let (line, next) = a.wait_for(at, "  design-notes: ");
+    at = next;
+    let digits = line
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .rsplit(' ')
+        .next()
+        .unwrap();
+    sat = s.wait_for(sat, "used the link").1;
+    s.type_line("digits design-notes");
+    sat = s.wait_for(sat, "(Return = later)").1;
+    s.type_line(digits);
+    sat = s.wait_for(sat, "The digits match.").1;
+    at = a.wait_for(at, "You are connected to design-notes").1;
+    // Digits that come once somebody is connected are somebody else's.
+    s.type_line("digits design-notes");
+    sat = s.wait_for(sat, "There is nothing to type.").1;
+    sat = s.wait_for(sat, "someone else").1;
+    sat = s.wait_for(sat, "stop design-notes with ana").1;
+    // The first share is as it was.
+    s.type_line("links");
+    sat = s.wait_for(sat, "payments-api    connected").1;
     a.type_line("quit");
     a.wait_for(at, "Your inbox is closed.");
     assert!(!a.text().contains("Your account is made."));
@@ -3142,7 +3226,7 @@ fn two_open_sessions_connect_through_a_link() {
     at = a
         .wait_for(at, "This is not a whole link. Nothing was used.")
         .1;
-    // Return at the first question stops; the link can be pasted again.
+    // Return at the first question, and again, stops; the link can be pasted again.
     for answer in ["", "y"] {
         a.type_line("connect");
         at = a.wait_for(at, "(only Return = stop):").1;
@@ -3151,6 +3235,11 @@ fn two_open_sessions_connect_through_a_link() {
         at = a.wait_for(at, "Go on? [y = yes / Return = stop]").1;
         a.type_line(answer);
         if answer.is_empty() {
+            // Asked about once: it may be the Return after the paste.
+            at = a.wait_for(at, "That was only Return").1;
+            at = a.wait_for(at, "Go on? [y = yes / Return = stop]").1;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            a.type_line(answer);
             at = a.wait_for(at, "Stopped. This inbox hasn't used the link").1;
         }
     }

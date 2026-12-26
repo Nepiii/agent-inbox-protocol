@@ -733,6 +733,14 @@ impl<T: Transport> Loaded<T> {
         self.0.save()
     }
 
+    /// Deletes the kept relay password: no account was made with it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn forget_account_password(&self) -> Result<(), AgentError> {
+        let store = self.0.machine.store();
+        let removed = store.remove_custom_value(ACCOUNT_PASSWORD).await;
+        removed.map_err(crypto_err)
+    }
+
     /// The account being made by a link, if this inbox's is not settled yet.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub async fn new_account(&self) -> Result<Option<crate::share::account::Account>, AgentError> {

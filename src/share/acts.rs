@@ -36,6 +36,7 @@ pub enum Act {
     /// The owner's yes to exactly this copy.
     Share {
         agreed: Agreed,
+        /// The contact whose name was on the screen, whole; `None` for somebody new.
         bound: Option<Box<Bound>>,
         relay: Origin,
     },
@@ -196,6 +197,8 @@ pub enum Done {
         unused: Unused,
         /// The name the owner gave with an earlier share.
         from: Option<String>,
+        /// The contacts there are now.
+        contacts: Vec<Contact>,
         /// What others share with this inbox; the agent adds it, from the other record.
         mine: Vec<Line>,
     },
@@ -285,6 +288,20 @@ pub(crate) fn asked(shares: &Shares, row: Row, look: &Look) -> Box<Asked> {
     Box::new(Asked { row, has })
 }
 
+/// Whether this name still means exactly this contact, connected by a link; or, without one,
+/// nobody yet.
+fn still_means(contacts: &[Contact], whom: &str, bound: Option<&Bound>) -> bool {
+    use super::record::How;
+    let mut named = contacts.iter().filter(|c| c.name == whom);
+    let Some(bound) = bound else {
+        return named.next().is_none();
+    };
+    let mut live = named.filter(|c| c.how != How::Ended);
+    let one = live.next();
+    let same = |c: &Contact| c.how == How::Linked && Bound::to(c) == *bound;
+    one.is_some_and(same) && live.next().is_none()
+}
+
 /// `clock` gives the time now; what takes long reads it again.
 pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> OffsetDateTime) -> Done {
     let now = clock();
@@ -296,6 +313,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             ended: shares.untold().map(Row::of).collect(),
             unused: shares.guests_left(now),
             from: shares.from().map(str::to_owned),
+            contacts: me.contacts.to_vec(),
             mine: Vec::new(),
         },
         Act::Share {
@@ -306,6 +324,11 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             // A contact who is connected gets a link without an invitation, and only then.
             if agreed.connected != bound.is_some() {
                 return Done::Refused(Refused::Form);
+            }
+            // The yes was for this person. If the name means another one now, or none, or
+            // somebody new has become a contact, it is no yes to that.
+            if !still_means(me.contacts, &agreed.whom, bound.as_deref()) {
+                return Done::Refused(Refused::Person);
             }
             let yes = Yes {
                 project: &agreed.project,

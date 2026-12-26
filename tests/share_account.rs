@@ -6,10 +6,11 @@ mod common;
 
 use std::sync::Mutex;
 
-use agent_inbox::share::account::{settle, State, Wanted};
+use agent_inbox::share::account::{settle, Invite, State, Wanted};
 use agent_inbox::transport::{HttpTransport, Method, Transport, TransportError};
 use common::*;
 use serde_json::Value;
+use time::{Duration, OffsetDateTime};
 
 const TOKEN: &str = "synthetic-invitation-0001";
 const DEVICE: &str = "AGENTINBOX";
@@ -22,6 +23,10 @@ struct Way {
     lost: Mutex<Option<(&'static str, bool)>>,
     /// How many carried the invitation.
     invited: Mutex<usize>,
+    /// The link ends while a request like this is answered.
+    ends_in: Mutex<Option<&'static str>>,
+    /// Whether it has ended, and how many requests registered since.
+    ended: Mutex<Option<usize>>,
 }
 
 impl Way {
@@ -30,6 +35,8 @@ impl Way {
             inner: HttpTransport::new(&relay.base, "").unwrap(),
             lost: Mutex::new(None),
             invited: Mutex::new(0),
+            ends_in: Mutex::new(None),
+            ended: Mutex::new(None),
         }
     }
 
@@ -59,7 +66,14 @@ impl Transport for Way {
         if text.contains("m.login.registration_token") {
             *self.invited.lock().unwrap() += 1;
         }
+        if let Some(since) = self.ended.lock().unwrap().as_mut() {
+            *since += usize::from(path.ends_with("/register"));
+        }
         let answer = self.inner.call(method, path, body).await;
+        let ends = *self.ends_in.lock().unwrap();
+        if ends.is_some_and(|what| path.contains(what) || text.contains(what)) {
+            self.ended.lock().unwrap().get_or_insert(0);
+        }
         if lost.is_some() {
             return gone();
         }
@@ -107,7 +121,18 @@ async fn settle_as(
         device_id: DEVICE,
         password,
     };
-    settle(way, &wanted, invite, sent).await
+    // To the nanosecond: right before its end, or at it.
+    let until = OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap();
+    let now = || match (invite, *way.ended.lock().unwrap()) {
+        (Some(_), None) => until - Duration::nanoseconds(1),
+        _ => until,
+    };
+    let invite = Invite {
+        code: invite.or(Some(TOKEN)),
+        until: Some(until),
+        now: &now,
+    };
+    settle(way, &wanted, &invite, sent).await
 }
 
 /// The same, tried again as the program does while nothing is known: the relay refuses quick
@@ -248,4 +273,66 @@ async fn a_link_that_has_ended_makes_no_account() {
     assert_eq!(way.invited(), before);
     assert_eq!(settled(&way, &me, Some(TOKEN)).await, State::Made);
     assert_eq!(settled(&way, &me, None).await, State::Made);
+}
+
+/// The link ends in the middle of it: during the login, or between two steps of the
+/// registration, the last one included. From that moment nothing registers any more. What was
+/// made is still found by its login, and where that does not answer, nothing is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_ends_on_the_way_registers_nothing_more() {
+    let way = Way::to(relay());
+    let server = server(&way, "crossing").await;
+    for (n, step) in ["/login", "auth", "/available", "m.login.registration_token"]
+        .into_iter()
+        .enumerate()
+    {
+        let me = format!("@crossing-{n}:{server}");
+        // The login's clear answer first: the relay refuses quick repeated ones for a while.
+        for _ in 0..30 {
+            *way.ended.lock().unwrap() = None;
+            *way.ends_in.lock().unwrap() = Some(step);
+            let state = settle_as(&way, &me, PASSWORD, Some(TOKEN), step == "/login").await;
+            assert_eq!(
+                *way.ended.lock().unwrap(),
+                Some(0),
+                "{step}: registered after the end"
+            );
+            if step == "m.login.registration_token" {
+                assert_eq!(state, State::Made);
+                break;
+            }
+            assert!(
+                matches!(state, State::Refused | State::Unknown),
+                "{step}: {state:?}"
+            );
+            if state == State::Refused {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        *way.ends_in.lock().unwrap() = None;
+        if step == "m.login.registration_token" {
+            // This relay asks for no more after it: what it made before the end counts.
+            assert_eq!(settled(&way, &me, Some(TOKEN)).await, State::Made);
+            continue;
+        }
+        assert_eq!(
+            settled(&way, &me, Some(TOKEN)).await,
+            State::Refused,
+            "{step}"
+        );
+        // There is no such account: another link still makes it.
+        *way.ended.lock().unwrap() = None;
+        assert_eq!(settled(&way, &me, Some(TOKEN)).await, State::Made, "{step}");
+    }
+    // Held back, and the login after it lost: not known.
+    let me = format!("@crossing-lost:{server}");
+    *way.ended.lock().unwrap() = None;
+    *way.ends_in.lock().unwrap() = Some("/available");
+    way.lose(Some(("/login", false)));
+    let state = settle_as(&way, &me, PASSWORD, Some(TOKEN), false).await;
+    assert_eq!(
+        (state, *way.ended.lock().unwrap()),
+        (State::Unknown, Some(0))
+    );
 }

@@ -25,6 +25,8 @@ pub enum Whom {
     Linked,
     /// A contact paired by comparing codes.
     Coded,
+    /// A contact a link connected, whose connection has ended. The name stays taken.
+    Ended,
     /// This project is shared with that name already, until then.
     Shared(OffsetDateTime),
 }
@@ -419,6 +421,12 @@ impl Talk {
             }
             Whom::New => false,
             Whom::Linked => true,
+            Whom::Ended => {
+                return self.ask_whom(format!(
+                    "The connection you had with {word} has ended, and the name is still taken.\n\
+                     Type another name.\n"
+                ));
+            }
             Whom::Coded => {
                 self.forget();
                 return over(format!(

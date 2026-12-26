@@ -1285,20 +1285,25 @@ random name and the server in the link's `owner`. So every opening takes the ord
 settles the account first. The record says `prepared` only while nothing was sent; it is set to
 `unknown`, in the store, before the first request that may register. The invitation is deleted with
 the record, when the request to connect is saved in its own or the invitation was refused. After a
-refusal the inbox stays: a new link for the same relay starts again from `prepared` there, with a
-new password (the refused try's belonged to no account) and all the questions and the yes asked
-again. A link that has ended registers nothing: an account made earlier is still found by its login,
-and otherwise the answer is `refused`. An answer that names another account or device settles
-nothing.
+refusal the inbox stays, and the password is deleted as well (it belonged to no account); if the
+program stops between the two, the next opening deletes it before anything else. A new link for the
+same relay starts again from `prepared` there, with a new password and all the questions and the yes
+asked again. A link that has ended registers nothing: its end is read again right before every
+request that registers, the last step included, and at the end itself none is sent. An account made
+earlier is still found by its login; where the login says that there is none, the answer is
+`refused`, and where it doesn't answer, `unknown`. An answer that names another account or device
+settles nothing. The first question is deleted at its own end here too: at an opening without the
+relay, and in an inbox that waits for it, which looks again no later than that.
 
 | State | Meaning | Next |
 |---|---|---|
-| prepared | recovery state written; the registration may be in flight | made; refused; unknown |
+| prepared | recovery state written; nothing was sent to the relay | unknown, before the first request; refused, if the link has ended |
 | made | the relay confirmed the registration, or a login with the stored name, password and device ID succeeds | connect (layer 1) |
 | refused | the relay says the invitation is used, expired or deleted, and the stored credentials do not log in | final; the password and invitation are deleted |
-| unknown | no answer, or an answer that does not settle it | made or refused, by reconciliation |
+| unknown | a registration may have been sent, and no answer has settled it | made or refused, by its answer or by reconciliation |
 
-**A lost response, a crash or a timeout.** From `prepared` or `unknown`, her inbox first logs in
+**A lost response, a crash or a timeout.** From `prepared`, her inbox registers at once: there is
+nothing to find. From `unknown`, it first logs in
 with the stored credentials; success is `made`. If the relay clearly refuses those credentials,
 it registers once more with the same name, password, device ID and invitation: success is
 `made`, "invitation not valid" is `refused`, and "name taken" with a failed login stays

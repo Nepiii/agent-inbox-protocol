@@ -74,6 +74,11 @@ fn only_two_yeses_use_the_link_and_the_question_is_the_one_shown() {
 fn anything_but_a_yes_stops_and_says_that_nothing_was_used() {
     for no in ["", "n", "yess", "ye", "0", "sam"] {
         let (mut using, _) = Using::start(link("payments-api", "sam"), new(), None);
+        // A Return alone may be the one after the paste: it is asked about once, afresh.
+        if no.is_empty() {
+            let (again, fresh) = asked(using.answer(no, now()));
+            assert!(again.contains(ONLY_RETURN) && fresh, "{again}");
+        }
         let Next::Stop(text) = using.answer(no, now()) else {
             panic!("{no:?} went on");
         };

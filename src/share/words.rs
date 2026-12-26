@@ -16,9 +16,16 @@ pub fn done(done: &Done) -> String {
             unused,
             from,
             mine,
+            contacts: _,
         } => {
-            let mut text = list(live, ended, *unused);
-            text.push_str(&super::using::list(mine));
+            let mut text = ended_lines(ended);
+            // What this inbox came for goes first.
+            let theirs = super::using::list(mine);
+            if !theirs.is_empty() {
+                text.push_str(theirs.trim_start());
+                text.push('\n');
+            }
+            text.push_str(&list(live, *unused, mine.is_empty()));
             if let Some(name) = from {
                 text.push_str(&format!(
                     "\nPeople you share with see:  {}",
@@ -201,8 +208,9 @@ pub fn ended_lines(ended: &[Row]) -> String {
     text
 }
 
-fn list(live: &[Row], ended: &[Row], unused: Unused) -> String {
-    let mut text = ended_lines(ended);
+/// What this inbox shares. `alone`: nobody shares anything with it.
+fn list(live: &[Row], unused: Unused, alone: bool) -> String {
+    let mut text = String::new();
     if live.is_empty() {
         text.push_str("You share nothing now. To share a project:  share <folder>\n");
     }
@@ -222,10 +230,15 @@ fn list(live: &[Row], ended: &[Row], unused: Unused) -> String {
         }
     }
     if let Some(row) = live.first() {
-        text.push_str(&format!("To end one:  stop {} {}\n", row.project, row.whom));
+        text.push_str(&format!(
+            "\nTo end one:  stop {} {}\n",
+            row.project, row.whom
+        ));
     }
-    let left = unused_line(unused);
-    text + left.as_str()
+    if !live.is_empty() || unused.0 > 0 || alone {
+        text.push_str(&unused_line(unused));
+    }
+    text.trim_end().to_owned()
 }
 
 /// What a failed `add invitations` says: it may have been saved or not.
@@ -275,6 +288,12 @@ fn refused(why: &Refused) -> String {
         Refused::Connected => "That person is connected already, and needs no link.",
         // Said with the names, by the acts it can happen in.
         Refused::Changed => "The contact's device or key is not the one you connected.",
+        Refused::Person => {
+            return "Who that name means has changed since you were asked, so your yes doesn't count.\n\
+                    Nothing was shared, and no invitation was used. To look again, type  share\n\
+                    with the folder."
+                .into()
+        }
         Refused::Passed => "The last day on that screen has passed.",
         Refused::Over => {
             return "This link can't be used any more, so there is no message to send.\n\
@@ -319,7 +338,7 @@ mod tests {
                 link,
                 ..row("ana", true)
             };
-            list(&[row], &[], (0, None, true))
+            list(&[row], (0, None, true), true)
         };
         let soon = OffsetDateTime::now_utc() + time::Duration::hours(1);
         for (link, state, next) in [
@@ -372,6 +391,7 @@ mod tests {
         let live = vec![row("ana", true), row("bo", false)];
         let list = |live: Vec<Row>, ended: Vec<Row>, guests| Done::List {
             mine: Vec::new(),
+            contacts: Vec::new(),
             live,
             ended,
             unused: (guests, Some(OffsetDateTime::UNIX_EPOCH), true),

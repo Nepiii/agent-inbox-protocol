@@ -407,6 +407,12 @@ person who uses it. The questions that come through a share are not built yet.
   yours already, the screen names it, and the project goes under it. If the request can't be from
   the person the link is for, no digits are asked and the link ends. The digits catch a mix-up; they
   do not prove who somebody is, so the contact is linked, not verified.
+- **Digits that lead to nothing.** If somebody else was accepted first, the person who sent them
+  may never be told. Their screen says to call you if they are still not connected after a day.
+- **Digits that arrive when there are none to type.** Somebody has been accepted for that link
+  already, and the inbox that sends you digits now hears nothing of it. Somebody else may be
+  connected in that person's place: `digits` says so, with the line that ends it. Call the person on
+  a number you already had.
 - **Connecting, then connected.** After the digits match, your inbox makes one room for the two of
   you and invites the other. `links` says `connecting` until their inbox is in it; that can take as
   long as their computer sleeps. If the relay does not say within 24 hours whether it made the
@@ -475,16 +481,21 @@ Return it goes on as described under `setup`, above. With a link:
   something else is there, it asks for another folder.
 - **The relay hears nothing before the last yes.** Setup asks whether the link came from the person
   it names, for a passphrase, and for a first question. Then it shows the relay, the new account,
-  the project and who shares it. Only `y` goes on; anything else makes nothing.
+  the project and who shares it. Only `y` or `yes` goes on; anything else makes nothing. This
+  question, and whether the link came from the person it names, take no answer that was typed before
+  they were on the screen.
+- **The paste ends by itself.** No Return is needed after it. One pressed out of habit, after the
+  link or after one that was cut, decides nothing: the question is asked once more.
 - **The account** gets a random name, made on the relay with the invitation in the link. Its password
   is made by the program and kept in the inbox, as for any new account (Secrets, below).
 - **The inbox is written first, then the account is made.** So an answer of the relay that was lost,
-  or a program that was stopped, leaves no account nobody can use: at each opening the inbox logs in
-  to find out whether the account is there, and registers only if the relay says clearly that it is
-  not. While that is not known, it says `I don't know yet whether your account was made.`, and asks
+  or a program that was stopped, leaves no account nobody can use: if a try may have reached the
+  relay, the inbox first logs in to find out whether the account is there, and registers only if the
+  relay says clearly that it is not. Once the link has ended, it registers nothing more. While that is not known, it says `I don't know yet whether your account was made.`, and asks
   again after 5 seconds, then less and less often, at least every 5 minutes. Until it is known, the
   other commands on that inbox stop and say so.
-- **A link whose invitation the relay does not take, or that has ended,** makes no account. The inbox says so and asks
+- **A link whose invitation the relay does not take, or that has ended,** makes no account. The
+  password made for it is deleted. The inbox says so and asks
   for another link, now or when it is opened again. It must be for the same relay; the passphrase
   and the folder stay.
 - **Then it connects** as `connect` does, with the same 4 digits. Opened again while it waits, the
