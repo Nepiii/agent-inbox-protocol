@@ -1269,7 +1269,9 @@ settles the account first. The record says `prepared` only while nothing was sen
 the record, when the request to connect is saved in its own or the invitation was refused. After a
 refusal the inbox stays: a new link for the same relay starts again from `prepared` there, with a
 new password (the refused try's belonged to no account) and all the questions and the yes asked
-again. An answer that names another account or device settles nothing.
+again. A link that has ended registers nothing: an account made earlier is still found by its login,
+and otherwise the answer is `refused`. An answer that names another account or device settles
+nothing.
 
 | State | Meaning | Next |
 |---|---|---|

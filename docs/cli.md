@@ -472,7 +472,7 @@ Return it goes on as described under `setup`, above. With a link:
   not. While that is not known, it says `I don't know yet whether your account was made.`, and asks
   again after 5 seconds, then less and less often, at least every 5 minutes. Until it is known, the
   other commands on that inbox stop and say so.
-- **A link whose invitation the relay does not take** makes no account. The inbox says so and asks
+- **A link whose invitation the relay does not take, or that has ended,** makes no account. The inbox says so and asks
   for another link, now or when it is opened again. It must be for the same relay; the passphrase
   and the folder stay.
 - **Then it connects** as `connect` does, with the same 4 digits. Opened again while it waits, the

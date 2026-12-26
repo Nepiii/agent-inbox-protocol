@@ -229,3 +229,23 @@ async fn an_account_of_that_name_that_is_somebody_elses_stays_theirs() {
     }
     assert_eq!(way.invited(), before);
 }
+
+/// The link ended before its account was made: nothing is registered with its invitation. An
+/// account that an earlier try made is still found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_has_ended_makes_no_account() {
+    let way = Way::to(relay());
+    let server = server(&way, "ended").await;
+    let me = format!("@ended-1:{server}");
+    let before = way.invited();
+    let state = settle_as(&way, &me, PASSWORD, None, false).await;
+    assert_eq!(state, State::Refused);
+    way.lose(Some(("/login", false)));
+    let state = settle_as(&way, &me, PASSWORD, None, true).await;
+    assert_eq!(state, State::Unknown);
+    way.lose(None);
+    assert_eq!(settled(&way, &me, None).await, State::Refused);
+    assert_eq!(way.invited(), before);
+    assert_eq!(settled(&way, &me, Some(TOKEN)).await, State::Made);
+    assert_eq!(settled(&way, &me, None).await, State::Made);
+}

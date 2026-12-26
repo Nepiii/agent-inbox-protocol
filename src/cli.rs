@@ -2589,7 +2589,12 @@ async fn settle_account(
                     device_id: &config.device_id,
                     password: &password.0,
                 };
-                let invite = account.joining().and_then(|j| j.link.invite());
+                // Read again for each try: a link that has ended makes no account.
+                let now = OffsetDateTime::now_utc();
+                let link = account.joining().map(|j| &j.link);
+                let invite = link
+                    .filter(|l| l.until().is_some_and(|u| now < u))
+                    .and_then(|l| l.invite());
                 let state = account::settle(&anonymous, &wanted, invite, sent).await;
                 if state == State::Unknown {
                     if !said {

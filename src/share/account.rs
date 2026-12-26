@@ -155,7 +155,8 @@ fn is_wanted(answer: &Value, wanted: &Wanted<'_>) -> bool {
 
 /// One attempt to get from `Prepared` or `Unknown` to an answer. `Prepared` becomes `Unknown`
 /// in the store before this is called: from the first byte sent, the account may exist.
-/// `sent`: a registration may have been sent before.
+/// `invite`: `None` once the link has ended. Then no account is made any more; one that an
+/// earlier try made is still found. `sent`: a registration may have been sent before.
 pub async fn settle(
     relay: &impl Transport,
     wanted: &Wanted<'_>,
@@ -169,10 +170,13 @@ pub async fn settle(
             None => return State::Unknown,
         }
     }
+    let Some(invite) = invite else {
+        return State::Refused;
+    };
     let name = wanted.user_id.trim_start_matches('@').split(':').next();
     let name = name.unwrap_or_default();
     let (password, device) = (wanted.password, wanted.device_id);
-    let mut invite = Invitation(invite);
+    let mut invite = Invitation(Some(invite));
     match register_account(relay, name, password, device, &mut invite).await {
         Ok(registered) if is_wanted(&registered.answer, wanted) => State::Made,
         // An answer that names another account settles nothing about this one.
