@@ -282,3 +282,188 @@ async fn digits_are_shown_only_when_the_relay_has_the_request() {
     let entered = digits(&mut sam, "payments-api", &ana, &id).await;
     assert!(matches!(entered, Entered::Matched { .. }));
 }
+
+/// Sam's digits matched and Sam's inbox made the room. Ana's inbox has not heard of it.
+async fn matched(test: &str) -> (Party, Party, String) {
+    let mut sam = party(test, "sam").await;
+    let mut ana = party(test, "ana").await;
+    let link = share(&sam, "payments-api", "ana").await;
+    let id = use_link(&mut ana, &link).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    let entered = digits(&mut sam, "payments-api", &ana, &id).await;
+    assert!(matches!(entered, Entered::Matched { .. }));
+    (sam, ana, id)
+}
+
+/// Whatever fails on the way into the room, also with a restart: she says connected only at
+/// its end, once, with one pairing, and Sam then too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_at_any_step_into_the_room_goes_on_with_the_same_one() {
+    let (mut sam, mut ana, id) = matched("steps").await;
+    for step in ["/join", "/state", "/keys/query", "/signatures/upload"] {
+        ana.tap.interrupt(Some(step));
+        let _ = ana.agent.sync_once(0).await;
+        ana.tap.interrupt(None);
+        assert!(
+            !matches!(state(&ana, &id).await, State::Connected { .. }),
+            "{step}"
+        );
+        assert_eq!(ana.agent.pairing_state("pairing-0001"), None);
+        ana = restart(ana).await;
+    }
+    ana.agent.sync_once(0).await.unwrap();
+    assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
+    let ana = restart(ana).await;
+    let active = Some(&PairingState::Active);
+    assert_eq!(ana.agent.pairing_state("pairing-0001"), active);
+    assert_eq!(ana.agent.pairing_state("pairing-0002"), None);
+    sam.agent.sync_once(0).await.unwrap();
+    assert_eq!(sam.agent.pairing_state("pairing-0001"), active);
+    assert_eq!(count(&sam, Method::Post, "/createRoom"), 1);
+}
+
+/// A room with somebody else in it, one that is not encrypted, or one that somebody else
+/// made, is not Sam's room for the two: she is not connected, and told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_that_is_not_for_the_two_connects_nobody() {
+    let run = |what: &'static str| async move {
+        let (sam, mut ana, id) = matched(what).await;
+        if what == "stranger" {
+            let bo = party(what, "bo").await;
+            let shares = sam.agent.shares().await.unwrap();
+            let room = shares.all()[0]
+                .setup()
+                .unwrap()
+                .step()
+                .room()
+                .unwrap()
+                .to_owned();
+            let room = room.replace('!', "%21").replace(':', "%3A");
+            let path = format!("/_matrix/client/v3/rooms/{room}/invite");
+            let who = serde_json::json!({ "user_id": bo.account.user_id });
+            sam.tap.raw(Method::Post, &path, Some(who)).await.unwrap();
+        } else {
+            ana.tap.rewrite(move |path, answer| {
+                if !path.ends_with("/state") {
+                    return;
+                }
+                for event in answer.as_array_mut().into_iter().flatten() {
+                    if what == "plain" && event["type"] == "m.room.encryption" {
+                        event["type"] = "org.example.none".into();
+                    }
+                    if what == "other" && event["type"] == "m.room.create" {
+                        event["sender"] = "@bo:relay.example.org".into();
+                    }
+                }
+            });
+        }
+        ana.agent.sync_once(0).await.unwrap();
+        let over = State::Over {
+            why: Over::Changed,
+            told: false,
+        };
+        assert_eq!(state(&ana, &id).await, over, "{what}");
+        assert_eq!(ana.agent.pairing_state("pairing-0001"), None, "{what}");
+        let news = Channel::link_news(&mut ana.agent);
+        assert!(matches!(news.last(), Some(LinkNews::NotConnected(_))));
+    };
+    tokio::join!(run("stranger"), run("plain"), run("other"));
+}
+
+/// Sam's account shows another device by the time Ana uses the link, or before she is in the
+/// room: nothing is sent, or nothing is signed; the request is over, and told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_with_another_device_by_then_is_not_connected() {
+    let early = async {
+        let sam = party("device", "sam").await;
+        let mut ana = party("device", "ana").await;
+        let link = share(&sam, "payments-api", "ana").await;
+        let second = login_second_device(&sam.account, "SECONDDEVICE").await;
+        let _second = RawDevice::new(second).await;
+        let id = use_link(&mut ana, &link).await.unwrap();
+        assert!(matches!(
+            state(&ana, &id).await,
+            State::Over {
+                why: Over::Changed,
+                ..
+            }
+        ));
+        assert_eq!(count(&ana, Method::Put, "/sendToDevice/"), 0);
+    };
+    let late = async {
+        let (sam, mut ana, id) = matched("devlate").await;
+        let second = login_second_device(&sam.account, "SECONDDEVICE").await;
+        let _second = RawDevice::new(second).await;
+        let signed = count(&ana, Method::Post, "/signatures/upload");
+        let _ = ana.agent.sync_once(0).await;
+        assert!(!matches!(state(&ana, &id).await, State::Connected { .. }));
+        assert_eq!(count(&ana, Method::Post, "/signatures/upload"), signed);
+        assert_eq!(ana.agent.pairing_state("pairing-0001"), None);
+    };
+    tokio::join!(early, late);
+}
+
+/// A second project that comes to nothing leaves the first and the account as they were; and
+/// ending the contact ends all that came by links from that person, waiting or connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_fails_later_leaves_the_first_project_and_revoke_ends_them_all() {
+    let (mut sam, mut ana, first) = matched("first").await;
+    ana.agent.sync_once(0).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    let mut bo = party("first", "bo").await;
+    let link = share(&sam, "design-notes", "ana-m").await;
+    let taken = use_link(&mut bo, &link).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    let entered = digits(&mut sam, "design-notes", &bo, &taken).await;
+    assert!(matches!(entered, Entered::Matched { .. }));
+    let second = use_link(&mut ana, &link).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    ana.agent.sync_once(0).await.unwrap();
+    assert!(matches!(
+        state(&ana, &second).await,
+        State::Over {
+            why: Over::Refused,
+            ..
+        }
+    ));
+    let mut ana = restart(ana).await;
+    let active = Some(&PairingState::Active);
+    assert_eq!(ana.agent.pairing_state("pairing-0001"), active);
+    assert!(matches!(state(&ana, &first).await, State::Connected { .. }));
+    assert_eq!(count(&ana, Method::Post, "/register"), 0);
+
+    let waiting = share(&sam, "third", "ana-x").await;
+    let waiting = use_link(&mut ana, &waiting).await.unwrap();
+    ana.agent.revoke("pairing-0001").await.unwrap();
+    for id in [&first, &waiting] {
+        assert!(matches!(
+            state(&ana, id).await,
+            State::Over {
+                why: Over::Stopped,
+                ..
+            }
+        ));
+    }
+    let mut ana = restart(ana).await;
+    ana.agent.sync_once(0).await.unwrap();
+    let revoked = Some(&PairingState::Revoked);
+    assert_eq!(ana.agent.pairing_state("pairing-0001"), revoked);
+    assert_eq!(ana.agent.pairing_state("pairing-0002"), None);
+}
+
+/// A link of somebody who is a contact by codes is not used: nothing is saved, asked of the
+/// relay or sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_of_a_contact_by_codes_is_not_used() {
+    let mut sam = party("coded", "sam").await;
+    let mut ana = party("coded", "ana").await;
+    let link = share(&sam, "payments-api", "ana").await;
+    let (_, with_sam) = pair(&mut sam, &mut ana).await;
+    let before = ana.tap.calls().len();
+    let why = use_link(&mut ana, &link).await.unwrap_err();
+    assert!(matches!(why, Unfit::Coded(_)));
+    assert!(ana.agent.attempts().await.unwrap().all().is_empty());
+    assert_eq!(ana.tap.calls().len(), before);
+    let active = Some(&PairingState::Active);
+    assert_eq!(ana.agent.pairing_state(&with_sam), active);
+}

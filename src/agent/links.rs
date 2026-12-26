@@ -261,9 +261,13 @@ impl<T: Transport> Agent<T> {
         }
     }
 
-    pub(super) async fn members(&self, room: &str, peer: &UserId) -> Result<Members, AgentError> {
+    async fn members(&self, room: &str, peer: &UserId) -> Result<Members, AgentError> {
+        Ok(self.members_in(&self.room_state(room).await?, peer))
+    }
+
+    pub(super) fn members_in(&self, state: &[Value], peer: &UserId) -> Members {
         let mut found = Members::Alone;
-        for event in self.room_state(room).await? {
+        for event in state {
             if event["type"] != "m.room.member" {
                 continue;
             }
@@ -273,11 +277,11 @@ impl<T: Transport> Agent<T> {
                 Some("join" | "invite" | "knock") if who == self.user_id.as_str() => {}
                 Some("join") if who == peer.as_str() => found = Members::Joined,
                 Some("invite") if who == peer.as_str() => found = Members::Invited,
-                Some("join" | "invite" | "knock") => return Ok(Members::Stranger),
+                Some("join" | "invite" | "knock") => return Members::Stranger,
                 _ => {}
             }
         }
-        Ok(found)
+        found
     }
 
     /// Seals one message for exactly the pinned device and hands it to the relay. `trusted`:

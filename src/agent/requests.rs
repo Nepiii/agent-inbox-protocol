@@ -329,7 +329,9 @@ impl<T: Transport> Agent<T> {
             }) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        match self.members(room, &owner).await? {
+        // One reading for all of it.
+        let state = self.room_state(room).await?;
+        match self.members_in(&state, &owner) {
             Members::Stranger => {
                 self.end_request(asked.id(), Over::Changed).await?;
                 return Ok(true);
@@ -337,7 +339,6 @@ impl<T: Transport> Agent<T> {
             Members::Alone | Members::Invited => return Ok(false),
             Members::Joined => {}
         }
-        let state = self.room_state(room).await?;
         let has = |kind: &str, holds: &dyn Fn(&Value) -> bool| {
             state.iter().any(|e| e["type"] == kind && holds(e))
         };

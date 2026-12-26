@@ -175,7 +175,8 @@ fn each_end_takes_the_secret_the_digits_and_the_question_and_is_told_once() {
     let (all, id) = begun(&link);
     let by = all.get(&id).unwrap().request(now()).unwrap().by();
     let refusal = Envelope::answer(&link, &by, false).unwrap();
-    let ends: [(&str, Box<dyn Fn(&mut Attempts)>, usize); 4] = [
+    type End<'a> = Box<dyn Fn(&mut Attempts) + 'a>;
+    let ends: [(&str, End, usize); 4] = [
         (
             "refused",
             Box::new(|all| {
@@ -236,10 +237,19 @@ fn a_link_that_does_not_fit_this_inbox_is_not_used() {
     let ended = contact("sam", device("sam"), How::Ended);
 
     assert_eq!(fit(&new, &[]), Ok(None));
-    assert_eq!(fit(&new, &[linked.clone()]), Ok(Some("sam".into())));
-    assert_eq!(fit(&more, &[linked.clone()]), Ok(Some("sam".into())));
+    assert_eq!(
+        fit(&new, std::slice::from_ref(&linked)),
+        Ok(Some("sam".into()))
+    );
+    assert_eq!(
+        fit(&more, std::slice::from_ref(&linked)),
+        Ok(Some("sam".into()))
+    );
     assert_eq!(fit(&more, &[]), Err(Unfit::NotThisInbox));
-    assert_eq!(fit(&more, &[ended.clone()]), Err(Unfit::NotThisInbox));
+    assert_eq!(
+        fit(&more, std::slice::from_ref(&ended)),
+        Err(Unfit::NotThisInbox)
+    );
     assert_eq!(fit(&new, &[ended]), Ok(None));
     for changed in [moved, rekeyed] {
         let why = Err(Unfit::Changed("sam".into()));
