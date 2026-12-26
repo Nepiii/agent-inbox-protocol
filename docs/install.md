@@ -38,7 +38,7 @@ were sent a link to a project, compare it with the address in your message first
 anywhere else, on agentinboxprotocol.com for example? Copy nothing here: open the page on GitHub.
 
 **Already have Agent Inbox?** Do not install it again. Open the inbox you use already. If you were sent a
-link, type `connect`. If it does not know that word, [upgrade](#how-to-upgrade-from-01x) first.
+link, type `connect`. If it answers `Not a command`, [upgrade](#how-to-upgrade-from-01x) first.
 
 **New here?**
 

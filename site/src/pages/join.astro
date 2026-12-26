@@ -64,7 +64,7 @@ footer{margin-top:34px}
       <ul>
         <li><strong>Is the message real?</strong> You are about to run a program because of it. Make sure that it came from somebody you know: ask them, in a way you already use.</li>
         <li><strong>You need</strong> a Mac with Apple silicon (macOS 14 or later) or Linux. There is no version for Windows.</li>
-        <li><strong>Already have Agent Inbox?</strong> Do not install it again. Open the inbox you use already, type <code>connect</code>, and go to step 2. If it does not know that word, <a href={`${INSTALL}#how-to-upgrade-from-01x`} rel="noreferrer">upgrade</a> first.</li>
+        <li><strong>Already have Agent Inbox?</strong> Do not install it again. Open the inbox you use already, type <code>connect</code>, and go to step 2. If it answers <code>Not a command</code>, <a href={`${INSTALL}#how-to-upgrade-from-01x`} rel="noreferrer">upgrade</a> first.</li>
       </ul>
       <p>The install line is on our page on GitHub. <strong>Before you copy it, compare that page's address with the one in your message.</strong> Then paste the line for your computer into Terminal.</p>
       <a class="btn" href={`${INSTALL}#install`} rel="noreferrer">Get the install line on GitHub</a>
@@ -72,7 +72,7 @@ footer{margin-top:34px}
     </li>
     <li>
       <h2>2. Paste your link</h2>
-      <p>When Agent Inbox has opened and asks for your link, paste the line that starts with <code>AIP1-LINK-</code>. Paste it only at that question, never at the Terminal's own prompt, in a browser or to an agent: it is a secret.</p>
+      <p>When Agent Inbox has opened and asks for your link, paste the line that starts with <code>AIP1-LINK-</code>, and press Return. The link is not shown when you paste it. Paste it only at that question, never at the Terminal's own prompt, in a browser or to an agent: it is a secret.</p>
       <p>In a new inbox you choose a passphrase. You can ask your first question right away. <!-- TODO(release): keep the next sentence only if 0.3 sends the first question with the connection; otherwise: "It waits on your computer until you are connected." -->It can reach the other person's computer before the two of you are connected.</p>
       <p>Then you see a line with the project's name and 4 digits, like <code class="line">payments-api: 4821</code>. Send it back soon, in the chat where you got the link: the digits work for 24 hours after the other person's inbox first shows that you used the link, and never longer than the link. They only catch a mix-up. They do not prove who somebody is.</p>
       <p>You are connected when your own inbox says so.</p>
