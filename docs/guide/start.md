@@ -46,7 +46,7 @@ The install line is in the operator's message, if you can verify that the messag
 them in a call, for example), or on the
 [install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
 On that page, take only the line labelled v0.2.1. If it has none, wait, and
-do not use another version's line. Do you have an earlier 0.1.x? First read
+do not use another version's line. Do you have v0.2.0, or an earlier 0.1.x? First read
 [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x).
 
 Copy the line for your computer exactly as it is, all of it, and paste it into Terminal. It is one
@@ -212,7 +212,8 @@ one is in the suggested folder; if not, use the whole line that one printed.
 
 ## 3. Add a contact
 
-You and the other person are on the call. Agree who invites; here, Sam invites and Ana accepts.
+You and the other person are on the call. One of you called the other on a number they already had, not
+one from a message about this. Agree who invites; here, Sam invites and Ana accepts.
 
 Both times, the one who pastes the block says "pasted" when the window shows `Block received.`;
 only then does the one who sent it read the code aloud, digit by digit. The other compares in
