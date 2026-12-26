@@ -8,8 +8,8 @@ use time::OffsetDateTime;
 use super::connect::Digits;
 use super::link::Link;
 use super::record::{
-    same_project, Bound, Contact, End, Entered, Look, Lost, Owner, Refused, Share, Shares, Shown,
-    Unused, Yes,
+    same_project, Bound, Contact, End, Entered, Look, Lost, Owner, Refused, Seen, Share, Shares,
+    Shown, Unused, Yes,
 };
 use super::talk::Agreed;
 use crate::relay::Origin;
@@ -68,7 +68,7 @@ pub enum Act {
     /// Four digits, typed below that screen.
     Enter { shown: Box<Shown>, typed: Digits },
     /// The owner has seen this. See [`Shares::told`].
-    Told(Vec<(String, Option<End>)>),
+    Told(Vec<Seen>),
 }
 
 impl Act {
@@ -91,6 +91,8 @@ pub struct Row {
     pub ended: Option<End>,
     /// Why its last link is over, if the share goes on without one.
     pub lost: Option<Lost>,
+    /// The ID of its link, or of the last one if that is over. Not shown.
+    pub link_id: Option<String>,
 }
 
 /// How far the link of a share has come.
@@ -149,6 +151,15 @@ impl Row {
             revision: share.revision().to_owned(),
             ended: share.ended(),
             lost: share.lost(),
+            link_id: share.link_id().map(str::to_owned),
+        }
+    }
+
+    /// What the owner has seen once this row's end, or its link's, was written.
+    pub fn notice(&self) -> Option<Seen> {
+        match self.ended {
+            Some(why) => Some(Seen::End(self.revision.clone(), why)),
+            None => self.link_id.clone().map(Seen::Link),
         }
     }
 }
@@ -243,7 +254,9 @@ pub(crate) fn asked(shares: &Shares, row: Row, look: &Look) -> Box<Asked> {
     Box::new(Asked { row, has })
 }
 
-pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> Done {
+/// `clock` gives the time now; what takes long reads it again.
+pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> OffsetDateTime) -> Done {
+    let now = clock();
     // Whatever is asked: a share whose last day has passed is over.
     shares.expire(now);
     match act {
@@ -376,7 +389,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             let Some(row) = row.pop() else {
                 return Done::Refused(Refused::Over);
             };
-            let entered = shares.enter(me.inbox, &shown, &typed, me.contacts, now);
+            let entered = shares.enter(me.inbox, &shown, &typed, me.contacts, clock);
             let look = match &entered {
                 Entered::Moved(look) => look.clone(),
                 _ => Look::Digits((*shown).clone()),

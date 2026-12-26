@@ -4438,14 +4438,14 @@ pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
     agent: &Agent<T>,
     output: &mut impl Write,
 ) {
-    use crate::share::acts::{Act, Done};
+    use crate::share::acts::{Act, Done, Row};
     let mut tell = |text: &str| {
         writeln!(output, "{}", text.trim_end_matches('\n')).and_then(|()| output.flush())
     };
     match agent.share(Act::List, OffsetDateTime::now_utc()).await {
         Ok(Done::List { ended, .. }) if !ended.is_empty() => {
             if tell(&crate::share::words::ended_lines(&ended)).is_ok() {
-                let shown = ended.into_iter().map(|r| (r.revision, r.ended)).collect();
+                let shown = ended.iter().filter_map(Row::notice).collect();
                 // If this is not saved they are said again, not lost.
                 let _ = agent
                     .share(Act::Told(shown), OffsetDateTime::now_utc())
@@ -4465,11 +4465,11 @@ pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
         return;
     };
     for share in shares.late() {
-        let row = crate::share::acts::Row::of(share);
+        let row = Row::of(share);
         if tell(&lost_text(&row)).is_err() {
             return;
         }
-        let told = Act::Told(vec![(row.revision, None)]);
+        let told = Act::Told(row.notice().into_iter().collect());
         let _ = agent.share(told, OffsetDateTime::now_utc()).await;
     }
 }
@@ -7129,13 +7129,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         // terminal.
         let ended: Vec<_> = match &done {
             Done::List { ended, .. } => {
-                let shown = ended.iter().map(|r| (r.revision.clone(), r.ended));
+                let shown = ended.iter().filter_map(|r| r.notice());
                 shown.collect()
             }
             Done::Altered { row, .. } => {
-                vec![(
+                vec![crate::share::record::Seen::End(
                     row.revision.clone(),
-                    Some(crate::share::record::End::Altered),
+                    crate::share::record::End::Altered,
                 )]
             }
             _ => Vec::new(),
@@ -7294,7 +7294,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Entered::Gone => self.link_over(&asked.row, digits::gone(about(&asked.row))),
             Entered::Moved(look) => self.digits_screen(asked, look, true),
             Entered::Altered => {
-                let ended = vec![(asked.row.revision.clone(), Some(End::Altered))];
+                let ended = vec![crate::share::record::Seen::End(
+                    asked.row.revision.clone(),
+                    End::Altered,
+                )];
                 let row = asked.row;
                 let altered = Done::Altered { row, made: true };
                 if self.said(crate::share::words::done(&altered)) {
@@ -7309,7 +7312,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_over(&mut self, row: &crate::share::acts::Row, text: String) {
         if self.said(text) {
-            let told = crate::share::acts::Act::Told(vec![(row.revision.clone(), None)]);
+            let told = crate::share::acts::Act::Told(row.notice().into_iter().collect());
             self.pending.push_back(Command::Share(Box::new(told)));
         }
     }
@@ -8754,7 +8757,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             } => {
                 let text = digits::changed(&name, &projects);
                 if self.said(format!("* {text}")) {
-                    let told = revisions.into_iter().map(|r| (r, Some(End::Changed)));
+                    let of = |r| crate::share::record::Seen::End(r, End::Changed);
+                    let told = revisions.into_iter().map(of);
                     let told = Act::Told(told.collect());
                     self.pending.push_back(Command::Share(Box::new(told)));
                 }
@@ -14102,7 +14106,7 @@ mod tests {
                 panic!("another command");
             };
             before(&act, &inbox, std::str::from_utf8(&t.out).unwrap());
-            let done = acts::act(shares, &me, *act, OffsetDateTime::now_utc());
+            let done = acts::act(shares, &me, *act, &OffsetDateTime::now_utc);
             shares.tidy(&inbox).unwrap();
             t.answer(Outcome::Share(Box::new(done)));
         }
@@ -14289,7 +14293,7 @@ mod tests {
             from: "sam",
             contacts: &[],
         };
-        let done = crate::share::acts::act(&mut shares, &me, *act, OffsetDateTime::now_utc());
+        let done = crate::share::acts::act(&mut shares, &me, *act, &OffsetDateTime::now_utc);
         t.answer(Outcome::Share(Box::new(done)));
         let text = String::from_utf8(t.out.clone()).unwrap();
         assert!(text.contains("no message to send"), "{text}");

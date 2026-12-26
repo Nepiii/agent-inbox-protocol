@@ -119,16 +119,28 @@ impl<T: Transport> Agent<T> {
             if setup.operation() != operation {
                 return Ok(true);
             }
+            // Every answer of the relay may have taken long: a share that is over by then has
+            // nothing more signed, sent or made for it.
+            let until = share.until();
+            let on = || OffsetDateTime::now_utc() < until;
+            if !on() {
+                return Ok(true);
+            }
             let pin = pin_of(&by.who);
             let peer = UserId::parse(&by.who.user)
                 .map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
             let next = match setup.step().clone() {
                 Step::Ready { .. } => return Ok(true),
                 Step::NotSent {} => {
-                    self.bind(&pin, true).await?;
+                    if !self.bind_while(&pin, true, &on).await? {
+                        return Ok(true);
+                    }
                     let accept = Envelope::answer(link, by, true);
                     let accept = accept.map_err(|_| AgentError::Protocol("link answer"))?;
-                    self.send_sealed(&pin, true, Kind::Accept, &accept).await?;
+                    let sent = self.send_sealed(&pin, true, Kind::Accept, &accept, until);
+                    if !sent.await? {
+                        return Ok(true);
+                    }
                     let since = OffsetDateTime::now_utc();
                     if !self.step(id, operation, Step::InFlight { since }).await? {
                         return Ok(true);
@@ -147,6 +159,7 @@ impl<T: Transport> Agent<T> {
                     match self.members(&room, &peer).await? {
                         Members::Stranger => return self.end_linked(id).await.map(|()| true),
                         Members::Invited | Members::Joined => {}
+                        Members::Alone if !on() => return Ok(true),
                         Members::Alone => {
                             let path = format!("{CS}/rooms/{}/invite", enc(&room));
                             let body = json!({ "user_id": peer });
@@ -159,7 +172,10 @@ impl<T: Transport> Agent<T> {
                     self.bind(&pin, false).await?;
                     let named = Envelope::room(link, by, &room);
                     let named = named.map_err(|_| AgentError::Protocol("link room"))?;
-                    self.send_sealed(&pin, true, Kind::Room, &named).await?;
+                    let sent = self.send_sealed(&pin, true, Kind::Room, &named, until);
+                    if !sent.await? {
+                        return Ok(true);
+                    }
                     Step::Announced { room }
                 }
                 Step::Announced { room } => {
@@ -178,10 +194,10 @@ impl<T: Transport> Agent<T> {
         }
     }
 
-    /// Commits one step. False if the share ended meanwhile.
+    /// Commits one step. False if the share is over by now.
     async fn step(&self, id: &str, operation: &str, to: Step) -> Result<bool, AgentError> {
         let mut shares = self.shares().await?;
-        let went = shares.step(id, operation, to);
+        let went = shares.step(id, operation, to, OffsetDateTime::now_utc());
         if went {
             self.set_shares(&shares).await?;
         }
@@ -260,14 +276,16 @@ impl<T: Transport> Agent<T> {
     }
 
     /// Seals one message for exactly the pinned device and hands it to the relay. `trusted`:
-    /// the account's identity was verified here, as it is for whom the digits matched.
+    /// the account's identity was verified here, as it is for whom the digits matched. False,
+    /// and nothing sent, if it is `until` by the time it could be.
     async fn send_sealed(
         &self,
         pin: &Pin,
         trusted: bool,
         kind: Kind,
         envelope: &Envelope,
-    ) -> Result<(), AgentError> {
+        until: OffsetDateTime,
+    ) -> Result<bool, AgentError> {
         let user =
             UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
         let device = if trusted {
@@ -290,6 +308,9 @@ impl<T: Transport> Agent<T> {
         }
         let content: Value = serde_json::from_str(&envelope.json())
             .map_err(|_| AgentError::Protocol("link message"))?;
+        if OffsetDateTime::now_utc() >= until {
+            return Ok(false);
+        }
         // Which device it is was settled above; the library is not asked to choose one.
         let sealed = device
             .encrypt_event_raw(kind.label(), &content, CollectStrategy::AllDevices)
@@ -301,7 +322,7 @@ impl<T: Transport> Agent<T> {
         );
         let body = json!({ "messages": { user.as_str(): { &pin.device_id: sealed } } });
         self.transport.call(Method::Put, &path, Some(body)).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// The same request came again: the other side has not heard the answer, or not the room.
@@ -316,6 +337,9 @@ impl<T: Transport> Agent<T> {
         else {
             return Ok(());
         };
+        let Some(until) = link.until().map(|u| u.min(share.until())) else {
+            return Ok(());
+        };
         let pin = pin_of(&by.who);
         let mut said = Vec::new();
         // Before the first step the accept was not sent yet, and the pass sends it.
@@ -327,7 +351,8 @@ impl<T: Transport> Agent<T> {
         }
         for (kind, envelope) in said {
             let Ok(envelope) = envelope else { continue };
-            if !passing(self.send_sealed(&pin, true, kind, &envelope).await)? {
+            let sent = self.send_sealed(&pin, true, kind, &envelope, until).await;
+            if !passing(sent.map(drop))? {
                 break;
             }
         }
@@ -337,10 +362,14 @@ impl<T: Transport> Agent<T> {
 
     /// Tells one who came too late that the link is used: the fixed refusal, to the device
     /// that asked.
-    pub(super) async fn refuse_link(&self, refusal: &Envelope) -> Result<(), AgentError> {
+    pub(super) async fn refuse_link(
+        &self,
+        refusal: &Envelope,
+        until: OffsetDateTime,
+    ) -> Result<(), AgentError> {
         let pin = pin_of(&refusal.by().who);
-        let sent = self.send_sealed(&pin, false, Kind::Refuse, refusal).await;
-        passing(sent).map(drop)
+        let sent = self.send_sealed(&pin, false, Kind::Refuse, refusal, until);
+        passing(sent.await.map(drop)).map(drop)
     }
 
     /// The account, device or keys of a share's person are not the ones that were connected,
@@ -372,7 +401,8 @@ impl<T: Transport> Agent<T> {
     /// share is over is revoked.
     async fn pairings_from_shares(&mut self) -> Result<(), AgentError> {
         let shares = self.shares().await?;
-        for (share, room) in ready(&shares) {
+        let now = OffsetDateTime::now_utc();
+        for (share, room) in ready(&shares, now) {
             let has = |p: &Pairing| p.linked.as_ref().is_some_and(|l| l.share == share.id());
             if self.state.pairings.values().any(has) {
                 continue;
@@ -397,7 +427,7 @@ impl<T: Transport> Agent<T> {
             self.end_linked(&id).await?;
         }
         let shares = self.shares().await?;
-        let live = |id: &str| ready(&shares).any(|(s, _)| s.id() == id);
+        let live = |id: &str| ready(&shares, now).any(|(s, _)| s.id() == id);
         let over: Vec<String> = self
             .state
             .pairings
@@ -523,10 +553,13 @@ fn linked(share: &Share) -> Option<Contact> {
     })
 }
 
-/// The shares whose room is ready, with it.
-fn ready(shares: &Shares) -> impl Iterator<Item = (&Share, &str)> {
-    shares.all().iter().filter_map(|s| match s.setup()?.step() {
-        Step::Ready { room } => Some((s, room.as_str())),
-        _ => None,
-    })
+/// The shares that go on and whose room is ready, with it.
+fn ready(shares: &Shares, now: OffsetDateTime) -> impl Iterator<Item = (&Share, &str)> {
+    shares
+        .all()
+        .iter()
+        .filter_map(move |s| match s.setup()?.step() {
+            Step::Ready { room } if s.until() > now => Some((s, room.as_str())),
+            _ => None,
+        })
 }

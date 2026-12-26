@@ -122,12 +122,23 @@ enum State {
     /// The share goes on without a link that works, until the owner makes a new one.
     Unlinked {
         why: Lost,
+        /// The ID of the link that is over: which one the owner is told of.
+        link: String,
         told: bool,
     },
     Ended {
         why: End,
         told: bool,
     },
+}
+
+/// What the owner was shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// The share with this copy ended, and how.
+    End(String, End),
+    /// The link with this ID is over; the share goes on.
+    Link(String),
 }
 
 /// One share: a copy, for one person.
@@ -231,6 +242,14 @@ impl Share {
         match &self.state {
             State::Used { setup, .. } => Some(setup),
             _ => None,
+        }
+    }
+
+    /// The ID of its link, or of its last one if that is over.
+    pub(crate) fn link_id(&self) -> Option<&str> {
+        match &self.state {
+            State::Unlinked { link, .. } => Some(link),
+            _ => self.any_link().map(Link::id),
         }
     }
 
@@ -685,17 +704,16 @@ impl Shares {
             .filter(|s| matches!(s.state, State::Unlinked { told: false, .. }))
     }
 
-    /// The owner was shown these: of each copy how its share ended, or that its link did
-    /// (none). What happened since is still to be told, also to the same share.
-    pub fn told(&mut self, shown: &[(String, Option<End>)]) {
+    /// The owner was shown these. What happened since is still to be told, also to the same
+    /// share, and also of the next link that ended the same way.
+    pub fn told(&mut self, shown: &[Seen]) {
         for share in &mut self.shares {
-            let was = |end: Option<End>| shown.contains(&(share.revision.clone(), end));
-            let seen = match &share.state {
-                State::Ended { why, .. } => was(Some(*why)),
-                State::Unlinked { .. } => was(None),
-                _ => false,
+            let now = match &share.state {
+                State::Ended { why, .. } => Seen::End(share.revision.clone(), *why),
+                State::Unlinked { link, .. } => Seen::Link(link.clone()),
+                _ => continue,
             };
-            if !seen {
+            if !shown.contains(&now) {
                 continue;
             }
             if let State::Ended { told, .. } | State::Unlinked { told, .. } = &mut share.state {

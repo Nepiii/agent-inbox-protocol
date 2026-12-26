@@ -303,6 +303,7 @@ mod tests {
             revision: "synthetic".into(),
             ended: None,
             lost: None,
+            link_id: None,
         }
     }
 

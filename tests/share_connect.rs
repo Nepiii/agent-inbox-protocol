@@ -419,6 +419,13 @@ async fn after_the_digits_the_two_get_one_room_and_are_connected_when_ana_is_in_
         assert_eq!(again[1].1["room"], got[1].1["room"]);
         restart(sam).await
     };
+    // Somebody else with the link, while the room waits: the one fixed refusal.
+    let eve = person("room", "eve").await;
+    let late = request(&link, who(&eve).await);
+    send_direct(&eve, &sam.account, Kind::Connect.label(), &late).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let told = heard(&eve, &sam.account, &mut None).await;
+    assert_eq!(kinds(&told), [Kind::Refuse]);
     let room = join(&ana, &link, &got).await;
     sam.agent.sync_once(0).await.unwrap();
     assert_eq!(step(&sam).await, Step::Ready { room: room.clone() });
@@ -429,13 +436,13 @@ async fn after_the_digits_the_two_get_one_room_and_are_connected_when_ana_is_in_
     let list = window(&sam, "links\n", |_| {}).await;
     assert!(list.contains("connected, until"), "{list}");
 
-    // Somebody else with the link, now: the one fixed refusal, and nothing changes.
-    let eve = person("room", "eve").await;
-    let late = request(&link, who(&eve).await);
-    send_direct(&eve, &sam.account, Kind::Connect.label(), &late).await;
+    // Somebody new with the link, now: nobody is looked at for a room that is ready.
+    let bo = person("room", "bo").await;
+    let late = request(&link, who(&bo).await);
+    send_direct(&bo, &sam.account, Kind::Connect.label(), &late).await;
     sam.agent.sync_once(0).await.unwrap();
-    let told = heard(&eve, &sam.account, &mut None).await;
-    assert_eq!(kinds(&told), [Kind::Refuse]);
+    assert!(!asked_for(&sam.tap.calls(), &bo));
+    assert!(heard(&bo, &sam.account, &mut None).await.is_empty());
     assert!(heard(&ana, &sam.account, &mut since).await.is_empty());
     let shares = sam.agent.shares().await.unwrap();
     assert_eq!(shares.all()[0].used_by().unwrap().who, who(&ana).await);
@@ -804,4 +811,163 @@ async fn a_stop_at_any_step_goes_on_with_the_same_room() {
     sam.agent.sync_once(0).await.unwrap();
     assert_eq!(step(&sam).await, Step::Ready { room });
     assert_eq!(count(&sam, Method::Post, "/createRoom"), 1);
+}
+
+/// Gives the first share another end, as if it had been agreed so.
+async fn ends(sam: &Party, at: OffsetDateTime) {
+    let text = at.format(&time::format_description::well_known::Rfc3339);
+    let mut record: Value =
+        serde_json::from_slice(&sam.agent.shares().await.unwrap().bytes()).unwrap();
+    record["shares"][0]["until"] = json!(text.unwrap());
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let shares = agent_inbox::share::record::Shares::read(Some(&bytes)).unwrap();
+    sam.agent.set_shares(&shares).await.unwrap();
+}
+
+/// The digits' time passes while the relay is asked about the account: nobody is connected,
+/// whether the relay then answers or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn digits_whose_time_passed_while_the_relay_was_asked_match_nothing() {
+    use agent_inbox::share::record::{Entered, Look};
+    for (test, answers) in [("slow", true), ("slower", false)] {
+        let mut sam = party(test, "sam").await;
+        let ana = person(test, "ana").await;
+        let link = share(&sam, "ana").await;
+        let content = request(&link, who(&ana).await);
+        send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+        sam.agent.sync_once(0).await.unwrap();
+        // The screen was shown a day ago but for two seconds.
+        let now = OffsetDateTime::now_utc();
+        let act = Act::Digits {
+            project: "payments-api".into(),
+            whom: None,
+        };
+        let shown = now - Duration::hours(24) + Duration::seconds(2);
+        let Done::Look(_, Look::Digits(shown)) = sam.agent.share(act, shown).await.unwrap() else {
+            panic!("no digits to type");
+        };
+        assert!(shown.ends > OffsetDateTime::now_utc());
+        let wait = std::time::Duration::from_millis(2_500);
+        sam.tap.delay(Some(("/keys/query", wait)));
+        if !answers {
+            sam.tap.rewrite(|path, answer| {
+                if path.ends_with("/keys/query") {
+                    *answer = json!({ "failures": { "relay": {} } });
+                }
+            });
+        }
+        let act = Act::Enter {
+            shown: Box::new(shown),
+            typed: Digits::read("0482").unwrap(),
+        };
+        let done = sam.agent.share(act, OffsetDateTime::now_utc()).await;
+        let done = done.unwrap();
+        assert!(
+            matches!(&done, Done::Entered(_, Entered::Moved(Look::Late))),
+            "{done:?}"
+        );
+        let shares = sam.agent.shares().await.unwrap();
+        assert!(shares.all()[0].used_by().is_none());
+        assert_eq!(shares.late().count(), 1, "still to be told");
+    }
+}
+
+/// The share ends while the relay is asked: nothing is signed, sent or made for it, and a
+/// room that was all but ready is not connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_that_ends_while_the_relay_is_asked_goes_no_further() {
+    use agent_inbox::{owner::Channel, share::record::Look, share::setup::Step};
+    let mut sam = party("ending", "sam").await;
+    let ana = person("ending", "ana").await;
+    let link = share(&sam, "ana").await;
+    let content = request(&link, who(&ana).await);
+    send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let days = sam.agent.shares().await.unwrap().all()[0].until();
+    let act = Act::Digits {
+        project: "payments-api".into(),
+        whom: None,
+    };
+    let now = OffsetDateTime::now_utc();
+    let Done::Look(_, Look::Digits(shown)) = sam.agent.share(act, now).await.unwrap() else {
+        panic!("no digits to type");
+    };
+    let wait = std::time::Duration::from_millis(2_500);
+    let before = sam.tap.calls().len();
+    // The first question is the match's own; the end falls into the one before the signing.
+    ends(&sam, OffsetDateTime::now_utc() + Duration::seconds(4)).await;
+    sam.tap.delay(Some(("/keys/query", wait)));
+    let act = Act::Enter {
+        shown: Box::new(shown),
+        typed: Digits::read("0482").unwrap(),
+    };
+    let now = OffsetDateTime::now_utc();
+    Channel::share(&mut sam.agent, act, now).await.unwrap();
+    sam.tap.delay(None);
+    let calls = sam.tap.calls().split_off(before);
+    let asked = calls.iter().filter(|c| c.path.ends_with("/keys/query"));
+    assert_eq!(asked.count(), 2, "the relay was being asked");
+    for part in ["/signatures/upload", "/sendToDevice/", "/createRoom"] {
+        assert!(!calls.iter().any(|c| c.path.contains(part)), "{part}");
+    }
+    assert!(matches!(step(&sam).await, Step::NotSent {}));
+
+    ends(&sam, days).await;
+    let mut sam = restart(sam).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut None).await;
+    join(&ana, &link, &got).await;
+    ends(&sam, OffsetDateTime::now_utc() + Duration::seconds(2)).await;
+    sam.tap.delay(Some(("/state", wait)));
+    let _ = sam.agent.sync_once(0).await;
+    sam.tap.delay(None);
+    assert!(matches!(step(&sam).await, Step::Announced { .. }));
+    assert_eq!(sam.agent.pairing_state("pairing-0001"), None);
+}
+
+/// What is over the hourly number is not taken at all: no claim nobody is told of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_over_the_limit_leaves_no_silent_claim() {
+    use agent_inbox::owner::Channel;
+    let (mut sam, ana, link, content) = matched("limit").await;
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut None).await;
+    join(&ana, &link, &got).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let _ = Channel::link_news(&mut sam.agent);
+    let other = share_named(&sam, "design-notes", "ana-m").await;
+    let label = Kind::Connect.label();
+    for _ in 1..10 {
+        send_direct(&ana, &sam.account, label, &content).await;
+    }
+    let eleventh = request(&other, who(&ana).await);
+    send_direct(&ana, &sam.account, label, &eleventh).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(sam.agent.shares().await.unwrap().waiting().is_empty());
+    assert!(Channel::link_news(&mut sam.agent).is_empty());
+}
+
+/// Somebody whose contact was ended is a stranger again, and each request counts once: the
+/// tenth in the hour is still taken, and the owner is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_of_an_ended_contact_counts_once_and_is_told() {
+    use agent_inbox::{owner::Channel, share::acts::LinkNews};
+    let (mut sam, ana, link, content) = matched("ended").await;
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut None).await;
+    join(&ana, &link, &got).await;
+    sam.agent.sync_once(0).await.unwrap();
+    sam.agent.revoke("pairing-0001").await.unwrap();
+    let _ = Channel::link_news(&mut sam.agent);
+    let other = share_named(&sam, "design-notes", "ana-m").await;
+    let label = Kind::Connect.label();
+    for _ in 2..10 {
+        send_direct(&ana, &sam.account, label, &content).await;
+    }
+    let tenth = request(&other, who(&ana).await);
+    send_direct(&ana, &sam.account, label, &tenth).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert_eq!(sam.agent.shares().await.unwrap().waiting().len(), 1);
+    let news = Channel::link_news(&mut sam.agent);
+    assert!(matches!(&news[..], [LinkNews::Used { .. }]), "{news:?}");
 }

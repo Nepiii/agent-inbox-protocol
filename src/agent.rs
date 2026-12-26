@@ -1010,6 +1010,7 @@ impl<T: Transport> Agent<T> {
         now: OffsetDateTime,
     ) -> Result<crate::share::acts::Done, AgentError> {
         use crate::share::acts;
+        let begun = OffsetDateTime::now_utc();
         let before = self.shares().await?;
         let mut shares = before.clone();
         let device = self.machine.device_id().to_string();
@@ -1020,6 +1021,18 @@ impl<T: Transport> Agent<T> {
             String::new()
         };
         let from = self.user_id.localpart().to_owned();
+        let stands = self.still_stands(&before, &act).await?;
+        // The relay may have taken long to answer: what passed meanwhile has passed, and is
+        // said as that whatever the relay said.
+        let clock = || now + (OffsetDateTime::now_utc() - begun).max(time::Duration::ZERO);
+        let stands = match (&act, stands) {
+            (acts::Act::Enter { shown, .. }, Stands::Unknown(_) | Stands::Gone(_))
+                if !shares.clone().waits(shown, clock()) =>
+            {
+                Stands::Yes
+            }
+            (_, stands) => stands,
+        };
         let me = acts::Me {
             inbox: &self.dir,
             user: self.user_id.as_str(),
@@ -1029,8 +1042,8 @@ impl<T: Transport> Agent<T> {
             from: &from,
             contacts: &self.contacts(),
         };
-        let done = match self.still_stands(&before, &act).await? {
-            Stands::Yes => acts::act(&mut shares, &me, act, now),
+        let done = match stands {
+            Stands::Yes => acts::act(&mut shares, &me, act, &clock),
             Stands::Unknown(shown) => acts::Done::Unsure(shown),
             Stands::Gone(shown) => {
                 let row = shares.all().iter().find(|s| s.id() == shown.share);
@@ -2201,6 +2214,17 @@ impl<T: Transport> Agent<T> {
     /// equals the owner-supplied pin is verified (signed with this agent's user-signing
     /// key). Later calls never verify anything; they only confirm nothing has changed.
     async fn bind(&self, pin: &Pin, establish: bool) -> Result<(), AgentError> {
+        self.bind_while(pin, establish, &|| true).await.map(drop)
+    }
+
+    /// [`Agent::bind`], signing only if `on` still holds once the relay has answered. False,
+    /// and nothing signed, if it does not.
+    async fn bind_while(
+        &self,
+        pin: &Pin,
+        establish: bool,
+        on: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, AgentError> {
         let user =
             UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
         if user == self.user_id {
@@ -2213,13 +2237,17 @@ impl<T: Transport> Agent<T> {
             let identity = self.peer_identity(&user, pin).await?;
             self.pinned_device(&user, pin, false).await?;
             if !identity.is_verified() {
+                if !on() {
+                    return Ok(false);
+                }
                 let request = identity.verify().await.map_err(crypto_err)?;
                 let body = serde_json::to_value(&request.signed_keys).map_err(crypto_err)?;
                 self.upload_signatures(body).await?;
                 self.refresh_peer(&user, pin).await?;
             }
         }
-        self.check_bound(&user, pin).await.map(drop)
+        self.check_bound(&user, pin).await?;
+        Ok(on())
     }
 
     /// The peer's identity as the library holds it, if its master key is the pinned one.
@@ -2890,10 +2918,7 @@ impl<T: Transport> Agent<T> {
                 kept.push(event);
                 continue;
             };
-            let known = |p: &Pairing| {
-                p.pin.user_id == sender.as_str() && !matches!(p.state, PairingState::Revoked)
-            };
-            if sender == self.user_id || self.state.pairings.values().any(known) {
+            if sender == self.user_id || self.is_contact(&sender) {
                 kept.push(event);
                 continue;
             }
@@ -2917,6 +2942,16 @@ impl<T: Transport> Agent<T> {
         }
         *events = kept;
         Ok(())
+    }
+
+    /// Whether an account's messages are opened without a link: that of a contact that was not
+    /// ended. Where its requests are counted follows from this and nothing else.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn is_contact(&self, user: &UserId) -> bool {
+        let theirs = |p: &Pairing| {
+            p.pin.user_id == user.as_str() && !matches!(p.state, PairingState::Revoked)
+        };
+        self.state.pairings.values().any(theirs)
     }
 
     /// Asks for one account's keys, without following the account from then on.
@@ -2964,12 +2999,26 @@ impl<T: Transport> Agent<T> {
                 encryption_info.sender_device.as_ref().map(|d| d.as_str()),
             );
             let mut shares = self.shares().await?;
-            if sent_by != (who.user.as_str(), Some(who.device.as_str())) || !shares.knows(&envelope)
-            {
+            if sent_by != (who.user.as_str(), Some(who.device.as_str())) {
                 continue;
             }
+            let now = OffsetDateTime::now_utc();
+            let Some(until) = shares.knows(&envelope, now) else {
+                continue;
+            };
             let pin = pin_of(&who);
             let user = &encryption_info.sender;
+            // Each request counts once, before anything is done about it: a stranger's was
+            // counted when it came in, and only while strangers are looked at.
+            let admitted = if self.is_contact(user) {
+                let now = std::time::Instant::now();
+                self.arrivals.admit(user.as_str(), now)
+            } else {
+                shares.listening(now)
+            };
+            if !admitted {
+                continue;
+            }
             if !passing(self.refresh_peer(user, &pin).await)?
                 || !passing(self.pinned_device(user, &pin, false).await.map(|_| ()))?
             {
@@ -2981,18 +3030,9 @@ impl<T: Transport> Agent<T> {
                 // No copy is tidied away here: the owner may be choosing files just now.
                 self.set_shares(&shares).await?;
             }
-            // A stranger's messages were counted when they came in; a contact's are here.
-            let contact = |p: &Pairing| p.pin.user_id == who.user;
-            if self.state.pairings.values().any(contact)
-                && !self
-                    .arrivals
-                    .admit(user.as_str(), std::time::Instant::now())
-            {
-                continue;
-            }
             match taken {
                 Taken::Again(share) => self.answer_again(&share).await?,
-                Taken::Refuse(refusal) => self.refuse_link(&refusal).await?,
+                Taken::Refuse(refusal) => self.refuse_link(&refusal, until).await?,
                 Taken::Claimed => {
                     let of_link = |s: &&crate::share::record::Share| {
                         s.any_link().is_some_and(|l| l.id() == envelope.link_id())

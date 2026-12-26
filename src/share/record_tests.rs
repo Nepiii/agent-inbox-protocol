@@ -390,7 +390,8 @@ fn an_ended_share_keeps_neither_its_secret_nor_its_copy() {
     // Only the ones that were shown count as told: the altered copy of the other stays.
     let shown = |shares: &Shares, whom: &str| {
         let of = shares.all().iter().find(|s| s.whom() == whom);
-        vec![(of.unwrap().revision().to_owned(), of.unwrap().ended())]
+        let of = of.unwrap();
+        vec![Seen::End(of.revision().to_owned(), of.ended().unwrap())]
     };
     let over = shown(&shares, "over");
     shares.told(&over);

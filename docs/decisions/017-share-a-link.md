@@ -687,12 +687,14 @@ separate steps.
      (below), never a second accept;
    - used by another tuple (another key, another device of the same account, or another
      connect ID): one fixed refusal ("this link no longer works"), counted, and the owner's
-     `links` says "someone tried a used link";
+     `links` says "someone tried a used link". Once the room is ready nobody new is looked at
+     for this link (below), so a stranger may get no answer at all;
    - past its `until` or its grant's end, before its secret is removed: treated as ended, so
      silent, as in step 1.
 
 **An unrelated invitation or envelope is inert.** Envelopes from accounts the inbox has not
-paired with are looked at only while at least one link is live or connecting, at most 10 per
+paired with are looked at only while at least one link before its `until` is live or
+connecting, at most 10 per
 sender and 100 overall per hour (the note's proposal; the rest are dropped unread), with no
 notice to the owner beyond a daily count. The relay's account creation cost (Decision 009)
 stays the real limit on volume.

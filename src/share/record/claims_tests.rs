@@ -113,7 +113,7 @@ fn the_digits_connect_one_person_once() {
         }
     );
     assert_eq!(screen.ends, now() + Duration::hours(24));
-    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     let Entered::Matched {
         by: who,
         place,
@@ -144,7 +144,7 @@ fn the_digits_connect_one_person_once() {
     };
     let link = shares.all()[0].any_link().unwrap();
     assert!(refusal.proves(Kind::Refuse, link) && refusal.by() == bo);
-    let again = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let again = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     assert_eq!(again, Entered::Moved(Look::Nothing));
     assert_eq!(shares.all()[0].used_by(), Some(&ana));
 }
@@ -188,16 +188,16 @@ fn three_wrong_entries_end_the_link_and_not_the_share() {
     let (id, until) = (shares.all()[0].id().to_owned(), shares.all()[0].until());
     let screen = shown(&mut shares, 0, &[], now());
     for left in [2, 1] {
-        let done = shares.enter(&p.inbox(), &screen, &digits("0483"), &[], now());
+        let done = shares.enter(&p.inbox(), &screen, &digits("0483"), &[], &now);
         assert_eq!(done, Entered::Wrong { left });
         shares = restarted(&shares);
         assert_eq!(shown(&mut shares, 0, &[], now()).left, left);
     }
-    let done = shares.enter(&p.inbox(), &screen, &digits("1482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("1482"), &[], &now);
     assert_eq!(done, Entered::Last);
     // Too late now, also with the right ones, and after a restart.
     let mut shares = restarted(&shares);
-    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     assert_eq!(done, Entered::Moved(Look::Nothing));
     let silence = Taken::Silence { changed: false };
     assert_eq!(shares.take(&e, &ana.who, &[], now()), silence);
@@ -264,11 +264,11 @@ fn the_time_for_the_digits_starts_when_they_are_first_asked_for() {
     let again = shown(&mut shares, 0, &[], days(4) - Duration::seconds(1));
     assert_eq!(again, first);
     let mut late = shares.clone();
-    let done = late.enter(&p.inbox(), &first, &digits("0482"), &[], days(4));
+    let done = late.enter(&p.inbox(), &first, &digits("0482"), &[], &|| days(4));
     assert_eq!(done, Entered::Moved(Look::Late));
     assert_eq!(late.late().count(), 1);
     // The share ends before the receipt for this notice: that end is still to be told.
-    let notice = [(late.all()[0].revision().to_owned(), None)];
+    let notice = [Seen::Link(late.all()[0].link_id().unwrap().to_owned())];
     let mut over = late.clone();
     over.expire(days(30));
     over.told(&notice);
@@ -305,7 +305,7 @@ fn the_time_for_the_digits_starts_when_they_are_first_asked_for() {
     let e = Envelope::connect(link, &ana, &digits("0482"), Some(&q)).unwrap();
     assert_eq!(asked_early.take(&e, &ana.who, &[], now()), Taken::Claimed);
     let screen = shown(&mut asked_early, 0, &[], days(1));
-    let done = asked_early.enter(&p.inbox(), &screen, &digits("0482"), &[], days(1));
+    let done = asked_early.enter(&p.inbox(), &screen, &digits("0482"), &[], &|| days(1));
     assert!(
         matches!(
             done,
@@ -565,20 +565,20 @@ fn what_changed_while_the_owner_typed_is_shown_again_and_uses_no_try() {
     let first = shown(&mut shares, 0, &[], now());
     let second = shown(&mut shares, 1, &[], now());
     // Digits are for the claim on the screen only: a wrong one costs the other no try.
-    let done = shares.enter(&p.inbox(), &first, &digits("9999"), &[], now());
+    let done = shares.enter(&p.inbox(), &first, &digits("9999"), &[], &now);
     assert_eq!(done, Entered::Wrong { left: 2 });
-    let done = shares.enter(&p.inbox(), &first, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &first, &digits("0482"), &[], &now);
     assert!(matches!(done, Entered::Matched { .. }), "{done:?}");
     // Ana is a contact now, so the second goes under her: shown first, no try used.
     let contacts = [ana];
     let typed = digits("0482");
-    let done = shares.enter(&p.inbox(), &second, &typed, &contacts, days(0));
+    let done = shares.enter(&p.inbox(), &second, &typed, &contacts, &|| days(0));
     let Entered::Moved(Look::Digits(now_shown)) = done else {
         panic!("{done:?}");
     };
     assert_eq!((now_shown.left, now_shown.ends), (3, second.ends));
     assert!(now_shown.place.known);
-    let done = shares.enter(&p.inbox(), &now_shown, &typed, &contacts, now());
+    let done = shares.enter(&p.inbox(), &now_shown, &typed, &contacts, &now);
     assert!(matches!(done, Entered::Matched { .. }), "{done:?}");
 
     // A third link, typed for another name, for a project she has.
@@ -628,7 +628,7 @@ fn a_copy_that_was_changed_connects_nobody() {
     claim(&mut shares, 0, &by("ana", "DEV1", 'a'), &[]);
     let screen = shown(&mut shares, 0, &[], now());
     p.alter(&shares.all()[0].revision.clone());
-    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     assert_eq!(done, Entered::Altered);
     assert_eq!(shares.all()[0].ended(), Some(End::Altered));
     // One that ends while a claim waits is over for good.
@@ -636,7 +636,7 @@ fn a_copy_that_was_changed_connects_nobody() {
     claim(&mut shares, 0, &by("ana", "DEV1", 'a'), &[]);
     let screen = shown(&mut shares, 0, &[], now());
     shares.stop("payments-api", "ana").unwrap();
-    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     assert_eq!(done, Entered::Moved(Look::Nothing));
 }
 
@@ -648,7 +648,7 @@ fn matched(name: &str) -> (Disk, Shares) {
     let e = request(&shares, 0, &ana, true);
     assert_eq!(shares.take(&e, &ana.who, &[], now()), Taken::Claimed);
     let screen = shown(&mut shares, 0, &[], now());
-    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     assert!(matches!(done, Entered::Matched { .. }), "{done:?}");
     (p, shares)
 }
@@ -663,8 +663,8 @@ fn a_room_is_made_step_by_step_across_restarts_and_only_for_its_own_attempt() {
         one.setup().unwrap().operation().to_owned(),
     );
     let since = now();
-    assert!(!shares.step(&id, "another", Step::InFlight { since }));
-    assert!(!shares.step("another", &operation, Step::InFlight { since }));
+    assert!(!shares.step(&id, "another", Step::InFlight { since }, now()));
+    assert!(!shares.step("another", &operation, Step::InFlight { since }, now()));
     let room = "!synthetic:relay.example".to_owned();
     for step in [
         Step::InFlight { since },
@@ -674,7 +674,7 @@ fn a_room_is_made_step_by_step_across_restarts_and_only_for_its_own_attempt() {
         Step::Ready { room },
     ] {
         assert_eq!(shares.connecting().count(), 1);
-        assert!(shares.step(&id, &operation, step.clone()));
+        assert!(shares.step(&id, &operation, step.clone(), now()));
         shares = restarted(&shares);
         assert_eq!(shares.all()[0].setup().unwrap().step(), &step);
     }
@@ -689,7 +689,7 @@ fn a_room_that_never_shows_itself_ends_the_link_and_not_the_share() {
         one.id().to_owned(),
         one.setup().unwrap().operation().to_owned(),
     );
-    assert!(shares.step(&id, &operation, Step::InFlight { since: now() }));
+    assert!(shares.step(&id, &operation, Step::InFlight { since: now() }, now()));
     assert!(!shares.give_up(now() + Duration::hours(23)));
     assert!(shares.give_up(now() + Duration::hours(24)));
     let one = &shares.all()[0];
@@ -698,7 +698,7 @@ fn a_room_that_never_shows_itself_ends_the_link_and_not_the_share() {
     assert!(!stored(&shares).contains("refund"), "the question is gone");
     // The room that appears after all is nobody's.
     let room = "!late:relay.example".to_owned();
-    assert!(!shares.step(&id, &operation, Step::Created { room }));
+    assert!(!shares.step(&id, &operation, Step::Created { room }, now()));
 }
 
 #[test]
@@ -710,7 +710,7 @@ fn a_share_that_is_stopped_while_it_connects_takes_no_further_step() {
         one.setup().unwrap().operation().to_owned(),
     );
     shares.end(0, End::Stopped);
-    assert!(!shares.step(&id, &operation, Step::InFlight { since: now() }));
+    assert!(!shares.step(&id, &operation, Step::InFlight { since: now() }, now()));
     assert_eq!(shares.connecting().count(), 0);
 }
 
@@ -730,6 +730,99 @@ fn a_new_link_takes_the_place_of_one_that_waits_for_its_digits() {
     assert!(shares.waiting().is_empty());
     let silence = Taken::Silence { changed: false };
     assert_eq!(shares.take(&old, &eve.who, &[], now()), silence);
-    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
     assert_eq!(done, Entered::Moved(Look::Nothing));
+}
+
+/// The digits' time passes while the copy is read: the right digits come too late.
+#[test]
+fn a_time_that_passes_while_the_copy_is_read_has_passed() {
+    let p = Disk::new("slow-copy");
+    let mut shares = one(&p);
+    let ana = by("ana", "DEV1", 'a');
+    claim(&mut shares, 0, &ana, &[]);
+    let screen = shown(&mut shares, 0, &[], now());
+    let asked = std::cell::Cell::new(0);
+    let clock = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            screen.ends - Duration::seconds(1)
+        } else {
+            screen.ends
+        }
+    };
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &clock);
+    assert_eq!((done, asked.get()), (Entered::Moved(Look::Late), 2));
+    assert!(shares.all()[0].used_by().is_none());
+}
+
+/// Past its `until` a used link answers nobody, whatever else is shared; the room that is
+/// being made goes on while the share does.
+#[test]
+fn a_used_link_past_its_time_answers_nobody_and_its_room_goes_on() {
+    let p = Disk::new("past");
+    let mut shares = one(&p);
+    let ana = by("ana", "DEV1", 'a');
+    let again = request(&shares, 0, &ana, true);
+    claim(&mut shares, 0, &ana, &[]);
+    let screen = shown(&mut shares, 0, &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
+    assert!(matches!(done, Entered::Matched { .. }));
+    let eve = by("eve", "DEV1", 'e');
+    let other = request(&shares, 0, &eve, false);
+    let end = shares.all()[0].any_link().unwrap().until().unwrap();
+    let last = shares.all()[0].until();
+    assert!(end < last, "the share goes on after the link");
+    let before = end - Duration::seconds(1);
+    assert!(shares.listening(before));
+    assert_eq!(shares.knows(&again, before), Some(end));
+    let took = shares.clone().take(&again, &ana.who, &[], before);
+    assert!(matches!(took, Taken::Again(_)));
+    // Another share, whose link is still good, changes nothing about this one.
+    for more in [false, true] {
+        if more {
+            share(&mut shares, &p, &p.staged(), "bo").unwrap();
+        }
+        assert_eq!(shares.knows(&again, end), None);
+        let stored = shares.bytes();
+        for (e, who) in [(&again, &ana.who), (&other, &eve.who)] {
+            let silence = Taken::Silence { changed: false };
+            assert_eq!(shares.take(e, who, &[], end), silence);
+        }
+        assert_eq!(shares.bytes(), stored);
+    }
+    let id = shares.all()[0].id().to_owned();
+    let operation = shares.all()[0].setup().unwrap().operation().to_owned();
+    let to = Step::InFlight { since: now() };
+    assert!(!shares.step(&id, &operation, to.clone(), last));
+    assert!(shares.step(&id, &operation, to, end));
+}
+
+/// Two links of one share end the same way: the receipt for the first says nothing of the
+/// second, which is still to be told.
+#[test]
+fn a_receipt_is_for_one_link() {
+    let p = Disk::new("receipt");
+    let mut shares = one(&p);
+    let relay = origin();
+    let mut seen = Vec::new();
+    for at in [0, 2] {
+        if at > 0 {
+            let who = owner(&relay);
+            let made = shares.new_link_for(&p.inbox(), &[], &who, "payments-api", "ana", days(at));
+            made.unwrap();
+        }
+        let ana = by("ana", "DEV1", 'a');
+        let e = request(&shares, 0, &ana, false);
+        assert_eq!(shares.take(&e, &ana.who, &[], days(at)), Taken::Claimed);
+        shown(&mut shares, 0, &[], days(at));
+        shares.expire(days(at + 1));
+        assert_eq!(shares.all()[0].lost(), Some(Lost::Late));
+        shares.told(&seen);
+        assert_eq!(shares.late().count(), 1, "day {at}");
+        seen.push(Seen::Link(shares.all()[0].link_id().unwrap().to_owned()));
+    }
+    let mut shares = restarted(&shares);
+    shares.told(&seen);
+    assert_eq!(shares.late().count(), 0);
 }

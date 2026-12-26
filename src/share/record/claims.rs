@@ -172,6 +172,15 @@ impl Contact {
     }
 }
 
+impl Share {
+    /// Its link, whatever became of it, while anything sent with it may be answered. Past
+    /// that a room that is being made goes on, but nothing more is said to a request.
+    pub(super) fn open_link(&self, now: OffsetDateTime) -> Option<&Link> {
+        let link = self.any_link()?;
+        (self.until > now && link.until().is_some_and(|u| u > now)).then_some(link)
+    }
+}
+
 impl Shares {
     /// Takes in a connect message that was decrypted from `sender`, a device the relay says
     /// belongs to that account now.
@@ -184,7 +193,10 @@ impl Shares {
     ) -> Taken {
         let silence = Taken::Silence { changed: false };
         let by = envelope.by();
-        let holds = |s: &Share| s.any_link().is_some_and(|l| l.id() == envelope.link_id());
+        let holds = |s: &Share| {
+            s.open_link(now)
+                .is_some_and(|l| l.id() == envelope.link_id())
+        };
         let Some(at) = self.shares.iter().position(holds) else {
             return silence;
         };
@@ -193,15 +205,13 @@ impl Shares {
         if !envelope.proves(Kind::Connect, &link) || by.who != *sender {
             return silence;
         }
-        let over = share.until <= now;
         match &mut share.state {
-            _ if over => silence,
             State::Live { .. } => {
                 let coded = |c: &Contact| c.who.user == by.who.user && c.how == How::Coded;
                 let Some(digits) = envelope.digits() else {
                     return silence;
                 };
-                if link.until().is_none_or(|u| u <= now) || contacts.iter().any(coded) {
+                if contacts.iter().any(coded) {
                     return silence;
                 }
                 let claim = Claim {
@@ -235,17 +245,20 @@ impl Shares {
     }
 
     /// Whether anyone can come by a link now: only then are strangers' messages looked at.
+    /// Nobody new comes by a link whose room is ready.
     pub fn listening(&self, now: OffsetDateTime) -> bool {
-        let open = |s: &Share| s.any_link().is_some() && s.until > now;
+        let ready = |s: &Share| s.setup().is_some_and(Setup::ready);
+        let open = |s: &Share| s.open_link(now).is_some() && !ready(s);
         self.shares.iter().any(open)
     }
 
-    /// Whether this request was made with the secret of a link that is kept here. It says
-    /// nothing yet about the account and device it names.
-    pub fn knows(&self, envelope: &Envelope) -> bool {
-        let mut links = self.shares.iter().filter_map(Share::any_link);
-        let link = links.find(|l| l.id() == envelope.link_id());
-        link.is_some_and(|l| envelope.proves(Kind::Connect, l))
+    /// The end of the link this request was made with, if its secret is kept here and it is
+    /// not over. It says nothing yet about the account and device the request names.
+    pub fn knows(&self, envelope: &Envelope, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        let mut open = self.shares.iter().filter_map(|s| s.open_link(now));
+        let link = open.find(|l| l.id() == envelope.link_id())?;
+        link.until()
+            .filter(|_| envelope.proves(Kind::Connect, link))
     }
 
     /// The shares whose link is claimed, oldest share first.
@@ -269,7 +282,8 @@ impl Shares {
                 share.state,
                 State::Unlinked {
                     why: Lost::Late,
-                    told: false
+                    told: false,
+                    ..
                 }
             );
             return if late { Look::Late } else { Look::Nothing };
@@ -305,10 +319,12 @@ impl Shares {
     }
 
     /// Records the next step of making a share's room. False, and nothing changed, if the
-    /// share has ended meanwhile or the step does not follow.
-    pub fn step(&mut self, share: &str, operation: &str, to: Step) -> bool {
+    /// share is over at `now` or the step does not follow.
+    pub fn step(&mut self, share: &str, operation: &str, to: Step, now: OffsetDateTime) -> bool {
         self.shares.iter_mut().any(|s| match &mut s.state {
-            State::Used { setup, .. } if s.id == share && setup.operation() == operation => {
+            State::Used { setup, .. }
+                if s.id == share && setup.operation() == operation && s.until > now =>
+            {
                 setup.advance(to.clone())
             }
             _ => false,
@@ -325,6 +341,12 @@ impl Shares {
             self.unlink(*at, Lost::Room);
         }
         !lost.is_empty()
+    }
+
+    /// Whether the attempt that is shown can still be compared at `now`.
+    pub fn waits(&mut self, shown: &Shown, now: OffsetDateTime) -> bool {
+        self.expire(now);
+        self.claimant(shown).is_some()
     }
 
     /// Who made the attempt that is shown, while it still waits.
@@ -347,23 +369,25 @@ impl Shares {
     }
 
     /// Four digits the owner typed for the claim on the screen, and for no other. What this
-    /// says is told only after the change is committed.
+    /// says is told only after the change is committed. `clock` is read again once the copy
+    /// was: a time that passed meanwhile has passed.
     pub fn enter(
         &mut self,
         inbox: &Path,
         shown: &Shown,
         typed: &Digits,
         contacts: &[Contact],
-        now: OffsetDateTime,
+        clock: &dyn Fn() -> OffsetDateTime,
     ) -> Entered {
-        match self.look(&shown.share, contacts, now) {
-            Look::Digits(same) if same.connect == shown.connect && same.place == shown.place => {}
-            other => return Entered::Moved(other),
+        let same = |look: &Look| matches!(look, Look::Digits(l) if l.connect == shown.connect && l.place == shown.place);
+        let look = self.look(&shown.share, contacts, clock());
+        if !same(&look) {
+            return Entered::Moved(look);
         }
         let at = self.shares.iter().position(|s| s.id == shown.share);
         let at = at.expect("just looked at");
         let share = &mut self.shares[at];
-        let State::Claimed { link, claim } = &mut share.state else {
+        let State::Claimed { claim, .. } = &mut share.state else {
             return Entered::Moved(Look::Nothing);
         };
         if !Digits::read(&claim.digits).is_some_and(|d| d.same(typed)) {
@@ -379,6 +403,15 @@ impl Shares {
             self.end(at, End::Altered);
             return Entered::Altered;
         }
+        let now = clock();
+        let look = self.look(&shown.share, contacts, now);
+        if !same(&look) {
+            return Entered::Moved(look);
+        }
+        let share = &mut self.shares[at];
+        let State::Claimed { link, claim } = &share.state else {
+            return Entered::Moved(Look::Nothing);
+        };
         let by = claim.by.clone();
         let asked = claim
             .question
@@ -474,7 +507,9 @@ impl Shares {
     pub(super) fn unlink(&mut self, at: usize, why: Lost) {
         // The owner is told at once of what ends while they type, and `links` shows the rest.
         let told = !matches!(why, Lost::Late | Lost::Room);
-        self.shares[at].state = State::Unlinked { why, told };
+        let link = self.shares[at].any_link().map(|l| l.id().to_owned());
+        let link = link.unwrap_or_default();
+        self.shares[at].state = State::Unlinked { why, link, told };
     }
 
     /// Ends what is over at `now` of links and claims. Says whether anything did.
