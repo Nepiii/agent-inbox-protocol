@@ -16,7 +16,9 @@ use std::{
     time::Duration,
 };
 
-use matrix_sdk_common::deserialized_responses::{AlgorithmInfo, VerificationState};
+use matrix_sdk_common::deserialized_responses::{
+    AlgorithmInfo, ProcessedToDeviceEvent, VerificationState,
+};
 use matrix_sdk_crypto::{
     types::{
         events::room::encrypted::{EncryptedEvent, RoomEventEncryptionScheme},
@@ -931,6 +933,9 @@ pub struct Agent<T: Transport> {
     /// ([`crate::owner::Channel::joined`]), each still active when the batch ended. A
     /// notice only: nothing is decided by it (Decision 015, 3).
     joined: Vec<String>,
+    /// What strangers sent lately, counted.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    arrivals: crate::share::arrivals::Arrivals,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1013,8 +1018,7 @@ impl<T: Transport> Agent<T> {
             key: &key,
             master: &master,
             from: &from,
-            // None is connected by a link yet.
-            contacts: &[],
+            contacts: &self.contacts(),
         };
         let done = acts::act(&mut shares, &me, act, now);
         if shares != before {
@@ -1171,6 +1175,8 @@ impl<T: Transport> Agent<T> {
             suspensions,
             join_seen: Vec::new(),
             joined: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            arrivals: Default::default(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -2676,6 +2682,148 @@ impl<T: Transport> Agent<T> {
         self.line().sync(timeout_ms).await
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn contacts(&self) -> Vec<crate::share::record::Contact> {
+        use crate::share::{connect::Device, record::Contact, record::How};
+        let contact = |p: &Pairing| Contact {
+            name: p.name.clone().unwrap_or_else(|| p.id.clone()),
+            // Paired by codes, so no link's relay is compared with it.
+            relay: String::new(),
+            who: Device {
+                user: p.pin.user_id.clone(),
+                device: p.pin.device_id.clone(),
+                key: p.pin.device_key.clone(),
+                master: p.pin.master_key.clone(),
+            },
+            how: match p.state {
+                PairingState::Revoked => How::Ended,
+                _ => How::Coded,
+            },
+        };
+        self.state.pairings.values().map(contact).collect()
+    }
+
+    /// While someone can come by a link: asks the relay for the keys of the accounts that
+    /// sent a sealed direct message and are no contact. Without them the message can't be
+    /// opened, and opening it uses it up. Reads only; nobody is trusted or followed by this.
+    /// What is over the limits, or whose keys can't be had, is taken out unread: a request to
+    /// connect is sent again by the other side.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn meet_strangers(
+        &mut self,
+        events: &mut Vec<Raw<AnyToDeviceEvent>>,
+    ) -> Result<(), AgentError> {
+        if events.is_empty() || !self.shares().await?.listening(OffsetDateTime::now_utc()) {
+            return Ok(());
+        }
+        let mut met: BTreeMap<OwnedUserId, bool> = BTreeMap::new();
+        let mut kept = Vec::new();
+        for event in events.drain(..) {
+            let kind = event.get_field::<String>("type").ok().flatten();
+            let sender = event.get_field::<OwnedUserId>("sender").ok().flatten();
+            let (Some("m.room.encrypted"), Some(sender)) = (kind.as_deref(), sender) else {
+                kept.push(event);
+                continue;
+            };
+            let known = |p: &Pairing| {
+                p.pin.user_id == sender.as_str() && !matches!(p.state, PairingState::Revoked)
+            };
+            if sender == self.user_id || self.state.pairings.values().any(known) {
+                kept.push(event);
+                continue;
+            }
+            if !self
+                .arrivals
+                .admit(sender.as_str(), std::time::Instant::now())
+            {
+                continue;
+            }
+            let found = match met.get(&sender) {
+                Some(found) => *found,
+                None => {
+                    let found = passing(self.look_up(&sender).await)?;
+                    met.insert(sender, found);
+                    found
+                }
+            };
+            if found {
+                kept.push(event);
+            }
+        }
+        *events = kept;
+        Ok(())
+    }
+
+    /// Asks for one account's keys, without following the account from then on.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn look_up(&self, user: &UserId) -> Result<(), AgentError> {
+        let (id, request) = self.machine.query_keys_for_users([user]);
+        let body = json!({ "device_keys": request.device_keys, "timeout": 10_000 });
+        let path = format!("{CS}/keys/query");
+        let v = self.transport.call(Method::Post, &path, Some(body)).await?;
+        self.accept_key_answer(&id, &[user], &v).await
+    }
+
+    /// Takes in the requests to connect among what was opened. Until the owner has typed the
+    /// digits this only reads from the relay, answers nothing and trusts nobody. Only a
+    /// request made with a link's own secret has its account looked at: it must be the
+    /// sender's, with one device, the one that sent this, and all four values the relay's now.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn take_connects(&mut self, direct: &[ProcessedToDeviceEvent]) -> Result<(), AgentError> {
+        use crate::share::connect::{Envelope, Kind};
+        for event in direct {
+            let ProcessedToDeviceEvent::Decrypted {
+                raw,
+                encryption_info,
+            } = event
+            else {
+                continue;
+            };
+            let kind = raw.get_field::<String>("type").ok().flatten();
+            if kind.as_deref() != Some(Kind::Connect.label()) {
+                continue;
+            }
+            let content = raw.get_field::<Box<serde_json::value::RawValue>>("content");
+            let Some(envelope) = content
+                .ok()
+                .flatten()
+                .and_then(|c| Envelope::read(Kind::Connect, c.get()))
+            else {
+                continue;
+            };
+            let who = envelope.by().who;
+            let sent_by = (
+                encryption_info.sender.as_str(),
+                encryption_info.sender_device.as_ref().map(|d| d.as_str()),
+            );
+            let mut shares = self.shares().await?;
+            if sent_by != (who.user.as_str(), Some(who.device.as_str())) || !shares.knows(&envelope)
+            {
+                continue;
+            }
+            let pin = Pin {
+                user_id: who.user.clone(),
+                device_id: who.device.clone(),
+                master_key: who.master.clone(),
+                device_key: who.key.clone(),
+            };
+            let user = &encryption_info.sender;
+            if !passing(self.refresh_peer(user, &pin).await)?
+                || !passing(self.pinned_device(user, &pin, false).await.map(|_| ()))?
+            {
+                continue;
+            }
+            let before = shares.clone();
+            // The answers to a request that comes again are a later part.
+            let _ = shares.take(&envelope, &who, &self.contacts(), OffsetDateTime::now_utc());
+            if shares != before {
+                // No copy is tidied away here: the owner may be choosing files just now.
+                self.set_shares(&shares).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes in one `/sync` response obtained by [`Agent::sync_wait`]. A response whose
     /// structure or sync position is not acceptable ([`check_sync`]) is refused as a whole
     /// before anything of it reaches the encryption library or the state: no new position
@@ -2690,7 +2838,10 @@ impl<T: Transport> Agent<T> {
             .ok_or(AgentError::Protocol("sync"))?
             .to_owned();
 
-        let to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
+        #[allow(unused_mut)]
+        let mut to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.meet_strangers(&mut to_device_events).await?;
         let device_lists: DeviceLists = field(&v, &["device_lists"])?;
         let one_time_keys_counts: BTreeMap<OneTimeKeyAlgorithm, UInt> =
             field(&v, &["device_one_time_keys_count"])?;
@@ -2701,7 +2852,8 @@ impl<T: Transport> Agent<T> {
                 ),
                 _ => None,
             };
-        self.machine
+        let (direct, _) = self
+            .machine
             .receive_sync_changes(
                 EncryptionSyncChanges {
                     to_device_events,
@@ -2715,6 +2867,10 @@ impl<T: Transport> Agent<T> {
             .await
             .map_err(crypto_err)?;
         self.process_outgoing().await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.take_connects(&direct).await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = direct;
 
         // T2, P5: a changed device list for a paired user must still match the pin.
         let changed: Vec<(String, Pin)> = self
@@ -3148,6 +3304,19 @@ enum Publication {
     DeviceUnsigned,
     /// Another identity is there.
     Different,
+}
+
+/// Whether a look at a stranger's account came out well. What only says that it did not, or
+/// that the relay gave no good answer, stops nothing else; the rest is this inbox's own.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn passing(looked: Result<(), AgentError>) -> Result<bool, AgentError> {
+    match looked {
+        Ok(()) => Ok(true),
+        Err(AgentError::BindingFailed(_) | AgentError::Transport(_) | AgentError::Protocol(_)) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The parts of one keys/query answer that concern one account and one device, parsed

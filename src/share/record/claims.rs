@@ -219,6 +219,20 @@ impl Shares {
         }
     }
 
+    /// Whether anyone can come by a link now: only then are strangers' messages looked at.
+    pub fn listening(&self, now: OffsetDateTime) -> bool {
+        let open = |s: &Share| s.any_link().is_some() && s.until > now;
+        self.shares.iter().any(open)
+    }
+
+    /// Whether this request was made with the secret of a link that is kept here. It says
+    /// nothing yet about the account and device it names.
+    pub fn knows(&self, envelope: &Envelope) -> bool {
+        let mut links = self.shares.iter().filter_map(Share::any_link);
+        let link = links.find(|l| l.id() == envelope.link_id());
+        link.is_some_and(|l| envelope.proves(Kind::Connect, l))
+    }
+
     /// The shares whose link is claimed, oldest share first.
     pub fn waiting(&self) -> Vec<&str> {
         let waits = |s: &&Share| matches!(s.state, State::Claimed { .. });

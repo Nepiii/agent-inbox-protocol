@@ -1,0 +1,167 @@
+//! Decision 017, "Connecting", on a real relay: the sharer's inbox is the program's own, the
+//! other people are devices driven by hand.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+mod common;
+
+use agent_inbox::share::{
+    acts::{Act, Done},
+    connect::{Claimant, Device, Digits, Envelope, Kind, Question},
+    talk::Agreed,
+    Choice, Link,
+};
+use common::*;
+use serde_json::{json, Value};
+use time::{Duration, OffsetDateTime};
+
+const CONNECT: &str = "00112233445566778899aabbccddeeff";
+
+/// Shares a synthetic folder with `whom`, and gives the link.
+async fn share(sam: &Party, whom: &str) -> Link {
+    let now = OffsetDateTime::now_utc();
+    let folder = scratch(&format!("project-{whom}-{}", sam.account.device_id));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "Synthetic.\n").unwrap();
+    let until = now + Duration::days(20);
+    let invites = vec![format!("synthetic-{whom}")];
+    let act = Act::AddGuests { invites, until };
+    sam.agent.share(act, now).await.unwrap();
+    let staged =
+        agent_inbox::share::copy::stage(&folder, &Choice::ReadmeAndDocs, &sam.dir).unwrap();
+    let agreed = Agreed {
+        project: "payments-api".into(),
+        folder: "/synthetic".into(),
+        whom: whom.into(),
+        from: "sam".into(),
+        connected: false,
+        digest: staged.snapshot.digest().to_owned(),
+        revision: staged.revision,
+        until,
+    };
+    let relay = agent_inbox::relay::Origin::parse(&sam.account.base).unwrap();
+    let act = Act::Share {
+        agreed,
+        bound: None,
+        relay,
+    };
+    match sam.agent.share(act, now).await.unwrap() {
+        Done::Link { link, .. } => *link,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Another person: an account with an identity of its own, driven by hand.
+async fn person(test: &str, name: &str) -> RawDevice {
+    let id = format!("{}DEVICE", name.to_uppercase());
+    let account = register(relay(), &format!("{test}-{name}"), &id).await;
+    let device = RawDevice::new(account).await;
+    publish_identity(&device).await;
+    device
+}
+
+/// The account, device and keys of this person, as the relay has them.
+async fn who(of: &RawDevice) -> Device {
+    let user = of.account.user_id.as_str();
+    let keys = keys_of(&of.account.base, &of.account.token, user).await;
+    let master = keys["master_keys"][user]["keys"].as_object().unwrap();
+    Device {
+        user: user.into(),
+        device: of.account.device_id.clone(),
+        key: of.machine.identity_keys().ed25519.to_base64(),
+        master: master.values().next().unwrap().as_str().unwrap().into(),
+    }
+}
+
+/// The largest request there can be: a question of two thousand four-byte characters.
+fn request(link: &Link, who: Device) -> Value {
+    let by = Claimant {
+        who,
+        connect: CONNECT.into(),
+    };
+    let text = "\u{1d11e}".repeat(2_000);
+    let question = Question::ask(&text, OffsetDateTime::now_utc()).unwrap();
+    let digits = Digits::read("0482").unwrap();
+    let envelope = Envelope::connect(link, &by, &digits, Some(&question)).unwrap();
+    serde_json::from_str(&envelope.json()).unwrap()
+}
+
+async fn claimed(sam: &Party) -> bool {
+    sam.agent.shares().await.unwrap().all()[0].claimed()
+}
+
+/// Whether `calls` asked the relay for this person's keys.
+fn asked_for(calls: &[Call], of: &RawDevice) -> bool {
+    calls.iter().any(|c| {
+        let asked = c.request.as_ref().map(|r| &r["device_keys"]);
+        c.path.ends_with("/keys/query")
+            && asked.is_some_and(|k| k.get(&of.account.user_id).is_some())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_person_who_has_the_link_claims_it_and_nothing_is_sent_or_signed() {
+    let test = "claim";
+    let mut sam = party(test, "sam").await;
+    let to = sam.account.clone();
+    let label = Kind::Connect.label();
+    let ana = person(test, "ana").await;
+    let eve = person(test, "eve").await;
+
+    // Nothing is shared: a stranger's message costs the relay no question.
+    send_direct(&eve, &to, label, &json!({ "synthetic": 1 })).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(!asked_for(&sam.tap.calls(), &eve));
+
+    let link = share(&sam, "ana").await;
+    let before = sam.tap.calls().len();
+    let good = request(&link, who(&ana).await);
+
+    // Eve saw the link, but not whole; or says that Ana's account sent this; or that
+    // another key is her account's own.
+    let mut unproven = request(&link, who(&eve).await);
+    unproven["mac"] = json!("A".repeat(43));
+    let mut other_master = who(&eve).await;
+    other_master.master = who(&ana).await.master;
+    for (what, content) in [
+        ("no proof", unproven),
+        ("another's name", good.clone()),
+        ("another's master key", request(&link, other_master)),
+    ] {
+        send_direct(&eve, &to, label, &content).await;
+        sam.agent.sync_once(0).await.unwrap();
+        assert!(!claimed(&sam).await, "{what}");
+    }
+    // Under another type it is no request, whatever it holds.
+    send_direct(&ana, &to, Kind::Accept.label(), &good).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(!claimed(&sam).await);
+    // An account with two devices: nobody can say whose digits these would be.
+    let bo = person(test, "bo").await;
+    let second = login_second_device(&bo.account, "SECONDDEVICE").await;
+    let _second = RawDevice::new(second).await;
+    send_direct(&bo, &to, label, &request(&link, who(&bo).await)).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(!claimed(&sam).await, "two devices");
+
+    // Ana, with a question as long as there can be.
+    send_direct(&ana, &to, label, &good).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(claimed(&sam).await);
+    let shares = sam.agent.shares().await.unwrap();
+    assert_eq!(shares.waiting().len(), 1);
+
+    // All of it by reading only: no message, no signature, no room, no trust.
+    let calls = sam.tap.calls().split_off(before);
+    assert!(asked_for(&calls, &ana));
+    for call in &calls {
+        let path = call.path.split('?').next().unwrap();
+        assert!(
+            path.ends_with("/sync")
+                || path.ends_with("/keys/query")
+                || path.ends_with("/keys/upload"),
+            "{path}"
+        );
+    }
+    let pairings = agent_inbox::agent::read_pairings(&sam.dir).unwrap();
+    assert!(pairings.is_empty());
+}

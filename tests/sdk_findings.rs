@@ -23,7 +23,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use agent_inbox::transport::{Method, Transport, TransportError};
+use agent_inbox::transport::{Method, Transport};
 use common::*;
 use matrix_sdk_common::deserialized_responses::{VerificationLevel, VerificationState};
 use matrix_sdk_crypto::{
@@ -78,61 +78,6 @@ async fn sync(device: &RawDevice, since: &mut Option<String>) {
         .unwrap();
     *since = Some(next);
     device.drive().await;
-}
-
-/// Creates and publishes a cross-signing identity on this device, with its signature
-/// over this device.
-async fn publish_identity(device: &RawDevice) {
-    let b = device.machine.bootstrap_cross_signing(false).await.unwrap();
-    let k = &b.upload_signing_keys_req;
-    let mut body = json!({ "master_key": k.master_key, "self_signing_key": k.self_signing_key, "user_signing_key": k.user_signing_key });
-    let path = "/_matrix/client/v3/keys/device_signing/upload";
-    if let Err(TransportError::Status {
-        status: 401,
-        body: challenge,
-    }) = device
-        .tap
-        .call(Method::Post, path, Some(body.clone()))
-        .await
-    {
-        body["auth"] = json!({
-            "type": "m.login.password",
-            "identifier": { "type": "m.id.user", "user": device.account.user_id },
-            "password": device.account.password,
-            "session": challenge["session"],
-        });
-        device
-            .tap
-            .call(Method::Post, path, Some(body))
-            .await
-            .unwrap();
-    }
-    let signatures = serde_json::to_value(&b.upload_signatures_req.signed_keys).unwrap();
-    device
-        .tap
-        .call(
-            Method::Post,
-            "/_matrix/client/v3/keys/signatures/upload",
-            Some(signatures),
-        )
-        .await
-        .unwrap();
-}
-
-/// `observer` asks the relay for `of`'s keys now.
-async fn refresh(observer: &RawDevice, of: &RawDevice) {
-    let them = user(of);
-    observer
-        .machine
-        .update_tracked_users([them.as_ref()])
-        .await
-        .unwrap();
-    observer
-        .machine
-        .mark_all_tracked_users_as_dirty()
-        .await
-        .unwrap();
-    observer.drive().await;
 }
 
 /// `verifier` verifies `of`'s identity with its own user-signing key and publishes it.
@@ -454,39 +399,6 @@ async fn f5_only_trusted_devices_leaves_out_an_unsigned_second_device() {
     assert_eq!(chosen, BTreeSet::from([signed, unsigned]));
 }
 
-/// Encrypts one message to `to`'s device outside any room and sends it.
-async fn send_direct(from: &RawDevice, to: &RawDevice, content: &Value) {
-    use ruma::api::client::keys::claim_keys;
-    refresh(from, to).await;
-    let them = user(to);
-    let missing = from
-        .machine
-        .get_missing_sessions([them.as_ref()].into_iter());
-    if let Some((id, request)) = missing.await.unwrap() {
-        let body = json!({ "one_time_keys": request.one_time_keys });
-        let path = "/_matrix/client/v3/keys/claim";
-        let v = from.tap.call(Method::Post, path, Some(body)).await.unwrap();
-        let response: claim_keys::v3::Response = RawDevice::typed(&v).await;
-        from.machine
-            .mark_request_as_sent(&id, &response)
-            .await
-            .unwrap();
-    }
-    let device_id = to.account.device_id.as_str();
-    let device = from.machine.get_device(&them, device_id.into(), None);
-    let device = device.await.unwrap().unwrap();
-    let sealed = device
-        .encrypt_event_raw("aip1.synthetic", content, CollectStrategy::AllDevices)
-        .await
-        .unwrap();
-    let path = format!(
-        "/_matrix/client/v3/sendToDevice/m.room.encrypted/{}",
-        TransactionId::new()
-    );
-    let body = json!({ "messages": { them.as_str(): { device_id: sealed } } });
-    from.tap.call(Method::Put, &path, Some(body)).await.unwrap();
-}
-
 /// What the library makes of the direct messages waiting for `device`.
 async fn direct_messages(
     device: &RawDevice,
@@ -523,7 +435,7 @@ async fn f6_a_stranger_s_direct_message_opens_only_after_their_keys_were_asked_f
         let (sam, ana) = (device(&test, "sam").await, device(&test, "ana").await);
         publish_identity(&sam).await;
         publish_identity(&ana).await;
-        send_direct(&ana, &sam, &content).await;
+        send_direct(&ana, &sam.account, "aip1.synthetic", &content).await;
         let got = direct_messages(&sam, async || {
             if asks {
                 refresh(&sam, &ana).await;

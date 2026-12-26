@@ -14,9 +14,12 @@
 //! - [`words`]: what the window says after each act.
 //! - [`search`]: plain words over the copy. No model, no network, no other program.
 //!
+//! - [`arrivals`]: how many messages from strangers are looked at.
+//!
 //! Nothing here sends anything. The questions that come through a share are a later part.
 
 pub mod acts;
+pub mod arrivals;
 pub mod choose;
 pub mod connect;
 pub mod copy;
