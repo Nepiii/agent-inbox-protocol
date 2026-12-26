@@ -416,27 +416,5 @@ fn open_beneath(root: &OwnedFd, path: &str) -> Result<File, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lines_and_spans() {
-        let b = b"one\ntwo\nthree";
-        let s = line_starts(b);
-        assert_eq!(s, vec![0, 4, 8]);
-        assert_eq!(&b[span_range(&s, b.len(), 1, 1)], b"one\n");
-        assert_eq!(&b[span_range(&s, b.len(), 2, 3)], b"two\nthree");
-        assert!(line_starts(b"").is_empty());
-        assert_eq!(line_starts(b"a\n"), vec![0]);
-    }
-
-    #[test]
-    fn paths() {
-        for ok in ["a", "a/b.md", "x y/z"] {
-            assert!(valid_path(ok), "{ok}");
-        }
-        for bad in ["", "/a", "a/", "a//b", "./a", "a/../b", "..", "a\0b"] {
-            assert!(!valid_path(bad), "{bad:?}");
-        }
-    }
-}
+#[path = "snapshot_tests.rs"]
+mod tests;

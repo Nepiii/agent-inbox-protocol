@@ -44,8 +44,50 @@ fn a_passage_is_a_section_with_its_lines() {
         spans(code),
         [(1, 5, "Setup of the synthetic tool".to_owned())]
     );
-    // Nothing worth showing, and nothing at all.
-    assert!(spans("# Title\n").is_empty() && spans("").is_empty());
+    // A heading alone, a rule, blank lines, nothing: no passage.
+    for none in [
+        "# Title\n",
+        "# One\n\n## Two\n\n",
+        "---\n\n***\n",
+        "\n \n",
+        "",
+    ] {
+        assert!(spans(none).is_empty(), "{none:?}");
+    }
+}
+
+/// However short, text is an answer: it is found, with its exact lines.
+#[test]
+fn a_short_answer_is_found() {
+    let hours = "# Hours\nOpen Monday.\n\n## Price\n5\n";
+    let expected = [(1, 2, "Hours".to_owned()), (4, 5, "Price".to_owned())];
+    assert_eq!(spans(hours), expected);
+    assert_eq!(spans("Open Monday."), [(1, 1, String::new())]);
+    let long = format!(
+        "# Hours\n{}\nOpen Monday.\n",
+        "Synthetic filling.\n".repeat(40)
+    );
+    assert_eq!(
+        spans(&long),
+        [(1, 41, "Hours".to_owned()), (43, 43, "Hours".to_owned())]
+    );
+    // After a cut the first line is text again, also where it looks like a heading in code.
+    let code = format!("```\n{}# last\n", "synthetic filling\n".repeat(67));
+    assert_eq!(spans(&code).last().unwrap().1, 69, "{:?}", spans(&code));
+
+    let files = [
+        ("a.txt", "Open Monday."),
+        ("b.md", hours),
+        ("c.md", long.as_str()),
+    ];
+    let s = snapshot("short", &files);
+    let index = Index::new(&s);
+    let found = index.find("Which day are you open? Monday?", 5);
+    let mut got: Vec<_> = found.iter().map(|p| (p.entry, p.first, p.last)).collect();
+    got.sort_unstable();
+    assert_eq!(got, [(0, 1, 1), (1, 1, 2), (2, 43, 43)]);
+    assert_eq!(s.read(0, 1, 1).unwrap(), b"Open Monday.");
+    assert_eq!(s.read(2, 43, 43).unwrap(), b"Open Monday.\n");
 }
 
 #[test]

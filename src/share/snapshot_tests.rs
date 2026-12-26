@@ -1,14 +1,10 @@
-//! A snapshot read back and checked against its manifest (Decision 017, layer 1), with
-//! synthetic revision folders written by the test. How the inbox makes one is tested beside
-//! the code (`src/share/copy_tests.rs`).
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+//! A snapshot read back and checked against its manifest, with synthetic revision folders
+//! written by the test. How the inbox makes one is tested in `copy_tests.rs`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agent_inbox::share::snapshot::{manifest_bytes, manifest_digest, ManifestEntry, SpanError};
-use agent_inbox::share::{Snapshot, SnapshotError};
-use sha2::{Digest, Sha256};
+use super::*;
 
 const REFUNDS: &str =
     "# Refunds\nRefunds are paid within 14 days.\nAsk support for a refund form.\n";
@@ -27,8 +23,8 @@ fn scratch(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("share")
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/snapshot")
         .join(format!("{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -252,4 +248,25 @@ fn a_copy_changed_after_it_was_opened_gives_nothing_out() {
     std::fs::remove_file(&path).unwrap();
     std::fs::copy(&same, &path).unwrap();
     assert_eq!(s.verified_span(0, 2, 2).unwrap(), s.read(0, 2, 2).unwrap());
+}
+
+#[test]
+fn lines_and_spans() {
+    let b = b"one\ntwo\nthree";
+    let s = line_starts(b);
+    assert_eq!(s, vec![0, 4, 8]);
+    assert_eq!(&b[span_range(&s, b.len(), 1, 1)], b"one\n");
+    assert_eq!(&b[span_range(&s, b.len(), 2, 3)], b"two\nthree");
+    assert!(line_starts(b"").is_empty());
+    assert_eq!(line_starts(b"a\n"), vec![0]);
+}
+
+#[test]
+fn paths() {
+    for ok in ["a", "a/b.md", "x y/z"] {
+        assert!(valid_path(ok), "{ok}");
+    }
+    for bad in ["", "/a", "a/", "a//b", "./a", "a/../b", "..", "a\0b"] {
+        assert!(!valid_path(bad), "{bad:?}");
+    }
 }

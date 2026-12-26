@@ -2,7 +2,8 @@
 //! amendment 1, "Which files").
 //!
 //! The rules look at names only. A secret written inside a file with an ordinary name is not
-//! noticed here: the owner reads the list.
+//! noticed here, and neither is a file that is a hard link to one elsewhere: the owner reads
+//! the list.
 
 /// What the owner chose to share.
 #[derive(Debug, Clone, PartialEq, Eq)]

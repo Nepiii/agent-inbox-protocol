@@ -4,7 +4,8 @@
 //! projects (Decision 017, amendment 1): each file is cut into passages at its headings and,
 //! in long sections, at a blank line; a passage is scored by BM25 over its words, its
 //! heading's and its file's path; common English words are ignored and a few word endings
-//! dropped. What it finds is shown to the owner, who picks: nothing here decides or sends.
+//! dropped. A heading with nothing under it, and a passage without a letter or digit, are no
+//! passages; any other text is one, however short. What it finds is shown to the owner, who picks: nothing here decides or sends.
 
 use std::collections::HashMap;
 
@@ -15,8 +16,6 @@ const LONG: usize = 600;
 /// A passage ends at the end of the line that takes it past this many characters, wherever
 /// that is.
 const LONGEST: usize = 1200;
-/// A passage of no more characters than this (a bare heading) is not worth showing.
-const SHORT: usize = 30;
 
 /// Lines `first..=last` of file `entry`, and the heading they stand under (or none).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,14 +132,20 @@ impl Index {
 fn cut(entry: u32, text: &str) -> Vec<(Passage, &str)> {
     let mut out = Vec::new();
     let mut heading = "";
+    let mut headed = false;
     let mut fenced = false;
     // Where the open passage starts: byte offset and line number.
     let (mut from, mut line) = (0usize, 1u32);
     let mut characters = 0usize;
-    let mut end = |from: usize, to: usize, line: u32, heading: &str| {
+    // `headed`: the first line is the heading itself.
+    let mut end = |from: usize, to: usize, line: u32, heading: &str, headed: bool| {
         let body = &text[from..to];
         let kept = body.trim();
-        if kept.chars().count() > SHORT {
+        let under = match headed {
+            true => kept.split_once('\n').map_or("", |(_, under)| under),
+            false => kept,
+        };
+        if under.contains(char::is_alphanumeric) {
             let lead = &body[..body.len() - body.trim_start().len()];
             let first = line + lead.matches('\n').count() as u32;
             out.push((
@@ -160,8 +165,9 @@ fn cut(entry: u32, text: &str) -> Vec<(Passage, &str)> {
             fenced = !fenced;
         }
         if !fenced && is_heading(l) {
-            end(from, at, line, heading);
+            end(from, at, line, heading, headed);
             (from, line, characters) = (at, number, 0);
+            headed = true;
             heading = l.trim_matches(|c: char| c == '#' || c.is_whitespace());
         }
         at += l.len();
@@ -169,11 +175,12 @@ fn cut(entry: u32, text: &str) -> Vec<(Passage, &str)> {
         characters += l.chars().count();
         let pause = !fenced && l.trim().is_empty() && characters > LONG;
         if pause || characters > LONGEST {
-            end(from, at, line, heading);
+            end(from, at, line, heading, headed);
             (from, line, characters) = (at, number, 0);
+            headed = false;
         }
     }
-    end(from, at, line, heading);
+    end(from, at, line, heading, headed);
     out
 }
 

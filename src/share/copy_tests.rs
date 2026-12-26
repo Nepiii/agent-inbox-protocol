@@ -13,9 +13,14 @@ struct Place {
 
 impl Place {
     fn new(name: &str) -> Place {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/tmp")
-            .join(format!("share-{name}-{}", std::process::id()));
+        Place::below(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp"),
+            name,
+        )
+    }
+
+    fn below(folder: &Path, name: &str) -> Place {
+        let root = folder.join(format!("share-{name}-{}", std::process::id()));
         clear(&root);
         std::fs::create_dir_all(root.join("project/docs")).unwrap();
         std::fs::create_dir(root.join("inbox")).unwrap();
@@ -237,16 +242,12 @@ fn a_path_cannot_leave_the_folder() {
 
 #[test]
 fn pipes_sockets_and_folders_are_not_files() {
-    let p = Place::new("kinds");
+    // In the system's own temporary folder: a socket's path must be short.
+    let p = Place::below(&std::env::temp_dir(), "kinds");
     p.put("docs/a.md", "real\n");
     fifo(&p.project().join("docs/pipe.md"));
-    // A socket's path is short: bound from inside the folder it would need a chdir.
-    let short = std::env::temp_dir().join(format!("aip-share-{}", std::process::id()));
-    let _ = std::fs::remove_file(&short);
-    let listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
-    let socket = p.project().join("docs/sock.md");
-    let moved = std::fs::rename(&short, &socket).is_ok();
-    let _ = std::fs::remove_file(&short);
+    let socket = p.project().join("docs/s.md");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::fs::create_dir(p.project().join("README")).unwrap();
     let started = Instant::now();
     let staged = p.docs().unwrap();
@@ -254,14 +255,38 @@ fn pipes_sockets_and_folders_are_not_files() {
     assert_eq!(paths(&staged), ["docs/a.md"]);
     let out = left(&staged);
     assert!(out.contains(&("docs/pipe.md", Why::NotAFile)), "{out:?}");
-    if moved {
-        assert!(out.contains(&("docs/sock.md", Why::NotAFile)), "{out:?}");
-    }
+    assert!(out.contains(&("docs/s.md", Why::NotAFile)), "{out:?}");
     drop(listener);
     assert_eq!(refused(p.named(&["docs/pipe.md"])), Why::NotAFile);
     assert_eq!(refused(p.named(&["docs"])), Why::NotAFile);
     assert_eq!(refused(p.named(&["docs/a.md/b.md"])), Why::Missing);
     assert_eq!(refused(p.named(&["docs/none.md"])), Why::Missing);
+}
+
+/// The classifier on a real device, which only the system's own folder has.
+#[test]
+fn a_device_is_not_a_file() {
+    let p = Place::new("device");
+    let files = fs::open_folder(&p.inbox()).unwrap();
+    let dev = fs::open_folder(Path::new("/dev")).unwrap();
+    let mut steps = Vec::new();
+    let mut watch = |step: Step, _: &str| steps.push(step);
+    let mut import = Import {
+        files: &files,
+        entries: Vec::new(),
+        left_out: Vec::new(),
+        total: 0,
+        names: 0,
+        watch: &mut watch,
+    };
+    assert!(import.offered(&dev, "null".as_ref(), "null").is_none());
+    let expected = LeftOut {
+        path: "null".to_owned(),
+        why: Why::NotAFile,
+    };
+    assert_eq!(import.left_out, [expected]);
+    // It was opened to see what it is, and never taken for a file to read.
+    assert_eq!(steps, [Step::Named]);
 }
 
 #[test]

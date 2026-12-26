@@ -8,7 +8,13 @@
 //! read-only, and then read back and checked against its manifest before [`stage`] returns.
 //! The owner's files are only read.
 //!
-//! A hard link is a regular file like any other: that it is also somewhere else is not seen.
+//! Two limits, for the owner to know when choosing files:
+//!
+//! - A hard link is a regular file like any other, and is copied. Its link count could say
+//!   that the file has another name, not where.
+//! - A change is seen by the file's size and its two times. Where the file system's clock is
+//!   coarse, a rewrite with as many bytes, in the same tick as the last change, can be missed.
+//!   The copy is still exactly what the owner is shown and what its manifest names.
 //!
 //! ```text
 //! <inbox>/shares/rev-<32 hex>/manifest      0400
