@@ -744,16 +744,8 @@ async fn command(
                 cli::init_from_link(&dir, &user_id, joining, &mut answers).await?;
                 eprintln!("{}\n{}", cli::CREATING_LINE, cli::KEYS_HERE_LINE);
                 let mut secrets = answers.into_session_secrets();
-                return Ok(run_session(
-                    &dir,
-                    mode,
-                    None,
-                    false,
-                    true,
-                    from_installer,
-                    &mut secrets,
-                )
-                .await?);
+                return run_session(&dir, mode, None, false, true, from_installer, &mut secrets)
+                    .await;
             }
             let (relay, user) = (answers.relay.clone(), answers.user.clone());
             if let Some(account) = answers.existing_account.clone() {

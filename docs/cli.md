@@ -454,6 +454,30 @@ person who uses it. The questions that come through a share are not built yet.
 - **Where it is kept.** The request, with the link's secret, the digits and the question, is in the
   inbox's encrypted store. They are deleted when the request is connected or over.
 
+**Setup with a link** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x.** `setup`
+asks first: `Were you sent a link? Paste it here (it is not shown). No link: press Return.` With
+Return it goes on as described under `setup`, above. With a link:
+
+- **It is for somebody with no account on the link's relay.** If `~/agent-inbox` is an inbox on that
+  relay, setup stops and says to use `connect` there. The inbox is made in `~/agent-inbox`; if
+  something else is there, it asks for another folder.
+- **The relay hears nothing before the last yes.** Setup asks whether the link came from the person
+  it names, for a passphrase, and for a first question. Then it shows the relay, the new account,
+  the project and who shares it. Only `y` goes on; anything else makes nothing.
+- **The account** gets a random name, made on the relay with the invitation in the link. Its password
+  is made by the program and kept in the inbox, as for any new account (Secrets, below).
+- **The inbox is written first, then the account is made.** So an answer of the relay that was lost,
+  or a program that was stopped, leaves no account nobody can use: at each opening the inbox logs in
+  to find out whether the account is there, and registers only if the relay says clearly that it is
+  not. While that is not known, it says `I don't know yet whether your account was made.`, and asks
+  again after 5 seconds, then less and less often, at least every 5 minutes. Until it is known, the
+  other commands on that inbox stop and say so.
+- **A link whose invitation the relay does not take** makes no account. The inbox says so and asks
+  for another link, now or when it is opened again. It must be for the same relay; the passphrase
+  and the folder stay.
+- **Then it connects** as `connect` does, with the same 4 digits. Opened again while it waits, the
+  inbox shows them again.
+
 **Which facts answer a question.** A fact answers a question in its project when the question
 contains one of the fact's synonyms, or when the question and the fact's statement share at
 least two different words of four or more letters. Two words count as the same when they are

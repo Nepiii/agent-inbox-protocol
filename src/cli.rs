@@ -12844,6 +12844,7 @@ mod tests {
         }
         std::fs::write(dir.join("meanwhile"), b"synthetic").unwrap();
         let secrets = || SetupAnswers {
+            joining: None,
             dir: dir.clone(),
             relay: "http://127.0.0.1:9".into(),
             user: "carol".into(),
@@ -14266,6 +14267,7 @@ mod tests {
     #[test]
     fn session_secrets_are_given_once() {
         let new_account = SetupAnswers {
+            joining: None,
             dir: PathBuf::from("/synthetic/inbox"),
             relay: "http://127.0.0.1:1".into(),
             user: "sam".into(),
@@ -14278,6 +14280,7 @@ mod tests {
         let Failure(_, exit, _) = secrets.get(Secret::AccountPassword).unwrap_err();
         assert_eq!(exit, Exit::Secret);
         let answers = SetupAnswers {
+            joining: None,
             dir: PathBuf::from("/synthetic/inbox"),
             relay: "http://127.0.0.1:1".into(),
             user: "sam".into(),
@@ -17077,6 +17080,7 @@ approve 1
     #[tokio::test]
     async fn setup_sends_its_relay_invitation_only_when_the_relay_asks() {
         let answers = |invitation: Option<&str>| SetupAnswers {
+            joining: None,
             dir: PathBuf::from("/synthetic/inbox"),
             relay: "http://127.0.0.1:1".into(),
             user: "alice".into(),

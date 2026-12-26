@@ -1262,6 +1262,15 @@ amendment. Before anything is sent to the relay, her inbox
 writes and flushes, in the encrypted store: the account name it will register (random), the
 generated relay password, a fixed device ID and the invitation. Only then does it register.
 
+As built, the inbox is whole on the disk before that: the user ID is known beforehand, from the
+random name and the server in the link's `owner`. So every opening takes the ordinary way in, and
+settles the account first. The record says `prepared` only while nothing was sent; it is set to
+`unknown`, in the store, before the first request that may register. The invitation is deleted with
+the record, when the request to connect is saved in its own or the invitation was refused. After a
+refusal the inbox stays: a new link for the same relay starts again from `prepared` there, with a
+new password (the refused try's belonged to no account) and all the questions and the yes asked
+again. An answer that names another account or device settles nothing.
+
 | State | Meaning | Next |
 |---|---|---|
 | prepared | recovery state written; the registration may be in flight | made; refused; unknown |
