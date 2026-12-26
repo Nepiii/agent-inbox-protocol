@@ -7830,7 +7830,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         Some(name) => format!("{name}: {id}"),
                         None => format!("{id} (no name yet: rename {id} <name>)"),
                     };
-                    self.say(format!("{name}, {} ({})", inert(&peer.user_id), peer.state));
+                    let state = match peer.state {
+                        "nothing-shared" => "linked, nothing shared now",
+                        state => state,
+                    };
+                    self.say(format!("{name}, {} ({state})", inert(&peer.user_id)));
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),

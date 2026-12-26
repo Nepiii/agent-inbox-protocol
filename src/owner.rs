@@ -205,7 +205,8 @@ pub struct Peer {
     /// The owner's own name for the contact (Decision 015, 3); local, never identity.
     pub name: Option<String>,
     pub user_id: String,
-    /// `active`, `awaiting-room`, `suspended` or `revoked`.
+    /// `active`, `awaiting-room`, `suspended` or `revoked`; `nothing-shared` for a contact a
+    /// link made, whose shares are all over.
     pub state: &'static str,
     /// The day the pairing was made (UTC, year-month-day), if it was recorded.
     pub paired_on: Option<String>,

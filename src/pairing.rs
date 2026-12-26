@@ -112,6 +112,10 @@ pub struct Linked {
     pub share: String,
     /// The relay the link named: the pin holds for an account there.
     pub relay: String,
+    /// The contact was ended, and not only this share. Until then the person stays a contact,
+    /// whom another project can be shared with, also while nothing is shared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

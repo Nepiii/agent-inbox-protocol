@@ -413,6 +413,8 @@ a share are not built yet: until they are, a link cannot be used.
   room, the link ends.
 - **A link that ends before anybody is connected** leaves the share as it is: the files stay ready
   for that person until its last day, and `new link` makes another link. `stop` ends the share too.
+- **When a share with a contact ends,** the person stays a contact, and you can share another project
+  with them without a new invitation, until you end the contact.
 - **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
   So does a changed device or key of theirs, by itself: call them on a number you already had,
   then `retire` the contact and share again.

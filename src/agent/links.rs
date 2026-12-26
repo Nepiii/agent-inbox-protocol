@@ -368,6 +368,7 @@ impl<T: Transport> Agent<T> {
             };
             let listed = self.state.pairings.values().any(theirs);
             if !projects.is_empty() {
+                self.end_person(&contact)?;
                 self.link_news.push(LinkNews::Ended {
                     name: contact.name,
                     projects,
@@ -393,9 +394,7 @@ impl<T: Transport> Agent<T> {
                 continue;
             };
             let known = self.state.pairings.values().any(|p| {
-                p.linked.is_some()
-                    && p.state == PairingState::Active
-                    && p.pin.user_id == contact.who.user
+                p.linked.as_ref().is_some_and(|l| !l.ended) && p.pin.user_id == contact.who.user
             });
             self.add_linked(&contact, share.id(), room)?;
             self.link_news.push(LinkNews::Connected {
@@ -454,6 +453,7 @@ impl<T: Transport> Agent<T> {
         if shares != before {
             self.set_shares(&shares).await?;
         }
+        self.end_person(&contact)?;
         self.link_news.push(LinkNews::Ended {
             name: contact.name,
             projects,
@@ -461,6 +461,17 @@ impl<T: Transport> Agent<T> {
             listed: true,
         });
         Ok(())
+    }
+
+    /// Marks every pairing with this person: the contact itself is over.
+    fn end_person(&mut self, contact: &Contact) -> Result<(), AgentError> {
+        let pin = pin_of(&contact.who);
+        for pairing in self.state.pairings.values_mut() {
+            if let Some(link) = &mut pairing.linked {
+                link.ended |= link.relay == contact.relay && pairing.pin == pin;
+            }
+        }
+        self.save()
     }
 
     /// Before a contact gets another name: its shares have it first.
@@ -505,6 +516,7 @@ impl<T: Transport> Agent<T> {
                 linked: Some(Linked {
                     share: share.to_owned(),
                     relay: who.relay.clone(),
+                    ended: false,
                 }),
             },
         );

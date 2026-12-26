@@ -613,6 +613,69 @@ async fn a_request_does_not_take_away_a_copy_that_waits_for_the_yes() {
     say_yes(&sam, agreed).await;
 }
 
+/// Stopping the only share ends that share. Ana stays a contact, and gets the next project
+/// without a new invitation; only then is she ended, and her name free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_whose_only_share_was_stopped_gets_the_next_project() {
+    use agent_inbox::{owner::Channel, share::acts::LinkNews, share::record::Bound};
+    let (mut sam, ana, link, _) = matched("next").await;
+    let mut since = None;
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut since).await;
+    join(&ana, &link, &got).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let text = window(&sam, "stop payments-api\n", |_| {}).await;
+    assert!(
+        text.contains("ana can't ask payments-api any more."),
+        "{text}"
+    );
+    sam.agent.sync_once(0).await.unwrap();
+    let state = sam.agent.pairing_state("pairing-0001");
+    assert_eq!(state, Some(&agent_inbox::pairing::PairingState::Revoked));
+    let peers = Channel::peers(&sam.agent);
+    assert_eq!(peers[0].state, "nothing-shared");
+    assert!(sam.agent.retire("pairing-0001").is_err(), "still a contact");
+    let _ = Channel::link_news(&mut sam.agent);
+
+    let mut agreed = agree(&sam, "design-notes", "ana").await;
+    agreed.connected = true;
+    let person = who(&ana).await;
+    let relay = agent_inbox::relay::Origin::parse(&sam.account.base).unwrap();
+    let bound = Bound {
+        relay: link.relay().to_owned(),
+        user: person.user.clone(),
+        device: person.device.clone(),
+        key: person.key.clone(),
+        master: person.master.clone(),
+    };
+    let act = Act::Share {
+        agreed,
+        bound: Some(Box::new(bound)),
+        relay,
+    };
+    let now = OffsetDateTime::now_utc();
+    let Done::Link { link, .. } = sam.agent.share(act, now).await.unwrap() else {
+        panic!("not shared");
+    };
+    let content = request(&link, person);
+    send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let text = window(&sam, "digits design-notes\n0482\n", |_| {}).await;
+    assert!(text.contains("The digits match."), "{text}");
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut since).await;
+    join(&ana, &link, &got).await;
+    sam.agent.sync_once(0).await.unwrap();
+    let news = Channel::link_news(&mut sam.agent);
+    let known = |n: &LinkNews| matches!(n, LinkNews::Connected { known: true, .. });
+    assert!(news.iter().any(known), "{news:?}");
+    let peers = Channel::peers(&sam.agent);
+    assert_eq!(peers[0].pairing_id, "pairing-0002", "the live one is meant");
+    sam.agent.revoke("pairing-0002").await.unwrap();
+    sam.agent.retire("pairing-0002").unwrap();
+    assert!(Channel::peers(&sam.agent).is_empty());
+}
+
 /// What is said in the room before the owner's inbox calls it connected reaches nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_said_in_the_room_before_it_is_ready_is_taken_in() {

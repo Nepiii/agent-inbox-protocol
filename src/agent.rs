@@ -2102,7 +2102,10 @@ impl<T: Transport> Agent<T> {
         }
         match self.state.pairings.get(pairing_id) {
             None => return Err(AgentError::PairingNotActive),
-            Some(p) if p.state != PairingState::Revoked => {
+            Some(p)
+                if p.state != PairingState::Revoked
+                    || p.linked.as_ref().is_some_and(|l| !l.ended) =>
+            {
                 return Err(AgentError::PairingNotRevoked)
             }
             Some(_) => {}
@@ -2826,8 +2829,10 @@ impl<T: Transport> Agent<T> {
                 master: p.pin.master_key.clone(),
             },
             how: match p.state {
+                PairingState::Suspended(_) if p.linked.is_some() => How::Ended,
+                // One share is over, not the contact.
+                _ if p.linked.as_ref().is_some_and(|l| !l.ended) => How::Linked,
                 PairingState::Revoked => How::Ended,
-                _ if p.linked.is_some() => How::Linked,
                 _ => How::Coded,
             },
         };
@@ -3846,15 +3851,19 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     }
 
     fn peers(&self) -> Vec<crate::owner::Peer> {
-        self.state
-            .pairings
-            .values()
+        // What is live comes first: with several of one name, a name means that one.
+        let mut all: Vec<&Pairing> = self.state.pairings.values().collect();
+        all.sort_by_key(|p| p.state == PairingState::Revoked && p.linked.is_some());
+        all.into_iter()
             .map(|p| crate::owner::Peer {
                 pairing_id: p.id.clone(),
                 name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 paired_on: p.paired_on.clone(),
                 state: match p.state {
+                    PairingState::Revoked if p.linked.as_ref().is_some_and(|l| !l.ended) => {
+                        "nothing-shared"
+                    }
                     PairingState::Active => "active",
                     PairingState::AwaitingRoom => "awaiting-room",
                     PairingState::Suspended(_) => "suspended",
