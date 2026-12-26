@@ -525,6 +525,28 @@ async fn a_room_state_without_this_account_connects_nobody() {
     assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
 }
 
+/// The clock of the connecting: right until this piece of work is done, and `then` from there
+/// on. And the number of requests the relay had got by that moment.
+fn late_after(
+    of: &mut Party,
+    work: &'static str,
+    then: OffsetDateTime,
+) -> Arc<Mutex<Option<usize>>> {
+    let reached = Arc::new(Mutex::new(None));
+    let (seen, tap) = (reached.clone(), of.tap.clone());
+    of.agent.set_link_clock(Some(Arc::new(move |after| {
+        let mut seen = seen.lock().unwrap();
+        if after == work {
+            seen.get_or_insert_with(|| tap.calls().len());
+        }
+        match *seen {
+            Some(_) => then,
+            None => OffsetDateTime::now_utc(),
+        }
+    })));
+    reached
+}
+
 /// The connecting has 24 hours of its own. Whatever Ana's inbox was doing when they ended, it
 /// joins, signs and connects nothing more, says so once, and is not revived.
 #[tokio::test(flavor = "multi_thread")]
@@ -537,18 +559,7 @@ async fn a_connection_that_is_not_done_in_its_time_ends_for_good() {
         let mut ana = restart(ana).await;
         let all = ana.agent.attempts().await.unwrap();
         let finish = all.get(&id).unwrap().finish().unwrap();
-        let reached = Arc::new(Mutex::new(None));
-        let (seen, tap) = (reached.clone(), ana.tap.clone());
-        ana.agent.set_link_clock(Some(Arc::new(move |after| {
-            let mut seen = seen.lock().unwrap();
-            if after == work {
-                seen.get_or_insert_with(|| tap.calls().len());
-            }
-            match *seen {
-                Some(_) => finish,
-                None => OffsetDateTime::now_utc(),
-            }
-        })));
+        let reached = late_after(&mut ana, work, finish);
         ana.agent.sync_once(0).await.unwrap();
         let at = reached.lock().unwrap().expect(work);
         let later = ana.tap.calls().split_off(at);
@@ -707,5 +718,108 @@ async fn a_changed_device_found_by_another_link_ends_both_directions() {
         assert_eq!(live(&ana.agent.shares().await.unwrap()), 0);
         let state = ana.agent.pairing_state("pairing-0001").cloned();
         assert_ne!(state, Some(PairingState::Active));
+    }
+}
+
+/// Accepted, and no room named: the request is repeated within its 24 hours and not at their
+/// end, though the link lasts longer. Another link used then ends it, and that is said once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_request_is_not_repeated_past_its_own_time() {
+    let mut sam = party("norooms", "sam").await;
+    let other = party("norooms", "other").await;
+    let mut ana = party("norooms", "ana").await;
+    let link = share(&sam, "payments-api", "ana").await;
+    let id = use_link(&mut ana, &link).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    sam.tap.interrupt(Some("/createRoom"));
+    let entered = digits(&mut sam, "payments-api", &ana, &id).await;
+    assert!(matches!(entered, Entered::Matched { .. }));
+    ana.agent.sync_once(0).await.unwrap();
+    assert_eq!(state(&ana, &id).await, State::Accepted {});
+    let all = ana.agent.attempts().await.unwrap();
+    let finish = all.get(&id).unwrap().finish().unwrap();
+    assert!(finish < link.until().unwrap());
+    for (then, sent) in [(finish, 0), (finish - Duration::nanoseconds(1), 1)] {
+        // A new window waits for no pause.
+        ana = restart(ana).await;
+        let before = count(&ana, Method::Put, Kind::Connect.label())
+            + count(&ana, Method::Put, "/sendToDevice/");
+        let reached = late_after(&mut ana, "the sealing", then);
+        ana.agent.sync_once(0).await.unwrap();
+        assert!(reached.lock().unwrap().is_some(), "it was sealed");
+        let after = count(&ana, Method::Put, Kind::Connect.label())
+            + count(&ana, Method::Put, "/sendToDevice/");
+        assert_eq!(after - before, sent);
+        assert_eq!(state(&ana, &id).await, State::Accepted {});
+    }
+
+    let mut ana = restart(ana).await;
+    let _ = Channel::link_news(&mut ana.agent);
+    late_after(&mut ana, "the requests", finish);
+    let another = share(&other, "notes", "ana").await;
+    let before = count(&ana, Method::Put, "/sendToDevice/");
+    let new = use_link(&mut ana, &another).await.unwrap();
+    assert_eq!(state(&ana, &new).await, State::Sent {});
+    assert_eq!(count(&ana, Method::Put, "/sendToDevice/") - before, 1);
+    let over = State::Over {
+        why: Over::Unfinished,
+        told: false,
+    };
+    assert_eq!(state(&ana, &id).await, over);
+    ana.agent.sync_once(0).await.unwrap();
+    let news = Channel::link_news(&mut ana.agent);
+    assert!(
+        matches!(&news[..], [LinkNews::NotConnected(row)] if row.id == id),
+        "{news:?}"
+    );
+}
+
+/// Two requests wait with a contact, one of them with its room named. The first finds another
+/// device: both end, and nothing more is joined or sent for the second, then or later.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_request_ends_no_other_goes_on_with() {
+    let (mut sam, mut ana, first) = matched("stale").await;
+    ana.agent.sync_once(0).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    let waiting = share(&sam, "design-notes", "ana-n").await;
+    let waiting = use_link(&mut ana, &waiting).await.unwrap();
+    let named = share(&sam, "third", "ana-t").await;
+    let named = use_link(&mut ana, &named).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    let entered = digits(&mut sam, "third", &ana, &named).await;
+    assert!(matches!(entered, Entered::Matched { .. }));
+    ana.tap.interrupt(Some("/join"));
+    let _ = ana.agent.sync_once(0).await;
+    ana.tap.interrupt(None);
+    assert!(matches!(state(&ana, &named).await, State::Announced { .. }));
+    let last = share(&sam, "fourth", "ana-f").await;
+    let mut ana = restart(ana).await;
+
+    let second = login_second_device(&sam.account, "SECONDDEVICE").await;
+    let _second = RawDevice::new(second).await;
+    let gave = |ana: &Party| {
+        count(ana, Method::Post, "/join")
+            + count(ana, Method::Put, "/sendToDevice/")
+            + count(ana, Method::Post, "/signatures/upload")
+    };
+    let before = gave(&ana);
+    let last = use_link(&mut ana, &last).await.unwrap();
+    for reopened in [false, true] {
+        if reopened {
+            ana = restart(ana).await;
+            ana.agent.sync_once(0).await.unwrap();
+        }
+        for id in [&first, &waiting, &named, &last] {
+            let state = state(&ana, id).await;
+            let changed = matches!(
+                state,
+                State::Over {
+                    why: Over::Changed,
+                    ..
+                }
+            );
+            assert!(changed, "{state:?}");
+        }
+        assert_eq!(gave(&ana), before);
     }
 }

@@ -314,6 +314,17 @@ impl Attempt {
         }
     }
 
+    /// The last moment to send the request: the first of the link's end, the end of the question
+    /// that went along, and the end of the connecting once it was accepted. None if it can't be
+    /// sent as it was made.
+    pub fn sends_until(&self) -> Option<OffsetDateTime> {
+        let mut last = self.until()?;
+        if self.asks {
+            last = last.min(self.question()?.until());
+        }
+        Some(self.finish.map_or(last, |f| last.min(f)))
+    }
+
     /// The request, the same each time, while it is to be sent: until the owner named the
     /// room, and never past the link's last moment, after which nobody answers it. Never without
     /// the question that went along at first: past that question's end it is not sent again.
@@ -323,13 +334,10 @@ impl Attempt {
             State::Saved {} | State::Sent {} | State::Accepted {}
         );
         let link = self.link.as_ref().filter(|_| waits)?;
-        if link.until().is_none_or(|u| u <= now) {
+        if self.sends_until().is_none_or(|u| u <= now) {
             return None;
         }
         let (digits, question) = (Digits::read(self.digits.as_ref()?)?, self.question());
-        if self.asks && question.as_ref().is_none_or(|q| q.until() <= now) {
-            return None;
-        }
         Envelope::connect(link, &self.by, &digits, question.as_ref()).ok()
     }
 
@@ -583,6 +591,15 @@ impl Attempts {
                 a.end(Over::Late);
                 any = true;
             }
+        }
+        self.unfinished(now) || any
+    }
+
+    /// Ends what was accepted and not done in its own time. At any moment: no answer that still
+    /// waits at the relay changes that.
+    pub fn unfinished(&mut self, now: OffsetDateTime) -> bool {
+        let mut any = false;
+        for a in &mut self.attempts {
             let connecting = matches!(a.state, State::Accepted {} | State::Announced { .. });
             if connecting && a.finish.is_none_or(|f| f <= now) {
                 a.end(Over::Unfinished);
