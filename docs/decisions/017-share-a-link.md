@@ -102,7 +102,7 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
   chat, not as sent: the inbox cannot know whether Sam pasted it.
 - The link gains two members, `project` and `from`, each 1 to 64 characters: what Sam called the project and themself. They are Sam's words, shown
   as such with control characters escaped, and decide nothing. `project` becomes Ana's name for the contact; she is asked only if
-  she already has that name.
+  she already has that name. For a further project of a contact she has, `project` names that share, and the contact keeps its name, on both sides.
 
 ### Connecting: four digits and the first question
 
@@ -168,6 +168,12 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
 - **One contact on the screens.** Sam sees the shares together under one name. Ana sees each project by its own name, and that both are from Sam. She makes no new account.
 - **A link for a contact who is already connected carries no invitation:** its `invite` member is the empty text, and it can only be used from the inbox that holds the first share. Without that inbox it stops before anything is
   registered; it never falls back to a new account. If a link with an invitation is used from an inbox that has an account on that relay, the invitation is not used, and Sam's inbox does not give it out again.
+- **For whom a link was made is kept from the start, apart from the name.** With each link Sam's inbox stores either "somebody new" or the contact it is for, with its relay, account, device and full key as pinned then. A name typed,
+  changed or freed later changes nothing about that. A link without an invitation needs exactly one active, linked contact whose four pins are the same: checked before the link is used, on both sides, and again in the commit.
+- **An account that is used again is never treated as one the link made.** This holds for both kinds of link when Ana's inbox has an account on that relay:
+  - before her yes, the screen says that she keeps the account she has;
+  - nothing is registered, so the states and the recovery of "Making the account" below do not apply; the attempt begins at the connect envelope;
+  - when the link is refused or ends, only this share is not made. The screen never offers to remove the inbox or to deactivate the account: the first share needs both.
 - **Who the contact is, is decided by account, device and full key, not by the typed name.** Only a claim that passes "Authentication first" below is looked at for this; any other gets silence and no notice.
   - **Sam typed a new, unused name, and the claim is from a contact already connected:** all of account, device and key are the same as pinned for exactly one contact. Before Sam types the digits, the screen says under which contact
     the share will go. It goes there in the commit of the match, where this is checked again. No contact that exists is renamed. If that contact already has a share of that project, or it is not clear which contact is meant, no
@@ -175,11 +181,15 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
   - **Sam typed the name of a contact, and account, device or key is another:** no digits are asked, nothing is connected, searched or answered, and there is no going on under another name. The link ends. Sam is told that this inbox did
     not connect that device or send it a reply, and to check with Ana on a number already known, also when the chat announced a change. A claim like that changes nothing about the shares Ana has. After that check, another
     account of Ana's gets a new share under a new name. **Changing the device or key of a contact needs a procedure of its own, which this version does not have;** no screen offers ending the contact as the way to do it.
+  - **Sam typed a new name, and the account is a contact's but its device or key is another:** the same as the last case. A known account never becomes a new contact.
+  - **A claim that does not fit ends only the link it came by.** That is not a change of the contact's pin: when Sam's inbox itself finds that the pinned device or key of a contact has changed, all shares of that contact stop.
   - **Ana's inbox** says that a link names the account of a contact only when the relay, account, device and key in it are the pinned ones, and checks that again when it connects. It never says that Sam made the link. The same account with
     another device or key: the link is not used.
 - **Ana's agent may ask only through the shares for which she turned that on;** a new share starts without.
-- **Ending one share ends only that one.** Ending the contact (`revoke`) ends all of its shares at once and names each; a changed key ends them all, too. When the ended contact is taken off the list (`retire`), its name is
-  free for a new link.
+- **Ending one share ends only that one.** Ending the contact (`revoke`) ends all of its shares at once and names each; a changed key ends them all, too. In the same commit it ends every link made for that contact and not used
+  yet, and every claim of the contact's that waits for its digits. When the ended contact is taken off the list (`retire`), its name is free for a new link; no link or claim from before comes back to life with the name.
+- **The connect states of layer 1 are per share,** never per contact: making the room, ready, connected and the end belong to one share. A contact can have one share connected and another connecting.
+- **Digits belong to one claim.** What Sam types is compared with the claim on the screen and no other; only that claim goes on or loses a try, also when two claims have the same four digits.
 - **Every record names its share by an ID of its own,** never by project or person: waiting questions, numbers, approvals, every send and its repeats, ends and the agent's permission.
 - **One project, one person, one share.** Sharing the same project with the same contact again is refused, with the lines to end it or make a new link.
 - **A contact paired by codes cannot also be shared with by link in this version**, and nothing is made or used to find that out:
@@ -229,9 +239,9 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
 Before this amendment a question that the inbox had taken in lived in memory only: closing the window lost it, and the asker was never told. A crash at the wrong moment lost it too, because the
 replay mark is written first, and in another file than the encrypted store. For a share that is a failure, so the order changes.
 
-**Taking in a question from a connected contact:**
+**Taking in a question from a connected contact,** on the share whose room it came through:
 1. decrypt it, and check it as today and as above, its replay mark included;
-2. in one commit in the encrypted store: the sealed question with its encryption session and message index, its question ID as known for that contact, its count against the day and the 40, and its
+2. in one commit in the encrypted store: the sealed question with its encryption session and message index, its question ID as known for that share, its count against the day and the 40, and its
    place among the waiting questions; flush;
 3. write the replay mark;
 4. only when 2 and 3 are done for everything in a sync answer, write the new sync position.
@@ -239,7 +249,7 @@ replay mark is written first, and in another file than the encrypted store. For 
 - **If any write fails, that sync stops there.** No later message is taken in, so no higher index can move the mark past a question that was not kept.
 - **After a crash, the store's record leads.** At the next start, before the relay is asked, the inbox repairs a missing mark from the record itself, and does not depend on the encryption library decrypting the
   message again. The relay's answer is then asked for from the old position.
-- **A repeat only repairs.** A question ID already known for that contact is not counted again, not shown again, and does not bring back a question that was answered, ended or deleted. The IDs are kept
+- **A repeat only repairs.** What is known, and what is repaired, is the pair of share and question ID, for the first question in a connect envelope too. A question ID already known for that share is not counted again, not shown again, and does not bring back a question that was answered, ended or deleted. The IDs are kept
   at least until the question's end and 30 days more.
 - This path is not enabled until crash tests with the real library, with several messages in one sync answer, have shown it.
 
@@ -317,10 +327,12 @@ the pull request that depends on it.
 - **Hard links:** a chosen file with a second name is named before the yes, also when the name was added while the file was read; choosing again leads back to the choice, with nothing
   shared and the staged copy gone; the count is the open source file's, not the copy's; with a count of 1 no screen says that all is well.
 - **Two shares for one person:** a question through one is never searched, counted, answered or shown under the other, also when both ask the same words or carry the same question ID, and across a restart; a file that only one
-  copy holds is never quoted through the other; the day's number and the 40 used up in one leave the other as it was; the digits of one link do not match for the other, and wrong tries count for their own link only; one
+  copy holds is never quoted through the other; the day's number and the 40 used up in one leave the other as it was; the digits typed for one claim go on or cost a try for that claim only, also when both have the same four digits; one share's room setup, ready and end leave the other's state as it was; one
   stopped, expired or altered: the other goes on; the contact ended or its key changed: both end, in one commit, each named, also when the program stops in the middle; after `retire` the name can be given to a new link, and nothing of the old shares comes with it; no second account, checked at the relay; a link without an invitation and no inbox for it: nothing registered; the same account, device and key under a new typed name: Sam told before the digits, then under its contact;
-  the same with a project that contact already has: no digits asked, nothing put anywhere; another account, another device and another key, each alone, under the typed name of a contact: no digits asked, not connected, the link ended, the first share untouched; the same three in a link for Ana's inbox: not used; a claim that fails authentication: no notice;
+  the same with a project that contact already has: no digits asked, nothing put anywhere; another account, another device and another key, each alone, under the typed name of a contact: no digits asked, not connected, the link ended, the first share untouched; the same account with another device or key under a new typed name: the same, and no new contact; a contact ended with a link not used and a claim waiting, then retired, then its name given again: the old link and claim get silence;
+  a link without an invitation when that contact has ended or is there twice: not used, not connected; the same three in a link for Ana's inbox: not used; a claim that fails authentication: no notice;
   the pin changed between the screen and the match: not connected; an agent allowed for one share: refused for the other.
+- **An account used again:** the second share refused, and expired before it was answered: the account logs in, the first share asks and is answered, no recovery state was written, and no screen or command suggested removing or deactivating anything; for a link with an invitation and one without.
 - **A contact paired by codes:** refused on Sam's side before a copy or a link exists, and on Ana's before anything is used, saved or sent; an envelope from such an account all the same: silence, the link still live.
 - **The question before the link is used:** Return, `n` or anything but `y` stops, with nothing used, saved or sent to the relay.
 - **Files:** a folder whose git settings name a program: it is not run; each never-offered name refused, also chosen by name; `ANSWERS.md`
@@ -709,8 +721,8 @@ effect. Its MAC would then carry that room's ID, in the encoding above.
 | owner, per link | live (secret held) | used (one atomic accept of one tuple); ended (`unlink`, `until` passed) |
 | owner, per link | used (secret and tuple held) | ended (`unlink`, grant expiry); an authenticated repeat from the same tuple resumes, one from another tuple is refused |
 | owner, per link | ended | the secret deleted; every envelope gets silence |
-| owner, per contact | connecting (room setup at create, invite, announce or ready) | connected (ready done); ended (with the link) |
-| owner, per contact | connected | ended (with the link) |
+| owner, per share | connecting (room setup at create, invite, announce or ready) | connected (ready done); ended (with the link) |
+| owner, per share | connected | ended (with the link) |
 | requester, per attempt | envelope sent | acknowledged (a verified accept); refused (a verified refusal); expired (`until` passed with no answer) |
 | requester, per attempt | acknowledged | connected (a verified announcement, the room joined, the owner's device seen); ended (the grant ends) |
 
@@ -1185,7 +1197,8 @@ done in this order:
 2. **Connect:** send the connect envelope (layer 1); the contact exists only when Sam's inbox
    accepts it.
 
-**Making the account: recovery state first.** Before anything is sent to the relay, her inbox
+**Making the account: recovery state first.** This part, its states, and what a failure leaves apply only when the link makes a new account; for an account Ana has already, see "A second project for the same person" in the
+amendment. Before anything is sent to the relay, her inbox
 writes and flushes, in the encrypted store: the account name it will register (random), the
 generated relay password, a fixed device ID and the invitation. Only then does it register.
 
@@ -1216,7 +1229,7 @@ What a failure leaves:
   which Sam's inbox accepts, or acknowledges again, only for that same tuple, until the link's
   `until`. Nothing else is sent meanwhile.
 - **Sam's inbox refuses** (the link was used by someone else, ended or expired): the contact
-  is not made; the account stays, unused; `remove` deletes her inbox for that relay and
+  is not made; the account this link made stays, unused; `remove` deletes her inbox for that relay and
   deactivates the account there.
 
 **Tests before the account code merges:**
