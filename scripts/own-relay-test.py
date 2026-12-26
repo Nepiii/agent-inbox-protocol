@@ -1622,6 +1622,10 @@ class Faults(unittest.TestCase):
             r.Manifest().own("paths", path)
             r.at(path).mkdir()
 
+        def link_without_a_kept_file(path):
+            r.at(path).unlink()
+            r.at(path).symlink_to(r.at(self.CADDY))
+
         def target_not_ours(path):
             m = r.Manifest()
             m.data["paths"].remove(path)
@@ -1635,6 +1639,8 @@ class Faults(unittest.TestCase):
                 ("second binary after good ones", [self.CFG, self.RELAY], unrecorded, self.CADDY + prev, "not recorded"),
                 ("dangling link", [self.CFG], link, self.RELAY + prev, "not a plain file"),
                 ("folder", [self.CFG], folder, self.CADDY + prev, "not a plain file"),
+                ("mode set again, nothing kept", [self.RELAY], target_not_ours, self.CFG, "not recorded"),
+                ("mode set again through a link", [self.RELAY], link_without_a_kept_file, self.CFG, "not a plain file"),
                 ("what it would replace", [self.CFG, self.RELAY], target_not_ours, self.RELAY, "not recorded")):
             with self.subTest(name):
                 self.unfinished_change(kept)
@@ -2226,18 +2232,18 @@ class RealFront(unittest.TestCase):
 
         class Conn(http.client.HTTPSConnection):
             def connect(self):
-                sock = socket.create_connection(("127.0.0.1", port), timeout=10)
-                self.sock = ctx.wrap_socket(sock, server_hostname="relay.test")
+                for attempt in range(50):  # the local certificate is made after the port opens
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+                    try:
+                        self.sock = ctx.wrap_socket(sock, server_hostname="relay.test")
+                        return
+                    except (ssl.SSLError, ConnectionResetError) as e:  # the handshake only, never a request
+                        sock.close()
+                        last = e
+                        time.sleep(0.2)
+                raise last
 
         def get(path, data=None, headers=None, method=None):
-            for attempt in range(50):  # the local certificate is made after the port opens
-                try:
-                    return once(path, data, headers, method)
-                except ssl.SSLError:
-                    time.sleep(0.2)
-            return once(path, data, headers, method)
-
-        def once(path, data=None, headers=None, method=None):
             c = Conn("relay.test", port)
             c.request(method or ("POST" if data is not None else "GET"), path, body=data,
                       headers={"Host": "relay.test", **(headers or {})})
