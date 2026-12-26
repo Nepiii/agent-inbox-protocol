@@ -129,7 +129,7 @@ impl Using {
             (None, account) => {
                 let made = match account {
                     Account::New(_) => format!(
-                        "To carry them you get an account on {}. It is made at the end, when you \
+                        "For this you get an account on {}. It is made at the end, when you \
                          have said yes to everything.",
                         relay_name(&link)
                     ),
@@ -139,8 +139,8 @@ impl Using {
                 };
                 format!(
                     "You can send one question along now. This version can't show its answer or \
-                     send more. {} can read it. {made} Your inbox encrypts the question before \
-                     sending it. The relay still sees which accounts write to each other, when, \
+                     send more. {} can read the question. {made} Your inbox encrypts it before \
+                     sending. The relay still sees which accounts write to each other, when, \
                      and how much.",
                     capital(&from)
                 )

@@ -65,8 +65,8 @@ pub fn not_connected(row: &Row) -> String {
         ),
         Over::Room => {
             return fit(&format!(
-                "{project} is not connected: the room for it is not one that {from} made for the \
-                 two of you alone, encrypted.{ended}\nCall {from} on a number you already had."
+                "{project} is not connected: its room is not an encrypted one that {from} made for \
+                 just the two of you.{ended}\nCall {from} on a number you already had."
             ))
         }
         Over::Stopped => format!("You gave up the link to {project}."),
