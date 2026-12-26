@@ -20,11 +20,14 @@ import calendar
 import contextlib
 import errno
 import fcntl
+import grp
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 import pty
+import pwd
 import re
 import secrets
 import select
@@ -76,11 +79,26 @@ UNITS = {
     "aip-relay.service": "/etc/systemd/system/aip-relay.service",
     "aip-relay-front.service": "/etc/systemd/system/aip-relay-front.service",
     "aip-relay-firewall.service": "/etc/systemd/system/aip-relay-firewall.service",
+    "aip-relay-guard.service": "/etc/systemd/system/aip-relay-guard.service",
 }
 JOURNAL_CONF = "/etc/systemd/journald@aip-relay.conf"
-USERS = ("aip-relay", "aip-relay-front")
+USERS = ("aip-relay", "aip-relay-front", "aip-relay-guard")
 NFT_TABLE = "aip_relay"
 BACKEND_PORT = 6167
+GUARD_PORT = 6168                       # the registration guard (scripts/relay-guard.py), loopback
+GUARD = "/var/lib/aip-relay/guard"      # the guard's state, its user only
+GUARD_SCRIPT = f"{LIB}/relay-guard.py"
+ACTIVATION = f"{ETC}/registration-activated"  # root's: the guard reads it and cannot write it
+ACTIVATION_OWNER = 0
+TEMP_DIRS = (f"{STATE}/.tmp", f"{LIB}/.tmp", f"{ETC}/.tmp")  # this command's temporary files, by disk
+ROLLBACKS = f"{STATE}/.rollback"        # the firewall's previous rules, while a change is unconfirmed
+CONFIRM_POST = tuple(f"/_matrix/client/{v}/{p}" for v in ("r0", "v3") for p in (  # relay-guard.py's AUTH_POST
+    "account/password", "account/deactivate", "account/3pid/add", "delete_devices",
+    "keys/device_signing/upload")) + (
+    "/_matrix/client/unstable/keys/device_signing/upload",
+    "/_matrix/client/v1/login/get_token",
+    "/_matrix/client/unstable/org.matrix.msc3882/login/get_token")
+RELAY_CGROUP = "/system.slice/aip-relay.service"  # the relay unit's own control group
 MARK_STOPPED = f"{STATE}/stopped"
 MARK_INCOMPLETE = f"{STATE}/incomplete"
 MANIFEST = f"{STATE}/owned.json"
@@ -186,11 +204,23 @@ def render_caddyfile(name: str, access: dict, internal_tls: bool = False) -> str
         f"{matcher}"
         "\t@media path /_matrix/media/* /_matrix/client/v1/media/*\n"
         "\t@client path /_matrix/client/*\n"
+        "\t@register path /_matrix/client/r0/register /_matrix/client/v3/register\n"
+        # An invitation is for registering only: what asks for a confirmation goes to the guard.
+        "\t@confirm {\n\t\tmethod POST\n\t\tpath " + " ".join(CONFIRM_POST) + "\n\t}\n"
+        "\t@delete {\n\t\tmethod DELETE\n\t\tpath /_matrix/client/*\n\t}\n"
+        "\t@registerlike path_regexp registerlike (?i)^/_matrix/client/.*register\n"
         "\t# route keeps this order (outside a route, Caddy sorts respond before reverse_proxy)\n"
         "\troute {\n"
         f"{gate}"
         "\t\trequest_body {\n\t\t\tmax_size 1MB\n\t\t}\n"
         "\t\trespond @media 404\n"
+        "\t\t# registration only through the guard (Decision 017): the relay's two exact routes,\n"
+        "\t\t# and anything else that looks like one, which the guard refuses\n"
+        f"\t\treverse_proxy @register 127.0.0.1:{GUARD_PORT}\n"
+        f"\t\treverse_proxy @registerlike 127.0.0.1:{GUARD_PORT}\n"
+        "\t\t# an invitation is for registering only: the guard refuses it anywhere else\n"
+        f"\t\treverse_proxy @confirm 127.0.0.1:{GUARD_PORT}\n"
+        f"\t\treverse_proxy @delete 127.0.0.1:{GUARD_PORT}\n"
         f"\t\treverse_proxy @client 127.0.0.1:{BACKEND_PORT}\n"
         "\t\trespond 404\n"
         "\t}\n"
@@ -279,6 +309,17 @@ def render_units(nft_bin: str) -> dict[str, str]:
             f"Environment=HOME={FRONT}\n"
             f"ReadWritePaths={FRONT}\n"
             "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n"
+            "Restart=on-failure\nRestartSec=5\n" + sandbox +
+            "\n[Install]\nWantedBy=multi-user.target\n"),
+        "aip-relay-guard.service": head + (
+            "[Unit]\nDescription=Agent Inbox relay's registration guard (Decision 017)\n"
+            "After=aip-relay.service aip-relay-firewall.service\n"
+            "Requires=aip-relay-firewall.service\n" + guard +
+            "\n[Service]\nUser=aip-relay-guard\nGroup=aip-relay-guard\n"
+            f"ExecStart=/usr/bin/python3 -I {GUARD_SCRIPT} --listen 127.0.0.1:{GUARD_PORT} "
+            f"--backend 127.0.0.1:{BACKEND_PORT} --state {GUARD} --unit aip-relay.service "
+            f"--activation {ACTIVATION} --cgroup {RELAY_CGROUP}\n"
+            f"ReadWritePaths={GUARD}\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
             "Restart=on-failure\nRestartSec=5\n" + sandbox +
             "\n[Install]\nWantedBy=multi-user.target\n"),
         "aip-relay-firewall.service": head + (
@@ -446,7 +487,7 @@ class Host:
             os.close(fd)
 
 
-SERVICES = ("aip-relay-front.service", "aip-relay.service")
+SERVICES = ("aip-relay-front.service", "aip-relay-guard.service", "aip-relay.service")
 
 
 def console_argv() -> list[str]:
@@ -523,13 +564,41 @@ def owned_or_absent(manifest: "Manifest", path: str) -> None:
                    f"listed in {MANIFEST}, for teardown)")
 
 
+def temp_folder(target: Path) -> Path:
+    """Where a temporary copy for `target` is made: this command's own folder for them on the same
+    disk (TEMP_DIRS: recorded before it is made, and emptied or removed whole, so that a copy left
+    by a killed command is known to be ours). Before that folder exists: beside the target."""
+    for base, folder in ((at(LIB), TEMP_DIRS[1]), (at("/etc"), TEMP_DIRS[2]), (at(STATE), TEMP_DIRS[0])):
+        own = at(folder)
+        if target.is_relative_to(base) and own.is_dir() and not own.is_symlink() \
+                and own.stat().st_dev == target.parent.stat().st_dev:
+            return own
+    return target.parent
+
+
+def staging_folder() -> Path:
+    own = at(TEMP_DIRS[0])
+    return Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=own if own.is_dir() else at(STATE)))
+
+
+def empty_temp_folders(manifest: "Manifest") -> None:
+    """Before an install: what a killed command left in the folders for temporary files."""
+    for folder in TEMP_DIRS:
+        p = at(folder)
+        if manifest.owns("paths", folder) and p.is_dir() and not p.is_symlink():
+            for item in p.iterdir():
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+
+
 def install_binary(src: Path, dest: Path) -> None:
-    """Copy a staged binary into place: a fresh, exclusively created temporary file in the
-    destination's own folder (so no existing path is written through, and the final rename
-    stays on one file system), the program mode, synced, then one rename. On failure the
-    temporary file is removed; a crash can leave only a random-named file inside the command's
-    own folder, which teardown removes with it."""
-    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
+    """Copy a staged binary into place: a fresh, exclusively created temporary file on the same
+    file system (so no existing path is written through, and the final rename is one step), the
+    program mode, synced, then one rename. On failure the temporary file is removed; a crash can
+    leave it only in the folder for temporary files, which install empties and teardown removes."""
+    fd, tmp = tempfile.mkstemp(dir=temp_folder(dest), prefix=f".{dest.name}.")
     try:
         with open(src, "rb") as source:
             while True:
@@ -559,11 +628,11 @@ def install_binary(src: Path, dest: Path) -> None:
 
 def write_file(path: str, content: str | bytes, mode: int, owner: str | None = None,
                group: str | None = None) -> None:
-    """Atomic: a temporary file beside it, synced, then one rename."""
+    """Atomic: a temporary file on the same disk, synced, then one rename."""
     target = at(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode() if isinstance(content, str) else content
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    fd, tmp = tempfile.mkstemp(dir=temp_folder(target), prefix=f".{target.name}.")
     try:
         os.fchmod(fd, mode)
         if (owner or group) and os.geteuid() == 0:  # main() refuses non-root; tests run unprivileged
@@ -848,7 +917,13 @@ def status(host: Host, quiet: bool = False) -> bool:
           else f"an unfinished change: the relay stays down until install or rollback ({MARK_INCOMPLETE})")
     if stopped():
         check(True, "stopped (by stop): only start brings it back")
-    for unit in ("aip-relay.service", "aip-relay-front.service"):
+    old = before_the_guard()
+    if old:
+        check(False, "this relay was installed before the registration guard: run install from this clone "
+                     "(until then it runs on as it was)")
+    for unit in ("aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service"):
+        if old and unit == "aip-relay-guard.service":
+            continue
         active = host.systemctl("is-active", unit, check=False).stdout.strip()
         want = "inactive" if stopped() or incomplete() else "active"
         check(active == want, f"{unit}: {active}" + ("" if active == want else f" (expected {want})"))
@@ -872,6 +947,18 @@ def status(host: Host, quiet: bool = False) -> bool:
     for path, digest in sorted(m.items()):
         got = sha256_file(at(path)) if at(path).exists() else "missing"
         check(got == digest, f"{path}: {'as committed' if got == digest else 'changed since install'}")
+    if not old:
+        check(not activation_unlisted(), "activation: " + ("not made by registration-activate: remove "
+              f"{ACTIVATION}" if activation_unlisted() else "as recorded"))
+        gstate = guard_state()
+        check(gstate in ("open", "not activated"), "registration guard: " + {
+            "open": "open (one registration at a time)",
+            "quarantine": "QUARANTINED: an exchange's outcome is unknown; run registration-reopen",
+            "inflight": "an exchange is in flight (or was, when it stopped)",
+            "not initialized": "its state is missing: registration stays closed; run registration-reopen",
+            "not activated": "registration fenced: protected registration is not activated "
+                             "(registration-activate); invitations are blocked",
+        }.get(gstate, gstate))
     mode = a["mode"]
     check(True, f"access: {mode}" + (f" ({', '.join(a['allow'])})" if mode == "restricted" else
                                      " (any address can reach the relay over HTTPS)"))
@@ -880,14 +967,15 @@ def status(host: Host, quiet: bool = False) -> bool:
         invites = read_json(INVITES, {"entries": [], "at": None})
         open_now = [e for e in invites["entries"] if usable(e)]
         if reg == "off":
-            check(True, "registration: off")
+            check(True, f"registration: {registration_now(False)}")
         elif reg == "on":
             if open_now:
-                check(True, f"registration: on, {len(open_now)} invitation(s) unused when last "
+                check(True, f"registration: {registration_now(True)}, {len(open_now)} invitation(s) unused when last "
                             f"listed ({invites['at']}); run invites for current uses")
             else:
-                check(True, "registration: on, no usable invitation, but the static token still "
-                            "permits registration until it is turned off: run invites or uninvite")
+                check(True, f"registration: {registration_now(True)}, no usable invitation" + (
+                    "" if guard_closure() else ", but the static token still permits registration "
+                    "until it is turned off: run invites or uninvite"))
         else:
             check(False, f"registration: the relay did not answer ({reg})")
         check(backend_federation_closed(), "federation: closed")
@@ -898,8 +986,12 @@ def status(host: Host, quiet: bool = False) -> bool:
                                               " (normal while restricted, until Let's Encrypt can reach 443)"))
         else:
             check(state == "valid", line + ("" if state == "valid" else " (the relay is open: FAIL)"))
+        ident_ok, ident_lines = live_identity(host)
+        check(True, "live identity (for links): " + ("proven" if ident_ok else "NOT proven, links stay closed")
+              + "; " + "; ".join(ident_lines))
         live = at(f"{ETC}/Caddyfile").read_text() if at(f"{ETC}/Caddyfile").exists() else ""
-        check(live == render_caddyfile(a["name"], a),
+        check(old or live == render_caddyfile(a["name"], a),
+              "front: as its own version wrote it" if old else
               "front enforces the stored access mode" if live == render_caddyfile(a["name"], a)
               else "front does NOT match the stored access mode")
     usage = shutil.disk_usage(at(DATA) if at(DATA).exists() else at("/"))
@@ -912,6 +1004,9 @@ def status(host: Host, quiet: bool = False) -> bool:
         for good, line in results:
             say(f"status: {'ok  ' if good else 'FAIL'} {line}")
         say("status: ok" if ok else "status: FAILED")
+    elif not ok:  # a quiet check still names what failed: after a stop it can no longer be seen
+        for line in (line for good, line in results if not good):
+            say(f"status: FAIL {line}")
     return ok
 
 
@@ -932,6 +1027,62 @@ def dir_size(p: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def activated() -> bool:
+    """Protected registration is activated: the activation file is root's own regular file,
+    writable by no one else (as relay-guard.py checks it)."""
+    import stat as _stat
+    try:
+        st = os.lstat(at(ACTIVATION))
+    except OSError:
+        return False
+    return _stat.S_ISREG(st.st_mode) and st.st_uid == ACTIVATION_OWNER and not st.st_mode & 0o022
+
+
+def activation_unlisted() -> bool:
+    """The activation file is there, but registration-activate did not record making it."""
+    return os.path.lexists(at(ACTIVATION)) and not Manifest().owns("paths", ACTIVATION)
+
+
+def guard_state() -> str:
+    """'open', 'quarantine', 'inflight', 'not initialized' or 'not activated': the guard's own
+    reading, in the guard's own order."""
+    try:
+        if not at(f"{GUARD}/initialized").is_file():
+            return "not initialized"
+        if not activated():
+            return "not activated"
+        if os.path.lexists(at(f"{GUARD}/quarantine")):
+            return "quarantine"
+        if os.path.lexists(at(f"{GUARD}/inflight")):
+            return "inflight"
+        return "open"
+    except OSError:
+        return "unreadable"
+
+
+def guard_closure() -> str | None:
+    """Why nobody can register now, whatever the relay's own setting says; None if the guard lets
+    registrations through (or this relay is from before the guard)."""
+    if before_the_guard():
+        return None
+    return {
+        "open": None,
+        "not activated": "not activated yet: registration-activate opens it",
+        "quarantine": "quarantined: registration-reopen, once you have read what it says",
+        "inflight": "a registration is in progress, or was cut off: look again in a few minutes",
+        "not initialized": "its state is missing: registration-reopen",
+    }.get(guard_state(), "its state cannot be read")
+
+
+def registration_now(on: bool) -> str:
+    """Registration as people meet it, then the relay's own setting behind the guard."""
+    why = guard_closure()
+    setting = "on" if on else "off"
+    if why:
+        return f"CLOSED by the guard, nobody can register ({why}). The relay's own setting behind it is {setting}"
+    return setting
 
 
 def backend(path: str, body: bytes | None = None, timeout: float = 5) -> tuple[int, dict]:
@@ -1025,9 +1176,12 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
     problems = []
     if at(STATE).exists() and not at(MANIFEST).exists():
         problems.append(f"{STATE} exists without this command's manifest")
-    for path in (DATA, FRONT, LIB, ETC, JOURNAL_CONF, *UNITS.values(),
+    for path in (DATA, FRONT, GUARD, LIB, ETC, *TEMP_DIRS, ROLLBACKS, ACTIVATION, JOURNAL_CONF, *UNITS.values(),
                  f"{ETC}/relay.toml", f"{ETC}/Caddyfile", f"{ETC}/firewall.nft",
-                 f"{LIB}/tuwunel", f"{LIB}/caddy"):
+                 f"{LIB}/tuwunel", f"{LIB}/caddy", GUARD_SCRIPT,
+                 *(f"{path}.prev" for path in (f"{ETC}/relay.toml", f"{ETC}/Caddyfile", f"{ETC}/firewall.nft",
+                                               f"{LIB}/tuwunel", f"{LIB}/caddy", GUARD_SCRIPT, JOURNAL_CONF,
+                                               *UNITS.values()))):
         if (at(path).exists() or at(path).is_symlink()) and not manifest.owns("paths", path):
             problems.append(f"{path} exists and is not this command's")
     for user in USERS:
@@ -1045,7 +1199,7 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
         raise Stop("refused, nothing changed:\n  " + "\n  ".join(problems))
 
 
-PREREQUISITES = {"nft": "nftables", "zstd": "zstd", "curl": "curl", "git": "git"}
+PREREQUISITES = {"nft": "nftables", "zstd": "zstd", "curl": "curl", "git": "git", "python3": "python3"}
 
 
 def check_prerequisites() -> None:
@@ -1168,8 +1322,10 @@ def ensure_state(manifest: Manifest) -> None:
 
 def ensure_dirs(manifest: Manifest) -> None:
     for path, mode, owner in ((STATE, 0o711, "root"), (DATA, 0o700, "aip-relay"),
-                              (FRONT, 0o700, "aip-relay-front"), (LIB, 0o755, "root"),
-                              (ETC, 0o755, "root")):
+                              (FRONT, 0o700, "aip-relay-front"), (GUARD, 0o700, "aip-relay-guard"),
+                              (LIB, 0o755, "root"), (ETC, 0o755, "root"),
+                              (TEMP_DIRS[0], 0o711, "root"), (TEMP_DIRS[1], 0o700, "root"),
+                              (TEMP_DIRS[2], 0o700, "root"), (ROLLBACKS, 0o700, "root")):
         p = at(path)
         if p.exists() or p.is_symlink():
             if not manifest.owns("paths", path):
@@ -1181,6 +1337,41 @@ def ensure_dirs(manifest: Manifest) -> None:
         os.chmod(p, mode)
         if os.geteuid() == 0:
             shutil.chown(p, owner, owner if owner != "root" else "root")
+    init_guard_state(manifest)
+
+
+def init_guard_state(manifest: Manifest) -> None:
+    """The guard's state is initialized once, when this command first makes it. Afterwards a
+    missing 'initialized' is missing expected state: registration stays closed until
+    registration-reopen proves the relay quiet (never recreated here)."""
+    if manifest.data.get("guard_initialized"):
+        return
+    write_guard_file("initialized", b"1\n")
+    manifest.data["guard_initialized"] = True
+    manifest.save()
+
+
+def write_guard_file(name: str, data: bytes) -> None:
+    path = at(f"{GUARD}/{name}")
+    tmp = path.with_name(name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.geteuid() == 0:
+        shutil.chown(tmp, "aip-relay-guard", "aip-relay-guard")
+    os.replace(tmp, path)
+    sync_dir(at(GUARD))
+
+
+def sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 FILE_MODES = {  # path -> (mode, owner, group): what install writes, and what rollback restores
@@ -1188,8 +1379,14 @@ FILE_MODES = {  # path -> (mode, owner, group): what install writes, and what ro
     f"{ETC}/Caddyfile": (0o644, "root", "root"),
     f"{ETC}/firewall.nft": (0o600, "root", "root"),
     JOURNAL_CONF: (0o644, "root", "root"),
+    GUARD_SCRIPT: (0o644, "root", "root"),
     **{path: (0o644, "root", "root") for path in UNITS.values()},
 }
+
+
+def guard_program() -> str:
+    """The guard, as this clone holds it (checked by the clone's own check, check_clone)."""
+    return (Path(__file__).resolve().parent / "relay-guard.py").read_text()
 
 
 def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], nft_bin: str) -> dict:
@@ -1199,6 +1396,7 @@ def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], 
         f"{ETC}/Caddyfile": (render_caddyfile(name, access), 0o644, "root", "root"),
         f"{ETC}/firewall.nft": (render_nft(ssh_from), 0o600, "root", "root"),
         JOURNAL_CONF: (render_journal_conf(), 0o644, "root", "root"),
+        GUARD_SCRIPT: (guard_program(), 0o644, "root", "root"),
     }
     for unit, content in render_units(nft_bin).items():
         files[UNITS[unit]] = (content, 0o644, "root", "root")
@@ -1310,7 +1508,7 @@ def apply_firewall(host: Host, files: dict, stage: Path) -> None:
         f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n"
     nonce = secrets.token_hex(8)
     unit = f"aip-relay-fw-rollback-{nonce}"
-    keep = f"{STATE}/firewall-rollback-{nonce}.nft"
+    keep = f"{ROLLBACKS if at(ROLLBACKS).is_dir() else STATE}/firewall-rollback-{nonce}.nft"
     write_file(keep, rollback, 0o600)
     host.run(["systemd-run", "--unit", unit, "--on-active", f"{CONFIRM_SECONDS}s",
               "--timer-property=AccuracySec=1s", nft, "-f", str(at(keep))])
@@ -1377,12 +1575,71 @@ def confirm_firewall(nonce: str) -> None:
     say("confirmed: a new SSH connection reached the server through the new firewall")
 
 
+def keep_previous(manifest: Manifest, path: str) -> None:
+    """Keep what is at `path` as `path`.prev for rollback: whole or not at all. The copy gets its
+    name only once it is complete and synced, so a command killed meanwhile leaves no half of one."""
+    prev = at(path + ".prev")
+    owned_or_absent(manifest, path + ".prev")
+    manifest.own("paths", path + ".prev")
+    fd, tmp = tempfile.mkstemp(dir=temp_folder(prev), prefix=f".{prev.name}.")
+    try:
+        with open(at(path), "rb") as src, os.fdopen(fd, "wb") as dst:
+            st = os.fstat(src.fileno())
+            shutil.copyfileobj(src, dst, 1 << 20)
+            dst.flush()
+            os.fchmod(dst.fileno(), st.st_mode & 0o7777)
+            if os.geteuid() == 0:
+                os.fchown(dst.fileno(), st.st_uid, st.st_gid)
+            os.fsync(dst.fileno())
+        os.replace(tmp, prev)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def forget_previous(manifest: Manifest, prev: str) -> None:
+    """Once a kept file is gone its name is nobody's: a later file there is not this command's."""
+    if manifest.owns("paths", prev):
+        manifest.data["paths"].remove(prev)
+        manifest.save()
+
+
+def files_to_restore(manifest: Manifest) -> list[str]:
+    """Every file rollback would put back, all checked before anything is stopped or replaced: the
+    kept file and what it replaces must be recorded as this command's, and plain files."""
+    paths = [p for p in manifest.data["committed"] if p != f"{ETC}/Caddyfile"]  # the front is rendered
+    paths += [p for p in (f"{LIB}/tuwunel", f"{LIB}/caddy") if p not in paths]
+    restore = [p for p in paths if os.path.lexists(at(p + ".prev"))]
+    problems = []
+    for path in [*(p + ".prev" for p in restore), *restore, f"{ETC}/Caddyfile"]:
+        if not os.path.lexists(at(path)):
+            continue
+        if not manifest.owns("paths", path):
+            problems.append(f"{path} is not recorded as this command's")
+        elif at(path).is_symlink() or not at(path).is_file():
+            problems.append(f"{path} is not a plain file")
+    if problems:
+        raise Stop("rollback refused, nothing was changed:\n  " + "\n  ".join(problems)
+                   + "\nLook at each one and move it elsewhere, then run rollback again")
+    return restore
+
+
+def drop_older_files(manifest: Manifest) -> None:
+    """Before a new change, with the last one committed: what it kept for rollback is of no more
+    use, and must not be mixed into the rollback of this one."""
+    if not incomplete():
+        for path in [p for p in manifest.data["paths"] if p.endswith(".prev")]:
+            at(path).unlink(missing_ok=True)
+            forget_previous(manifest, path)
+
+
 def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries: bool,
              access: dict | None = None) -> None:
     """Mark, prove stopped, swap (owned paths only), commit, start, check live (Decision 008)."""
     files = {k: v for k, v in files.items() if not k.startswith("_")}
     for path in files:
         owned_or_absent(manifest, path)
+    drop_older_files(manifest)
     marker(MARK_INCOMPLETE, True)
     stop_services(host)
     stop_stray_consoles(host)  # before any binary is replaced, while they still read as they are
@@ -1390,19 +1647,14 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
         if not at(path).exists():
             manifest.own("paths", path)
         elif at(path).read_bytes() != content.encode():
-            manifest.own("paths", path + ".prev")
-            shutil.copy2(at(path), at(path + ".prev"))
-            st = os.stat(at(path))
-            if os.geteuid() == 0:
-                os.chown(at(path + ".prev"), st.st_uid, st.st_gid)
+            keep_previous(manifest, path)
         write_file(path, content, mode, owner, group)
     if binaries:
         for b in ("tuwunel", "caddy"):
             dest = f"{LIB}/{b}"
             owned_or_absent(manifest, dest)
             if at(dest).exists():
-                manifest.own("paths", dest + ".prev")
-                shutil.copy2(at(dest), at(dest + ".prev"))
+                keep_previous(manifest, dest)
             else:
                 manifest.own("paths", dest)
             install_binary(stage / b, at(dest))
@@ -1420,14 +1672,28 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
     commit_and_start(host)
 
 
+def before_the_guard() -> bool:
+    """This server's relay was installed by a version without the registration guard."""
+    return at(MANIFEST).exists() and not at(UNITS["aip-relay-guard.service"]).exists()
+
+
+def require_guard() -> None:
+    """Before the first change of anything that restarts the relay: a restart needs the guard."""
+    if before_the_guard():
+        raise Stop("this relay was installed before the registration guard: run install from this clone "
+                   "first (it keeps the accounts and the access mode). The relay was left as it is: "
+                   "nothing was changed")
+
+
 def commit_and_start(host: Host) -> None:
     stop_stray_consoles(host)  # before the commit: nothing may hold the database
     marker(MARK_INCOMPLETE, False)
     if stopped():
         say("the change is committed; the relay stays stopped (run start to start it)")
         return
-    host.systemctl("enable", "aip-relay.service", "aip-relay-front.service")
-    host.systemctl("start", "aip-relay.service", "aip-relay-front.service")
+    units = tuple(reversed(SERVICES))  # the relay, the guard, then the front
+    host.systemctl("enable", *units)
+    host.systemctl("start", *units)
     for _ in range(30):
         if backend_registration() in ("on", "off"):
             break
@@ -1438,6 +1704,44 @@ def commit_and_start(host: Host) -> None:
         status(host)
         raise Stop("the started relay failed its checks: both are stopped again, and stay down "
                    "until install or rollback")
+
+
+SERVER_NAME_RE = re.compile(r'^server_name = "([^"\\]*)"$', re.M)
+
+
+def installed_identity() -> dict:
+    """The relay's name as the installed files hold it, read only: relay.toml's server_name
+    (the name the relay's data was made under), the Caddyfile's site address and access.json.
+    Missing files are None; a relay.toml whose server_name line is not ours is a stop."""
+    found = {"data": at(DATA).is_dir() and any(at(DATA).iterdir()), "relay": None, "front": None,
+             "access": (read_json(ACCESS, None) or {}).get("name")}
+    conf = at(f"{ETC}/relay.toml")
+    if conf.exists():
+        names = SERVER_NAME_RE.findall(conf.read_text())
+        if len(names) != 1:
+            raise Stop(f"{ETC}/relay.toml has no single server_name line as install writes it: "
+                       "nothing was changed; check it by hand")
+        found["relay"] = names[0]
+    front = at(f"{ETC}/Caddyfile")
+    if front.exists():
+        sites = re.findall(r"^(\S+):443 \{$", front.read_text(), re.M)
+        found["front"] = sites[0] if len(sites) == 1 else "?"
+    return found
+
+
+def check_identity(name: str) -> None:
+    """Refuse, before any change, to install over relay data made under another name, or over
+    installed files that disagree on the name: the store is never renamed or wiped to fit."""
+    found = installed_identity()
+    named = {k: v for k, v in found.items() if k != "data" and v is not None}
+    if found["data"] and "relay" not in named:
+        raise Stop(f"relay data is in {DATA} but no {ETC}/relay.toml names it: nothing was changed. "
+                   "Restore relay.toml, or teardown first if the data is not wanted")
+    other = sorted({f"{k} {v!r}" for k, v in named.items() if v != name})
+    if other:
+        raise Stop(f"this server's relay is installed under another name ({', '.join(other)}), "
+                   f"not {name!r}: nothing was changed. Its data stays under its own name; "
+                   "teardown first to change it")
 
 
 def install(host: Host, args) -> None:
@@ -1459,6 +1763,7 @@ def install(host: Host, args) -> None:
             if access["mode"] == "open":
                 raise Stop("the relay is open: use restrict --allow-from to restrict it")
             access["allow"] = parse_addresses(args.allow_from, "--allow-from")
+    check_identity(name)
     check_prerequisites()
     check_conflicts(host, manifest)
     addresses = check_name_resolves(name)
@@ -1466,12 +1771,12 @@ def install(host: Host, args) -> None:
     say(f"installing at clone {head}: https://{name} ({', '.join(addresses)}), access {access['mode']}")
     with Lock():
         ensure_state(manifest)
-        for old in at(STATE).glob("aip-relay-stage-*"):  # left by a run killed mid-way
-            if old.is_dir() and not old.is_symlink():
-                shutil.rmtree(old)
         ensure_users(host, manifest)
         ensure_dirs(manifest)
-        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        empty_temp_folders(manifest)
+        for path in unlisted(manifest):
+            say(f"install: left as it is, not recorded as this command's: {path}")
+        stage = staging_folder()
         try:
             stage_binaries(stage, arch)
             invites = read_json(INVITES, {"entries": []})
@@ -1498,8 +1803,9 @@ def set_access(host: Host, access: dict) -> None:
     with Lock():
         if incomplete():
             raise Stop("an unfinished change: run install or rollback first")
+        require_guard()
         content = render_caddyfile(access["name"], access)
-        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        stage = staging_folder()
         try:
             os.chmod(stage, 0o755)
             (stage / "Caddyfile").write_text(content)
@@ -1550,6 +1856,7 @@ def cmd_start(host: Host) -> None:
     with Lock():
         if incomplete():
             raise Stop("an unfinished change: run install or rollback first")
+        require_guard()
         marker(MARK_STOPPED, False)
         commit_and_start(host)
     say("start: the relay is running")
@@ -1558,32 +1865,27 @@ def cmd_start(host: Host) -> None:
 def cmd_rollback(host: Host) -> None:
     """Back to the previous files, with the front re-rendered from the stored access mode and
     everything validated offline before the commit."""
-    manifest = Manifest()
     with Lock():
+        manifest = Manifest()
         if not incomplete():
             raise Stop("nothing to roll back: no unfinished change")
+        require_guard()
+        restore = files_to_restore(manifest)
         stop_services(host)
         stop_stray_consoles(host)
         a = access_state()
-        restored = []
-        for path in list(manifest.data["committed"]):
-            prev = at(path + ".prev")
-            if prev.exists() and path != f"{ETC}/Caddyfile":
-                os.replace(prev, at(path))
-                restored.append(path)
+        for path in restore:
+            os.replace(at(path + ".prev"), at(path))
+            forget_previous(manifest, path + ".prev")
+        for path in manifest.data["committed"]:
             if path in FILE_MODES and at(path).exists():  # the owner a .prev copy may have lost
                 mode, owner, group = FILE_MODES[path]
                 os.chmod(at(path), mode)
                 if os.geteuid() == 0:
                     shutil.chown(at(path), owner, group)
-        for b in ("tuwunel", "caddy"):
-            prev = at(f"{LIB}/{b}.prev")
-            if prev.exists():
-                os.replace(prev, at(f"{LIB}/{b}"))
-                restored.append(f"{LIB}/{b}")
         # The front always follows the stored mode, never an older file.
         write_file(f"{ETC}/Caddyfile", render_caddyfile(a["name"], a), 0o644, "root", "root")
-        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        stage = staging_folder()
         try:
             os.chmod(stage, 0o755)
             shutil.copy2(at(f"{ETC}/Caddyfile"), stage / "Caddyfile")
@@ -1598,7 +1900,7 @@ def cmd_rollback(host: Host) -> None:
                 manifest.data["committed"][path] = sha256_file(at(path))
         manifest.save()
         host.systemctl("daemon-reload")
-        say("rollback: restored " + (", ".join(restored) or "nothing older") + "; the front follows "
+        say("rollback: restored " + (", ".join(restore) or "nothing older") + "; the front follows "
             f"the stored mode ({a['mode']})")
         commit_and_start(host)
 
@@ -1609,15 +1911,21 @@ class AdminOp:
     """One admin operation (Decision 008): lock, mark, stop; private console runs while down;
     then commit and start. Any failure inside leaves the mark, so the relay stays down."""
 
-    def __init__(self, host: Host):
+    def __init__(self, host: Host, precheck=None):
         self.host = host
+        self.precheck = precheck  # under the lock, before the first change; its text stops it
 
     def __enter__(self):
         self.lock = Lock().__enter__()
         if incomplete():
             self.lock.__exit__(None, None, None)
             raise Stop("an unfinished change: run install or rollback first")
+        why = self.precheck() if self.precheck else None
+        if why:
+            self.lock.__exit__(None, None, None)
+            raise Stop(why)
         try:
+            require_guard()
             marker(MARK_INCOMPLETE, True)
             stop_services(self.host)
             stop_stray_consoles(self.host)
@@ -1672,12 +1980,112 @@ def record_invites(entries: list[dict]) -> list[dict]:
     return kept
 
 
+def invitations_blocked() -> str | None:
+    """Why invitations may not be issued, or None. The expected mode comes from root's own
+    manifest: once this command has installed the guard, registration is fenced until activated,
+    and an installed guard whose state is missing stays closed. No invitation is issued then."""
+    try:
+        manifest = json.loads(at(MANIFEST).read_text())
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("committed"), dict):
+            raise ValueError
+    except (OSError, ValueError):
+        return ("this server has no readable record of its install: whether registration is "
+                "guarded is unknown, so nothing was issued and nothing was changed")
+    if not manifest.get("guard_initialized"):
+        committed, units = manifest["committed"], manifest.get("units") or []
+        guard_signs = (GUARD_SCRIPT in committed or "aip-relay-guard.service" in units
+                       or "aip-relay-guard" in (manifest.get("users") or [])
+                       or GUARD in (manifest.get("paths") or []) or os.path.lexists(at(GUARD)))
+        if guard_signs:
+            return ("this server's install record and its guard disagree: whether registration is "
+                    "guarded is unknown, so nothing was issued and nothing was changed")
+        legacy = ({f"{ETC}/relay.toml", f"{ETC}/Caddyfile"} <= set(committed)
+                  and {"aip-relay.service", "aip-relay-front.service"} <= set(units))
+        if not legacy:
+            return ("this server's install record is incomplete: whether registration is guarded "
+                    "is unknown, so nothing was issued and nothing was changed")
+        return None  # positively a complete relay from before the guard: unchanged
+    if not at(f"{GUARD}/initialized").is_file():
+        return ("the registration guard's state is missing: registration stays closed "
+                "(registration-reopen): nothing was issued and nothing was changed")
+    if activation_unlisted():
+        return (f"{ACTIVATION} exists and was not made by registration-activate: nothing was issued "
+                "and nothing was changed")
+    if not activated():
+        return ("registration is fenced until protected registration is activated "
+                "(registration-activate): nothing was issued and nothing was changed")
+    if os.path.lexists(at(f"{GUARD}/quarantine")):
+        return ("registration is quarantined (registration-reopen): nothing was issued and nothing "
+                "was changed")
+    return None
+
+
+def guard_refuses_a_token_elsewhere() -> bool:
+    """Asked live: the running guard refuses a registration token sent as a confirmation. The
+    request names no account and no real token, so nothing could come of it either way."""
+    body = json.dumps({"devices": [], "auth": {"type": "m.login.registration_token",
+                                               "token": "synthetic-check", "session": "check"}}).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", GUARD_PORT, timeout=10)
+    try:
+        conn.request("POST", CONFIRM_POST[3], body=body, headers={"Content-Type": "application/json"})
+        answer = conn.getresponse()
+        return answer.status == 403 and b"not accepted by this relay" in answer.read(4096)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def cmd_registration_activate(host: Host, confirm=input) -> None:
+    """The explicit transition to guarded registration: from here on, invitations can be made and
+    used. Only when everything the guard depends on is shown live; otherwise nothing changes."""
+    with Lock():
+        if incomplete() or stopped():
+            raise Stop("the relay is not running as installed: run install, rollback or start first")
+        require_guard()
+        if activation_unlisted():
+            raise Stop(f"{ACTIVATION} exists and was not made by registration-activate: remove it first. "
+                       "Nothing was changed")
+        state = guard_state()
+        if state == "open":
+            say("registration-activate: already activated; nothing was changed")
+            return
+        if state != "not activated" or any(os.path.lexists(at(f"{GUARD}/{n}")) for n in ("quarantine", "inflight")):
+            raise Stop("the guard has an unsettled state: run registration-reopen first. Registration "
+                       "stays fenced; nothing was changed")
+        listed = read_json(INVITES, {"entries": [], "at": None})
+        n = len([e for e in listed["entries"] if usable(e)])
+        say("registration-activate: an invitation made earlier, unused and not expired, becomes usable again, "
+            "with the same expiry and number of uses")
+        say(f"registration-activate: {n} such invitation{'' if n == 1 else 's'} when last listed "
+            f"({listed['at'] + ' UTC' if listed['at'] else 'never'}). To see them now, run invites; to cancel "
+            "one, uninvite <handle>. Both work before this step")
+        if confirm("Type activate to go on: ").strip() != "activate":
+            raise Stop("not confirmed: registration stays fenced; nothing was changed")
+        proven, lines = live_identity(host)
+        if not proven:
+            raise Stop("not everything is proven live (" + "; ".join(line for line in lines if "NOT proven" in line
+                       or "names" in line) + "): registration stays fenced; nothing was changed")
+        if not status(host, quiet=True):
+            raise Stop("status has a failed check: registration stays fenced; nothing was changed")
+        if not guard_refuses_a_token_elsewhere():
+            raise Stop("the running guard does not refuse a registration token outside registration: "
+                       "registration stays fenced; nothing was changed")
+        Manifest().own("paths", ACTIVATION)
+        write_file(ACTIVATION, "protected registration, activated by own-relay.py\n", 0o644, "root", "root")
+        sync_dir(at(ETC))
+        if guard_state() != "open":
+            at(ACTIVATION).unlink(missing_ok=True)
+            raise Stop("the activation did not take: registration stays fenced")
+        say("registration-activate: done; invitations can be made (invite) and used, one registration at a time")
+
+
 def cmd_invite(host: Host, days: int) -> None:
     if not sys.stdout.isatty():
         raise Stop("invite shows the token once, on a terminal only: run it at a terminal")
     if not 1 <= days <= 30:
         raise Stop("--days is 1 to 30")
-    with AdminOp(host) as op:
+    with AdminOp(host, precheck=invitations_blocked) as op:
         out = op.console([f"token issue --once --max-age {days}d", "token list"])
         m = ISSUED_RE.search(re.sub(r"\s*\n\s*", " ", out[0]))
         if not m:
@@ -1774,6 +2182,8 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
         raise Stop(f"--batch is 2 to {MOST_IN_BATCH}")
     if not 1 <= days <= 30:
         raise Stop("--days is 1 to 30")
+    if why := invitations_blocked():
+        raise Stop(why)
     name = name_of()
     print(f"This makes {count} invitations for new accounts on {name}.\n"
           "The relay stops while they are made, usually for less than a minute.", flush=True)
@@ -1787,7 +2197,7 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
         return
     run = BatchRun(count, days)
     try:
-        with AdminOp(host) as op:
+        with AdminOp(host, precheck=invitations_blocked) as op:
             op.talk(run)
             if run.tokens is not None:
                 record_invites(limited(run.tokens))
@@ -1869,9 +2279,10 @@ def cmd_invites(host: Host) -> None:
     if tokens is None:
         raise Stop(NOT_READ)
     for e in kept:
-        state = "usable" if usable(e) else "used or expired"
+        state = ("used or expired" if not usable(e) else "usable" if not guard_closure()
+                 else "unused, and not usable while registration is closed")
         say(f"invites: {e['handle']}  used {e['uses']}/{e['max']}  expires {e['expires']} UTC  ({state})")
-    say(f"invites: registration {'on' if on else 'off'}")
+    say(f"invites: registration {registration_now(on)}")
 
 
 def cmd_uninvite(host: Host, wanted: str) -> None:
@@ -1900,7 +2311,7 @@ def cmd_uninvite(host: Host, wanted: str) -> None:
         raise Stop(f"{wanted}: the relay {answer}, and that could not be checked:\n{NOT_READ}. See it with:\n{SEE}")
     if token in left:
         raise Stop(f"{wanted} was NOT cancelled: the relay still lists it")
-    say(f"uninvite: {wanted} revoked; registration {'on' if on else 'off'}")
+    say(f"uninvite: {wanted} revoked; registration {registration_now(on)}")
 
 
 ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+")
@@ -1930,10 +2341,305 @@ def cmd_disable(host: Host, account: str) -> None:
 
 # ---------------------------------------------------------------- teardown
 
-WHOLE_DIRS = (DATA, FRONT)  # the only folders removed with everything in them
+WHOLE_DIRS = (DATA, FRONT, GUARD, *TEMP_DIRS, ROLLBACKS)  # the only folders removed with everything in them
 
 STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE,
                f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
+
+
+def unit_props(host: Host, unit: str) -> dict:
+    out = host.systemctl("show", "-p", "ActiveState", "-p", "InvocationID", "-p", "MainPID",
+                         "-p", "ControlGroup", "-p", "KillMode", unit, check=False).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def relay_gone(host: Host, cgroup: str) -> tuple[bool, str]:
+    """The relay's unit is inactive and the control group its last invocation ran in is gone or
+    holds no process at any depth (the kernel's own 'populated 0', descendants included). The
+    control group must be known from before the stop; anything unknown or unreadable is a 'no'."""
+    props = unit_props(host, "aip-relay.service")
+    if props.get("ActiveState") not in ("inactive", "failed"):
+        return False, f"aip-relay.service is {props.get('ActiveState') or 'unreadable'}"
+    if not cgroup.startswith("/"):
+        return False, "the relay's control group was not known before the stop"
+    folder = at(f"/sys/fs/cgroup{cgroup}")
+    try:
+        if not folder.exists():
+            return True, "stopped; its control group is gone"
+        events = (folder / "cgroup.events").read_text()
+    except OSError as exc:
+        return False, f"{cgroup} unreadable ({exc.__class__.__name__})"
+    if re.search(r"^populated 0$", events, re.M):
+        return True, "stopped; no process left in its control group, descendants included"
+    return False, f"processes remain in {cgroup}"
+
+
+def relay_live_identity(host: Host) -> tuple[bool, str, str | None]:
+    """The running relay is the pinned binary, started by its unit with the committed
+    configuration, migrations on (so its database refuses another server name), and healthy.
+    Returns (ok, why, invocation ID). Read from the live process, not only from files."""
+    props = unit_props(host, "aip-relay.service")
+    if props.get("ActiveState") != "active" or not props.get("InvocationID"):
+        return False, f"aip-relay.service is {props.get('ActiveState') or 'unreadable'}", None
+    try:
+        pid = int(props.get("MainPID", "0"))
+        exe = os.readlink(at(f"/proc/{pid}/exe"))
+        cmdline = at(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except (ValueError, OSError) as exc:
+        return False, f"the relay's process is unreadable ({exc.__class__.__name__})", None
+    arch = os.uname().machine
+    if exe != str(at(f"{LIB}/tuwunel")) or sha256_file(at(f"{LIB}/tuwunel")) != RELAY_PINS[arch][2]:
+        return False, "the running relay is not the pinned build", None
+    if cmdline != [f"{LIB}/tuwunel".encode(), b"-c", f"{ETC}/relay.toml".encode()]:
+        return False, "the running relay was not started with the installed configuration", None
+    conf = at(f"{ETC}/relay.toml")
+    committed = Manifest().data.get("committed", {}).get(f"{ETC}/relay.toml")
+    if not conf.exists() or sha256_file(conf) != committed:
+        return False, "relay.toml is not as committed", None
+    if not loaded_this_generation(pid, f"{ETC}/relay.toml"):
+        return False, "relay.toml changed after the relay started: not the generation it runs", None
+    if re.search(r"^\s*database_migrations\s*=", conf.read_text(), re.M):
+        return False, "relay.toml sets database_migrations: the database's name check may be off", None
+    try:
+        code, _ = backend("/_matrix/client/versions")
+    except OSError:
+        code = 0
+    if code != 200:
+        return False, f"the relay does not answer ({code})", None
+    return True, "the pinned relay, as committed, answering", props["InvocationID"]
+
+
+def process_started(pid: int) -> float | None:
+    """When a process started (seconds since the epoch), from the kernel's own records."""
+    try:
+        stat = at(f"/proc/{pid}/stat").read_text()
+        fields = stat[stat.rindex(")") + 2:].split()
+        ticks = int(fields[19])  # starttime, field 22 of proc(5)
+        boot = int(re.search(r"^btime (\d+)$", at("/proc/stat").read_text(), re.M).group(1))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def loaded_this_generation(pid: int, path: str) -> bool:
+    """The process started after the file last changed: whatever it read from it, at start or
+    on a reload, is the file's current content (which the callers check against the commit)."""
+    started = process_started(pid)
+    try:
+        changed = os.stat(at(path)).st_ctime
+    except OSError:
+        return False
+    return started is not None and changed < started
+
+
+def front_live_identity(host: Host, name: str) -> tuple[bool, str]:
+    """The running front is the pinned Caddy, started by its unit with the committed Caddyfile,
+    serving exactly this name, with a certificate valid for it. Read from the live process and
+    the live TLS answer, not only from files."""
+    props = unit_props(host, "aip-relay-front.service")
+    if props.get("ActiveState") != "active":
+        return False, f"aip-relay-front.service is {props.get('ActiveState') or 'unreadable'}"
+    try:
+        pid = int(props.get("MainPID", "0"))
+        exe = os.readlink(at(f"/proc/{pid}/exe"))
+        cmdline = at(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except (ValueError, OSError) as exc:
+        return False, f"the front's process is unreadable ({exc.__class__.__name__})"
+    arch = os.uname().machine
+    if exe != str(at(f"{LIB}/caddy")) or sha256_file(at(f"{LIB}/caddy")) != CADDY_PINS[arch][2]:
+        return False, "the running front is not the pinned build"
+    want = [f"{LIB}/caddy", "run", "--config", f"{ETC}/Caddyfile", "--adapter", "caddyfile"]
+    if cmdline != [w.encode() for w in want]:
+        return False, "the running front was not started with the installed Caddyfile"
+    front = at(f"{ETC}/Caddyfile")
+    committed = Manifest().data.get("committed", {}).get(f"{ETC}/Caddyfile")
+    if not front.exists() or sha256_file(front) != committed:
+        return False, "the Caddyfile is not as committed"
+    if not loaded_this_generation(pid, f"{ETC}/Caddyfile"):
+        return False, "the Caddyfile changed after the front started: not the generation it serves"
+    sites = re.findall(r"^(\S+):443 \{$", front.read_text(), re.M)
+    if sites != [name]:
+        return False, f"the front serves {sites or 'no site'}, not {name}"
+    state, line = certificate(name)
+    if state != "valid":
+        return False, line
+    return True, f"the pinned front, as committed, serving https://{name} ({line})"
+
+
+def guard_live_identity(host: Host) -> tuple[bool, str]:
+    """The running guard is the committed relay-guard.py, started by its unit as rendered, and
+    started after the program last changed."""
+    props = unit_props(host, "aip-relay-guard.service")
+    if props.get("ActiveState") != "active":
+        return False, f"aip-relay-guard.service is {props.get('ActiveState') or 'unreadable'}"
+    try:
+        pid = int(props.get("MainPID", "0"))
+        cmdline = at(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except (ValueError, OSError) as exc:
+        return False, f"the guard's process is unreadable ({exc.__class__.__name__})"
+    want = ["/usr/bin/python3", "-I", GUARD_SCRIPT, "--listen", f"127.0.0.1:{GUARD_PORT}", "--backend",
+            f"127.0.0.1:{BACKEND_PORT}", "--state", GUARD, "--unit", "aip-relay.service",
+            "--activation", ACTIVATION, "--cgroup", RELAY_CGROUP]
+    if cmdline != [w.encode() for w in want]:
+        return False, "the running guard was not started as its unit is written"
+    committed = Manifest().data.get("committed", {}).get(GUARD_SCRIPT)
+    if not at(GUARD_SCRIPT).exists() or sha256_file(at(GUARD_SCRIPT)) != committed:
+        return False, "relay-guard.py is not as committed"
+    if not loaded_this_generation(pid, GUARD_SCRIPT):
+        return False, "relay-guard.py changed after the guard started"
+    return True, "the committed guard, as its unit starts it"
+
+
+def live_identity(host: Host) -> tuple[bool, list[str]]:
+    """The relay's identity as running, for anything that depends on it (links, 017): the
+    recorded name, the relay's server_name (enforced by its database at start, migrations on),
+    and the front's served host agree, each read live. Any doubt is a 'no'."""
+    try:
+        name = access_state()["name"]
+    except (Stop, KeyError) as exc:
+        return False, [f"no recorded name ({exc})"]
+    lines, ok = [], True
+    found = installed_identity()
+    if found["relay"] != name:
+        ok = False
+        lines.append(f"relay.toml names {found['relay']!r}, not {name!r}")
+    relay_ok, why, _inv = relay_live_identity(host)
+    ok &= relay_ok
+    lines.append(("relay: " if relay_ok else "relay NOT proven: ") + why)
+    front_ok, why = front_live_identity(host, name)
+    ok &= front_ok
+    lines.append(("front: " if front_ok else "front NOT proven: ") + why)
+    guard_ok, why = guard_live_identity(host)
+    ok &= guard_ok
+    lines.append(("guard: " if guard_ok else "guard NOT proven: ") + why)
+    return ok, lines
+
+
+def unsettled_records() -> tuple[set, list[str]]:
+    """Every record of an exchange whose outcome is unknown (the quarantine and a standalone
+    in-flight record), read under the guard's boundary. Returns the invocations they name, and
+    the problems: a record that cannot be read, or is not one the guard writes for the relay
+    unit's own group, is a problem (the guard has never written one without a group)."""
+    invocations, problems = set(), []
+    import stat as _stat
+    for name in ("quarantine", "inflight"):
+        path = at(f"{GUARD}/{name}")
+        if not os.path.lexists(path):  # as the guard itself judges presence
+            continue
+        try:
+            if not _stat.S_ISREG(os.lstat(path).st_mode):
+                problems.append(f"{name}: not a regular file")
+                continue
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            problems.append(f"{name}: unreadable")
+            continue
+        record = data.get("inflight") if name == "quarantine" and isinstance(data, dict) else data
+        if not (isinstance(record, dict) and isinstance(record.get("invocation"), str)
+                and re.fullmatch(r"[0-9a-f]{32}", record["invocation"])
+                and record.get("cgroup") == RELAY_CGROUP):
+            problems.append(f"{name}: not a record of the relay unit's own group")
+            continue
+        invocations.add(record["invocation"])
+    return invocations, problems
+
+
+class GuardBoundary:
+    """The guard's own serialization boundary (relay-guard.py takes the same flock for each
+    registration): while held, no registration reaches the relay."""
+
+    def __enter__(self):
+        self.fd = os.open(at(f"{GUARD}/boundary.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        if os.geteuid() == 0:
+            os.fchown(self.fd, pwd.getpwnam("aip-relay-guard").pw_uid, grp.getgrnam("aip-relay-guard").gr_gid)
+        deadline = time.monotonic() + GUARD_WAIT
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(self.fd)
+                    raise Stop("a registration exchange is still in progress: try again shortly")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+GUARD_WAIT = 300  # above the guard's absolute exchange bound (250 s)
+RELAY_PROOF_SECONDS = 30  # for the restarted relay to be proven
+
+
+def cmd_registration_reopen(host: Host) -> None:
+    """Reopen registration after a quarantine, or when the guard's state is missing: only when
+    the relay invocation that may still be working is shown gone and a new one is shown to be
+    the pinned relay as committed. Nothing is replayed: a settled request may already have made
+    its account."""
+    with Lock():
+        if incomplete() or stopped():
+            raise Stop("the relay is not running as installed: run install, rollback or start first")
+        require_guard()
+        state = guard_state()
+        if state == "unreadable":
+            raise Stop(f"{GUARD} is unreadable: registration stays closed")
+        needed = [n for n in ("quarantine", "inflight") if os.path.lexists(at(f"{GUARD}/{n}"))]
+        if not at(f"{GUARD}/initialized").is_file():
+            needed.append("not initialized")
+        if not needed:
+            say(f"registration-reopen: nothing to reopen (the guard is {state}; activation is "
+                "registration-activate's, never this command's)")
+            return
+        state = ", ".join(needed)
+        with GuardBoundary():
+            say(f"registration-reopen: the guard is {state}; restarting the relay to end any exchange")
+            before = unit_props(host, "aip-relay.service")
+            old, cgroup = before.get("InvocationID", ""), before.get("ControlGroup", "")
+            if before.get("ActiveState") == "active" and not (old and cgroup):
+                raise Stop("the running relay's invocation or control group is unknown: registration stays closed")
+            if before.get("KillMode") != "control-group":
+                raise Stop("the relay's unit does not stop its whole control group (KillMode): "
+                           "registration stays closed")
+            if cgroup and cgroup != RELAY_CGROUP:
+                raise Stop(f"the relay runs in {cgroup}, not its unit's own group: registration stays closed")
+            unsettled, problems = unsettled_records()
+            if problems:
+                raise Stop("the record of the unsettled exchange cannot be verified ("
+                           + "; ".join(problems) + "): registration stays closed")
+            cgroup = RELAY_CGROUP  # every invocation of the unit runs here: its emptiness covers the unsettled one
+            known = ({old} | unsettled) - {"", None}
+            host.systemctl("stop", "aip-relay.service", check=False)
+            gone, why = relay_gone(host, cgroup or "?")
+            if not gone:
+                raise Stop(f"could not prove the relay stopped ({why}): registration stays closed")
+            host.systemctl("start", "aip-relay.service", check=False)
+            ok, why = False, "not started"
+            for _ in range(RELAY_PROOF_SECONDS):
+                first = unit_props(host, "aip-relay.service")
+                ok, why, inv = relay_live_identity(host)
+                then = unit_props(host, "aip-relay.service")
+                if ok and inv in known:
+                    ok, why = False, "the running invocation is not a new one"
+                if ok and not (first.get("InvocationID") == inv == then.get("InvocationID")
+                               and first.get("MainPID") == then.get("MainPID")):
+                    ok, why = False, "the relay changed during the check"
+                if ok:
+                    break
+                time.sleep(1)
+            if not ok:
+                raise Stop(f"the restarted relay is not proven ({why}): registration stays closed")
+            for name in ("inflight", "quarantine"):
+                if os.path.lexists(at(f"{GUARD}/{name}")):
+                    os.unlink(at(f"{GUARD}/{name}"))
+            if not at(f"{GUARD}/initialized").is_file():
+                write_guard_file("initialized", b"1\n")
+            sync_dir(at(GUARD))
+        if activated():
+            say("registration-reopen: done; the relay was restarted and registration is open again "
+                "(nothing was replayed: check accounts for any made before the stop)")
+        else:
+            say("registration-reopen: recovered; the relay was restarted, and registration stays "
+                "fenced: protected registration is not activated (nothing was replayed)")
 
 
 def teardown(host: Host, confirm=input) -> bool:
@@ -1949,6 +2655,16 @@ def teardown(host: Host, confirm=input) -> bool:
         if typed.strip() != a["name"]:
             raise Stop("not torn down: the name typed did not match")
         return _teardown_locked(host, manifest)
+
+
+def unlisted(manifest: Manifest) -> list[str]:
+    """What is in this command's folders and is not recorded as its own. Never removed: a name
+    that looks like one of ours is no proof."""
+    known = {*manifest.data["paths"], *STATE_FILES}
+    pending = read_json(f"{STATE}/firewall-pending", None) or {}
+    known.add(pending.get("rollback_file"))
+    return [f"{folder}/{item.name}" for folder in (STATE, LIB, ETC) if at(folder).is_dir()
+            for item in sorted(at(folder).iterdir()) if f"{folder}/{item.name}" not in known]
 
 
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
@@ -1981,6 +2697,8 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     left = []
     kept = []
     for path in sorted(manifest.data["paths"], key=len, reverse=True):
+        if path == STATE:
+            continue  # last, below: its own records are still in it
         p = at(path)
         try:
             if p.is_dir() and not p.is_symlink():
@@ -1994,7 +2712,7 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
                         if any(f"{path}/{n}" in left for n in inside):
                             left.append(path)  # one of its own entries failed: retried with it
                             continue
-                        kept.append(f"{path} (holds what this command did not make: {', '.join(inside)})")
+                        kept.append(f"{path} (holds what is not recorded as this command's: {', '.join(inside)})")
                         continue
                     p.rmdir()
             elif p.exists() or p.is_symlink():
@@ -2023,23 +2741,24 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     for k in kept:
         say(f"teardown: kept {k}")
     if failed:
-        manifest.data.update(paths=left, users=left_users)
+        manifest.data.update(paths=[*left, STATE], users=left_users)
         at(STATE).mkdir(parents=True, exist_ok=True)
         manifest.save()
         for f in failed:
             say(f"teardown: NOT removed: {f}")
         say(f"teardown: partial; what is left is listed in {MANIFEST}: run teardown again")
         return False
+    if pending and pending.get("rollback_file") and Path(pending["rollback_file"]).parent == Path(STATE):
+        at(pending["rollback_file"]).unlink(missing_ok=True)  # named by this command's own record
     for path in STATE_FILES:
         at(path).unlink(missing_ok=True)
-    for f in at(STATE).glob("firewall-rollback-*.nft") if at(STATE).exists() else []:
-        f.unlink()
     try:
         if at(STATE).exists():
             at(STATE).rmdir()
             removed.append(STATE)
     except OSError:
-        say(f"teardown: {STATE} holds files this command did not make; they were left")
+        say(f"teardown: kept {STATE} (holds what is not recorded as this command's: "
+            + ", ".join(sorted(x.name for x in at(STATE).iterdir())) + ")")
     say(f"teardown: {LOCK} stays (an empty lock file in /run, gone at the next reboot)")
     say("teardown: not removed here, and yours to remove at the provider: the server, its disks, "
         "snapshots and backups, its reserved address, the DNS record, and the provider's own logs. "
@@ -2068,7 +2787,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("accounts")
     d = sub.add_parser("disable")
     d.add_argument("account")
-    for name in ("stop", "start", "rollback", "status", "teardown"):
+    for name in ("stop", "start", "rollback", "status", "teardown", "registration-reopen", "registration-activate"):
         sub.add_parser(name)
     c = sub.add_parser("confirm-firewall")
     c.add_argument("nonce")
@@ -2106,6 +2825,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if status(host) else 1
         elif args.cmd == "teardown":
             return 0 if teardown(host) else 1
+        elif args.cmd == "registration-reopen":
+            cmd_registration_reopen(host)
+        elif args.cmd == "registration-activate":
+            cmd_registration_activate(host)
         elif args.cmd == "confirm-firewall":
             confirm_firewall(args.nonce)
     except Stop as exc:
