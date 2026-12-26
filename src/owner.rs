@@ -210,6 +210,8 @@ pub struct Peer {
     pub state: &'static str,
     /// The day the pairing was made (UTC, year-month-day), if it was recorded.
     pub paired_on: Option<String>,
+    /// For a contact a link made: the projects shared with them now.
+    pub projects: Option<Vec<String>>,
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while

@@ -396,7 +396,7 @@ impl<T: Transport> Agent<T> {
             let known = self.state.pairings.values().any(|p| {
                 p.linked.as_ref().is_some_and(|l| !l.ended) && p.pin.user_id == contact.who.user
             });
-            self.add_linked(&contact, share.id(), room)?;
+            self.add_linked(&contact, share, room)?;
             self.link_news.push(LinkNews::Connected {
                 project: share.project().to_owned(),
                 name: contact.name,
@@ -497,7 +497,7 @@ impl<T: Transport> Agent<T> {
     }
 
     /// Unlike a pairing by codes, a person may have several of these: one room for each share.
-    fn add_linked(&mut self, who: &Contact, share: &str, room: &str) -> Result<(), AgentError> {
+    fn add_linked(&mut self, who: &Contact, share: &Share, room: &str) -> Result<(), AgentError> {
         self.state.counter += 1;
         let id = format!("pairing-{:04}", self.state.counter);
         self.state.pairings.insert(
@@ -514,7 +514,8 @@ impl<T: Transport> Agent<T> {
                 awaiting_peer: false,
                 paired_on: Some(today()),
                 linked: Some(Linked {
-                    share: share.to_owned(),
+                    share: share.id().to_owned(),
+                    project: share.project().to_owned(),
                     relay: who.relay.clone(),
                     ended: false,
                 }),

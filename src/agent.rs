@@ -2055,6 +2055,16 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
+    /// What is shared now with a contact a link made; none for another.
+    fn shared_with(&self, with: &Pairing) -> Option<Vec<String>> {
+        with.linked.as_ref()?;
+        let same = self.same_person(&with.id);
+        let live = |p: &&Pairing| same.contains(&p.id) && p.state == PairingState::Active;
+        let all = self.state.pairings.values().filter(live);
+        let project = |p: &Pairing| p.linked.as_ref().map(|l| l.project.clone());
+        Some(all.filter_map(project).collect())
+    }
+
     /// The pairings with the same person that links made, this one among them. For a pairing
     /// by codes, itself alone.
     fn same_person(&self, pairing_id: &str) -> Vec<String> {
@@ -3860,6 +3870,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 paired_on: p.paired_on.clone(),
+                projects: self.shared_with(p),
                 state: match p.state {
                     PairingState::Revoked if p.linked.as_ref().is_some_and(|l| !l.ended) => {
                         "nothing-shared"

@@ -542,6 +542,8 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
     assert_eq!(sam.agent.pairing_room("pairing-0001"), Some(&*first));
     assert_eq!(sam.agent.pairing_room("pairing-0002"), Some(&*second));
 
+    let both = vec!["payments-api".to_owned(), "design-notes".to_owned()];
+    assert_eq!(Channel::peers(&sam.agent)[0].projects, Some(both));
     // Another name is the name in both, and in the list of what is shared.
     let named = Channel::name_pairing(&mut sam.agent, "pairing-0002", "anna").await;
     named.unwrap();
@@ -634,6 +636,7 @@ async fn a_contact_whose_only_share_was_stopped_gets_the_next_project() {
     assert_eq!(state, Some(&agent_inbox::pairing::PairingState::Revoked));
     let peers = Channel::peers(&sam.agent);
     assert_eq!(peers[0].state, "nothing-shared");
+    assert_eq!(peers[0].projects, Some(Vec::new()));
     assert!(sam.agent.retire("pairing-0001").is_err(), "still a contact");
     let _ = Channel::link_news(&mut sam.agent);
 

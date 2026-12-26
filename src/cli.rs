@@ -5375,6 +5375,15 @@ struct Message {
     example: Option<crate::share::message::Example>,
 }
 
+/// How a contact a link made stands in the list of contacts. `projects`: what is shared with
+/// them now.
+fn standing(projects: &[String]) -> String {
+    match projects {
+        [] => "linked, nothing shared now".to_owned(),
+        some => format!("linked, shares {}", some.join(", ")),
+    }
+}
+
 /// Why a link is over that ended without the owner.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn lost_text(row: &crate::share::acts::Row) -> String {
@@ -7830,9 +7839,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         Some(name) => format!("{name}: {id}"),
                         None => format!("{id} (no name yet: rename {id} <name>)"),
                     };
-                    let state = match peer.state {
-                        "nothing-shared" => "linked, nothing shared now",
-                        state => state,
+                    let state = match (&peer.projects, peer.state) {
+                        (Some(projects), "active" | "nothing-shared") => {
+                            standing(projects)
+                        }
+                        (_, state) => state.to_owned(),
                     };
                     self.say(format!("{name}, {} ({state})", inert(&peer.user_id)));
                 }
@@ -10348,6 +10359,7 @@ mod tests {
     fn terminal(input: &'static str) -> Terminal<&'static [u8], Vec<u8>> {
         let mut t = Terminal::new(input.as_bytes(), Vec::new());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: None,
             user_id: "@bob:relay.test".into(),
@@ -10815,6 +10827,7 @@ mod tests {
     fn the_opening_says_who_may_ask() {
         let mut t = Terminal::new(&b""[..], Vec::new());
         let peer = |id: &str, name: &str, state: &'static str| Peer {
+            projects: None,
             pairing_id: id.into(),
             name: Some(name.into()),
             user_id: "@synthetic:relay.test".into(),
@@ -11240,6 +11253,7 @@ mod tests {
         }]));
         assert!(matches!(t.next().await, Some(Command::Peers)));
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: None,
             user_id: "@synthetic-peer-account:relay.example".into(),
@@ -12414,6 +12428,7 @@ mod tests {
         let out = Shared::default();
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12476,6 +12491,7 @@ mod tests {
         let out = Shared::default();
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12541,6 +12557,7 @@ mod tests {
         let out = Shared::default();
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12637,6 +12654,7 @@ mod tests {
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![
             Peer {
+                projects: None,
                 pairing_id: "pairing-0001".into(),
                 name: Some("ana".into()),
                 user_id: "@ana:relay.test".into(),
@@ -12644,6 +12662,7 @@ mod tests {
                 paired_on: Some("2026-12-11".into()),
             },
             Peer {
+                projects: None,
                 pairing_id: "pairing-0002".into(),
                 name: None,
                 user_id: "@bo:relay.test".into(),
@@ -12816,6 +12835,7 @@ mod tests {
         );
         let mut t = Terminal::new(input, Broken);
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("bob".into()),
             user_id: "@bob:relay.test".into(),
@@ -12955,6 +12975,7 @@ mod tests {
         );
         t.prompt = true;
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12989,6 +13010,7 @@ mod tests {
         let key = ItemKey::new("pairing-0001", "req-0001");
         let mut t = Terminal::new(&b""[..], Vec::new());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -13582,6 +13604,7 @@ mod tests {
         // Several: counted, and each contact named once.
         let mut t = named("quit\nn\n", "ana");
         t.contacts.push(Peer {
+            projects: None,
             pairing_id: "pairing-0002".into(),
             name: Some("sam".into()),
             user_id: "@sam:relay.test".into(),
@@ -14041,6 +14064,7 @@ mod tests {
             "@sam:relay.example.org",
         );
         t.contacts = vec![crate::owner::Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("coded".into()),
             user_id: "@synthetic:relay.example.org".into(),
@@ -14789,6 +14813,7 @@ mod tests {
     #[test]
     fn the_opening_names_contacts_and_says_how_to_name_the_rest() {
         let peer = |id: &str, name: Option<&str>| Peer {
+            projects: None,
             pairing_id: id.into(),
             name: name.map(Into::into),
             user_id: "@synthetic:relay.test".into(),
@@ -15403,6 +15428,7 @@ approve 1
         assert!(!inert("mark\u{61c}here").contains('\u{61c}'));
         let mut t = terminal("");
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: None,
             user_id: "@x\u{1b}[2J:relay.test".into(),

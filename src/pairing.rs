@@ -110,6 +110,8 @@ pub struct Pairing {
 pub struct Linked {
     /// The share's own ID.
     pub share: String,
+    /// What the owner called the project.
+    pub project: String,
     /// The relay the link named: the pin holds for an account there.
     pub relay: String,
     /// The contact was ended, and not only this share. Until then the person stays a contact,

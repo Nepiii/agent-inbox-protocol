@@ -252,7 +252,7 @@ pub fn changed(name: &str, projects: &[String], listed: bool) -> String {
              then share again, as with someone new."
         )
     } else {
-        String::new()
+        format!("\nIf it really is {name}'s new device, share again, as with someone new.")
     };
     fit(&format!(
         "{name}'s device or key is not the one you connected. Ended with it: {}.\nWhat {name} \
@@ -461,6 +461,22 @@ mod tests {
         assert!(text.find("Call ana").unwrap() < text.find("  stop").unwrap());
         let text = misfit(about, &Misfit::Theirs("ben".into()), &has);
         assert!(text.find("call ana").unwrap() < text.find("new link").unwrap());
+    }
+
+    #[test]
+    fn a_changed_device_always_leaves_a_way_on() {
+        let has = ["payments-api".to_owned()];
+        let listed = changed("ana", &has, true);
+        assert!(listed.contains("\n  retire ana\n"), "{listed}");
+        let gone = changed("ana", &has, false);
+        assert!(
+            !gone.contains("retire"),
+            "nobody is there to retire: {gone}"
+        );
+        assert!(
+            gone.ends_with("share again, as with someone new."),
+            "{gone}"
+        );
     }
 
     #[test]
