@@ -15,6 +15,7 @@
 //! - [`record`]: what is shared, with whom and until when, and the unused invitations.
 //! - [`snapshot`]: reading that copy, every byte checked against its manifest.
 //! - [`talk`]: the questions before a share, up to the yes.
+//! - [`using`]: the questions to the person who was sent a link, up to the yes.
 //! - [`words`]: what the window says after each act.
 //! - [`search`]: plain words over the copy. No model, no network, no other program.
 //!
@@ -39,6 +40,7 @@ pub mod search;
 pub mod setup;
 pub mod snapshot;
 pub mod talk;
+pub mod using;
 pub mod words;
 
 pub use choose::{Choice, Why};
