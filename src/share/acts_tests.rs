@@ -131,7 +131,8 @@ fn one_word_is_enough_until_two_people_have_the_project() {
     assert_eq!(p.copies(), 1);
     // One again: its name is not needed.
     let done = p.act(&mut shares, new_link(None), now());
-    assert!(matches!(done, Done::Link { row, .. } if row.whom == "bo"));
+    let left = Some(shares.guests_left(now()).0);
+    assert!(matches!(done, Done::Link { row, left: l, .. } if row.whom == "bo" && l == left));
     let done = p.act(&mut shares, stop("Api", None), now());
     assert!(matches!(done, Done::Stopped { still, .. } if still.is_empty()));
     let done = p.act(&mut shares, stop("api", None), now());

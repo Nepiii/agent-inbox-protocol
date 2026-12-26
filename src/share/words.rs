@@ -24,10 +24,18 @@ pub fn done(done: &Done) -> String {
             }
             text
         }
-        Done::Link { row, link, again } => {
+        Done::Link {
+            row,
+            link,
+            again,
+            left,
+        } => {
             let old = if *again {
+                let used = left.map_or(String::new(), |n| {
+                    format!("This used one more invitation. {n} left.\n")
+                });
                 format!(
-                    "The old link for {} no longer works. Send this new one.\n",
+                    "The old link for {} no longer works. Send this new one.\n{used}",
                     row.whom
                 )
             } else {
@@ -61,9 +69,11 @@ pub fn done(done: &Done) -> String {
                 rows.first().map(|r| r.project.as_str()).unwrap_or_default(),
                 rows.len()
             );
+            let wide = rows.iter().map(|r| r.whom.chars().count()).max();
+            let wide = wide.unwrap_or_default();
             for row in rows {
                 text.push_str(&format!(
-                    "  {command} {} {}    {}\n",
+                    "  {command} {} {:<wide$}    {}\n",
                     row.project,
                     row.whom,
                     state(row)
@@ -251,7 +261,7 @@ mod tests {
                     rows: live,
                     link: false,
                 },
-                "  stop payments-api bo    link not used yet, until 17 March",
+                "  stop payments-api ana    connected, until 17 March\n  stop payments-api bo     link not",
             ),
             (
                 Done::Stopped {

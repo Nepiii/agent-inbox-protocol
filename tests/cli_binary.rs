@@ -2903,6 +2903,7 @@ fn a_project_is_shared_in_an_open_session() {
     at = r.wait_for(at, "People you share with see:  Sam R").1;
     r.type_line("new link payments-api");
     at = r.wait_for(at, "The old link for ana no longer works.").1;
+    at = r.wait_for(at, "This used one more invitation. 98 left.").1;
     at = r.wait_for(at, "If they paste the line anywhere else").1;
     let second = link(&r.text());
     assert!(second.len() == 1 && second != first);

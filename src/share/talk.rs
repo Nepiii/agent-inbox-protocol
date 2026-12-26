@@ -491,7 +491,7 @@ impl Talk {
              Over time that could be all of {their} text.\n  \
              {whom} will see: {project}, shared by {from}\n\
              Who decides\n  you: nothing is sent until you have read it and said yes\n\
-             Which version\n  a copy made now. Your later edits stay out until you update it\n\
+             Which version\n  a copy made now. Your later edits are not in it\n\
              Until when\n  {until}, or any moment before:\n  stop {project} {whom}\n\n\
              Share only material you have permission to publish. Nothing confidential yet.\n\
              Share it? [y = yes / Return = no] "
@@ -529,7 +529,7 @@ fn refusal(e: &StageError) -> (bool, String) {
 
 fn reason(why: Why) -> &'static str {
     match why {
-        Why::Hidden => "hidden files never are",
+        Why::Hidden => "hidden files are never shared",
         Why::SecretName => "its name looks like that of a secret",
         Why::OddName => "its name is not plain text",
         Why::Link => "it is a link to another file",

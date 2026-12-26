@@ -4443,7 +4443,9 @@ pub(crate) async fn ended_shares<T: crate::transport::Transport>(agent: &Agent<T
             text.lines().map(str::to_owned).collect()
         }
         Ok(_) => Vec::new(),
-        Err(_) => vec!["What you share can't be read now, so nobody can use it.".to_owned()],
+        Err(_) => vec!["What you share can't be read now, so nobody can use it.\n\
+                        Nothing was deleted, and the rest of your inbox works."
+            .to_owned()],
     }
 }
 
@@ -5012,7 +5014,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         name: "add invitations",
         args: &[],
         machine: false,
-        about: "take in invitations from your relay's operator",
+        about: "take in your relay operator's invitations, for share",
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     RunCommand {
@@ -5026,7 +5028,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         name: "new link",
         args: &["<project>", "[<person>]"],
         machine: false,
-        about: "a new link; the old one works no longer",
+        about: "a new link; the old one stops working",
     },
     RunCommand {
         name: "held",

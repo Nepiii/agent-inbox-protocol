@@ -92,6 +92,8 @@ pub enum Done {
         link: Box<Link>,
         /// It took the place of another link, which works no longer.
         again: bool,
+        /// If it holds an invitation: how many are still unused.
+        left: Option<usize>,
     },
     Stopped {
         row: Row,
@@ -146,7 +148,8 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             };
             let owner = me.on(&relay, &agreed.from);
             let made = shares.share(me.inbox, &owner, &yes, &agreed.digest, now);
-            linked(made, false)
+            let made = made.map(Row::of);
+            linked(shares, made, false, now)
         }
         Act::Stop { project, whom } => {
             let row = match one(shares, &project, whom.as_deref(), false) {
@@ -171,10 +174,10 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             };
             let from = shares.from().unwrap_or(me.from).to_owned();
             let owner = me.on(&relay, &from);
-            linked(
-                shares.new_link_for(&owner, &row.project, &row.whom, now),
-                true,
-            )
+            let made = shares
+                .new_link_for(&owner, &row.project, &row.whom, now)
+                .map(Row::of);
+            linked(shares, made, true, now)
         }
         Act::AddGuests { invites, until } => {
             let mut invites: Vec<&str> = invites.iter().map(String::as_str).collect();
@@ -214,17 +217,22 @@ impl Me<'_> {
     }
 }
 
-fn linked(made: Result<&Share, Refused>, again: bool) -> Done {
-    match made {
-        Ok(share) => match share.link() {
-            Some(link) => Done::Link {
-                row: Row::of(share),
-                link: Box::new(link.clone()),
-                again,
-            },
-            None => Done::Refused(Refused::NoShare),
+fn linked(shares: &Shares, made: Result<Row, Refused>, again: bool, now: OffsetDateTime) -> Done {
+    let row = match made {
+        Ok(row) => row,
+        Err(why) => return Done::Refused(why),
+    };
+    let mut all = shares.all().iter();
+    let live =
+        |s: &&Share| s.ended().is_none() && s.project() == row.project && s.whom() == row.whom;
+    match all.find(live).and_then(Share::link) {
+        Some(link) => Done::Link {
+            left: link.invite().is_some().then(|| shares.guests_left(now).0),
+            link: Box::new(link.clone()),
+            row,
+            again,
         },
-        Err(why) => Done::Refused(why),
+        None => Done::Refused(Refused::NoShare),
     }
 }
 

@@ -175,7 +175,7 @@ fn files_chosen_by_name_are_exactly_those() {
     assert!(text(say(&mut talk, &["2", "docs/setup.md"])).contains("  1 file. The next one"));
     // One wrong name does not lose the others, and says what is wrong at once.
     for (name, why) in [
-        (".env", "hidden files never are"),
+        (".env", "hidden files are never shared"),
         ("docs/setpu.md", "there is no such file"),
         ("docs", "it is a folder. Name the files in it"),
     ] {

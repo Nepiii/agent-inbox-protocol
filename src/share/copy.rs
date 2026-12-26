@@ -4,8 +4,10 @@
 //! descriptor, one name at a time, following no link (so there is no longer path for
 //! `openat2` to resolve). What an opened descriptor is (`fstat`)
 //! decides; a regular file is read from that same descriptor, and read again if it changed
-//! meanwhile. The copy goes into a new folder below the inbox's own, is flushed, made
-//! read-only, and then read back and checked against its manifest before [`stage`] returns.
+//! meanwhile. The copy goes into a new folder below the inbox's own, is flushed, and
+//! then read back and checked against its manifest before [`stage`] returns. Only the owner
+//! can enter or change these folders (0700; files 0400). The inbox never edits a finished
+//! revision.
 //! The owner's files are only read.
 //!
 //! Two limits, for the owner to know when choosing files:
@@ -83,7 +85,7 @@ pub enum StageError {
     Verify(SnapshotError),
 }
 
-/// A finished copy: read-only, verified, and not yet anybody's to ask.
+/// A finished copy: verified, and not yet anybody's to ask.
 #[derive(Debug)]
 pub struct Staged {
     /// The name of its folder below [`SHARES`]. Generated; it says nothing about the project.
@@ -205,6 +207,7 @@ pub fn remove(inbox: &Path, revision: &str) -> io::Result<()> {
 }
 
 /// Removes every revision whose name is not in `keep`, and what a stopped [`stage`] left.
+/// One that can't be removed keeps none of the others here; the next sweep tries it again.
 /// Anything else in the folder is not ours and stays.
 pub fn sweep(inbox: &Path, keep: &[&str]) -> io::Result<()> {
     let shares = match fs::open_folder(&inbox.join(SHARES)) {
@@ -212,14 +215,15 @@ pub fn sweep(inbox: &Path, keep: &[&str]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let mut all = Ok(());
     for name in fs::names_in(&shares, usize::MAX)? {
         let Some(text) = name.to_str() else { continue };
         let unfinished = text.strip_prefix("new-").is_some_and(is_id);
         if unfinished || (is_revision(text) && !keep.contains(&text)) {
-            remove_tree(&shares, &name)?;
+            all = all.and(remove_tree(&shares, &name));
         }
     }
-    Ok(())
+    all
 }
 
 fn is_id(text: &str) -> bool {
@@ -279,7 +283,6 @@ impl<'a> Making<'a> {
         crate::selfinstall::rename_noreplace_at(self.shares, &self.name, revision)?;
         // From here the copy has its final name: that is what a failure has to remove.
         self.name = revision.to_owned();
-        fs::set_mode(&self.dir, 0o500)?;
         sync(&self.dir)?;
         sync(self.shares)?;
         self.published = true;
@@ -572,14 +575,15 @@ fn sync(dir: &OwnedFd) -> io::Result<()> {
     File::from(dir.try_clone()?).sync_all()
 }
 
-/// Makes every folder from `dir` down read-only and flushes it.
+/// Flushes every folder from `dir` down. They stay writable for their owner (0700): in a 0500
+/// one nothing can be deleted, so `rm -rf` of the inbox would leave the copied files behind.
+/// So an entry can be replaced: what is used is checked against the manifest every time.
 fn seal(dir: &OwnedFd) -> io::Result<()> {
     for name in fs::names_in(dir, usize::MAX)? {
         if fs::type_at(dir, &name)? == libc::S_IFDIR {
             seal(&fs::open_at(dir, &name, libc::O_DIRECTORY)?)?;
         }
     }
-    fs::set_mode(dir, 0o500)?;
     sync(dir)
 }
 

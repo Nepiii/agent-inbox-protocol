@@ -8,7 +8,7 @@
 //! - [`link`]: the line of text that carries a share to one person.
 //! - [`message`]: the text the owner sends to that person, with an example if they want one.
 //! - [`record`]: what is shared, with whom and until when, and the unused invitations.
-//! - [`snapshot`]: that copy, read only, every byte checked against its manifest.
+//! - [`snapshot`]: reading that copy, every byte checked against its manifest.
 //! - [`talk`]: the questions before a share, up to the yes.
 //! - [`words`]: what the window says after each act.
 //! - [`search`]: plain words over the copy. No model, no network, no other program.

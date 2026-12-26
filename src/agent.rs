@@ -1012,8 +1012,9 @@ impl<T: Transport> Agent<T> {
         if shares != before {
             self.set_shares(&shares).await?;
         }
-        // Kept until a later act or the next start if it does not work now: no record names
-        // such a copy, so nothing can be asked of it.
+        // If it does not work now, the next act or the next start tries again. Until then the
+        // share stays ended: nothing can be asked of such a copy, and nobody is told that it
+        // was removed.
         let _ = shares.tidy(&self.dir);
         Ok(done)
     }
@@ -3811,6 +3812,119 @@ mod tests {
         store.set_custom_value(super::SHARES, other).await.unwrap();
         let said = crate::cli::ended_shares(&agent).await;
         assert!(said[0].contains("can't be read"), "{said:?}");
+        drop(agent);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An inbox that stops at any point between the end of a share and the removal of its copy
+    /// goes on from there: the end stands, it is told once, and the copy goes when it can.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn an_end_stands_over_a_restart_and_the_copy_is_removed_later() {
+        use super::{Agent, Claimed};
+        use crate::share::{acts::Act, choose::Choice, copy, record::Refused, talk::Agreed};
+        use std::os::unix::fs::PermissionsExt;
+        use time::{Duration, OffsetDateTime};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("agent-restart-{}", std::process::id()));
+        let (folder, inbox) = (root.join("project"), root.join("inbox"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("README.md"), "Synthetic.\n").unwrap();
+        let start = || async {
+            let claimed = Claimed::new(&inbox, true).unwrap();
+            let (user, words) = ("@sam:relay.test", "synthetic words only");
+            let canned = Canned(None, None);
+            let loaded = Agent::load_claimed(claimed, canned, user, "SYNTHETICDEV", words);
+            loaded.await.unwrap().0
+        };
+        let now = OffsetDateTime::now_utc();
+        let bits = |path: &std::path::Path, bits| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        let kept = inbox.join(copy::SHARES);
+        let copies = || std::fs::read_dir(&kept).unwrap().count();
+
+        let agent = start().await;
+        let invites = vec!["synthetic-1".to_owned(), "synthetic-2".to_owned()];
+        let until = now + Duration::days(30);
+        agent
+            .share(Act::AddGuests { invites, until }, now)
+            .await
+            .unwrap();
+        let mut revisions = Vec::new();
+        for whom in ["ana", "bo"] {
+            let staged = copy::stage(&folder, &Choice::ReadmeAndDocs, &inbox).unwrap();
+            revisions.push(staged.revision.clone());
+            let agreed = Agreed {
+                project: "payments-api".into(),
+                folder: "/synthetic".into(),
+                whom: whom.into(),
+                from: "sam".into(),
+                connected: false,
+                digest: staged.snapshot.digest().to_owned(),
+                revision: staged.revision,
+            };
+            let relay = crate::relay::Origin::parse("http://127.0.0.1:8008").unwrap();
+            let bound = None;
+            let act = Act::Share {
+                agreed,
+                bound,
+                relay,
+            };
+            agent.share(act, now).await.unwrap();
+        }
+        // Ana's copy is found changed, and that is committed. Then the inbox stops.
+        let mut shares = agent.shares().await.unwrap();
+        let file = kept.join(&revisions[0]).join("files/README.md");
+        bits(&file, 0o600);
+        std::fs::write(&file, "Another text.\n").unwrap();
+        let open = shares.open(&inbox, "payments-api", "ana");
+        assert!(matches!(open, Err(Refused::Altered)));
+        agent.set_shares(&shares).await.unwrap();
+        drop(agent);
+
+        // Its text is put back: it stays ended. The other share is not touched by it.
+        std::fs::write(&file, "Synthetic.\n").unwrap();
+        let agent = start().await;
+        let mut shares = agent.shares().await.unwrap();
+        let open = shares.open(&inbox, "payments-api", "ana");
+        assert!(matches!(open, Err(Refused::NoShare)));
+        assert!(shares.open(&inbox, "payments-api", "bo").is_ok());
+        assert_eq!(copies(), 2, "it is kept until the owner has been told");
+        // Told now, but the copy can't be removed: nobody is told that it was.
+        bits(&kept, 0o500);
+        let said = crate::cli::ended_shares(&agent).await.join("\n");
+        bits(&kept, 0o700);
+        assert!(
+            said.contains("payments-api for ana has ended: the copy"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("removed") && !said.contains("deleted"),
+            "{said}"
+        );
+        // SAFETY: it only asks who runs this test; root is stopped by no mode.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(copies(), 2);
+        }
+        drop(agent);
+        let agent = start().await;
+        assert!(
+            crate::cli::ended_shares(&agent).await.is_empty(),
+            "said once"
+        );
+        assert_eq!(copies(), 1);
+
+        // Bo's share is stopped, and the inbox stops between that commit and the removal.
+        let mut shares = agent.shares().await.unwrap();
+        shares.stop("payments-api", "bo").unwrap();
+        agent.set_shares(&shares).await.unwrap();
+        drop(agent);
+        let agent = start().await;
+        assert_eq!(copies(), 1);
+        assert!(crate::cli::ended_shares(&agent).await.is_empty());
+        assert_eq!(copies(), 0);
         drop(agent);
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -373,7 +373,7 @@ Inside `run`, type `help`. The commands are:
 | `share <folder>` | Lets one person ask questions about a project's text files (Decision 017; "Sharing a project", below). It copies the files, shows the whole list, and asks; only `y` shares them. Then it prints the message to send, with the link in it. |
 | `links` | Lists what you share, with whom and until when, your unused invitations, and the name people see. It never shows a link. |
 | `stop <project> [<person>]` | Ends one share at once, on your side, and removes its copy. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. |
-| `new link <project> [<person>]` | Makes another link for a share and prints the message again. The old link no longer works. |
+| `new link <project> [<person>]` | Makes another link for a share and prints the message again. The old link no longer works. For someone who is not connected yet it uses one more invitation, and says how many are left. |
 | `add invitations` | Takes the block of relay invitations your relay's operator gave you, pasted at this terminal and not shown. Each lets one new person make an account on your relay; a share with someone new uses one. |
 | `my name <name>` | Changes the name people see in links you make from now on. |
 | `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
@@ -400,7 +400,8 @@ yet: until they are, a link cannot be used.
   in a link is not offered again when you paste its block again, until its own end.
 - **Where it is kept.** The record of shares, links and invitations is in the inbox's encrypted
   store. The copies are plain files in the inbox's folder, in `shares`, readable by your user
-  only, and are removed when a share ends. A share that ended by itself is said once, when you
+  only, and are removed when a share ends. Deleting the inbox's folder deletes them too; that is no
+  secure erasure. A share that ended by itself is said once, when you
   open the inbox or type `links`.
 
 **Which facts answer a question.** A fact answers a question in its project when the question

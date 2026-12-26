@@ -461,9 +461,13 @@ gap between check and use.**
   and stopped at the size cap during the copy, not after. `fstat` again after the copy: if the
   size, modification time or change time differ, the file changed during the copy; it is copied
   once more, and if it changes again the import stops and names it.
-- The copy goes into a new revision folder (created exclusively), is flushed to disk, made
-  read-only (files 0400, folders 0500) and never written again. The manifest digest is computed
-  over the copy, not the source.
+- The copy goes into a new revision folder (created exclusively) and is flushed to disk. Only
+  the owner can enter or change these folders (0700; files 0400). The inbox never edits a
+  finished revision. (This said 0500 first: then deleting the inbox's folder left the copied
+  files behind.) An entry can be replaced by whoever can change the folders, so the bytes that
+  are used are checked against the approved manifest each time, following no link; if they
+  differ, nothing is given out and the share ends. Deleting is no secure erasure.
+  The manifest digest is computed over the copy, not the source.
 - Limits, checked before the yes is offered: text files only (UTF-8, no binaries), at most 500
   files and 20 MB per link (numbers to settle with the first pairs).
 
