@@ -83,6 +83,7 @@ fn the_digits_connect_one_person_once() {
     let ana = by("ana", "DEV1", 'a');
     let first = request(&shares, 0, &ana, true);
     claim(&mut shares, 0, &ana, &[]);
+    assert!(stored(&shares).contains("\"0482\""));
     // Neither a repeat, nor the same person's other attempt, nor somebody else changes it.
     let before = stored(&shares);
     let silence = |changed| Taken::Silence { changed };
@@ -129,7 +130,8 @@ fn the_digits_connect_one_person_once() {
     );
     assert_eq!(question.unwrap().text(), "Can a refund be partial?");
     assert!(
-        !stored(&shares).contains("0482"),
+        // As a value of its own: a random ID may hold the same four digits.
+        !stored(&shares).contains("\"0482\""),
         "digits are kept no longer"
     );
 
