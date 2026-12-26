@@ -1,20 +1,35 @@
 //! Sharing a project (Decision 017, layer 1): a copy of the files an owner chose, what it
 //! holds, and finding the passages in it that may answer a question.
 //!
+//! - [`acts`]: what an owner can do with shares, each as one commit.
 //! - [`choose`]: which files are offered, and which names never are.
 //! - [`copy`]: the copy, made once from the owner's folder and never written again.
+//! - [`invitations`]: the block of relay invitations its operator gives an owner.
+//! - [`link`]: the line of text that carries a share to one person.
+//! - [`message`]: the text the owner sends to that person, with an example if they want one.
+//! - [`record`]: what is shared, with whom and until when, and the unused invitations.
 //! - [`snapshot`]: that copy, read only, every byte checked against its manifest.
+//! - [`talk`]: the questions before a share, up to the yes.
+//! - [`words`]: what the window says after each act.
 //! - [`search`]: plain words over the copy. No model, no network, no other program.
 //!
-//! Nothing here sends anything or takes the owner's yes, and no command uses it yet.
+//! Nothing here sends anything. The questions that come through a share are a later part.
 
+pub mod acts;
 pub mod choose;
 pub mod copy;
 mod fs;
+pub mod invitations;
+pub mod link;
+pub mod message;
+pub mod record;
 pub mod search;
 pub mod snapshot;
+pub mod talk;
+pub mod words;
 
 pub use choose::{Choice, Why};
 pub use copy::{LeftOut, StageError, Staged};
+pub use link::{Link, NotALink};
 pub use search::{Index, Passage};
 pub use snapshot::{Snapshot, SnapshotError};

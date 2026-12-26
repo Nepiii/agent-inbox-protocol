@@ -275,6 +275,7 @@ fn a_device_is_not_a_file() {
         files: &files,
         entries: Vec::new(),
         left_out: Vec::new(),
+        other_names: Vec::new(),
         total: 0,
         names: 0,
         watch: &mut watch,
@@ -369,13 +370,36 @@ fn a_name_that_is_not_utf8_is_left_out() {
     );
 }
 
-/// A hard link cannot be told from any other file: it is copied, as the owner's own.
+/// A hard link is copied as the owner's own file, and named: it has another name somewhere.
 #[test]
-fn a_hard_link_is_a_file_like_any_other() {
+fn a_file_with_another_name_is_copied_and_named() {
     let p = Place::new("hard");
     std::fs::write(p.root.join("elsewhere.md"), "synthetic\n").unwrap();
     std::fs::hard_link(p.root.join("elsewhere.md"), p.project().join("README.md")).unwrap();
-    assert_eq!(paths(&p.docs().unwrap()), ["README.md"]);
+    let a = p.put("docs/a.md", "twice here\n");
+    std::fs::hard_link(&a, p.project().join("docs/b.md")).unwrap();
+    p.put("docs/one.md", "one name\n");
+    // Not copied, so not named.
+    std::fs::hard_link(&a, p.project().join("LICENSE")).unwrap();
+    let staged = p.docs().unwrap();
+    assert_eq!(staged.other_names, ["README.md", "docs/a.md", "docs/b.md"]);
+    assert_eq!(paths(&staged).len(), 4);
+    assert!(p.named(&["docs/one.md"]).unwrap().other_names.is_empty());
+    // A name given to the file while it is read counts; so does one taken away.
+    let one = p.project().join("docs/one.md");
+    let mut reads = 0;
+    let staged = p.watched(&mut |step, path| {
+        if step == Step::Read && path == "docs/one.md" {
+            reads += 1;
+            if reads == 1 {
+                std::fs::hard_link(&one, p.root.join("later.md")).unwrap();
+            }
+        }
+    });
+    let staged = staged.unwrap();
+    assert!(staged.other_names.contains(&"docs/one.md".to_owned()));
+    std::fs::remove_file(p.root.join("later.md")).unwrap();
+    assert!(p.named(&["docs/one.md"]).unwrap().other_names.is_empty());
 }
 
 #[test]

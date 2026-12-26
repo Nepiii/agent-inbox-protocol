@@ -240,6 +240,10 @@ const RELAY_BINDING: &str = "agent-inbox.relay-binding";
 /// 1, "One secret"): kept with the store's encrypted values, under the passphrase, as a
 /// record bound to the account and the relay origin it was made for. Never anywhere else.
 const ACCOUNT_PASSWORD: &str = "agent-inbox.account-password";
+/// What this inbox shares, with its links and unused invitations (Decision 017): secrets, so
+/// kept with the store's encrypted values, never in `state.json`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SHARES: &str = "agent-inbox.shares";
 /// How long an event that answers no request and carries no deadline of its own waits
 /// for the relay.
 const UNDELIVERED_GRACE: time::Duration = time::Duration::minutes(5);
@@ -956,6 +960,62 @@ impl<T: Transport> Agent<T> {
             .set_custom_value(RELAY_BINDING, record)
             .await
             .map_err(crypto_err)
+    }
+
+    /// What this inbox shares. A record this version cannot read is an error, never "nothing".
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn shares(&self) -> Result<crate::share::record::Shares, AgentError> {
+        let stored = self.machine.store().get_custom_value(SHARES).await;
+        crate::share::record::Shares::read(stored.map_err(crypto_err)?.as_deref())
+            .map_err(|why| AgentError::State(why.into()))
+    }
+
+    /// Commits a changed record of what is shared, in one write. Until this has returned
+    /// `Ok`, nothing may be told, shown or removed because of the change.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn set_shares(
+        &self,
+        shares: &crate::share::record::Shares,
+    ) -> Result<(), AgentError> {
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(AgentError::Halted);
+        }
+        let store = self.machine.store();
+        store
+            .set_custom_value(SHARES, shares.bytes())
+            .await
+            .map_err(crypto_err)
+    }
+
+    /// One owner's act on what is shared: on a copy of the record, committed whole, and only
+    /// then are copies on the disk removed that no share needs any more.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn share(
+        &self,
+        act: crate::share::acts::Act,
+        now: OffsetDateTime,
+    ) -> Result<crate::share::acts::Done, AgentError> {
+        use crate::share::acts;
+        let before = self.shares().await?;
+        let mut shares = before.clone();
+        let device = self.machine.device_id().to_string();
+        let key = self.machine.identity_keys().ed25519.to_base64();
+        let from = self.user_id.localpart().to_owned();
+        let me = acts::Me {
+            inbox: &self.dir,
+            user: self.user_id.as_str(),
+            device: &device,
+            key: &key,
+            from: &from,
+        };
+        let done = acts::act(&mut shares, &me, act, now);
+        if shares != before {
+            self.set_shares(&shares).await?;
+        }
+        // Kept until a later act or the next start if it does not work now: no record names
+        // such a copy, so nothing can be asked of it.
+        let _ = shares.tidy(&self.dir);
+        Ok(done)
     }
 
     /// The kept account password's record (Decision 015, 1), if any: read from the
@@ -3209,6 +3269,17 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn share(
+        &mut self,
+        act: crate::share::acts::Act,
+        now: OffsetDateTime,
+    ) -> Result<crate::share::acts::Done, String> {
+        Agent::share(self, act, now)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
         Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
     }
@@ -3613,6 +3684,135 @@ mod tests {
                 answer.ok_or_else(|| super::TransportError::Unreachable("synthetic".to_owned()))
             }
         }
+    }
+
+    /// Decision 017: what is shared is kept over a restart, only with the encrypted values,
+    /// and a halted agent changes nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_record_of_shares_is_kept_encrypted() {
+        use super::{Agent, AgentError, Claimed, Ordering};
+        use time::{Duration, OffsetDateTime};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("agent-shares-{}", std::process::id()));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        let load = || async {
+            let claimed = Claimed::new(&dir, true).unwrap();
+            let (user, words) = ("@sam:relay.test", "synthetic words only");
+            let none = Canned(None, None);
+            let loaded = Agent::load_claimed(claimed, none, user, "SYNTHETICDEV", words);
+            loaded.await.unwrap().0
+        };
+        let invite = "synthetic-invitation-to-look-for";
+        let now = OffsetDateTime::now_utc();
+        {
+            let agent = load().await;
+            let mut shares = agent.shares().await.unwrap();
+            assert!(shares.all().is_empty());
+            shares
+                .add_guests(&[invite], now + Duration::days(1), now)
+                .unwrap();
+            agent.set_shares(&shares).await.unwrap();
+        }
+        {
+            let agent = load().await;
+            let mut shares = agent.shares().await.unwrap();
+            assert_eq!(shares.guests_left(now).0, 1);
+            shares
+                .add_guests(&["another"], now + Duration::days(1), now)
+                .unwrap();
+            agent.halted.store(true, Ordering::Relaxed);
+            let refused = agent.set_shares(&shares).await;
+            assert!(matches!(refused, Err(AgentError::Halted)));
+            assert_eq!(agent.shares().await.unwrap().guests_left(now).0, 1);
+            // A record of another version is no empty one.
+            let other = br#"{"v":2}"#.to_vec();
+            let store = agent.machine.store();
+            store.set_custom_value(super::SHARES, other).await.unwrap();
+            assert!(matches!(agent.shares().await, Err(AgentError::State(_))));
+        }
+        let (mut dirs, mut files) = (vec![dir.clone()], 0);
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    files += 1;
+                    let found = bytes.windows(invite.len()).any(|w| w == invite.as_bytes());
+                    assert!(!found, "{}", path.display());
+                }
+            }
+        }
+        assert!(files > 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// At opening: a share past its last day ends, its copy goes, a copy no share names goes,
+    /// and it is said once. A record that cannot be read is said, and does not stop the inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn an_ended_share_is_said_once_when_the_inbox_opens() {
+        use super::{Agent, Claimed};
+        use crate::share::{acts::Act, choose::Choice, copy, talk::Agreed};
+        use time::{Duration, OffsetDateTime};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("agent-ended-{}", std::process::id()));
+        let (folder, inbox) = (root.join("project"), root.join("inbox"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("README.md"), "Synthetic.\n").unwrap();
+        let claimed = Claimed::new(&inbox, true).unwrap();
+        let (user, words) = ("@sam:relay.test", "synthetic words only");
+        let transport = Canned(None, None);
+        let loaded = Agent::load_claimed(claimed, transport, user, "SYNTHETICDEV", words);
+        let agent = loaded.await.unwrap().0;
+        assert!(crate::cli::ended_shares(&agent).await.is_empty());
+
+        let then = OffsetDateTime::now_utc() - Duration::days(40);
+        let invites = vec!["synthetic".to_owned()];
+        let until = then + Duration::days(30);
+        agent
+            .share(Act::AddGuests { invites, until }, then)
+            .await
+            .unwrap();
+        let stage = || copy::stage(&folder, &Choice::ReadmeAndDocs, &inbox).unwrap();
+        let staged = stage();
+        let agreed = Agreed {
+            project: "payments-api".into(),
+            folder: "/synthetic".into(),
+            whom: "ana".into(),
+            from: "sam".into(),
+            connected: false,
+            digest: staged.snapshot.digest().to_owned(),
+            revision: staged.revision,
+        };
+        let relay = crate::relay::Origin::parse("http://127.0.0.1:8008").unwrap();
+        let act = Act::Share {
+            agreed,
+            bound: None,
+            relay,
+        };
+        agent.share(act, then).await.unwrap();
+        stage();
+        let copies = || std::fs::read_dir(inbox.join(copy::SHARES)).unwrap().count();
+        assert_eq!(copies(), 2);
+        let said = crate::cli::ended_shares(&agent).await.join("\n");
+        assert!(
+            said.starts_with("payments-api for ana has ended:"),
+            "{said}"
+        );
+        assert_eq!(copies(), 0);
+        assert!(crate::cli::ended_shares(&agent).await.is_empty());
+
+        let other = br#"{"v":2}"#.to_vec();
+        let store = agent.machine.store();
+        store.set_custom_value(super::SHARES, other).await.unwrap();
+        let said = crate::cli::ended_shares(&agent).await;
+        assert!(said[0].contains("can't be read"), "{said:?}");
+        drop(agent);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Decision 009, 2b, the first check, before the new device has uploaded anything:

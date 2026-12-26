@@ -1,0 +1,252 @@
+//! What an owner can do with shares. Each act changes the record in memory; the caller
+//! commits it whole before anything is told, and removes unneeded copies after that.
+
+use std::path::Path;
+
+use time::OffsetDateTime;
+
+use super::link::Link;
+use super::record::{same_project, Bound, End, Owner, Refused, Share, Shares, Unused, Yes};
+use super::talk::Agreed;
+use crate::relay::Origin;
+
+/// This inbox, as a link names it.
+pub struct Me<'a> {
+    pub inbox: &'a Path,
+    pub user: &'a str,
+    pub device: &'a str,
+    pub key: &'a str,
+    /// Used only when the owner never gave a name: the first part of the account's.
+    pub from: &'a str,
+}
+
+/// An owner's act. The relay is the one this session is on.
+pub enum Act {
+    /// What is shared now. Shares whose last day has passed end here.
+    List,
+    /// The owner's yes to exactly this copy.
+    Share {
+        agreed: Agreed,
+        bound: Option<Bound>,
+        relay: Origin,
+    },
+    /// With one person when `whom` is not given and there is only one.
+    Stop {
+        project: String,
+        whom: Option<String>,
+    },
+    NewLink {
+        project: String,
+        whom: Option<String>,
+        relay: Origin,
+    },
+    AddGuests {
+        invites: Vec<String>,
+        until: OffsetDateTime,
+    },
+    /// The name in links made from now on.
+    Name(String),
+    /// The owner has seen which shares ended.
+    Told,
+}
+
+/// One share as the screens show it: no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub project: String,
+    pub folder: String,
+    pub whom: String,
+    pub until: OffsetDateTime,
+    /// The link's last day while it is not used.
+    pub link_until: Option<OffsetDateTime>,
+    pub ended: Option<End>,
+}
+
+impl Row {
+    fn of(share: &Share) -> Row {
+        Row {
+            project: share.project().to_owned(),
+            folder: share.folder().to_owned(),
+            whom: share.whom().to_owned(),
+            until: share.until(),
+            link_until: share.link().and_then(Link::until),
+            ended: share.ended(),
+        }
+    }
+}
+
+/// What an act did.
+#[derive(Debug)]
+pub enum Done {
+    List {
+        live: Vec<Row>,
+        /// Ended without the owner, and not told yet.
+        ended: Vec<Row>,
+        unused: Unused,
+        /// The name the owner gave with an earlier share.
+        from: Option<String>,
+    },
+    /// A share or a new link, with the link. A secret.
+    Link {
+        row: Row,
+        link: Box<Link>,
+        /// It took the place of another link, which works no longer.
+        again: bool,
+    },
+    Stopped {
+        row: Row,
+        /// Who still has this project.
+        still: Vec<String>,
+    },
+    /// The project is shared with several people and none was named: nothing changed.
+    Which {
+        rows: Vec<Row>,
+        /// A new link was asked for; otherwise an end.
+        link: bool,
+    },
+    Guests {
+        new: usize,
+        /// How many of the block were here before.
+        known: usize,
+        unused: Unused,
+    },
+    /// Taken; links made from now on carry it.
+    Name(String),
+    Told,
+    /// Nothing changed.
+    Refused(Refused),
+}
+
+pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> Done {
+    // Whatever is asked: a share whose last day has passed is over.
+    shares.expire(now);
+    match act {
+        Act::List => Done::List {
+            live: rows(shares, |s| s.ended().is_none()),
+            ended: shares.untold().map(Row::of).collect(),
+            unused: shares.guests_left(now),
+            from: shares.from().map(str::to_owned),
+        },
+        Act::Share {
+            agreed,
+            bound,
+            relay,
+        } => {
+            // A contact who is connected gets a link without an invitation, and only then.
+            if agreed.connected != bound.is_some() {
+                return Done::Refused(Refused::Form);
+            }
+            let yes = Yes {
+                project: &agreed.project,
+                folder: &agreed.folder,
+                whom: &agreed.whom,
+                bound,
+                revision: &agreed.revision,
+                digest: &agreed.digest,
+            };
+            let owner = me.on(&relay, &agreed.from);
+            let made = shares.share(me.inbox, &owner, &yes, &agreed.digest, now);
+            linked(made, false)
+        }
+        Act::Stop { project, whom } => {
+            let row = match one(shares, &project, whom.as_deref(), false) {
+                Ok(row) => row,
+                Err(done) => return *done,
+            };
+            if let Err(why) = shares.stop(&row.project, &row.whom) {
+                return Done::Refused(why);
+            }
+            let still = |s: &Share| s.ended().is_none() && same_project(s.project(), &project);
+            let still = rows(shares, still).into_iter().map(|r| r.whom).collect();
+            Done::Stopped { row, still }
+        }
+        Act::NewLink {
+            project,
+            whom,
+            relay,
+        } => {
+            let row = match one(shares, &project, whom.as_deref(), true) {
+                Ok(row) => row,
+                Err(done) => return *done,
+            };
+            let from = shares.from().unwrap_or(me.from).to_owned();
+            let owner = me.on(&relay, &from);
+            linked(
+                shares.new_link_for(&owner, &row.project, &row.whom, now),
+                true,
+            )
+        }
+        Act::AddGuests { invites, until } => {
+            let mut invites: Vec<&str> = invites.iter().map(String::as_str).collect();
+            invites.sort_unstable();
+            invites.dedup();
+            match shares.add_guests(&invites, until, now) {
+                Ok(new) => Done::Guests {
+                    new,
+                    known: invites.len() - new,
+                    unused: shares.guests_left(now),
+                },
+                Err(why) => Done::Refused(why),
+            }
+        }
+        Act::Name(name) => match shares.set_from(&name) {
+            Ok(()) => Done::Name(name),
+            Err(why) => Done::Refused(why),
+        },
+        Act::Told => {
+            shares.told();
+            Done::Told
+        }
+    }
+}
+
+impl Me<'_> {
+    fn on<'b>(&'b self, relay: &'b Origin, from: &'b str) -> Owner<'b> {
+        Owner {
+            relay,
+            user: self.user,
+            device: self.device,
+            key: self.key,
+            from,
+            // A link that names a relay on this machine is only made on such a relay.
+            development: !relay.https,
+        }
+    }
+}
+
+fn linked(made: Result<&Share, Refused>, again: bool) -> Done {
+    match made {
+        Ok(share) => match share.link() {
+            Some(link) => Done::Link {
+                row: Row::of(share),
+                link: Box::new(link.clone()),
+                again,
+            },
+            None => Done::Refused(Refused::NoShare),
+        },
+        Err(why) => Done::Refused(why),
+    }
+}
+
+fn rows(shares: &Shares, which: impl Fn(&Share) -> bool) -> Vec<Row> {
+    let all = shares.all().iter();
+    all.filter(|s| which(s)).map(Row::of).collect()
+}
+
+/// The live share that is meant: by both names, or by the project alone if one person has it.
+fn one(shares: &Shares, project: &str, whom: Option<&str>, link: bool) -> Result<Row, Box<Done>> {
+    let mut found = rows(shares, |s| {
+        s.ended().is_none()
+            && same_project(s.project(), project)
+            && whom.is_none_or(|w| w == s.whom())
+    });
+    match found.len() {
+        0 => Err(Box::new(Done::Refused(Refused::NoShare))),
+        1 => Ok(found.remove(0)),
+        _ => Err(Box::new(Done::Which { rows: found, link })),
+    }
+}
+
+#[cfg(test)]
+#[path = "acts_tests.rs"]
+mod tests;

@@ -92,6 +92,10 @@ pub struct Staged {
     pub snapshot: Snapshot,
     /// What was met and is not in the copy.
     pub left_out: Vec<LeftOut>,
+    /// The copied files that had more than one name when they were read, by their path here.
+    /// The other name may be anywhere, this folder included. A file system that does not
+    /// count names says one, so a file that is not listed may have another name too.
+    pub other_names: Vec<String>,
 }
 
 /// Copies what `choice` takes from `folder` into the inbox folder `inbox`.
@@ -131,6 +135,7 @@ fn stage_watched(
         files: &files,
         entries: Vec::new(),
         left_out: Vec::new(),
+        other_names: Vec::new(),
         total: 0,
         names: 0,
         watch,
@@ -142,11 +147,13 @@ fn stage_watched(
     let Import {
         mut entries,
         left_out,
+        mut other_names,
         ..
     } = import;
     if entries.is_empty() {
         return Err(StageError::Nothing(left_out));
     }
+    other_names.sort_unstable();
     entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     let manifest = manifest_bytes(&entries);
     let digest = manifest_digest(&manifest);
@@ -160,6 +167,7 @@ fn stage_watched(
         revision,
         snapshot,
         left_out,
+        other_names,
     })
 }
 
@@ -292,6 +300,7 @@ struct Import<'a> {
     files: &'a OwnedFd,
     entries: Vec<ManifestEntry>,
     left_out: Vec<LeftOut>,
+    other_names: Vec<String>,
     total: u64,
     names: usize,
     watch: &'a mut dyn FnMut(Step, &str),
@@ -447,8 +456,8 @@ impl Import<'_> {
             return Err(StageError::TooManyFiles);
         }
         let room = MAX_TOTAL_BYTES - self.total;
-        let bytes = match self.read_unchanged(&file, path, room)? {
-            Ok(bytes) => bytes,
+        let (bytes, names) = match self.read_unchanged(&file, path, room)? {
+            Ok(read) => read,
             Err(why) => return Ok(Some(why)),
         };
         if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
@@ -456,6 +465,9 @@ impl Import<'_> {
         }
         self.write(path, &bytes).map_err(StageError::Write)?;
         self.total += bytes.len() as u64;
+        if names > 1 {
+            self.other_names.push(path.to_owned());
+        }
         self.entries.push(ManifestEntry {
             path: path.to_owned(),
             size: bytes.len() as u64,
@@ -465,22 +477,23 @@ impl Import<'_> {
     }
 
     /// The whole file from its descriptor, at most `room` bytes, as it was at one moment: if
-    /// it changed while it was read it is read once more, and then given up.
+    /// it changed while it was read it is read once more, and then given up. With it, how many
+    /// names the file had just before or just after, whichever is more.
     fn read_unchanged(
         &mut self,
         file: &File,
         path: &str,
         room: u64,
-    ) -> Result<Result<Vec<u8>, Why>, StageError> {
+    ) -> Result<Result<(Vec<u8>, u64), Why>, StageError> {
         for _ in 0..2 {
-            let Ok(before) = state_of(file) else {
+            let Ok((before, names_before)) = state_of(file) else {
                 return Ok(Err(Why::Unreadable));
             };
             let Ok(bytes) = read_at_most(file, room + 1) else {
                 return Ok(Err(Why::Unreadable));
             };
             (self.watch)(Step::Read, path);
-            let Ok(after) = state_of(file) else {
+            let Ok((after, names_after)) = state_of(file) else {
                 return Ok(Err(Why::Unreadable));
             };
             if before == after {
@@ -488,7 +501,7 @@ impl Import<'_> {
                     return Err(StageError::TooManyBytes);
                 }
                 if bytes.len() as i128 == i128::from(before.0) {
-                    return Ok(Ok(bytes));
+                    return Ok(Ok((bytes, names_before.max(names_after))));
                 }
             }
         }
@@ -518,16 +531,18 @@ impl Import<'_> {
 /// Size, modification time and change time: what says that a file was written to.
 type FileState = (i64, i64, i64, i64, i64);
 
+/// That, and the number of names the file has.
 #[allow(clippy::unnecessary_cast)] // the types differ between systems
-fn state_of(file: &File) -> io::Result<FileState> {
+fn state_of(file: &File) -> io::Result<(FileState, u64)> {
     let st = fs::stat(file)?;
-    Ok((
+    let state = (
         st.st_size as i64,
         st.st_mtime as i64,
         st.st_mtime_nsec as i64,
         st.st_ctime as i64,
         st.st_ctime_nsec as i64,
-    ))
+    );
+    Ok((state, st.st_nlink as u64))
 }
 
 fn read_at_most(file: &File, limit: u64) -> io::Result<Vec<u8>> {

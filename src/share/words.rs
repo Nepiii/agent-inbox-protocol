@@ -1,0 +1,290 @@
+//! What the window says after an act on shares.
+
+use super::acts::{Done, Row};
+use super::message::message;
+use super::record::{End, Refused, Unused, MOST};
+use super::talk::day;
+use crate::cli::inert_text;
+
+/// The lines for what was done. For a link this is the message to send, without an example.
+pub fn done(done: &Done) -> String {
+    match done {
+        Done::List {
+            live,
+            ended,
+            unused,
+            from,
+        } => {
+            let mut text = list(live, ended, *unused);
+            if let Some(name) = from {
+                text.push_str(&format!(
+                    "\nPeople you share with see:  {}",
+                    inert_text(name)
+                ));
+            }
+            text
+        }
+        Done::Link { row, link, again } => {
+            let old = if *again {
+                format!(
+                    "The old link for {} no longer works. Send this new one.\n",
+                    row.whom
+                )
+            } else {
+                String::new()
+            };
+            old + to_send(row, &message(link, None)).as_str()
+        }
+        Done::Stopped { row, still } => {
+            let (project, whom) = (&row.project, &row.whom);
+            let mut text = if row.link_until.is_some() {
+                format!("The link for {whom} no longer works. {whom} can't ask {project} with it.")
+            } else {
+                format!(
+                    "{whom} can't ask {project} any more. What {whom} already received stays with\n\
+                     {whom}."
+                )
+            };
+            if !still.is_empty() {
+                text.push_str(&format!("\nYou still share it with {}.", still.join(", ")));
+            }
+            text
+        }
+        Done::Which { rows, link } => {
+            let (command, end) = if *link {
+                ("new link", "No link was made.")
+            } else {
+                ("stop", "Nothing was ended.")
+            };
+            let mut text = format!(
+                "You share {} with {} people. Name the one you mean:\n",
+                rows.first().map(|r| r.project.as_str()).unwrap_or_default(),
+                rows.len()
+            );
+            for row in rows {
+                text.push_str(&format!(
+                    "  {command} {} {}    {}\n",
+                    row.project,
+                    row.whom,
+                    state(row)
+                ));
+            }
+            text + end
+        }
+        Done::Guests { new, known, unused } => {
+            let added = match (new, known) {
+                (0, _) => "You have added these before. Nothing new was added.".to_owned(),
+                (1, 0) => "1 invitation added. Saved in your inbox.".to_owned(),
+                (n, 0) => format!("{n} invitations added. Saved in your inbox."),
+                (n, k) => format!(
+                    "{n} {} added. Saved in your inbox. You had added the other {k} before.",
+                    if *n == 1 { "invitation" } else { "invitations" }
+                ),
+            };
+            format!(
+                "{added}\n{}\n\
+                 Clear your clipboard, and delete your copy of the message or file they came in.\n\
+                 Deleting it does not cancel the invitations.",
+                unused_line(*unused)
+            )
+        }
+        Done::Name(name) => format!(
+            "From now on, new links say:  {}\nPeople who are connected already see no change.",
+            inert_text(name)
+        ),
+        Done::Told => String::new(),
+        Done::Refused(why) => refused(why),
+    }
+}
+
+/// The message between two lines, and what to do if it goes wrong.
+pub fn to_send(row: &Row, message: &str) -> String {
+    let line = "-".repeat(70);
+    format!(
+        "Paste this to {}, privately:\n{line}\n{message}{line}\n\
+         If they paste the line anywhere else, make a new one:\n  new link {} {}",
+        row.whom, row.project, row.whom
+    )
+}
+
+fn state(row: &Row) -> String {
+    match row.link_until {
+        Some(until) => format!("link not used yet, until {}", day(until)),
+        None => format!("connected, until {}", day(row.until)),
+    }
+}
+
+/// The shares that ended without the owner, each on lines of its own.
+pub fn ended_lines(ended: &[Row]) -> String {
+    let mut text = String::new();
+    for row in ended {
+        let (project, whom) = (&row.project, &row.whom);
+        text.push_str(&match row.ended {
+            Some(End::Altered) => format!(
+                "{project} for {whom} has ended: the copy on this computer was changed after you\n\
+                 said yes. Share it again to go on.\n"
+            ),
+            _ => format!(
+                "{project} for {whom} has ended: {} was its last day.\n",
+                day(row.until)
+            ),
+        });
+    }
+    text
+}
+
+fn list(live: &[Row], ended: &[Row], unused: Unused) -> String {
+    let mut text = ended_lines(ended);
+    if live.is_empty() {
+        text.push_str("You share nothing now. To share a project:  share <folder>\n");
+    }
+    let mut people: Vec<&str> = live.iter().map(|r| r.whom.as_str()).collect();
+    people.sort_unstable();
+    people.dedup();
+    for whom in people {
+        text.push_str(&format!("{whom}\n"));
+        for row in live.iter().filter(|r| r.whom == whom) {
+            text.push_str(&format!("  {}    {}\n", row.project, state(row)));
+        }
+    }
+    if let Some(row) = live.first() {
+        text.push_str(&format!("To end one:  stop {} {}\n", row.project, row.whom));
+    }
+    let left = unused_line(unused);
+    text + left.as_str()
+}
+
+/// What a failed `add invitations` says: it may have been saved or not.
+pub const NOT_CONFIRMED: &str = "I can't confirm that the invitations were saved.\n\
+                                 Keep your copy of the message or file. To check, type:  links";
+
+/// The invitations not given out. Never how many people can be invited: the relay can
+/// cancel an invitation, and this inbox does not hear of it.
+fn unused_line(unused: Unused) -> String {
+    match unused {
+        (0, ..) | (_, None, _) => {
+            "No unused invitations in this inbox. To invite someone new, ask your\n\
+                                   relay's operator for more, then type:  add invitations"
+                .into()
+        }
+        (1, Some(end), _) => format!(
+            "1 unused invitation in this inbox. It expires on {}.",
+            day(end)
+        ),
+        (n, Some(end), same) => format!(
+            "{n} unused invitations in this inbox. {} on {}.",
+            if same {
+                "They expire"
+            } else {
+                "The first expires"
+            },
+            day(end)
+        ),
+    }
+}
+
+fn refused(why: &Refused) -> String {
+    let text = match why {
+        Refused::Already => "You already share this project with that person.",
+        Refused::OtherFolder => "You already share another folder under that name.",
+        Refused::NoShare => "You don't share that. To see what you share:  links",
+        Refused::NoInvitation => {
+            "Each new person needs an invitation to your relay, and you have none left.\n\
+             Ask your relay's operator for more, then type:  add invitations"
+        }
+        Refused::Expired => {
+            return super::invitations::EXPIRED.into();
+        }
+        Refused::OtherCopy | Refused::Altered => {
+            "The copy changed after its list was shown. Share it again."
+        }
+        Refused::TooMany => return format!("That would be more than {MOST}. Nothing was changed."),
+        Refused::Form => "That is not in the form this inbox can use.",
+        Refused::Link(_) => "The link could not be made.",
+    };
+    format!("{text}\nNothing was changed.")
+}
+
+#[cfg(test)]
+mod tests {
+    use time::OffsetDateTime;
+
+    use super::*;
+
+    fn row(whom: &str, used: bool) -> Row {
+        let at = OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap();
+        Row {
+            project: "payments-api".into(),
+            folder: "/synthetic".into(),
+            whom: whom.into(),
+            until: at,
+            link_until: (!used).then_some(at),
+            ended: None,
+        }
+    }
+
+    #[test]
+    fn every_answer_fits_the_window_and_says_what_happened() {
+        let over = Row {
+            ended: Some(End::Altered),
+            ..row("cy", true)
+        };
+        let live = vec![row("ana", true), row("bo", false)];
+        let list = |live: Vec<Row>, ended: Vec<Row>, guests| Done::List {
+            live,
+            ended,
+            unused: (guests, Some(OffsetDateTime::UNIX_EPOCH), true),
+            from: None,
+        };
+        for (what, says) in [
+            (list(vec![], vec![], 0), "You share nothing now."),
+            (
+                list(live.clone(), vec![over], 3),
+                "payments-api for cy has ended",
+            ),
+            (
+                list(live.clone(), vec![], 3),
+                "3 unused invitations in this inbox. They expire on 1 January.",
+            ),
+            (
+                Done::Which {
+                    rows: live,
+                    link: false,
+                },
+                "  stop payments-api bo    link not used yet, until 17 March",
+            ),
+            (
+                Done::Stopped {
+                    row: row("ana", true),
+                    still: vec!["bo".into()],
+                },
+                "still share it with bo",
+            ),
+            (
+                Done::Stopped {
+                    row: row("bo", false),
+                    still: vec![],
+                },
+                "The link for bo no longer works.",
+            ),
+            (Done::Refused(Refused::NoInvitation), "Nothing was changed."),
+            (
+                Done::Guests { new: 10, known: 0, unused: (10, Some(OffsetDateTime::UNIX_EPOCH), true) },
+                "10 invitations added. Saved in your inbox.",
+            ),
+            (
+                Done::Guests { new: 3, known: 7, unused: (4, Some(OffsetDateTime::UNIX_EPOCH), false) },
+                "You had added the other 7 before.\n4 unused invitations in this inbox. The first expires",
+            ),
+            (
+                Done::Guests { new: 0, known: 2, unused: (1, Some(OffsetDateTime::UNIX_EPOCH), true) },
+                "Nothing new was added.\n1 unused invitation in this inbox. It expires",
+            ),
+            (Done::Name("Sam R".into()), "new links say:  Sam R"),
+        ] {
+            let text = done(&what);
+            assert!(text.contains(says), "{says}: {text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        }
+    }
+}
