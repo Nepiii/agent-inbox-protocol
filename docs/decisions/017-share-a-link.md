@@ -92,8 +92,10 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
 
 ### The message and the welcome page
 
-- **One private message** holds: what it is, one example if the owner chose one, the address of a welcome page, and the link as text to
-  paste (`AIP1-LINK-…`). It holds no shell command. The link is a secret, and the screen says to send it to that one person only.
+- **One private message** holds: what it is, one example if the owner chose one, the address of a welcome page, the address of the
+  install page on GitHub (the page, never a shell command), and the link as text to paste (`AIP1-LINK-…`). The install address stands in
+  the message itself, so that it does not depend on our site, which also serves the installer. The message holds no shell command. The
+  link is a secret, and the screen says to send it to that one person only.
 - **The page's address carries nothing about the link**: no secret, no name, no fragment. The page is static, reads no input, runs no outside
   script and measures nobody. It says what Agent Inbox is and where the install line is.
 - The link is pasted only at the inbox's own prompt, which does not show it.
