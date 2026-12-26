@@ -2,6 +2,7 @@
 //! holds, and finding the passages in it that may answer a question.
 //!
 //! - [`acts`]: what an owner can do with shares, each as one commit.
+//! - [`attempt`]: a request to connect, on the side of the person who was sent a link.
 //! - [`choose`]: which files are offered, and which names never are.
 //! - [`connect`]: the messages that connect one person through a link, and their proof.
 //! - [`copy`]: the copy, made once from the owner's folder and never written again.
@@ -22,6 +23,7 @@
 
 pub mod acts;
 pub mod arrivals;
+pub mod attempt;
 pub mod choose;
 pub mod connect;
 pub mod copy;
