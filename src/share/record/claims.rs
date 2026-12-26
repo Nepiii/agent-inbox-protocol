@@ -42,7 +42,7 @@ pub(super) struct Claim {
     left: u8,
     /// Set when the owner is first shown the claim, and never moved.
     #[serde(with = "time::serde::rfc3339::option")]
-    ends: Option<OffsetDateTime>,
+    pub(super) ends: Option<OffsetDateTime>,
 }
 
 /// How this inbox knows a contact.

@@ -199,6 +199,14 @@ impl Share {
         matches!(self.state, State::Claimed { .. })
     }
 
+    /// Until when the digits work; `None` before the owner was first asked for them.
+    pub fn digits_until(&self) -> Option<OffsetDateTime> {
+        match &self.state {
+            State::Claimed { claim, .. } => claim.ends,
+            _ => None,
+        }
+    }
+
     /// Who is connected by this share.
     pub fn used_by(&self) -> Option<&Claimant> {
         match &self.state {

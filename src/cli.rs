@@ -5231,6 +5231,26 @@ const AGENT_ASKED_KEPT: usize = 1024;
 /// Who an agent's question was asked of, when that is no longer known.
 const AGENT_ASKED_UNKNOWN: &str = "A contact";
 
+/// A moment within about a day, on this computer's clock: `today, 14:05`,
+/// `tomorrow, 14:05`; further away with its day.
+pub(crate) fn local_soon(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let day = |t: OffsetDateTime| {
+        // SAFETY: a `tm` is plain numbers and one pointer that is never read here.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let seconds: libc::time_t = t.unix_timestamp();
+        // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
+        // for the call.
+        let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
+        (!local.is_null()).then_some((tm.tm_year, tm.tm_yday))
+    };
+    let named = match (day(at), day(now), day(now + time::Duration::days(1))) {
+        (Some(d), Some(today), _) if d == today => "today".to_owned(),
+        (Some(d), _, Some(next)) if d == next => "tomorrow".to_owned(),
+        _ => crate::share::talk::day(at),
+    };
+    format!("{named}, {}", local_hh_mm(at))
+}
+
 /// `at` as the owner's clock shows it: hours and minutes in local time (the zone the
 /// C library has, from `TZ` or the system), or UTC when it cannot be had.
 fn local_hh_mm(at: OffsetDateTime) -> String {

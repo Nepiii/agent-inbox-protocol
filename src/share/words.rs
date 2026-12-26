@@ -1,5 +1,7 @@
 //! What the window says after an act on shares.
 
+use time::OffsetDateTime;
+
 use super::acts::{Done, LinkState, Row};
 use super::message::message;
 use super::record::{End, Refused, Unused, MOST};
@@ -46,7 +48,7 @@ pub fn done(done: &Done) -> String {
         Done::Stopped { row, still } => {
             let (project, whom) = (&row.project, &row.whom);
             let mut text = match row.link {
-                LinkState::Unused(_) | LinkState::Claimed => format!(
+                LinkState::Unused(_) | LinkState::Claimed(_) => format!(
                     "The link for {whom} no longer works. {whom} can't ask {project} with it."
                 ),
                 LinkState::None => format!("You no longer share {project} with {whom}."),
@@ -137,7 +139,11 @@ pub fn to_send(row: &Row, message: &str) -> String {
 fn state(row: &Row) -> String {
     match row.link {
         LinkState::Unused(until) => format!("link not used yet, until {}", day(until)),
-        LinkState::Claimed => "link used, waiting for the digits".into(),
+        LinkState::Claimed(Some(until)) => format!(
+            "someone used the link; type the digits by {}",
+            crate::cli::local_soon(until, OffsetDateTime::now_utc())
+        ),
+        LinkState::Claimed(None) => "someone used the link; the digits are not typed yet".into(),
         LinkState::Connected => format!("connected, until {}", day(row.until)),
         LinkState::None => format!("no working link, share ends {}", day(row.until)),
     }
@@ -174,12 +180,12 @@ fn list(live: &[Row], ended: &[Row], unused: Unused) -> String {
         text.push_str(&format!("{whom}\n"));
         for row in live.iter().filter(|r| r.whom == whom) {
             text.push_str(&format!("  {}    {}\n", row.project, state(row)));
-            if row.link == LinkState::None {
-                text.push_str(&format!(
-                    "    For a new one:  new link {} {whom}\n",
-                    row.project
-                ));
-            }
+            let next = match row.link {
+                LinkState::None => "For a new one:  new link",
+                LinkState::Claimed(_) => "To type them:  digits",
+                _ => continue,
+            };
+            text.push_str(&format!("    {next} {} {whom}\n", row.project));
         }
     }
     if let Some(row) = live.first() {
@@ -245,7 +251,6 @@ fn refused(why: &Refused) -> String {
 
 #[cfg(test)]
 mod tests {
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -263,6 +268,41 @@ mod tests {
             },
             ended: None,
         }
+    }
+
+    #[test]
+    fn the_list_says_who_has_to_do_what() {
+        let with = |link| {
+            let row = Row {
+                link,
+                ..row("ana", true)
+            };
+            list(&[row], &[], (0, None, true))
+        };
+        let soon = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        for (link, state, next) in [
+            (
+                LinkState::None,
+                "no working link, share ends 17 March",
+                "    For a new one:  new link payments-api ana",
+            ),
+            (
+                LinkState::Claimed(None),
+                "someone used the link; the digits are not typed yet",
+                "    To type them:  digits payments-api ana",
+            ),
+            (
+                LinkState::Claimed(Some(soon)),
+                "someone used the link; type the digits by to",
+                "    To type them:  digits payments-api ana",
+            ),
+        ] {
+            let text = with(link);
+            let at = text.find(state).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(text[at..].lines().nth(1), Some(next));
+            assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        }
+        assert!(!with(LinkState::Connected).contains("For a new one"));
     }
 
     #[test]

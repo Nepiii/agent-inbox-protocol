@@ -79,8 +79,8 @@ pub struct Row {
 pub enum LinkState {
     /// Not used; its last day.
     Unused(OffsetDateTime),
-    /// Used, and the digits are still to be typed.
-    Claimed,
+    /// Used, and the digits are still to be typed: until when, once the owner was asked.
+    Claimed(Option<OffsetDateTime>),
     Connected,
     /// It is over; the share goes on without one.
     None,
@@ -95,7 +95,7 @@ impl Row {
             until: share.until(),
             link: match share.link().and_then(Link::until) {
                 Some(until) => LinkState::Unused(until),
-                None if share.claimed() => LinkState::Claimed,
+                None if share.claimed() => LinkState::Claimed(share.digits_until()),
                 None if share.used_by().is_some() => LinkState::Connected,
                 None => LinkState::None,
             },
