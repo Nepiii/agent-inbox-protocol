@@ -88,8 +88,9 @@ for (const f of walk(dist)) {
   // Every built file, as bytes: pages, styles, scripts, images, data.
   if (fs.readFileSync(f).includes(placeholder)) fail(f, 'contains a TODO(release) placeholder');
 }
-if (fs.readFileSync(path.resolve('..', 'README.md')).includes(placeholder)) {
-  errors.push('README.md: contains a TODO(release) placeholder');
+// The sources too: one in a comment may not reach any built file.
+for (const f of ['README.md', 'SECURITY.md', 'docs/install.md', ...['docs/guide', 'site/src'].flatMap(d => walk(path.resolve('..', d)).map(p => path.relative(path.resolve('..'), p)))]) {
+  if (fs.readFileSync(path.resolve('..', f)).includes(placeholder)) errors.push(`${f}: contains a TODO(release) placeholder`);
 }
 for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {
   if (!fs.existsSync(path.join(dist, name))) errors.push(`missing ${name}`);
