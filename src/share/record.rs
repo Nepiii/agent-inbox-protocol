@@ -59,6 +59,8 @@ pub struct Bound {
     pub device: String,
     /// The whole key, never a shortened one.
     pub key: String,
+    /// The account's master key, whole.
+    pub master: String,
 }
 
 /// Why a share ended.
@@ -180,6 +182,8 @@ pub struct Owner<'a> {
     pub user: &'a str,
     pub device: &'a str,
     pub key: &'a str,
+    /// The account's master key.
+    pub master: &'a str,
     /// What the owner calls themself in the link.
     pub from: &'a str,
     /// Whether a relay on this machine is allowed.
@@ -424,6 +428,7 @@ impl Shares {
             owner: owner.user,
             device: owner.device,
             key: owner.key,
+            master: owner.master,
             invite: guest.as_ref().map(|g| g.invite.as_str()),
             until: whole(until),
             project,

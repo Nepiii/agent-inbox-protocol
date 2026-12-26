@@ -16,6 +16,8 @@ pub struct Me<'a> {
     pub user: &'a str,
     pub device: &'a str,
     pub key: &'a str,
+    /// The account's master key; only acts that make a link need it.
+    pub master: &'a str,
     /// Used only when the owner never gave a name: the first part of the account's.
     pub from: &'a str,
 }
@@ -27,7 +29,7 @@ pub enum Act {
     /// The owner's yes to exactly this copy.
     Share {
         agreed: Agreed,
-        bound: Option<Bound>,
+        bound: Option<Box<Bound>>,
         relay: Origin,
     },
     /// With one person when `whom` is not given and there is only one.
@@ -48,6 +50,13 @@ pub enum Act {
     Name(String),
     /// The owner has seen which shares ended.
     Told,
+}
+
+impl Act {
+    /// Whether it makes a link, which names this inbox's own keys.
+    pub fn makes_link(&self) -> bool {
+        matches!(self, Act::Share { .. } | Act::NewLink { .. })
+    }
 }
 
 /// One share as the screens show it: no secret.
@@ -142,7 +151,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
                 project: &agreed.project,
                 folder: &agreed.folder,
                 whom: &agreed.whom,
-                bound,
+                bound: bound.map(|b| *b),
                 revision: &agreed.revision,
                 digest: &agreed.digest,
             };
@@ -210,6 +219,7 @@ impl Me<'_> {
             user: self.user,
             device: self.device,
             key: self.key,
+            master: self.master,
             from,
             // A link that names a relay on this machine is only made on such a relay.
             development: !relay.https,

@@ -70,6 +70,7 @@ fn origin() -> Origin {
 }
 
 const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const MASTER: &str = "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
 
 fn owner(relay: &Origin) -> Owner<'_> {
     Owner {
@@ -77,6 +78,7 @@ fn owner(relay: &Origin) -> Owner<'_> {
         user: "@sam:relay.example.org",
         device: "SYNTHETICDEV",
         key: KEY,
+        master: MASTER,
         from: "sam",
         development: false,
     }
@@ -404,6 +406,7 @@ fn a_connected_contact_gets_a_link_without_an_invitation() {
         user: "@synthetic:relay.example.org".into(),
         device: "SYNTHETICANA".into(),
         key: KEY.into(),
+        master: MASTER.into(),
     };
     let connected = Yes {
         bound: Some(bound.clone()),

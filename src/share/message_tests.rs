@@ -46,6 +46,7 @@ fn link(invite: Option<&str>) -> Link {
         owner: "@sam:relay.example.org",
         device: "SYNTHETICDEV",
         key: &"A".repeat(43),
+        master: &"I".repeat(43),
         invite,
         until: OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap(),
         project: "payments-api",

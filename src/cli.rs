@@ -13727,6 +13727,7 @@ mod tests {
             user: "@sam:relay.example.org",
             device: "SYNTHETICDEV",
             key: &key,
+            master: &key,
             from: "sam",
         };
         while let Some(command) = t.next().await {

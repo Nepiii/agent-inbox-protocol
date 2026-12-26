@@ -31,6 +31,7 @@ pub struct Link {
     owner: String,
     device: String,
     key: String,
+    master: String,
     link: String,
     secret: String,
     invite: String,
@@ -51,6 +52,9 @@ pub struct Making<'a> {
     pub device: &'a str,
     /// The device's full Ed25519 key, unpadded base64 as the relay publishes it.
     pub key: &'a str,
+    /// The key of the account's own identity (its cross-signing master key), in the same form.
+    /// It has to have signed the device, so the relay is asked for no key it could invent.
+    pub master: &'a str,
     /// One of the relay's one-use invitations.
     /// None for a contact who is already connected: that link makes no account.
     pub invite: Option<&'a str>,
@@ -78,6 +82,7 @@ impl Link {
             owner: from.owner.to_owned(),
             device: from.device.to_owned(),
             key: from.key.to_owned(),
+            master: from.master.to_owned(),
             link: crate::relay::hex(&random[..16]),
             secret: encode_base64url(&random[16..]),
             invite: from.invite.unwrap_or_default().to_owned(),
@@ -141,6 +146,7 @@ impl Link {
                 || (server.is_some() && !origin.https))
             && invitation_fits(&self.device)
             && key(&self.key)
+            && key(&self.master)
             && self.link.len() == 32
             && self
                 .link
@@ -168,6 +174,11 @@ impl Link {
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The account's master key, whole.
+    pub fn master(&self) -> &str {
+        &self.master
     }
 
     pub fn id(&self) -> &str {
@@ -275,6 +286,7 @@ mod tests {
             owner,
             device: "SYNTHETICDEV",
             key: &"A".repeat(43),
+            master: &"I".repeat(43),
             invite: Some("synthetic-invitation-0001"),
             until: OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap(),
             project: "payments día",
@@ -358,6 +370,7 @@ mod tests {
     #[test]
     fn every_rule_of_the_form_is_kept() {
         let relay = "\"relay\":\"https://relay.example.org\"";
+        let master = format!("\"master\":\"{}\",", link().master);
         let id = format!("\"link\":\"{}\"", link().link);
         let json = |l: &Link| String::from_utf8(l.bytes()).unwrap();
         for (from, to) in [
@@ -367,6 +380,8 @@ mod tests {
             ("\"v\":1", "\"v\":1,\"x\":1"),
             ("\"v\":1", "\"v\": 1"),
             (",\"v\":1", ""),
+            // The form before the account's key was in it.
+            (master.as_str(), ""),
             (relay, "\"relay\":\"https://relay.example.org:443\""),
             (relay, "\"relay\":\"https://relay.example.org/\""),
             (relay, "\"relay\":\"https://Relay.example.org\""),
@@ -396,6 +411,10 @@ mod tests {
             (l.key.clone(), "A".repeat(42)),
             (l.key.clone(), format!("{}B", "A".repeat(42))),
             (l.key.clone(), format!("-{}", "A".repeat(42))),
+            (l.master.clone(), "I".repeat(42)),
+            (l.master.clone(), format!("{}J", "I".repeat(42))),
+            (l.master.clone(), format!("_{}", "I".repeat(42))),
+            (l.master.clone(), String::new()),
             (l.secret.clone(), l.secret[1..].to_owned()),
             (l.link.clone(), l.link.to_uppercase() + "A"),
             (l.project.clone(), "é".repeat(MAX_NAME + 1)),
@@ -413,6 +432,27 @@ mod tests {
             Link::read(&of(&l.project, "é".repeat(MAX_BYTES)), false),
             Err(NotALink)
         );
+    }
+
+    /// The longest names, account and relay that usually occur, in a link that is read back.
+    #[test]
+    fn everything_long_still_fits() {
+        let host = format!("{}.example.org", "r".repeat(60));
+        let relay = Origin::parse(&format!("https://{host}:8448")).unwrap();
+        let from = Making {
+            relay: &relay,
+            owner: &format!("@{}:{host}:8448", "s".repeat(40)),
+            device: &"D".repeat(20),
+            key: &"A".repeat(43),
+            master: &"I".repeat(43),
+            invite: Some(&"i".repeat(MAX_NAME)),
+            until: OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap(),
+            project: &"é".repeat(MAX_NAME),
+            from: &"é".repeat(MAX_NAME),
+        };
+        let link = Link::make(from, false).unwrap();
+        assert!(link.bytes().len() <= MAX_BYTES, "{}", link.bytes().len());
+        assert_eq!(Link::read(&link.text(), false), Ok(link));
     }
 
     #[test]

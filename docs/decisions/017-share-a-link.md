@@ -115,9 +115,9 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
   7 days later), `id` (128 random bits, 32 lower-case hex digits), `text` (1 to 2,000 characters; no control character but the line feed) and `v` (the number 1). At most
   8,400 bytes. A missing, unknown or repeated member, another type, other bytes than the canonical ones, or a larger object: the envelope fails authentication. Later questions
   use the same object.
-- **The MAC covers both.** The canonical input has twelve fields: the ten named below, then the digits, then the SHA-256 of the question object's bytes in lower-case hex. Both are
+- **The MAC covers both.** The canonical input has fourteen fields: the twelve named below, then the digits, then the SHA-256 of the question object's bytes in lower-case hex. Both are
   empty (length 0) in every message that is not `aip1/link/connect`; the second is empty when there is no question. So the digits and the question are bound to this link, account,
-  device, key and attempt. This is the only form: the ten-field input was never released and is refused. Test vectors, valid and invalid, are kept in the repository and used by
+  device, key and attempt. This is the only form: inputs with ten or twelve fields were never released and are refused. Test vectors, valid and invalid, are kept in the repository and used by
   both sides' tests.
 - **The attempt is saved before it is sent, and never changes.** Ana's inbox writes the connect ID, digits and question object, sealed, and flushes; every repeat is made from that record.
   Further questions wait in Ana's inbox until she is connected. So Ana types the first question before she connects. Before her yes she sees it, who gets it, and that it reaches
@@ -149,7 +149,7 @@ this link", never an exact repeat.
   shown. An empty line leaves it for later; anything else that is not four digits asks again. Neither uses one. If the commit fails, no outcome is shown and the inbox stops.
 - The comparison takes the same time for every entry. The digits work once.
 - **At the match, under the same lock, everything is checked again:** the 24 hours and `until`, that the link was not stopped, that the snapshot and the grant are the ones the yes named, and
-  that the relay's current answer for the pinned account, device and key is still the one claimed. If any fails, the link is not used.
+  that the relay's current answer still has the claimed account's master key and, as its only device, the claimed device with its key. If any fails, the link is not used.
 - **A match is one commit in the encrypted store:** link used, contact, room setup, digits deleted, the first question admitted once, through the ordinary checks for repeats, the day's number and
   its end. A question that ended meanwhile becomes a count only; the contact is made all the same. Other files of the inbox that name the contact are written from this record, and completed
   from it at the next start. Only after the commit does the inbox send the acknowledgment and make the room.
@@ -168,13 +168,13 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
 - **One contact on the screens.** Sam sees the shares together under one name. Ana sees each project by its own name, and that both are from Sam. She makes no new account.
 - **A link for a contact who is already connected carries no invitation:** its `invite` member is the empty text, and it can only be used from the inbox that holds the first share. Without that inbox it stops before anything is
   registered; it never falls back to a new account. If a link with an invitation is used from an inbox that has an account on that relay, the invitation is not used, and Sam's inbox does not give it out again.
-- **For whom a link was made is kept from the start, apart from the name.** With each link Sam's inbox stores either "somebody new" or the contact it is for, with its relay, account, device and full key as pinned then. A name typed,
-  changed or freed later changes nothing about that. A link without an invitation needs exactly one active, linked contact whose four pins are the same: checked before the link is used, on both sides, and again in the commit.
+- **For whom a link was made is kept from the start, apart from the name.** With each link Sam's inbox stores either "somebody new" or the contact it is for, with its relay, account, device, full device key and full master key as pinned then. A name typed,
+  changed or freed later changes nothing about that. A link without an invitation needs exactly one active, linked contact on that relay whose four pins are the same: checked before the link is used, on both sides, and again in the commit.
 - **An account that is used again is never treated as one the link made.** This holds for both kinds of link when Ana's inbox has an account on that relay:
   - before her yes, the screen says that she keeps the account she has;
   - nothing is registered, so the states and the recovery of "Making the account" below do not apply; the attempt begins at the connect envelope;
   - when the link is refused or ends, only this share is not made. The screen never offers to remove the inbox or to deactivate the account: the first share needs both.
-- **Who the contact is, is decided by account, device and full key, not by the typed name.** Only a claim that passes "Authentication first" below is looked at for this; any other gets silence and no notice.
+- **Who the contact is, is decided by the four pins, not by the typed name:** account, device, full device key and full master key. Below, "key" means both keys: another device key or another master key is "another key". Only a claim that passes "Authentication first" below is looked at for this; any other gets silence and no notice.
   - **Sam typed a new, unused name, and the claim is from a contact already connected:** all of account, device and key are the same as pinned for exactly one contact. Before Sam types the digits, the screen says under which contact
     the share will go. It goes there in the commit of the match, where this is checked again. No contact that exists is renamed. If that contact already has a share of that project, or it is not clear which contact is meant, no
     digits are asked and nothing is put anywhere: Sam is told, and the link ends.
@@ -361,7 +361,7 @@ the pull request that depends on it.
   compared; leading zeros.
 - **Before the match:** no reply of the program and no room action, checked at the relay; no search ran; a second claimant, and the first one again: silence, one
   claim.
-- **The MAC:** changed digits, another question, a question added or removed, a ten-field input, a question object that is not canonical, has an unknown or repeated member, another `until` or too many bytes: silence; the shared test vectors.
+- **The MAC:** changed digits, another question, a question added or removed, an input of ten or twelve fields, each master key changed or missing, a question object that is not canonical, has an unknown or repeated member, another `until` or too many bytes: silence; the shared test vectors.
 - **A changed repeat** of the claimed attempt, before and after the claim ended: nothing replaced, nothing reopened.
 - **At the match:** the end passed, the link stopped, the snapshot updated, the device's key changed just before: not used; the first question already ended: contact made, count only.
 - **The match:** stopped before and after the transaction: never a contact without its question, never the question twice.
@@ -538,6 +538,10 @@ JSON object with exactly these members:
   bytes, unpadded base64 as the relay publishes it), never a fingerprint or a prefix of it. The
   device's Curve25519 key is taken only from the relay's device-key answer, and only when that
   answer is signed by this Ed25519 key;
+- `master`: the **full** public key of the owner account's own identity (its cross-signing master key), in the
+  same form. A contact's pin has four values: account, device, device key and this one. All four come from the
+  link, so that none of them is the relay's word (review-security, 2026-12-26, before the form was released: a
+  link without it is refused, and nothing asks the relay for it instead);
 - `link`: the link ID (128 random bits);
 - `secret`: the link secret (256 random bits);
 - `invite`: the relay invitation (below), or the empty text in a link for a contact who is already connected;
@@ -558,11 +562,11 @@ that is malformed, not HTTPS or ambiguous. An acceptable origin is:
 **What is pinned.** The requester's consent screen names the canonical relay origin (in the
 form above) and the owner's account, and says "linked, not verified". It shows no digits of the
 key (review-security, 12-20: a few digits look like a check and prove nothing). Her inbox pins
-three things from the link and uses nothing else: that origin, that account, and the owner
-device's full identity key, compared byte for byte with the relay's answer. Her inbox talks only
+the origin and the four values of a contact's pin from the link, and uses nothing else: that account, its device,
+the device's full key and the account's full master key, each compared byte for byte with the relay's answer. Her inbox talks only
 to that origin: it follows no redirect, uses no `.well-known` discovery and no proxy, as the
-transport does today. It goes on only if the relay's answer for the owner's device carries
-exactly the pinned key. Nothing in the flow forwards the link or its invitation to another
+transport does today. It goes on only if the relay's answer for the owner's account has
+exactly the pinned master key and exactly one device, the pinned one, with the pinned key and signed by that identity. Nothing in the flow forwards the link or its invitation to another
 origin. "Linked" means only that the key came inside the link Sam sent; comparing a code
 (Decision 011) is the separate, independent step that makes the contact "verified".
 
@@ -621,8 +625,8 @@ only ever an account, with no right on the relay beyond any other.
 **First contact: one authenticated connect envelope.** Once her account exists, the
 requester's inbox sends one connect envelope, Olm-encrypted from its own device to the owner's
 pinned device as a to-device message, so that the owner's inbox can read it without joining or
-making any room. It carries the relay origin; the owner's user ID, device and key; the link
-ID; the requester's user ID, device ID and identity key; a connect ID (128 random bits, fixed
+making any room. It carries the relay origin; the owner's user ID, device, device key and master key; the link
+ID; the requester's user ID, device ID, device key and master key; a connect ID (128 random bits, fixed
 for this attempt); and `mac`. The secret itself is never sent.
 
 **Every MAC in this flow has one canonical, versioned input.** It is HMAC-SHA256, keyed with
@@ -630,9 +634,13 @@ the link secret, over this encoding (the note's proposal):
 - a label naming the message, one of `aip1/link/connect`, `aip1/link/accept`,
   `aip1/link/refuse` and `aip1/link/room`;
 - the version, one byte, `0x01`;
-- ten fields in this fixed order: relay origin (its canonical form), owner user ID, owner
-  device ID, owner key, link ID, requester user ID, requester device ID, requester identity
-  key, connect ID, room ID.
+- twelve fields in this fixed order: relay origin (its canonical form), owner user ID, owner
+  device ID, owner device key, owner master key, link ID, requester user ID, requester device ID,
+  requester device key, requester master key, connect ID, room ID; then the two of amendment 1,
+  the digits and the question's SHA-256: fourteen in all.
+
+In all four messages the owner's values are the saved link's, and the requester's those of the
+attempt, which never change.
 
 The label and each field are written as their length (4 bytes, big-endian) followed by their
 UTF-8 bytes. Keys are in unpadded base64 as the relay publishes them; IDs are exactly as
@@ -645,10 +653,12 @@ each with its own label; the requester's inbox acts on none that fails these che
 **Authentication first, then the link's state.** The owner's inbox handles an envelope in two
 separate steps.
 1. **Authenticate.** All of these must hold: the Olm message decrypts; its sender device and
-   key are the requester device and key the envelope names; the relay, owner and device fields
+   key are the requester device and key the envelope names; the relay and the owner's four values
    are its own; the link ID names a link whose secret it still holds (live or used); the
    envelope is in the encoding above, with version 1, and the MAC verifies; and the requester's
-   device belongs to the named requester account on the relay's current answer. **If any of
+   device belongs to the named requester account on the relay's current answer, as its only device, signed by the
+   identity whose master key the envelope names. Until the digits match, this only reads: Sam's inbox signs nothing
+   of the other account and uploads nothing. **If any of
    these fails, the inbox stays silent:** nothing is sent back, no key is shared, no room is
    joined or made, and nothing durable is kept beyond the daily count of failed attempts. An
    ended link has no secret (above), so its envelopes always end here.

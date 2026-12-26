@@ -1000,12 +1000,18 @@ impl<T: Transport> Agent<T> {
         let mut shares = before.clone();
         let device = self.machine.device_id().to_string();
         let key = self.machine.identity_keys().ed25519.to_base64();
+        let master = if act.makes_link() {
+            self.pin().await?.master_key
+        } else {
+            String::new()
+        };
         let from = self.user_id.localpart().to_owned();
         let me = acts::Me {
             inbox: &self.dir,
             user: self.user_id.as_str(),
             device: &device,
             key: &key,
+            master: &master,
             from: &from,
         };
         let done = acts::act(&mut shares, &me, act, now);
@@ -3795,6 +3801,7 @@ mod tests {
             bound: None,
             relay,
         };
+        agent.machine.bootstrap_cross_signing(false).await.unwrap();
         agent.share(act, then).await.unwrap();
         stage();
         let copies = || std::fs::read_dir(inbox.join(copy::SHARES)).unwrap().count();
@@ -3821,7 +3828,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn an_end_stands_over_a_restart_and_the_copy_is_removed_later() {
-        use super::{Agent, Claimed};
+        use super::{Agent, AgentError, Claimed};
         use crate::share::{acts::Act, choose::Choice, copy, record::Refused, talk::Agreed};
         use std::os::unix::fs::PermissionsExt;
         use time::{Duration, OffsetDateTime};
@@ -3865,17 +3872,42 @@ mod tests {
                 digest: staged.snapshot.digest().to_owned(),
                 revision: staged.revision,
             };
-            let relay = crate::relay::Origin::parse("http://127.0.0.1:8008").unwrap();
+            let relay = || crate::relay::Origin::parse("http://127.0.0.1:8008").unwrap();
             let bound = None;
             let act = Act::Share {
                 agreed,
                 bound,
-                relay,
+                relay: relay(),
             };
+            if whom == "ana" {
+                // An inbox without an identity of its own makes no link: nothing in one is
+                // left for the relay to say.
+                let act = Act::NewLink {
+                    project: "x".into(),
+                    whom: None,
+                    relay: relay(),
+                };
+                assert!(matches!(
+                    agent.share(act, now).await,
+                    Err(AgentError::State(_))
+                ));
+                agent.machine.bootstrap_cross_signing(false).await.unwrap();
+            }
             agent.share(act, now).await.unwrap();
         }
         // Ana's copy is found changed, and that is committed. Then the inbox stops.
         let mut shares = agent.shares().await.unwrap();
+        let (own, link) = (agent.pin().await.unwrap(), shares.all()[0].link().unwrap());
+        let in_link = (link.owner(), link.device(), link.key(), link.master());
+        assert_eq!(
+            in_link,
+            (
+                own.user_id.as_str(),
+                own.device_id.as_str(),
+                own.device_key.as_str(),
+                own.master_key.as_str()
+            )
+        );
         let file = kept.join(&revisions[0]).join("files/README.md");
         bits(&file, 0o600);
         std::fs::write(&file, "Another text.\n").unwrap();

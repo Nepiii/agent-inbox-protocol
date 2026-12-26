@@ -32,6 +32,7 @@ impl Place {
             user: "@sam:relay.example.org",
             device: "SYNTHETICDEV",
             key: &"A".repeat(43),
+            master: &"I".repeat(43),
             from: "sam",
         };
         let done = act(shares, &me, a, at);
