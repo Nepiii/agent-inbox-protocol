@@ -22,6 +22,7 @@ import errno
 import fcntl
 import grp
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -89,6 +90,12 @@ GUARD = "/var/lib/aip-relay/guard"      # the guard's state, its user only
 GUARD_SCRIPT = f"{LIB}/relay-guard.py"
 ACTIVATION = f"{ETC}/registration-activated"  # root's: the guard reads it and cannot write it
 ACTIVATION_OWNER = 0
+CONFIRM_POST = tuple(f"/_matrix/client/{v}/{p}" for v in ("r0", "v3") for p in (  # relay-guard.py's AUTH_POST
+    "account/password", "account/deactivate", "account/3pid/add", "delete_devices",
+    "keys/device_signing/upload")) + (
+    "/_matrix/client/unstable/keys/device_signing/upload",
+    "/_matrix/client/v1/login/get_token",
+    "/_matrix/client/unstable/org.matrix.msc3882/login/get_token")
 RELAY_CGROUP = "/system.slice/aip-relay.service"  # the relay unit's own control group
 MARK_STOPPED = f"{STATE}/stopped"
 MARK_INCOMPLETE = f"{STATE}/incomplete"
@@ -196,6 +203,9 @@ def render_caddyfile(name: str, access: dict, internal_tls: bool = False) -> str
         "\t@media path /_matrix/media/* /_matrix/client/v1/media/*\n"
         "\t@client path /_matrix/client/*\n"
         "\t@register path /_matrix/client/r0/register /_matrix/client/v3/register\n"
+        # An invitation is for registering only: what asks for a confirmation goes to the guard.
+        "\t@confirm {\n\t\tmethod POST\n\t\tpath " + " ".join(CONFIRM_POST) + "\n\t}\n"
+        "\t@delete {\n\t\tmethod DELETE\n\t\tpath /_matrix/client/*\n\t}\n"
         "\t@registerlike path_regexp registerlike (?i)^/_matrix/client/.*register\n"
         "\t# route keeps this order (outside a route, Caddy sorts respond before reverse_proxy)\n"
         "\troute {\n"
@@ -206,6 +216,9 @@ def render_caddyfile(name: str, access: dict, internal_tls: bool = False) -> str
         "\t\t# and anything else that looks like one, which the guard refuses\n"
         f"\t\treverse_proxy @register 127.0.0.1:{GUARD_PORT}\n"
         f"\t\treverse_proxy @registerlike 127.0.0.1:{GUARD_PORT}\n"
+        "\t\t# an invitation is for registering only: the guard refuses it anywhere else\n"
+        f"\t\treverse_proxy @confirm 127.0.0.1:{GUARD_PORT}\n"
+        f"\t\treverse_proxy @delete 127.0.0.1:{GUARD_PORT}\n"
         f"\t\treverse_proxy @client 127.0.0.1:{BACKEND_PORT}\n"
         "\t\trespond 404\n"
         "\t}\n"
@@ -874,7 +887,13 @@ def status(host: Host, quiet: bool = False) -> bool:
           else f"an unfinished change: the relay stays down until install or rollback ({MARK_INCOMPLETE})")
     if stopped():
         check(True, "stopped (by stop): only start brings it back")
+    old = before_the_guard()
+    if old:
+        check(False, "this relay was installed before the registration guard: run install from this clone "
+                     "(until then it runs on as it was)")
     for unit in ("aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service"):
+        if old and unit == "aip-relay-guard.service":
+            continue
         active = host.systemctl("is-active", unit, check=False).stdout.strip()
         want = "inactive" if stopped() or incomplete() else "active"
         check(active == want, f"{unit}: {active}" + ("" if active == want else f" (expected {want})"))
@@ -898,15 +917,16 @@ def status(host: Host, quiet: bool = False) -> bool:
     for path, digest in sorted(m.items()):
         got = sha256_file(at(path)) if at(path).exists() else "missing"
         check(got == digest, f"{path}: {'as committed' if got == digest else 'changed since install'}")
-    gstate = guard_state()
-    check(gstate in ("open", "not activated"), "registration guard: " + {
-        "open": "open (one registration at a time)",
-        "quarantine": "QUARANTINED: an exchange's outcome is unknown; run registration-reopen",
-        "inflight": "an exchange is in flight (or was, when it stopped)",
-        "not initialized": "its state is missing: registration stays closed; run registration-reopen",
-        "not activated": "registration fenced: protected registration is not activated (this "
-                         "version cannot activate it); invitations are blocked",
-    }.get(gstate, gstate))
+    if not old:
+        gstate = guard_state()
+        check(gstate in ("open", "not activated"), "registration guard: " + {
+            "open": "open (one registration at a time)",
+            "quarantine": "QUARANTINED: an exchange's outcome is unknown; run registration-reopen",
+            "inflight": "an exchange is in flight (or was, when it stopped)",
+            "not initialized": "its state is missing: registration stays closed; run registration-reopen",
+            "not activated": "registration fenced: protected registration is not activated "
+                             "(registration-activate); invitations are blocked",
+        }.get(gstate, gstate))
     mode = a["mode"]
     check(True, f"access: {mode}" + (f" ({', '.join(a['allow'])})" if mode == "restricted" else
                                      " (any address can reach the relay over HTTPS)"))
@@ -937,7 +957,8 @@ def status(host: Host, quiet: bool = False) -> bool:
         check(True, "live identity (for links): " + ("proven" if ident_ok else "NOT proven, links stay closed")
               + "; " + "; ".join(ident_lines))
         live = at(f"{ETC}/Caddyfile").read_text() if at(f"{ETC}/Caddyfile").exists() else ""
-        check(live == render_caddyfile(a["name"], a),
+        check(old or live == render_caddyfile(a["name"], a),
+              "front: as its own version wrote it" if old else
               "front enforces the stored access mode" if live == render_caddyfile(a["name"], a)
               else "front does NOT match the stored access mode")
     usage = shutil.disk_usage(at(DATA) if at(DATA).exists() else at("/"))
@@ -950,6 +971,9 @@ def status(host: Host, quiet: bool = False) -> bool:
         for good, line in results:
             say(f"status: {'ok  ' if good else 'FAIL'} {line}")
         say("status: ok" if ok else "status: FAILED")
+    elif not ok:  # a quiet check still names what failed: after a stop it can no longer be seen
+        for line in (line for good, line in results if not good):
+            say(f"status: FAIL {line}")
     return ok
 
 
@@ -1528,14 +1552,28 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
     commit_and_start(host)
 
 
+def before_the_guard() -> bool:
+    """This server's relay was installed by a version without the registration guard."""
+    return at(MANIFEST).exists() and not at(UNITS["aip-relay-guard.service"]).exists()
+
+
+def require_guard() -> None:
+    """Before the first change of anything that restarts the relay: a restart needs the guard."""
+    if before_the_guard():
+        raise Stop("this relay was installed before the registration guard: run install from this clone "
+                   "first (it keeps the accounts and the access mode). The relay was left as it is: "
+                   "nothing was changed")
+
+
 def commit_and_start(host: Host) -> None:
     stop_stray_consoles(host)  # before the commit: nothing may hold the database
     marker(MARK_INCOMPLETE, False)
     if stopped():
         say("the change is committed; the relay stays stopped (run start to start it)")
         return
-    host.systemctl("enable", "aip-relay.service", "aip-relay-front.service")
-    host.systemctl("start", "aip-relay.service", "aip-relay-front.service")
+    units = tuple(reversed(SERVICES))  # the relay, the guard, then the front
+    host.systemctl("enable", *units)
+    host.systemctl("start", *units)
     for _ in range(30):
         if backend_registration() in ("on", "off"):
             break
@@ -1645,6 +1683,7 @@ def set_access(host: Host, access: dict) -> None:
     with Lock():
         if incomplete():
             raise Stop("an unfinished change: run install or rollback first")
+        require_guard()
         content = render_caddyfile(access["name"], access)
         stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
         try:
@@ -1697,6 +1736,7 @@ def cmd_start(host: Host) -> None:
     with Lock():
         if incomplete():
             raise Stop("an unfinished change: run install or rollback first")
+        require_guard()
         marker(MARK_STOPPED, False)
         commit_and_start(host)
     say("start: the relay is running")
@@ -1709,6 +1749,7 @@ def cmd_rollback(host: Host) -> None:
     with Lock():
         if not incomplete():
             raise Stop("nothing to roll back: no unfinished change")
+        require_guard()
         stop_services(host)
         stop_stray_consoles(host)
         a = access_state()
@@ -1770,6 +1811,7 @@ class AdminOp:
             self.lock.__exit__(None, None, None)
             raise Stop(why)
         try:
+            require_guard()
             marker(MARK_INCOMPLETE, True)
             stop_services(self.host)
             stop_stray_consoles(self.host)
@@ -1858,17 +1900,51 @@ def invitations_blocked() -> str | None:
     return None
 
 
-ACTIVATION_READY = False  # becomes a real check with the control for other registration-token uses
+def guard_refuses_a_token_elsewhere() -> bool:
+    """Asked live: the running guard refuses a registration token sent as a confirmation. The
+    request names no account and no real token, so nothing could come of it either way."""
+    body = json.dumps({"devices": [], "auth": {"type": "m.login.registration_token",
+                                               "token": "synthetic-check", "session": "check"}}).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", GUARD_PORT, timeout=10)
+    try:
+        conn.request("POST", CONFIRM_POST[3], body=body, headers={"Content-Type": "application/json"})
+        answer = conn.getresponse()
+        return answer.status == 403 and b"not accepted by this relay" in answer.read(4096)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
 
 
 def cmd_registration_activate(host: Host) -> None:
-    """The explicit transition to guarded registration. It needs every readiness check, among
-    them the control for registration-token uses outside registration, which this version
-    does not have: it refuses, changing nothing."""
+    """The explicit transition to guarded registration: from here on, invitations can be made and
+    used. Only when everything the guard depends on is shown live; otherwise nothing changes."""
     with Lock():
-        if not ACTIVATION_READY:
-            raise Stop("protected registration cannot be activated by this version: a required "
-                       "control is not in it yet. Registration stays fenced; nothing was changed")
+        if incomplete() or stopped():
+            raise Stop("the relay is not running as installed: run install, rollback or start first")
+        require_guard()
+        state = guard_state()
+        if state == "open":
+            say("registration-activate: already activated; nothing was changed")
+            return
+        if state != "not activated" or any(os.path.lexists(at(f"{GUARD}/{n}")) for n in ("quarantine", "inflight")):
+            raise Stop("the guard has an unsettled state: run registration-reopen first. Registration "
+                       "stays fenced; nothing was changed")
+        proven, lines = live_identity(host)
+        if not proven:
+            raise Stop("not everything is proven live (" + "; ".join(line for line in lines if "NOT proven" in line
+                       or "names" in line) + "): registration stays fenced; nothing was changed")
+        if not status(host, quiet=True):
+            raise Stop("status has a failed check: registration stays fenced; nothing was changed")
+        if not guard_refuses_a_token_elsewhere():
+            raise Stop("the running guard does not refuse a registration token outside registration: "
+                       "registration stays fenced; nothing was changed")
+        write_file(ACTIVATION, "protected registration, activated by own-relay.py\n", 0o644, "root", "root")
+        sync_dir(at(ETC))
+        if guard_state() != "open":
+            at(ACTIVATION).unlink(missing_ok=True)
+            raise Stop("the activation did not take: registration stays fenced")
+        say("registration-activate: done; invitations can be made (invite) and used, one registration at a time")
 
 
 def cmd_invite(host: Host, days: int) -> None:
@@ -1973,6 +2049,8 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
         raise Stop(f"--batch is 2 to {MOST_IN_BATCH}")
     if not 1 <= days <= 30:
         raise Stop("--days is 1 to 30")
+    if why := invitations_blocked():
+        raise Stop(why)
     name = name_of()
     print(f"This makes {count} invitations for new accounts on {name}.\n"
           "The relay stops while they are made, usually for less than a minute.", flush=True)
@@ -1986,7 +2064,7 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
         return
     run = BatchRun(count, days)
     try:
-        with AdminOp(host) as op:
+        with AdminOp(host, precheck=invitations_blocked) as op:
             op.talk(run)
             if run.tokens is not None:
                 record_invites(limited(run.tokens))
@@ -2367,6 +2445,7 @@ def cmd_registration_reopen(host: Host) -> None:
     with Lock():
         if incomplete() or stopped():
             raise Stop("the relay is not running as installed: run install, rollback or start first")
+        require_guard()
         state = guard_state()
         if state == "unreadable":
             raise Stop(f"{GUARD} is unreadable: registration stays closed")

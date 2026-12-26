@@ -86,6 +86,8 @@ class FakeRelay:
                     with relay.mutex:
                         relay.active -= 1
 
+            do_DELETE = do_POST
+
             def do_GET(self):
                 with relay.mutex:
                     relay.count += 1
@@ -187,6 +189,63 @@ class Routes(GuardCase):
         self.assertIn(b" 403 ", s.recv(200))
         s.close()
         self.assertEqual(self.relay.count, 0)
+
+
+class Confirmations(GuardCase):
+    """A registration token is for registering only: no other request may spend one."""
+    TOKEN = {"type": "m.login.registration_token", "token": MARKER, "session": "s"}
+    PATHS = [("POST", p) for p in sorted(g.AUTH_POST)] + [
+        ("DELETE", "/_matrix/client/v3/devices/SYNTHETIC"), ("DELETE", "/_matrix/client/r0/devices/SYNTHETIC"),
+        ("DELETE", "/_matrix/client/v3/devices/%2e%2e"), ("DELETE", "/_matrix/client/v3/devices/a%2Fb")]
+
+    def setUp(self):
+        super().setUp()
+        self.relay.delay = 0
+
+    def send(self, method, path, body):
+        body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        try:
+            c.request(method, path, body=body, headers={"Content-Type": "application/json"})
+            return c.getresponse().status
+        finally:
+            c.close()
+
+    def test_a_token_is_refused_on_every_such_request_and_never_forwarded(self):
+        self.assertEqual(len(g.AUTH_POST), 13)
+        for method, path in self.PATHS:
+            with self.subTest(path):
+                self.assertEqual(self.send(method, path, {"auth": self.TOKEN}), 403)
+        self.assertEqual(self.relay.count, 0)
+
+    def test_ordinary_confirmations_pass_even_while_registration_is_closed(self):
+        os.unlink(self.activation)
+        bodies = [b"", {}, {"devices": []}, {"auth": {"session": "s"}},
+                  {"auth": {"type": "m.login.password", "password": "synthetic", "session": "s"}}]
+        for method, path in self.PATHS:
+            for body in bodies:
+                with self.subTest(path=path, body=body):
+                    self.assertEqual(self.send(method, path, body), 200)
+        self.assertEqual(self.relay.count, len(self.PATHS) * len(bodies))
+
+    def test_a_body_that_could_be_read_two_ways_is_refused(self):
+        password, token = '{"type":"m.login.password"}', json.dumps(self.TOKEN)
+        for body in (f'{{"auth":{password},"auth":{token}}}', f'{{"auth":{token},"auth":{password}}}',
+                     '{"auth":{"type":"m.login.password","type":"m.login.registration_token"}}',
+                     '{"\\u0061uth":{"type":"m.login.registration\\u005ftoken"}}', '{"auth":' + "[" * 100000,
+                     '{"auth":null}', '{"auth":[]}', '{"auth":{"type":null}}', '{"auth":{"type":["m.login.password"]}}',
+                     '{"auth":{"session":"s","token":"x"}}', '{"auth":{"type":"org.matrix.msc3231.login.registration_token"}}',
+                     '{"auth":{"type":"m.login.new"}}', "not json", '["auth"]', "\ufeff{}"):
+            with self.subTest(body[:60]):
+                self.assertEqual(self.send("POST", "/_matrix/client/v3/delete_devices", body.encode()), 403)
+        self.assertEqual(self.send("POST", "/_matrix/client/v3/delete_devices", '{"auth":{}}'.encode("utf-16")), 403)
+        self.assertEqual(self.relay.count, 0)
+
+    def test_the_log_names_no_device(self):
+        self.send("DELETE", "/_matrix/client/v3/devices/SYNTHETIC", {"auth": self.TOKEN})
+        time.sleep(0.1)
+        self.assertNotIn("SYNTHETIC", "".join(self.lines))
+        self.assertNotIn(MARKER, "".join(self.lines))
 
 
 class Boundary(GuardCase):

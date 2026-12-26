@@ -47,6 +47,8 @@ clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the 
 | `invite [--days <n>]` | One single-use invitation (a registration token), valid 7 days unless said otherwise. |
 | `invite --batch <n> [--days <n>]` | **Coming in 0.3, not in 0.2.x.** 2 to 20 single-use invitations in one block, valid 30 days unless said otherwise, for one person who shares projects (Decision 017): they paste it in their inbox with `add invitations`. It asks before it starts. |
 | `invites`, `uninvite <handle>` | Lists invitations by a short handle (never the token), with their uses and expiry; or revokes one by its handle. |
+| `registration-activate` | **Coming in 0.3, not in 0.2.x.** Once per server, after `install`: opens guarded registration, so that invitations can be made and used. It refuses, changing nothing, unless the relay, its front (with a valid certificate) and the guard are all shown live to be the installed ones. |
+| `registration-reopen` | **Coming in 0.3, not in 0.2.x.** After a quarantine (`status` names it): restarts the relay, proves the earlier run is gone, and opens registration again. Nothing is replayed: check `accounts`. |
 | `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
 | `stop`, `start` | The emergency stop, which lasts until `start`; and `start`. |
 | `rollback` | After a failed activation: the previous files back, checked, then committed. |
@@ -193,6 +195,29 @@ seconds each; `invite --batch`, coming in 0.3, for longer (20 invitations took 3
   account until it is used or expires. Give it as you would a password.
 - Using, revoking or letting a token expire does **not** remove the account made with it, or
   its sessions. That is `disable`.
+
+### The registration guard
+
+**Coming in 0.3, not in 0.2.x.** A small service on the server (`scripts/relay-guard.py`), between
+the front and the relay, is the only way to register:
+
+- **One at a time.** It passes one registration to the relay at a time, and records it on disk
+  first. If it cannot tell how one ended (the relay or the guard stopped meanwhile, or no
+  complete answer came), registration is quarantined until you run `registration-reopen`.
+- **An invitation is for registering only.** The guard refuses it in any other request.
+- **Closed until activated.** After `install`, `invite` refuses until `registration-activate`
+  has run. It needs the certificate, so the server's name must reach the server on port 443.
+
+What it does not do: whoever holds an unused invitation can still use it, so it stays as secret as
+a password. After a quarantine, one account may have been made whose owner never got an answer:
+look at `accounts`, and `disable` what you do not recognize.
+
+A relay installed by 0.2.x keeps running as its own version set it up. Until you upgrade it, manage
+it with the `own-relay.py` of the release that installed it. Run from the newer clone, the commands that
+would restart it (`open`, `restrict`, `start`, `rollback`, `invite`, `invites`, `uninvite`, `accounts`,
+`disable`) refuse before changing anything. `stop` still stops it, and the newer `start` then refuses:
+use the older one, or upgrade. To upgrade, run `install` from the newer clone. It keeps the accounts, the
+open invitations and the access mode; registration is then closed until `registration-activate`.
 
 ### Registration's states
 

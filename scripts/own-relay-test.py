@@ -222,6 +222,9 @@ class GuardWiring(unittest.TestCase):
         r.ACTIVATION_OWNER = os.getuid()  # root's role in production
         r.at(r.STATE).mkdir(parents=True, exist_ok=True)
         r.write_file(r.MANIFEST, json.dumps({"committed": {}, "paths": [], "units": [], "users": []}), 0o600)
+        unit = r.at(r.UNITS["aip-relay-guard.service"])  # a server this version installed
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("synthetic\n")
 
     def test_registration_reaches_the_relay_only_through_the_guard(self):
         c = r.render_caddyfile("relay.example.org", {"name": "relay.example.org", "mode": "open", "allow": []})
@@ -231,6 +234,7 @@ class GuardWiring(unittest.TestCase):
         lines = [l.strip() for l in c.splitlines()]
         order = [l for l in lines if l.startswith("reverse_proxy")]
         self.assertEqual(order, [f"reverse_proxy @register {guard}", f"reverse_proxy @registerlike {guard}",
+                                 f"reverse_proxy @confirm {guard}", f"reverse_proxy @delete {guard}",
                                  f"reverse_proxy @client {backend}"], "the guard's routes come first")
         self.assertNotIn("/_tuwunel", c)
         self.assertNotIn("/_synapse", c)
@@ -398,11 +402,41 @@ class GuardWiring(unittest.TestCase):
         self.assertIn("stays fenced", lines[-1])
         self.assertNotIn("open again", lines[-1])
 
-    def test_activation_is_refused_by_this_version(self):
-        r.at(f"{r.GUARD}/initialized").write_text("1\n")
-        with self.assertRaisesRegex(r.Stop, "cannot be activated.*nothing was changed"):
+    def run_activation(self, proven=(True, []), status=True, refuses=True):
+        with mock.patch.multiple(r, live_identity=lambda h: proven, status=lambda h, quiet=False: status,
+                                 guard_refuses_a_token_elsewhere=lambda: refuses, ACTIVATION_OWNER=os.getuid()):
+            r.at(r.ETC).mkdir(parents=True, exist_ok=True)
             r.cmd_registration_activate(FakeHost({}))
+            return r.guard_state()
+
+    def test_activation_opens_registration_only_when_everything_is_proven(self):
+        r.at(r.ACTIVATION).unlink(missing_ok=True)
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        for kw, why in (({"proven": (False, ["guard NOT proven: synthetic"])}, "guard NOT proven: synthetic"),
+                        ({"status": False}, "status has a failed check"),
+                        ({"refuses": False}, "does not refuse a registration token outside")):
+            with self.subTest(why), self.assertRaisesRegex(r.Stop, why + ".*nothing was changed"):
+                self.run_activation(**kw)
+            self.assertFalse(r.at(r.ACTIVATION).exists())
+        self.assertEqual(self.run_activation(), "open")
+        self.assertEqual(r.at(r.ACTIVATION).stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.run_activation(proven=(False, [])), "open", "a second run changes nothing")
+
+    def test_activation_never_skips_an_unsettled_exchange(self):
+        r.at(r.ACTIVATION).unlink(missing_ok=True)
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        self.quarantine()
+        r.at(r.ACTIVATION).unlink()
+        with self.assertRaisesRegex(r.Stop, "registration-reopen first"):
+            self.run_activation()
         self.assertFalse(r.at(r.ACTIVATION).exists())
+
+    def test_the_guard_and_the_front_cover_the_same_requests_of_the_pinned_relay(self):
+        spec = importlib.util.spec_from_file_location("relay_guard", Path(r.__file__).with_name("relay-guard.py"))
+        g = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(g)
+        self.assertEqual(set(r.CONFIRM_POST), g.AUTH_POST)
+        self.assertEqual(g.ROUTES_READ_FROM, r.RELAY_VERSION, "read the relay's source again for this version")
 
     def test_reopen_needs_the_old_control_group_known(self):
         self.quarantine()
@@ -1417,6 +1451,7 @@ class Faults(unittest.TestCase):
         r.stop_stray_consoles = lambda h: None
         r.at(f"{r.LIB}").mkdir(parents=True, exist_ok=True)
         r.at(f"{r.ETC}/firewall.nft").write_text("x")
+        r.write_file(r.UNITS["aip-relay-guard.service"], "synthetic\n", 0o644)  # installed by this version
         r.cmd_rollback(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
         self.assertEqual(r.at(cfg).read_text(), "old")
         self.assertEqual(r.at(cfg).stat().st_mode & 0o777, 0o640, "its mode re-applied")
@@ -1517,11 +1552,12 @@ class Faults(unittest.TestCase):
     REFUSED = "Command failed with error:\nM_UNKNOWN: synthetic"
     OLD = {"earlier": "2099-01-03 00:00:00"}
 
-    def batch(self, count=3, answer="y", old=None, out=None, stopped=False, registration="on", status=lambda *a, **k: True, main=False, **console):
+    def batch(self, count=3, answer="y", old=None, out=None, stopped=False, registration="on", status=lambda *a, **k: True, main=False,
+              blocked=lambda: None, **console):
         """Runs `invite --batch` through the real operation, with only the console faked."""
         import shutil
         shutil.rmtree(r.ROOT, ignore_errors=True)
-        relay = dict(self.OLD if old is None else old)
+        relay, self.asked = dict(self.OLD if old is None else old), []
         fake, host = self.FakeConsole(relay, **console), FakeHost()
         r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
         r.write_file(f"{r.ETC}/relay.toml", "as it was", 0o640)
@@ -1532,7 +1568,7 @@ class Faults(unittest.TestCase):
             def isatty(self):
                 return True
         out, err, end = out or Terminal(), io.StringIO(), None
-        with mock.patch.multiple(r, Console=lambda *a: fake, stop_services=lambda *a: None, status=status,
+        with mock.patch.multiple(r, Console=lambda *a: fake, stop_services=lambda *a: None, status=status, invitations_blocked=blocked,
                                  stop_stray_consoles=lambda h: None, backend_registration=registration if callable(registration) else lambda: registration), \
                 mock.patch.object(sys, "stdin", Terminal(answer + "\n")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -1541,12 +1577,12 @@ class Faults(unittest.TestCase):
                     with mock.patch.object(r, "Host", lambda: host):
                         end = SystemExit(r.main(["invite", "--batch", str(count)]))
                 else:
-                    r.cmd_invite_batch(host, count, 30, lambda question: answer)
+                    r.cmd_invite_batch(host, count, 30, lambda question: self.asked.append(question) or answer)
             except (r.Stop, SystemExit, KeyboardInterrupt) as exc:
                 end = exc
         return SimpleNamespace(
             shown=out.getvalue(), err=err.getvalue(), end=end, says=str(end or ""), relay=relay, ran=fake.ran,
-            down=r.at(r.MARK_INCOMPLETE).exists(), started=("systemctl", "start", "aip-relay.service",
+            down=r.at(r.MARK_INCOMPLETE).exists(), started=("systemctl", "start", "aip-relay.service", "aip-relay-guard.service",
                                                           "aip-relay-front.service") in host.calls,
             conf=r.at(f"{r.ETC}/relay.toml").read_text(), kept=r.at(r.INVITES).read_text())
 
@@ -1555,6 +1591,49 @@ class Faults(unittest.TestCase):
         self.assertNotIn("synthetic", b.shown + b.err + b.says + b.kept, "no invitation is ever named")
         self.assertIn("earlier", b.relay, "an earlier invitation is never touched")
         self.assertNotIn("token revoke earlier", b.ran)
+
+    def test_a_relay_from_before_the_guard_is_never_stopped_by_a_newer_command(self):
+        import shutil
+        shutil.rmtree(r.ROOT, ignore_errors=True)
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "units": ["aip-relay.service"]}), 0o600)
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        r.marker(r.MARK_STOPPED, True)
+        for name, run in {"invites": r.cmd_invites, "uninvite": lambda h: r.cmd_uninvite(h, "handle"),
+                          "disable": lambda h: r.cmd_disable(h, "@a:relay.example.org"), "accounts": r.cmd_accounts,
+                          "restrict": lambda h: r.cmd_restrict(h, ["192.0.2.7"]), "start": r.cmd_start,
+                          "reopen": r.cmd_registration_reopen, "activate": r.cmd_registration_activate,
+                          "rollback": r.cmd_rollback}.items():
+            with self.subTest(name):
+                host = FakeHost()
+                r.marker(r.MARK_STOPPED, name == "start")
+                r.marker(r.MARK_INCOMPLETE, name == "rollback")
+                with self.assertRaisesRegex(r.Stop, "before the registration guard.*run install.*nothing was changed"):
+                    run(host)
+                self.assertEqual([c for c in host.calls if c[0] == "systemctl"], [], "a service was touched")
+                self.assertEqual(r.at(r.MARK_STOPPED).exists(), name == "start")
+                self.assertEqual(r.at(r.MARK_INCOMPLETE).exists(), name == "rollback")
+
+    def test_a_start_enables_and_starts_every_service_status_expects(self):
+        host = FakeHost()
+        r.marker(r.MARK_STOPPED, False)
+        with mock.patch.multiple(r, status=lambda *a, **k: True, stop_stray_consoles=lambda h: None,
+                                 backend_registration=lambda: "off"):
+            r.commit_and_start(host)
+        for verb in ("enable", "start"):
+            named = [c[2:] for c in host.calls if c[:2] == ("systemctl", verb)]
+            self.assertEqual(named, [("aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service")])
+            self.assertEqual(set(named[0]), set(r.SERVICES))
+
+    def test_a_batch_is_refused_while_registration_is_fenced(self):
+        b = self.batch(blocked=lambda: "registration is fenced: nothing was issued")
+        self.assertIsInstance(b.end, r.Stop)
+        self.assertIn("fenced", b.says)
+        self.assertEqual((self.asked, b.ran, b.down, b.relay), ([], [], False, self.OLD), "not asked, nothing run, stopped or made")
+        self.assert_no_block(b)
+        answers = iter([None, "registration is fenced: nothing was issued"])  # fenced while the operator reads the question
+        b = self.batch(blocked=lambda: next(answers))
+        self.assertIsInstance(b.end, r.Stop)
+        self.assertEqual((len(self.asked), b.ran, b.down, b.relay), (1, [], False, self.OLD), "checked again under the lock")
 
     def test_a_batch_is_one_block_with_the_first_end_the_relay_gave(self):
         b = self.batch()
@@ -1735,7 +1814,7 @@ class Faults(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             code = r.main(command)
         self.assertFalse(r.at(r.MARK_INCOMPLETE).exists())
-        self.assertIn(("systemctl", "start", "aip-relay.service", "aip-relay-front.service"), host.calls)
+        self.assertIn(("systemctl", "start", "aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service"), host.calls)
         for untrue in ("stays down", "was starting again", "earlier", "other"):
             self.assertNotIn(untrue, out.getvalue())
         return code, out.getvalue(), r.at(f"{r.ETC}/relay.toml").read_text() != "as it was", fake
@@ -1862,7 +1941,7 @@ class _Echo(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    do_GET = do_POST = _answer
+    do_GET = do_POST = do_PUT = _answer
 
     def log_message(self, *a):
         pass
@@ -1923,17 +2002,17 @@ class RealFront(unittest.TestCase):
                 sock = socket.create_connection(("127.0.0.1", port), timeout=10)
                 self.sock = ctx.wrap_socket(sock, server_hostname="relay.test")
 
-        def get(path, data=None, headers=None):
+        def get(path, data=None, headers=None, method=None):
             for attempt in range(50):  # the local certificate is made after the port opens
                 try:
-                    return once(path, data, headers)
+                    return once(path, data, headers, method)
                 except ssl.SSLError:
                     time.sleep(0.2)
-            return once(path, data, headers)
+            return once(path, data, headers, method)
 
-        def once(path, data=None, headers=None):
+        def once(path, data=None, headers=None, method=None):
             c = Conn("relay.test", port)
-            c.request("POST" if data is not None else "GET", path, body=data,
+            c.request(method or ("POST" if data is not None else "GET"), path, body=data,
                       headers={"Host": "relay.test", **(headers or {})})
             resp = c.getresponse()
             out = resp.status, resp.read()
@@ -1956,7 +2035,7 @@ class RealFront(unittest.TestCase):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            do_GET = do_POST = do_PUT = _answer
+            do_GET = do_POST = do_PUT = do_DELETE = _answer
         try:
             server = http.server.ThreadingHTTPServer(("127.0.0.1", r.GUARD_PORT), G)
         except OSError:
@@ -1985,6 +2064,25 @@ class RealFront(unittest.TestCase):
         # Every other client path still goes straight to the relay.
         code, body = get("/_matrix/client/versions")
         self.assertEqual(json.loads(body)["path"], "/_matrix/client/versions")
+
+    def test_every_request_that_takes_a_confirmation_goes_through_the_guard(self):
+        guard, seen = self.guard_listener()
+        get = self.run_front({"mode": "restricted", "allow": ["127.0.0.1/32"]})
+        up = "/_matrix/client/v3/devices/"
+        cases = [("POST", p) for p in r.CONFIRM_POST] + [("DELETE", up + d) for d in (
+            "SYNTHETIC", "a%2Fb", "%2e%2e", "..%2F..%2Fv3%2Fsync", "%2e%2e%2f%2e%2e%2fversions", "a?x=1", "%F0%9F%99%82")]
+        for method, path in cases:
+            with self.subTest(path):
+                code, body = get(path, data=b"{}", method=method)
+                self.assertTrue(json.loads(body).get("guard"), f"{method} {path} did not go to the guard")
+                self.assertEqual(seen[-1], path, "the guard sees the path as it was sent")
+        for path in (up + "..%2F..%2F..%2F..%2Fx", up + "..%2F..%2Fv1%2Fmedia%2Fx"):  # cleaned, not the client API
+            with self.subTest(path):
+                code, body = get(path, data=b"{}", method="DELETE")
+                self.assertNotIn(b'"path"', body, "it reached the relay")
+        for method, path in (("GET", up + "SYNTHETIC"), ("PUT", up + "SYNTHETIC"), ("POST", "/_matrix/client/v3/keys/upload")):
+            with self.subTest(method=method, path=path):
+                self.assertNotIn("guard", json.loads(get(path, data=None if method == "GET" else b"{}", method=method)[1]))
 
     def test_with_the_guard_down_registration_fails_and_never_reaches_the_relay(self):
         get = self.run_front({"mode": "restricted", "allow": ["127.0.0.1/32"]})

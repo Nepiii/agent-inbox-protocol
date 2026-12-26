@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """The registration guard in front of an own relay (scripts/own-relay.py, Decision 017).
 
-The pinned relay (Tuwunel 2.1.0) does not serialize the use of a single-use registration
-token: concurrent registrations can each spend it. This guard sits between the front (Caddy)
-and the relay, on loopback only, and is the one way registration reaches the relay:
+The guard sits between the front and the relay on loopback. It handles one registration at a time.
 
-- It forwards only the exact registration routes of the pinned relay: POST
-  /_matrix/client/{r0,v3}/register (no `kind`, or kind=user), and the read-only GETs
-  .../register/available and .../registration_token/validity. Anything else sent to it is
-  refused (403), nothing forwarded. The relay matches the raw path exactly, so the guard
-  compares the raw request target and refuses any other spelling.
+- Registration: it forwards only the exact registration routes of the pinned relay (Tuwunel
+  2.1.0): POST /_matrix/client/{r0,v3}/register (no `kind`, or kind=user), and the read-only GETs
+  .../register/available and .../registration_token/validity. It compares the raw request target.
+- Other confirmations: an invitation is for registering only. Requests in which a signed-in user
+  confirms who they are (AUTH_POST, and every DELETE of the client API) pass through here too. For
+  other confirmations the guard accepts only the forms in harmless_auth. They need no boundary,
+  and work while registration is closed.
+- Anything else sent to it, in any other spelling, is refused (403), nothing forwarded.
 - Every POST register goes through one boundary, in this process (a lock) and on disk (an
   exclusive flock on <state>/boundary.lock, which the operator's recovery also takes): one
   registration exchange with the relay at a time.
@@ -53,6 +54,17 @@ GET_ROUTES = {
     "/_matrix/client/v1/register/m.login.registration_token/validity",
     "/_matrix/client/unstable/org.matrix.msc3231/register/org.matrix.msc3231.login.registration_token/validity",
 }
+# The pinned relay's requests that ask for a confirmation, at each of their paths, beside DELETE
+# .../devices/{id}. To be read again from its source when the pin changes.
+ROUTES_READ_FROM = "2.1.0"
+AUTH_POST = {f"/_matrix/client/{v}/{p}" for v in ("r0", "v3") for p in (
+    "account/password", "account/deactivate", "account/3pid/add", "delete_devices",
+    "keys/device_signing/upload")} | {
+    "/_matrix/client/unstable/keys/device_signing/upload",
+    "/_matrix/client/v1/login/get_token",
+    "/_matrix/client/unstable/org.matrix.msc3882/login/get_token",
+}
+AUTH_TYPES = {"m.login.password", "m.login.dummy"}
 MAX_BODY = 1024 * 1024          # the front's own limit
 MAX_RESPONSE = 64 * 1024        # a registration answer is small; more is not a settled answer
 EXCHANGE_SECONDS = 250.0        # above the relay's own request_timeout (240 s): it settles first
@@ -63,7 +75,8 @@ READ_SECONDS = 10.0             # to receive a whole request (headers and body)
 WRITE_SECONDS = 10.0            # for each write of an answer to a caller
 GRACE_SECONDS = 5.0             # for an exchange's worker to end once its socket is shut
 PASS_REQUEST = ("content-type", "authorization", "user-agent", "x-forwarded-for", "accept", "host")
-PASS_RESPONSE = ("content-type", "retry-after")
+PASS_RESPONSE = ("content-type", "retry-after", "access-control-allow-origin",
+                 "access-control-allow-methods", "access-control-allow-headers")
 
 
 def matrix_error(code: str, text: str) -> bytes:
@@ -314,14 +327,25 @@ class Guard:
             raise box["error"]
         return box["result"]
 
+    def confirmed(self, method, target, headers, body):
+        """A signed-in user's request that may carry a confirmation: forwarded only if that
+        confirmation is an ordinary one (harmless_auth). Registration's state does not matter."""
+        if not harmless_auth(body):
+            return refused()
+        return self.bounded(method, target, headers, body)
+
     def passthrough(self, method, target, headers):
-        """A read-only GET: forwarded without the boundary, still bounded. If its exchange is
-        abandoned at the deadline and its worker lives on, this request's worker slot stays
-        held (this thread waits) until that worker has ended and its resources are closed."""
+        """A read-only GET: forwarded without the boundary, still bounded."""
         if self.closed_reason() == "not initialized":
             return closed()
+        return self.bounded(method, target, headers, None)
+
+    def bounded(self, method, target, headers, body):
+        """Forward without the boundary. If the exchange is abandoned at the deadline and its
+        worker lives on, this request's worker slot stays held (this thread waits) until that
+        worker has ended and its resources are closed."""
         try:
-            return self.forward(method, target, headers, None)
+            return self.forward(method, target, headers, body)
         except Exception:  # noqa: BLE001
             return unavailable()
         finally:
@@ -367,7 +391,7 @@ def closed():
 
 def unavailable():
     return 503, {"Content-Type": "application/json"}, matrix_error(
-        "M_UNKNOWN", "The relay did not complete this registration: ask its operator.")
+        "M_UNKNOWN", "The relay did not complete this request: ask its operator.")
 
 
 def refused():
@@ -375,8 +399,36 @@ def refused():
         "M_FORBIDDEN", "This request is not accepted by this relay.")
 
 
+def harmless_auth(body: bytes) -> bool:
+    """The body's confirmation is an ordinary one: there is none yet, it only
+    names its session, or it is of a type in AUTH_TYPES. A body this and the relay could read
+    differently (not JSON, a name twice, no object) is not harmless."""
+    def once(pairs):
+        names = [k for k, _ in pairs]
+        if len(names) != len(set(names)):
+            raise ValueError("a name twice")
+        return dict(pairs)
+    if not body:
+        return True
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=once)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if "auth" not in data:
+        return True
+    auth = data["auth"]
+    if not isinstance(auth, dict):
+        return False
+    if "type" not in auth:
+        return set(auth) == {"session"}
+    return isinstance(auth["type"], str) and auth["type"] in AUTH_TYPES
+
+
 def route(method: str, target: str):
-    """Which allowlist entry a raw request target is: ('post', path), ('get', path) or None."""
+    """Which allowlist entry a raw request target is: ('post', path), ('get', path), ('auth', a
+    label without the path's names) or None."""
     if not target.startswith("/") or "#" in target:
         return None
     path, _, query = target.partition("?")
@@ -387,6 +439,10 @@ def route(method: str, target: str):
         return ("post", path)
     if method == "GET" and path in GET_ROUTES:
         return ("get", path)
+    if method == "POST" and path in AUTH_POST:
+        return ("auth", path)
+    if method == "DELETE" and path.startswith("/_matrix/client/"):
+        return ("auth", "client")
     return None
 
 
@@ -420,7 +476,7 @@ def make_handler(guard: Guard):
                 self.read_done()
                 return guard.passthrough(method, self.path, headers)
             try:
-                length = int(self.headers.get("Content-Length", ""))
+                length = int(self.headers.get("Content-Length", "0" if kind[0] == "auth" else ""))
             except ValueError:
                 return refused()
             if not 0 <= length <= MAX_BODY:
@@ -430,6 +486,8 @@ def make_handler(guard: Guard):
                 return refused()
             self.read_done()
             headers["Content-Length"] = str(length)
+            if kind[0] == "auth":
+                return guard.confirmed(method, self.path, headers, body)
             return guard.exchange(method, self.path, headers, body)
 
         def read_done(self):
