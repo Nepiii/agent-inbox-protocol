@@ -799,7 +799,7 @@ impl RawDevice {
         this
     }
 
-    async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
+    pub async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
         use ruma::api::IncomingResponseExt;
         let bytes = serde_json::to_vec(v).unwrap();
         let r = http::Response::builder()

@@ -15,6 +15,9 @@
 //!   library keeps its earlier copy.
 //! - F5: `OnlyTrustedDevices` shares a room key with the owner-signed device of a
 //!   verified user and not with an unsigned second device; `AllDevices` shares with both.
+//! - F6: a direct message from an account whose keys were never asked for does not open;
+//!   when they are asked for first, it does, larger than any link message, and names its
+//!   account and device.
 
 mod common;
 
@@ -449,4 +452,101 @@ async fn f5_only_trusted_devices_leaves_out_an_unsigned_second_device() {
         .unwrap();
     let (_, chosen) = encrypt_for(&bob, &alice, CollectStrategy::AllDevices).await;
     assert_eq!(chosen, BTreeSet::from([signed, unsigned]));
+}
+
+/// Encrypts one message to `to`'s device outside any room and sends it.
+async fn send_direct(from: &RawDevice, to: &RawDevice, content: &Value) {
+    use ruma::api::client::keys::claim_keys;
+    refresh(from, to).await;
+    let them = user(to);
+    let missing = from
+        .machine
+        .get_missing_sessions([them.as_ref()].into_iter());
+    if let Some((id, request)) = missing.await.unwrap() {
+        let body = json!({ "one_time_keys": request.one_time_keys });
+        let path = "/_matrix/client/v3/keys/claim";
+        let v = from.tap.call(Method::Post, path, Some(body)).await.unwrap();
+        let response: claim_keys::v3::Response = RawDevice::typed(&v).await;
+        from.machine
+            .mark_request_as_sent(&id, &response)
+            .await
+            .unwrap();
+    }
+    let device_id = to.account.device_id.as_str();
+    let device = from.machine.get_device(&them, device_id.into(), None);
+    let device = device.await.unwrap().unwrap();
+    let sealed = device
+        .encrypt_event_raw("aip1.synthetic", content, CollectStrategy::AllDevices)
+        .await
+        .unwrap();
+    let path = format!(
+        "/_matrix/client/v3/sendToDevice/m.room.encrypted/{}",
+        TransactionId::new()
+    );
+    let body = json!({ "messages": { them.as_str(): { device_id: sealed } } });
+    from.tap.call(Method::Put, &path, Some(body)).await.unwrap();
+}
+
+/// What the library makes of the direct messages waiting for `device`.
+async fn direct_messages(
+    device: &RawDevice,
+    before: impl AsyncFnOnce(),
+) -> Vec<matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent> {
+    let v = device
+        .tap
+        .call(Method::Get, "/_matrix/client/v3/sync?timeout=0", None)
+        .await
+        .unwrap();
+    before().await;
+    let events = serde_json::from_value(v["to_device"]["events"].clone()).unwrap();
+    let changes = EncryptionSyncChanges {
+        to_device_events: events,
+        changed_devices: &DeviceLists::default(),
+        one_time_keys_counts: &Default::default(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    let requirement = settings(TrustRequirement::CrossSigned);
+    let taken = device.machine.receive_sync_changes(changes, &requirement);
+    taken.await.unwrap().0
+}
+
+/// F6: with the agent's setting, a direct message from an account whose keys were never
+/// asked for does not open; when they are asked for first, it does, at the largest size a
+/// link's question can have, and it names the sender's account and device.
+#[tokio::test]
+async fn f6_a_stranger_s_direct_message_opens_only_after_their_keys_were_asked_for() {
+    use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent as Got;
+    let content = json!({ "text": "s".repeat(12_000) });
+    for asks in [false, true] {
+        let test = format!("f6-{asks}");
+        let (sam, ana) = (device(&test, "sam").await, device(&test, "ana").await);
+        publish_identity(&sam).await;
+        publish_identity(&ana).await;
+        send_direct(&ana, &sam, &content).await;
+        let got = direct_messages(&sam, async || {
+            if asks {
+                refresh(&sam, &ana).await;
+            }
+        });
+        let got = got.await;
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            Got::Decrypted {
+                raw,
+                encryption_info,
+            } if asks => {
+                let v: Value = serde_json::from_str(raw.json().get()).unwrap();
+                assert_eq!(
+                    (&v["type"], &v["content"]),
+                    (&json!("aip1.synthetic"), &content)
+                );
+                assert_eq!(encryption_info.sender, user(&ana));
+                let of = encryption_info.sender_device.as_ref().unwrap();
+                assert_eq!(of.as_str(), ana.account.device_id);
+            }
+            Got::UnableToDecrypt { .. } if !asks => {}
+            other => panic!("asks={asks}: {other:?}"),
+        }
+    }
 }
