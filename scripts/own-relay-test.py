@@ -141,7 +141,7 @@ class Checks(unittest.TestCase):
     def test_token_parsing_and_expiry(self):
         text = ("Found 2 registration tokens:\n• AbC123 --- Token used 0 times. Expires after 1 uses or in 6.99 days \n"
                 "  (2099-12-17 09:44:51).\n• ZzZ999 --- Token used 1 times. Expires after 1 uses or in 2 days (2099-01-01 00:00:00).")
-        entries = r.parse_tokens(text)
+        entries = r.limited(r.inventory(text))
         self.assertEqual([e["token"] for e in entries], ["AbC123", "ZzZ999"])
         self.assertTrue(r.usable(entries[0]))
         self.assertFalse(r.usable(entries[1]), "used up")
@@ -1034,7 +1034,7 @@ class Faults(unittest.TestCase):
     REFUSED = "Command failed with error:\nM_UNKNOWN: synthetic"
     OLD = {"earlier": "2099-01-03 00:00:00"}
 
-    def batch(self, count=3, answer="y", old=None, out=None, stopped=False, registration="on", status=lambda *a, **k: True, **console):
+    def batch(self, count=3, answer="y", old=None, out=None, stopped=False, registration="on", status=lambda *a, **k: True, main=False, **console):
         """Runs `invite --batch` through the real operation, with only the console faked."""
         import shutil
         shutil.rmtree(r.ROOT, ignore_errors=True)
@@ -1051,10 +1051,14 @@ class Faults(unittest.TestCase):
         out, err, end = out or Terminal(), io.StringIO(), None
         with mock.patch.multiple(r, Console=lambda *a: fake, stop_services=lambda *a: None, status=status,
                                  stop_stray_consoles=lambda h: None, backend_registration=registration if callable(registration) else lambda: registration), \
-                mock.patch.object(sys, "stdin", Terminal()), \
+                mock.patch.object(sys, "stdin", Terminal(answer + "\n")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                r.cmd_invite_batch(host, count, 30, lambda question: answer)
+                if main:
+                    with mock.patch.object(r, "Host", lambda: host):
+                        end = SystemExit(r.main(["invite", "--batch", str(count)]))
+                else:
+                    r.cmd_invite_batch(host, count, 30, lambda question: answer)
             except (r.Stop, SystemExit, KeyboardInterrupt) as exc:
                 end = exc
         return SimpleNamespace(
@@ -1163,6 +1167,32 @@ class Faults(unittest.TestCase):
         self.assertNotIn("down", b.shown)
         self.assertEqual((b.down, b.started), (False, True))
 
+    def test_main_adds_nothing_untrue_to_an_interruption(self):
+        def interrupted(*a, **k):
+            raise KeyboardInterrupt
+        b = self.batch(main=True, status=interrupted)  # while it starts again
+        self.assertEqual((b.end.code, b.down, b.started), (130, False, True))
+        self.assertIn(r.MAYBE_MADE, b.shown)
+        for untrue in ("down", "rollback", "install"):
+            self.assertNotIn(untrue, b.shown + b.err)
+        b = self.batch(main=True, dies=(3, KeyboardInterrupt()))  # with the relay down
+        self.assertEqual((b.end.code, b.down), (130, True))
+        self.assertNotIn("interrupted:", b.shown, "said once, with install first")
+        b = self.batch(main=True, dies=(1, KeyboardInterrupt()))  # before anything was issued
+        self.assertEqual((b.end.code, b.down), (130, True))
+        self.assertIn("interrupted: the relay stays down until", b.shown)
+        b = self.batch(main=True)
+        self.assertEqual(b.end.code, 0)
+        self.assertIn("AIP1-END", b.shown)
+
+        def another(host):
+            raise KeyboardInterrupt
+        r.marker(r.MARK_INCOMPLETE, False)
+        with mock.patch.multiple(r, Host=FakeHost, cmd_accounts=another), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(r.main(["accounts"]), 130)
+        self.assertNotIn("down", out.getvalue())
+
     def test_a_block_that_could_not_be_shown_whole_is_said(self):
         for stop, code in ((BrokenPipeError(), 1), (KeyboardInterrupt(), 130)):
             class Broken(io.StringIO):
@@ -1209,22 +1239,54 @@ class Faults(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(r.Stop):
             r.cmd_invite_batch(FakeHost(), 3, 30, lambda q: self.fail("asked without a terminal"))
 
-    def test_invites_and_uninvite_decide_nothing_from_a_list_they_do_not_understand(self):
-        for run, wrong in ((lambda h: r.cmd_invites(h), 0),
-                           (lambda h: r.cmd_uninvite(h, r.handle("other")), 1)):
-            import shutil
-            shutil.rmtree(r.ROOT, ignore_errors=True)
-            r.write_file(f"{r.ETC}/relay.toml", "as it was", 0o640)
-            fake = self.FakeConsole({**self.OLD, "other": "2099-01-03 00:00:00"}, lists={wrong: lambda t: "synthetic"})
-            with mock.patch.multiple(r, Console=lambda *a: fake, stop_services=lambda *a: None,
-                                     status=lambda *a, **k: True, stop_stray_consoles=lambda h: None,
-                                     backend_registration=lambda: "on"), \
-                    contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(r.Stop) as stop:
-                run(FakeHost())
-            self.assertIn(r.NOT_READ, str(stop.exception))
-            self.assertNotIn("stays down", out.getvalue())
-            self.assertEqual(r.at(f"{r.ETC}/relay.toml").read_text(), "as it was")
-            self.assertFalse(r.at(r.MARK_INCOMPLETE).exists())
+    def listed(self, command, tokens, **console):
+        """Runs `command` through main with a console that lists `tokens`."""
+        import shutil
+        shutil.rmtree(r.ROOT, ignore_errors=True)
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        r.write_file(f"{r.ETC}/relay.toml", "as it was", 0o640)
+        fake, host = self.FakeConsole({t: "2099-01-03 00:00:00" for t in tokens}, **console), FakeHost()
+        with mock.patch.multiple(r, Host=lambda: host, Console=lambda *a: fake, stop_services=lambda *a: None,
+                                 status=lambda *a, **k: True, stop_stray_consoles=lambda h: None,
+                                 backend_registration=lambda: "on"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = r.main(command)
+        self.assertFalse(r.at(r.MARK_INCOMPLETE).exists())
+        self.assertIn(("systemctl", "start", "aip-relay.service", "aip-relay-front.service"), host.calls)
+        for untrue in ("stays down", "was starting again", "earlier", "other"):
+            self.assertNotIn(untrue, out.getvalue())
+        return code, out.getvalue(), r.at(f"{r.ETC}/relay.toml").read_text() != "as it was", fake
+
+    def test_invites_decides_nothing_from_a_list_it_does_not_understand(self):
+        code, out, decided, _ = self.listed(["invites"], ["earlier"], lists={0: lambda t: "synthetic"})
+        self.assertEqual((code, decided), (1, False))
+        self.assertIn(r.NOT_READ, out)
+
+    def test_uninvite_cancels_one_it_is_sure_of_and_checks_it(self):
+        both, wanted = ["earlier", "other"], r.handle("other")
+        command = ["uninvite", wanted]
+        code, out, decided, fake = self.listed(command, both)
+        self.assertEqual((code, decided, list(fake.relay)), (0, True, ["earlier"]))
+        self.assertIn(f"{wanted} revoked; registration on", out)
+        # A list that is short, though the wanted one is in it: nothing is cancelled.
+        code, out, decided, fake = self.listed(command, both, lists={
+            0: lambda t: "\n".join(x for x in t.splitlines() if "earlier" not in x)})
+        self.assertEqual((code, decided, fake.ran), (1, False, ["token list"]))
+        self.assertIn("nothing was cancelled", out)
+        # An unknown handle: nothing is cancelled, and no change is said to have been made.
+        code, out, decided, fake = self.listed(["uninvite", "0" * 8], both)
+        self.assertEqual((code, decided, fake.ran), (1, False, ["token list"]))
+        self.assertNotIn("change", out)
+        # It said yes, and still lists it.
+        code, out, decided, fake = self.listed(command, both, keeps=True)
+        self.assertEqual(code, 1)
+        self.assertIn("NOT cancelled", out)
+        self.assertNotIn("revoked;", out)
+        # It said yes, and the list that would show it can't be read.
+        code, out, decided, _ = self.listed(command, both, lists={1: lambda t: t.splitlines()[0]})
+        self.assertEqual((code, decided), (1, False))
+        self.assertIn("said that it was cancelled, and that could not be checked", out)
+        self.assertIn(r.SEE, out)
 
     def test_every_form_of_token_the_relay_lists_is_understood(self):
         """The pinned relay's own words (Tuwunel 2.1.0), with synthetic tokens."""
@@ -1268,11 +1330,11 @@ class RealRelay(unittest.TestCase):
         token = m.group(1)
         argv = Path(f"/proc/{c.pid}/cmdline").read_bytes()
         self.assertNotIn(token.encode(), argv)
-        listed = r.parse_tokens(c.command("token list"))
+        listed = r.limited(r.inventory(c.command("token list")))
         self.assertEqual([e["token"] for e in listed], [token])
         self.assertTrue(r.usable(listed[0]))
         self.assertIn("revoked successfully", c.command(f"token revoke {token}"))
-        self.assertEqual(r.parse_tokens(c.command("token list")), [])
+        self.assertEqual(r.limited(r.inventory(c.command("token list"))), [])
         self.assertEqual(c.shutdown(), 0)
 
     def test_the_relay_makes_a_whole_batch_in_one_stop(self):

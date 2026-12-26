@@ -341,17 +341,6 @@ def resolve_handle(tokens: list[str], wanted: str) -> str:
 
 ISSUED_RE = re.compile(r"New registration token issued: (\S+) - Token used (\d+) times\. "
                        r"Expires after (\d+) uses or in [^(]*\(([0-9-]+ [0-9:]+)\)")
-LISTED_RE = re.compile(r"• (\S+) --- Token used (\d+) times\. Expires after (\d+) uses or in "
-                       r"[^(]*\(([0-9-]+ [0-9:]+)\)")
-
-
-def parse_tokens(text: str) -> list[dict]:
-    """Tokens from `token list` output (the console's own words, as in v2.1.0)."""
-    flat = re.sub(r"\s*\n\s*", " ", text)
-    return [{"token": m.group(1), "uses": int(m.group(2)), "max": int(m.group(3)),
-             "expires": m.group(4)} for m in LISTED_RE.finditer(flat)]
-
-
 FOUND_RE = re.compile(r"Found (\d+) registration tokens?:(.*)")
 ITEM_RE = re.compile(r"(\S+) --- (?:Token defined in config file|Token used (\d+) times\. "
                      r"(?:Never expires|Expires after (\d+) uses(?: or in [^(]*\(([0-9-]+ [0-9:]+)\))?"
@@ -1661,7 +1650,7 @@ class AdminOp:
             say("the operation stopped part-way: the relay stays down until install, rollback "
                 "or a successful rerun")
         elif exc_type is not None and not stopped():
-            say("the change is made; whether the relay is running again was not seen: check status")
+            say("the relay was starting again; whether it runs was not seen: check status")
         self.lock.__exit__(None, None, None)
         return False
 
@@ -1694,7 +1683,9 @@ def cmd_invite(host: Host, days: int) -> None:
         if not m:
             raise Stop("the relay did not issue a token")
         token = m.group(1)
-        record_invites(parse_tokens(out[1]))
+        listed = inventory(out[1])
+        if listed is not None:  # else the record stays as it was, until `invites`
+            record_invites(limited(listed))
         set_registration(True)
         op.commit()
     if not stopped() and backend_registration() != "on":
@@ -1817,7 +1808,7 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
             f"{MAYBE_MADE}\n{first}\nThen see them:\n{SEE}\n{CANCEL}")
         if isinstance(exc, KeyboardInterrupt):
             say(f"stopped: {text}")
-            raise
+            raise SystemExit(130) from None  # all is said: main has nothing to add
         raise Stop(text) from None
     # From here on the operation is over and the relay is as it was: running, or stopped by the
     # operator before.
@@ -1884,25 +1875,31 @@ def cmd_invites(host: Host) -> None:
 
 
 def cmd_uninvite(host: Host, wanted: str) -> None:
+    said, left, wrong = "", None, None
     with AdminOp(host) as op:
-        tokens = [e["token"] for e in parse_tokens(op.console(["token list"])[0])]
+        before = inventory(op.console(["token list"])[0])
         try:
-            token = resolve_handle(tokens, wanted)
-        except Stop:
-            op.commit()  # nothing changed: back as it was
-            raise
-        out = op.console([f"token revoke {token}", "token list"])
-        if "revoked successfully" not in out[0]:
-            raise Stop("the relay did not revoke it")
-        left = inventory(out[1])
-        if left is not None:
-            entries = limited(left)
-            record_invites(entries)
-            on = any(usable(e) for e in entries)
-            set_registration(on)
+            if before is None:  # a short list can't show that a handle means only one
+                raise Stop(f"nothing was cancelled: {NOT_READ}")
+            token = resolve_handle([e["token"] for e in limited(before)], wanted)
+        except Stop as exc:
+            wrong = exc
+        else:
+            said, listed = op.console([f"token revoke {token}", "token list"])
+            left = inventory(listed)
+            if left is not None:
+                entries = limited(left)
+                record_invites(entries)
+                on = any(usable(e) for e in entries)
+                set_registration(on)
         op.commit()
+    if wrong:
+        raise wrong
     if left is None:
-        raise Stop(f"{wanted} revoked, but {NOT_READ}")
+        answer = "said that it was cancelled" if "revoked successfully" in said else "did not say that it was cancelled"
+        raise Stop(f"{wanted}: the relay {answer}, and that could not be checked:\n{NOT_READ}. See it with:\n{SEE}")
+    if token in left:
+        raise Stop(f"{wanted} was NOT cancelled: the relay still lists it")
     say(f"uninvite: {wanted} revoked; registration {'on' if on else 'off'}")
 
 
@@ -2115,7 +2112,8 @@ def main(argv: list[str] | None = None) -> int:
         say(f"stopped: {exc}")
         return 1
     except KeyboardInterrupt:
-        say("interrupted: if a change had started, the relay stays down until install or rollback")
+        say("interrupted: the relay stays down until install or rollback" if incomplete()
+            else "interrupted: no unfinished change is left; check status")
         return 130
     return 0
 
