@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use agent_inbox::share::{
     acts::{Act, Done},
     connect::{Claimant, Device, Digits, Envelope, Kind, Question},
@@ -923,6 +925,96 @@ async fn a_share_that_ends_while_the_relay_is_asked_goes_no_further() {
     sam.tap.delay(None);
     assert!(matches!(step(&sam).await, Step::Announced { .. }));
     assert_eq!(sam.agent.pairing_state("pairing-0001"), None);
+}
+
+/// The clock of the connecting: right until this piece of work is done, and `then` from there
+/// on. And the number of requests the relay had got by that moment.
+fn late_after(
+    sam: &mut Party,
+    work: &'static str,
+    then: OffsetDateTime,
+) -> Arc<Mutex<Option<usize>>> {
+    let reached = Arc::new(Mutex::new(None));
+    let (seen, tap) = (reached.clone(), sam.tap.clone());
+    sam.agent.set_link_clock(Some(Arc::new(move |after| {
+        let mut seen = seen.lock().unwrap();
+        if after == work {
+            seen.get_or_insert_with(|| tap.calls().len());
+        }
+        match *seen {
+            Some(_) => then,
+            None => OffsetDateTime::now_utc(),
+        }
+    })));
+    reached
+}
+
+/// The share's last moment comes while this inbox itself works: signing, sealing, or writing
+/// that a room is asked for. At exactly that moment nothing more is asked of the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_that_ends_during_our_own_work_hands_nothing_over() {
+    use agent_inbox::{owner::Channel, share::record::Look, share::setup::Step};
+    for (work, name) in [
+        ("signing", "late-signing"),
+        ("the sealing", "late-sealing"),
+        ("the in-flight mark", "late-mark"),
+    ] {
+        let mut sam = party(name, "sam").await;
+        let ana = person(name, "ana").await;
+        let link = share(&sam, "ana").await;
+        let content = request(&link, who(&ana).await);
+        send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+        sam.agent.sync_once(0).await.unwrap();
+        let until = sam.agent.shares().await.unwrap().all()[0].until();
+        let act = Act::Digits {
+            project: "payments-api".into(),
+            whom: None,
+        };
+        let now = OffsetDateTime::now_utc();
+        let Done::Look(_, Look::Digits(shown)) = sam.agent.share(act, now).await.unwrap() else {
+            panic!("no digits to type");
+        };
+        let reached = late_after(&mut sam, work, until);
+        let act = Act::Enter {
+            shown: Box::new(shown),
+            typed: Digits::read("0482").unwrap(),
+        };
+        Channel::share(&mut sam.agent, act, now).await.unwrap();
+        let at = reached.lock().unwrap().expect(work);
+        let later = sam.tap.calls().split_off(at);
+        assert!(later.is_empty(), "after {work}: {} requests", later.len());
+        let marked = work == "the in-flight mark";
+        match step(&sam).await {
+            Step::NotSent {} => assert!(!marked),
+            Step::InFlight { .. } => assert!(marked),
+            other => panic!("after {work}: {other:?}"),
+        }
+
+        // With time again it goes on; a room marked as asked for is only looked for.
+        let mut sam = restart(sam).await;
+        sam.agent.sync_once(0).await.unwrap();
+        let asked = count(&sam, Method::Post, "/createRoom");
+        assert_eq!(asked, usize::from(!marked), "after {work}");
+    }
+}
+
+/// The same request again, answered up to the link's last moment and not at it, although the
+/// share itself goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_request_is_answered_only_before_the_link_ends() {
+    let (mut sam, ana, link, content) = matched("late-repeat").await;
+    sam.agent.sync_once(0).await.unwrap();
+    let ends = link.until().unwrap();
+    assert!(ends < sam.agent.shares().await.unwrap().all()[0].until());
+    for (then, answers) in [(ends, false), (ends - Duration::nanoseconds(1), true)] {
+        let reached = late_after(&mut sam, "the sealing", then);
+        send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+        sam.agent.sync_once(0).await.unwrap();
+        let at = reached.lock().unwrap().expect("a message was sealed");
+        let later = sam.tap.calls().split_off(at);
+        let sent = later.iter().any(|c| c.path.contains("/sendToDevice/"));
+        assert_eq!(sent, answers);
+    }
 }
 
 /// What is over the hourly number is not taken at all: no claim nobody is told of.
