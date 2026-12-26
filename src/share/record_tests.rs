@@ -92,6 +92,7 @@ fn yes<'a>(staged: &'a Staged, whom: &'a str) -> Yes<'a> {
         bound: None,
         revision: &staged.revision,
         digest: staged.snapshot.digest(),
+        until: days(30),
     }
 }
 
@@ -204,7 +205,7 @@ fn a_refusal_changes_nothing() {
         first.snapshot.digest(),
         now(),
     );
-    assert!(matches!(r, Err(Refused::Link(_))));
+    assert!(matches!(r, Err(Refused::Link(_))), "{:?}", r.err());
     // A person's name follows the rule for contacts, so `Ana` is no second `ana`.
     for bad in ["Ana", "", "an a", "pairing-1"] {
         assert!(matches!(
@@ -306,7 +307,7 @@ fn a_new_link_replaces_the_old_one() {
     assert_eq!(over.guests_left(now()), (2, Some(days(30)), false));
     // Three days before the share's end, the link cannot outlive it.
     let new = shares
-        .new_link_for(&owner(&relay), "payments-api", "ana", days(27))
+        .new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", days(27))
         .unwrap();
     let new = new.link().unwrap().clone();
     assert_eq!(new.until(), Some(days(30)));
@@ -314,10 +315,10 @@ fn a_new_link_replaces_the_old_one() {
     assert_eq!(shares.all().len(), 1);
     let text = String::from_utf8(shares.bytes()).unwrap();
     assert!(!text.contains(old.secret()) && !text.contains(old.invite().unwrap()));
-    let r = shares.new_link_for(&owner(&relay), "payments-api", "ana", days(27));
+    let r = shares.new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", days(27));
     assert!(matches!(r, Err(Refused::NoInvitation)));
     assert_eq!(shares.all()[0].link(), Some(&new));
-    let r = shares.new_link_for(&owner(&relay), "payments-api", "bo", now());
+    let r = shares.new_link_for(&p.inbox(), &owner(&relay), "payments-api", "bo", now());
     assert!(matches!(r, Err(Refused::NoShare)));
 }
 
@@ -362,7 +363,18 @@ fn an_ended_share_keeps_neither_its_secret_nor_its_copy() {
     );
     shares.tidy(&p.inbox()).unwrap();
     assert_eq!(p.copies(), 1);
-    shares.told();
+    // Only the ones that were shown count as told: the altered copy of the other stays.
+    let shown = |shares: &Shares, whom: &str| {
+        let of = shares.all().iter().find(|s| s.whom() == whom);
+        vec![of.unwrap().revision().to_owned()]
+    };
+    let over = shown(&shares, "over");
+    shares.told(&over);
+    shares.tidy(&p.inbox()).unwrap();
+    let untold: Vec<_> = shares.untold().map(Share::whom).collect();
+    assert_eq!((p.copies(), untold), (1, vec!["altered"]));
+    let altered = shown(&shares, "altered");
+    shares.told(&altered);
     shares.tidy(&p.inbox()).unwrap();
     assert_eq!((p.copies(), shares.untold().count()), (0, 0));
     assert!(shares.all().iter().all(|s| s.link().is_none()));
@@ -420,7 +432,7 @@ fn a_connected_contact_gets_a_link_without_an_invitation() {
         let link = made.link().unwrap().clone();
         assert_eq!((link.invite(), link.until()), (None, Some(days(7))));
         let new = shares
-            .new_link_for(&owner(&relay), "payments-api", "ana", now())
+            .new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", now())
             .unwrap();
         assert!(new.link().unwrap().invite().is_none() && new.link() != Some(&link));
         // Whom it is for outlives being stored; a share for a new person says so.
@@ -459,4 +471,147 @@ fn expired_invitations_take_no_place_and_no_end_is_moved() {
     assert_eq!(shares.add_guests(&old[1..5], days(8), now()).unwrap(), 2);
     assert_eq!(shares.guests_left(now()), (5, Some(days(2)), false));
     assert_eq!(shares.guests_left(days(3)), (2, Some(days(8)), true));
+}
+
+#[test]
+fn a_share_ends_when_the_screen_said_however_long_the_yes_took() {
+    let p = Place::new("shown-end");
+    let relay = origin();
+    let mut shares = with_guests(1);
+    let staged = p.staged();
+    // The screen said thirty days; the yes comes after midnight, or days later.
+    let shown = yes(&staged, "ana");
+    let commit = |shares: &mut Shares, at| {
+        let digest = staged.snapshot.digest();
+        let done = shares.share(&p.inbox(), &owner(&relay), &shown, digest, at);
+        done.map(Share::until)
+    };
+    for late in [Duration::hours(23), Duration::days(12)] {
+        let mut one = shares.clone();
+        assert_eq!(commit(&mut one, now() + late).unwrap(), days(30));
+    }
+    // That end has passed: nothing is shared, and no invitation is used.
+    let before = shares.clone();
+    let done = commit(&mut shares, days(30));
+    assert!(matches!(done, Err(Refused::Passed)));
+    // Nor longer than thirty days from the yes.
+    let done = commit(&mut shares, days(-1));
+    assert!(matches!(done, Err(Refused::Form)));
+    assert!(shares == before);
+}
+
+#[test]
+fn a_changed_copy_gets_no_new_link_and_costs_no_invitation() {
+    let p = Place::new("reissue");
+    let relay = origin();
+    let mut shares = with_guests(3);
+    share(&mut shares, &p, &p.staged(), "ana").unwrap();
+    share(&mut shares, &p, &p.staged(), "bo").unwrap();
+    p.alter(shares.all()[0].revision());
+    let left = shares.guests_left(now());
+    let new = |shares: &mut Shares, whom| {
+        let new = shares.new_link_for(&p.inbox(), &owner(&relay), "payments-api", whom, now());
+        new.map(|_| ())
+    };
+    assert!(matches!(new(&mut shares, "ana"), Err(Refused::Altered)));
+    let one = &shares.all()[0];
+    assert_eq!((one.ended(), one.link()), (Some(End::Altered), None));
+    assert_eq!(shares.guests_left(now()), left);
+    // For good, also after a restart; and the other share goes on.
+    let mut shares = Shares::read(Some(&shares.bytes())).unwrap();
+    assert!(matches!(new(&mut shares, "ana"), Err(Refused::NoShare)));
+    assert_eq!(shares.untold().count(), 1);
+    new(&mut shares, "bo").unwrap();
+}
+
+#[test]
+fn a_link_is_shown_only_while_it_can_be_used() {
+    let p = Place::new("ready");
+    let relay = origin();
+    let mut shares = with_guests(2);
+    share(&mut shares, &p, &p.staged(), "ana").unwrap();
+    let revision = shares.all()[0].revision().to_owned();
+    let id = shares.all()[0].link().unwrap().id().to_owned();
+    let ready = |shares: &mut Shares, id: &str, changed, at| {
+        shares.ready(&p.inbox(), &revision, id, changed, at)
+    };
+    ready(&mut shares, &id, false, now()).unwrap();
+    let last = days(7) - Duration::seconds(1);
+    ready(&mut shares, &id, false, last).unwrap();
+    // The link's last day passed while the question was open.
+    let r = ready(&mut shares, &id, false, days(7));
+    assert!(matches!(r, Err(Refused::Over)));
+    // Another link took its place; or the share was stopped.
+    let mut other = shares.clone();
+    other
+        .new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", now())
+        .unwrap();
+    let r = ready(&mut other, &id, false, now());
+    assert!(matches!(r, Err(Refused::Over)));
+    let mut other = shares.clone();
+    other.stop("payments-api", "ana").unwrap();
+    let r = ready(&mut other, &id, false, now());
+    assert!(matches!(r, Err(Refused::Over)));
+    // A reader found the copy changed: that ends it, even if it reads well again.
+    let mut other = shares.clone();
+    for changed in [true, false] {
+        let r = ready(&mut other, &id, changed, now());
+        assert!(matches!(r, Err(Refused::Altered)));
+        assert_eq!(other.all()[0].ended(), Some(End::Altered));
+    }
+    p.alter(&revision);
+    let r = ready(&mut shares, &id, false, now());
+    assert!(matches!(r, Err(Refused::Altered)));
+    assert_eq!(shares.untold().count(), 1);
+}
+
+#[test]
+fn a_link_that_would_be_too_long_is_refused_and_costs_no_invitation() {
+    let p = Place::new("too-long");
+    let long = [
+        "r".repeat(63),
+        "e".repeat(63),
+        "l".repeat(63),
+        "a".repeat(40),
+    ]
+    .join(".");
+    let relay = Origin::parse(&format!("https://{long}:8448")).unwrap();
+    let user = format!("@s:{long}:8448");
+    let (device, name) = ("D".repeat(64), "\u{e9}".repeat(64));
+    let long = Owner {
+        user: &user,
+        device: &device,
+        from: &name,
+        ..owner(&relay)
+    };
+    // Each part is one the forms allow; together they are more than a link may hold.
+    let mut shares = Shares::default();
+    let (one, two) = ("i".repeat(64), "j".repeat(64));
+    shares.add_guests(&[&one], days(30), now()).unwrap();
+    let project = "\u{e9}".repeat(64);
+    let staged = p.staged();
+    let before = shares.clone();
+    let digest = staged.snapshot.digest();
+    let yes = Yes {
+        project: &project,
+        ..yes(&staged, "ana")
+    };
+    let r = shares.share(&p.inbox(), &long, &yes, digest, now());
+    assert!(matches!(r, Err(Refused::Link(_))), "{:?}", r.err());
+    assert!(shares == before);
+    // Nor for a new link: the old one stays, and so does the invitation.
+    let short = owner(&relay);
+    let user = format!("@s:{}", user.split_once(':').unwrap().1);
+    let short = Owner {
+        user: &user,
+        ..short
+    };
+    shares
+        .share(&p.inbox(), &short, &yes, digest, now())
+        .unwrap();
+    shares.add_guests(&[&two], days(30), now()).unwrap();
+    let before = shares.clone();
+    let r = shares.new_link_for(&p.inbox(), &long, &project, "ana", now());
+    assert!(matches!(r, Err(Refused::Link(_))), "{:?}", r.err());
+    assert!(shares == before);
 }

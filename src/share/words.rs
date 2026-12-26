@@ -1,7 +1,6 @@
 //! What the window says after an act on shares.
 
 use super::acts::{Done, Row};
-use super::message::message;
 use super::record::{End, Refused, Unused, MOST};
 use super::talk::day;
 use crate::cli::inert_text;
@@ -24,25 +23,8 @@ pub fn done(done: &Done) -> String {
             }
             text
         }
-        Done::Link {
-            row,
-            link,
-            again,
-            left,
-        } => {
-            let old = if *again {
-                let used = left.map_or(String::new(), |n| {
-                    format!("This used one more invitation. {n} left.\n")
-                });
-                format!(
-                    "The old link for {} no longer works. Send this new one.\n{used}",
-                    row.whom
-                )
-            } else {
-                String::new()
-            };
-            old + to_send(row, &message(link, None)).as_str()
-        }
+        // Never from here: a link is shown only after `Act::Ready` (see the window).
+        Done::Link { .. } => String::new(),
         Done::Stopped { row, still } => {
             let (project, whom) = (&row.project, &row.whom);
             let mut text = if row.link_until.is_some() {
@@ -102,9 +84,42 @@ pub fn done(done: &Done) -> String {
             "From now on, new links say:  {}\nPeople who are connected already see no change.",
             inert_text(name)
         ),
-        Done::Told => String::new(),
+        Done::Altered { row, made } => format!(
+            "The copy of {} for {} was changed on this computer after your yes.\n\
+             That share has ended, and {}.\n\
+             If you didn't change it, find out what did before you share it again:\n  \
+             share {}",
+            row.project,
+            row.whom,
+            if *made {
+                "its link does not work"
+            } else {
+                "no link was made"
+            },
+            inert_text(&row.folder)
+        ),
+        Done::Passed { folder } => format!(
+            "Nothing was shared: the last day on that screen has passed.\n\
+             To share it with a new last day:  share {}",
+            inert_text(folder)
+        ),
+        Done::Ready | Done::Told => String::new(),
         Done::Refused(why) => refused(why),
     }
+}
+
+/// What stands before the message of a link that took the place of another.
+pub fn replaced(row: &Row, again: bool, left: Option<usize>) -> String {
+    if !again {
+        return String::new();
+    }
+    let used = left.map_or(String::new(), |n| {
+        format!("This used one more invitation. {n} left.\n")
+    });
+    format!(
+        "The old link for {} no longer works. Send this new one.\n{used}",
+        row.whom
+    )
 }
 
 /// The message between two lines, and what to do if it goes wrong.
@@ -208,6 +223,12 @@ fn refused(why: &Refused) -> String {
         Refused::OtherCopy | Refused::Altered => {
             "The copy changed after its list was shown. Share it again."
         }
+        Refused::Passed => "The last day on that screen has passed.",
+        Refused::Over => {
+            return "This link can't be used any more, so there is no message to send.\n\
+                    To see what you share:  links"
+                .into();
+        }
         Refused::TooMany => return format!("That would be more than {MOST}. Nothing was changed."),
         Refused::Form => "That is not in the form this inbox can use.",
         Refused::Link(_) => "The link could not be made.",
@@ -228,6 +249,7 @@ mod tests {
             folder: "/synthetic".into(),
             whom: whom.into(),
             until: at,
+            revision: "synthetic".into(),
             link_until: (!used).then_some(at),
             ended: None,
         }

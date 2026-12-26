@@ -121,6 +121,11 @@ impl Share {
         self.until
     }
 
+    /// The copy it is about: its own, and never another share's.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
     /// The contact its link is for; `None` is somebody new.
     pub fn bound(&self) -> Option<&Bound> {
         self.bound.as_ref()
@@ -168,6 +173,10 @@ pub enum Refused {
     OtherCopy,
     #[error("the copy on the disk is not the one that was shown")]
     Altered,
+    #[error("the last day on the screen has passed")]
+    Passed,
+    #[error("the link is over, or is not the last one that was made")]
+    Over,
     #[error("more than {MOST}")]
     TooMany,
     #[error("a name or an invitation is not in the expected form")]
@@ -201,6 +210,8 @@ pub struct Yes<'a> {
     pub revision: &'a str,
     /// The digest of the copy the screen showed.
     pub digest: &'a str,
+    /// The end the screen showed: however long the yes took, the share lasts no longer.
+    pub until: OffsetDateTime,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +350,13 @@ impl Shares {
         if yes.digest != shown {
             return Err(Refused::OtherCopy);
         }
+        let until = whole(yes.until);
+        if until <= now {
+            return Err(Refused::Passed);
+        }
+        if until > whole(now + Duration::days(SHARE_DAYS)) {
+            return Err(Refused::Form);
+        }
         crate::names::check(yes.whom).map_err(|_| Refused::Form)?;
         if self.other_folder(yes.project, yes.folder).is_some() {
             return Err(Refused::OtherFolder);
@@ -354,7 +372,6 @@ impl Shares {
         if next.shares.len() >= MOST {
             return Err(Refused::TooMany);
         }
-        let until = whole(now + Duration::days(SHARE_DAYS));
         let link = next.new_link(owner, yes.project, yes.bound.is_some(), until, now)?;
         next.shares.push(Share {
             project: yes.project.to_owned(),
@@ -374,9 +391,11 @@ impl Shares {
     }
 
     /// A new link for a live share, in place of the old one, which is dead from then on. Uses
-    /// one invitation, except for a contact who is connected already.
+    /// one invitation, except for a contact who is connected already. The copy is checked
+    /// first: one that was changed ends the share, and no invitation is used.
     pub fn new_link_for(
         &mut self,
+        inbox: &Path,
         owner: &Owner<'_>,
         project: &str,
         whom: &str,
@@ -385,6 +404,10 @@ impl Shares {
         let at = self.live(project, whom).ok_or(Refused::NoShare)?;
         if self.shares[at].until <= now {
             return Err(Refused::NoShare);
+        }
+        if copy::open(inbox, &self.shares[at].revision, &self.shares[at].digest).is_err() {
+            self.end(at, End::Altered);
+            return Err(Refused::Altered);
         }
         let mut next = self.clone();
         let (reuse, until) = (next.shares[at].bound.is_some(), next.shares[at].until);
@@ -435,6 +458,37 @@ impl Shares {
             from: owner.from,
         };
         Link::make(making, owner.development).map_err(Refused::Link)
+    }
+
+    /// Whether the message with this link may be shown now: the share lasts, the link is its
+    /// last one and not over, and the copy is the one the owner said yes to. `changed`: a
+    /// reader of the copy found it changed, so it is over even if it reads well again.
+    pub fn ready(
+        &mut self,
+        inbox: &Path,
+        revision: &str,
+        link: &str,
+        changed: bool,
+        now: OffsetDateTime,
+    ) -> Result<(), Refused> {
+        let at = self.shares.iter().position(|s| s.revision == revision);
+        let at = at.ok_or(Refused::Over)?;
+        match self.shares[at].ended() {
+            Some(End::Altered) => return Err(Refused::Altered),
+            Some(_) => return Err(Refused::Over),
+            None => {}
+        }
+        if changed || copy::open(inbox, revision, &self.shares[at].digest).is_err() {
+            self.end(at, End::Altered);
+            return Err(Refused::Altered);
+        }
+        let last = self.shares[at].link().filter(|l| l.id() == link);
+        let lasts = |t: OffsetDateTime| t > now;
+        if last.and_then(Link::until).is_some_and(lasts) && lasts(self.shares[at].until) {
+            Ok(())
+        } else {
+            Err(Refused::Over)
+        }
     }
 
     /// The other folder that is shared under this name now, if there is one.
@@ -494,9 +548,11 @@ impl Shares {
             .filter(|s| matches!(s.state, State::Ended { told: false, .. }))
     }
 
-    /// The owner was shown every ended share.
-    pub fn told(&mut self) {
-        for share in &mut self.shares {
+    /// The owner was shown that the shares of these copies ended. Another that ended since
+    /// is still to be told.
+    pub fn told(&mut self, revisions: &[String]) {
+        let shown = |s: &&mut Share| revisions.contains(&s.revision);
+        for share in self.shares.iter_mut().filter(shown) {
             if let State::Ended { told, .. } = &mut share.state {
                 *told = true;
             }

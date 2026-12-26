@@ -52,6 +52,7 @@ impl Place {
                 connected: false,
                 digest: staged.snapshot.digest().to_owned(),
                 revision: staged.revision,
+                until: now() + Duration::days(30),
             },
             bound: None,
             relay: relay(),
@@ -159,7 +160,8 @@ fn a_share_past_its_last_day_is_over_whatever_is_asked() {
         };
         assert_eq!((live.len(), ended.len()), (0, ends));
         assert!(ended.iter().all(|r| r.ended == Some(End::Expired)));
-        p.act(&mut shares, Act::Told, later);
+        let shown = ended.into_iter().map(|r| r.revision).collect();
+        p.act(&mut shares, Act::Told(shown), later);
     }
 }
 
@@ -187,5 +189,62 @@ fn a_connected_contact_without_their_pins_is_refused() {
     ));
     assert!(shares == before);
     // The refused copy goes with the next tidying.
+    assert_eq!(p.copies(), 0);
+}
+
+#[test]
+fn an_end_after_the_list_was_shown_is_still_to_be_told() {
+    let p = Place::new("between");
+    let mut shares = Shares::default();
+    p.act(&mut shares, guests(2), now());
+    let a = p.agreed("api", "ana");
+    p.act(&mut shares, a, now());
+    // Bo's was agreed a day later, and ends a day later.
+    let day = Duration::days(1);
+    let Act::Share {
+        mut agreed,
+        bound,
+        relay,
+    } = p.agreed("api", "bo")
+    else {
+        unreachable!()
+    };
+    agreed.until += day;
+    let a = Act::Share {
+        agreed,
+        bound,
+        relay,
+    };
+    p.act(&mut shares, a, now() + day);
+    let end = now() + Duration::days(30);
+    let ended = |shares: &mut Shares, at| {
+        let Done::List { ended, .. } = p.act(shares, Act::List, at) else {
+            panic!("no list");
+        };
+        let who = ended.iter().map(|r| r.whom.clone()).collect::<Vec<_>>();
+        let shown = ended.into_iter().map(|r| r.revision).collect::<Vec<_>>();
+        (who, shown)
+    };
+    let (who, shown) = ended(&mut shares, end);
+    assert_eq!(who, ["ana"]);
+    // Bo's ends before the receipt for ana's arrives.
+    p.act(&mut shares, Act::Told(shown), end + day);
+    assert_eq!(ended(&mut shares, end + day).0, ["bo"]);
+}
+
+#[test]
+fn a_yes_after_the_end_on_the_screen_shares_nothing_and_says_so() {
+    let p = Place::new("passed");
+    let mut shares = Shares::default();
+    p.act(&mut shares, guests(1), now());
+    let a = p.agreed("api", "ana");
+    let before = shares.clone();
+    let done = p.act(&mut shares, a, now() + Duration::days(30));
+    assert_eq!(
+        crate::share::words::done(&done),
+        "Nothing was shared: the last day on that screen has passed.\n\
+         To share it with a new last day:  share /synthetic/api"
+    );
+    assert!(shares == before);
     assert_eq!(p.copies(), 0);
 }

@@ -131,7 +131,10 @@ impl Link {
             return false;
         };
         let usable = match &origin.host {
-            Host::Name(_) => origin.https,
+            // Of this machine there are only the numbers, and those only in development.
+            Host::Name(name) => {
+                origin.https && name != "localhost" && !name.ends_with(".localhost")
+            }
             Host::V4(_) => development && !origin.https,
             Host::V6(_) => false,
         };
@@ -434,7 +437,8 @@ mod tests {
         );
     }
 
-    /// The longest names, account and relay that usually occur, in a link that is read back.
+    /// Long names, a long account and a long relay, in a link that is read back. They are not
+    /// the longest the forms allow: those together do not fit, and are refused.
     #[test]
     fn everything_long_still_fits() {
         let host = format!("{}.example.org", "r".repeat(60));
@@ -453,6 +457,36 @@ mod tests {
         let link = Link::make(from, false).unwrap();
         assert!(link.bytes().len() <= MAX_BYTES, "{}", link.bytes().len());
         assert_eq!(Link::read(&link.text(), false), Ok(link));
+    }
+
+    #[test]
+    fn a_name_of_this_machine_is_never_a_relay() {
+        for host in ["localhost", "LOCALHOST", "relay.localhost"] {
+            for (scheme, development) in [
+                ("https", false),
+                ("https", true),
+                ("http", false),
+                ("http", true),
+            ] {
+                let relay = format!("{scheme}://{host}");
+                let low = host.to_lowercase();
+                let Ok(origin) = Origin::parse(&relay) else {
+                    continue;
+                };
+                let from = Making {
+                    relay: &origin,
+                    owner: &format!("@sam:{low}"),
+                    device: "SYNTHETICDEV",
+                    key: &"A".repeat(43),
+                    master: &"I".repeat(43),
+                    invite: None,
+                    until: OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap(),
+                    project: "payments-api",
+                    from: "sam",
+                };
+                assert!(Link::make(from, development).is_err(), "{relay}");
+            }
+        }
     }
 
     #[test]

@@ -48,8 +48,14 @@ pub enum Act {
     },
     /// The name in links made from now on.
     Name(String),
-    /// The owner has seen which shares ended.
-    Told,
+    /// Before the message is shown: may it be? See [`Shares::ready`].
+    Ready {
+        revision: String,
+        link: String,
+        changed: bool,
+    },
+    /// The owner has seen that the shares of these copies ended.
+    Told(Vec<String>),
 }
 
 impl Act {
@@ -66,18 +72,21 @@ pub struct Row {
     pub folder: String,
     pub whom: String,
     pub until: OffsetDateTime,
+    /// The copy's own name: what tells two shares apart. Not shown.
+    pub revision: String,
     /// The link's last day while it is not used.
     pub link_until: Option<OffsetDateTime>,
     pub ended: Option<End>,
 }
 
 impl Row {
-    fn of(share: &Share) -> Row {
+    pub(crate) fn of(share: &Share) -> Row {
         Row {
             project: share.project().to_owned(),
             folder: share.folder().to_owned(),
             whom: share.whom().to_owned(),
             until: share.until(),
+            revision: share.revision().to_owned(),
             link_until: share.link().and_then(Link::until),
             ended: share.ended(),
         }
@@ -121,6 +130,18 @@ pub enum Done {
         known: usize,
         unused: Unused,
     },
+    /// The message with the link may be shown.
+    Ready,
+    /// The copy was changed: the share has ended, and nothing of it is shown. `made`: it had
+    /// a new link by then.
+    Altered {
+        row: Row,
+        made: bool,
+    },
+    /// The end on the screen had passed by the yes: nothing was shared.
+    Passed {
+        folder: String,
+    },
     /// Taken; links made from now on carry it.
     Name(String),
     Told,
@@ -154,9 +175,15 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
                 bound: bound.map(|b| *b),
                 revision: &agreed.revision,
                 digest: &agreed.digest,
+                until: agreed.until,
             };
             let owner = me.on(&relay, &agreed.from);
             let made = shares.share(me.inbox, &owner, &yes, &agreed.digest, now);
+            if matches!(made, Err(Refused::Passed)) {
+                return Done::Passed {
+                    folder: agreed.folder,
+                };
+            }
             let made = made.map(Row::of);
             linked(shares, made, false, now)
         }
@@ -184,8 +211,11 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             let from = shares.from().unwrap_or(me.from).to_owned();
             let owner = me.on(&relay, &from);
             let made = shares
-                .new_link_for(&owner, &row.project, &row.whom, now)
+                .new_link_for(me.inbox, &owner, &row.project, &row.whom, now)
                 .map(Row::of);
+            if matches!(made, Err(Refused::Altered)) {
+                return Done::Altered { row, made: false };
+            }
             linked(shares, made, true, now)
         }
         Act::AddGuests { invites, until } => {
@@ -205,8 +235,23 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             Ok(()) => Done::Name(name),
             Err(why) => Done::Refused(why),
         },
-        Act::Told => {
-            shares.told();
+        Act::Ready {
+            revision,
+            link,
+            changed,
+        } => {
+            let mut row = rows(shares, |s| s.revision() == revision);
+            match (
+                shares.ready(me.inbox, &revision, &link, changed, now),
+                row.pop(),
+            ) {
+                (Ok(()), _) => Done::Ready,
+                (Err(Refused::Altered), Some(row)) => Done::Altered { row, made: true },
+                (Err(why), _) => Done::Refused(why),
+            }
+        }
+        Act::Told(revisions) => {
+            shares.told(&revisions);
             Done::Told
         }
     }

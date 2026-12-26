@@ -147,3 +147,30 @@ fn the_message_holds_the_link_once_and_no_command() {
         }
     }
 }
+
+#[test]
+fn a_copy_that_changed_gives_no_example_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let change = |place: &Place, staged: &Staged| {
+        let copies = place.0.join("inbox").join(copy::SHARES);
+        let file = copies.join(&staged.revision).join("files/docs/refunds.md");
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&file, mode).unwrap();
+        std::fs::write(&file, "Another text about refunds.\n").unwrap();
+    };
+    // Before the search, and between the search and the choice.
+    for (name, before) in [("changed-1", &[][..]), ("changed-2", &["refund amount"])] {
+        let (place, staged) = Place::staged(name);
+        let (mut choosing, _) = Choosing::start(open(&place, &staged), "ana");
+        for line in before {
+            asked(choosing.answer(line));
+        }
+        change(&place, &staged);
+        let line = if before.is_empty() {
+            "refund amount"
+        } else {
+            "1"
+        };
+        assert_eq!(choosing.answer(line), Next::Changed, "{name}");
+    }
+}

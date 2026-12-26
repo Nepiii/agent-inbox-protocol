@@ -3756,6 +3756,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A terminal that takes so many bytes and then fails, at the flush at the latest.
+    struct Closed(usize);
+    impl std::io::Write for Closed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = bytes.len().min(self.0);
+            self.0 -= n;
+            match n {
+                0 => Err(std::io::Error::other("synthetic: the terminal is gone")),
+                n => Ok(n),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("synthetic: the terminal is gone"))
+        }
+    }
+
+    async fn told(agent: &super::Agent<Canned>) -> String {
+        let mut out = Vec::new();
+        crate::cli::tell_ended_shares(agent, &mut out).await;
+        String::from_utf8(out).unwrap()
+    }
+
     /// At opening: a share past its last day ends, its copy goes, a copy no share names goes,
     /// and it is said once. A record that cannot be read is said, and does not stop the inbox.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3775,7 +3797,7 @@ mod tests {
         let transport = Canned(None, None);
         let loaded = Agent::load_claimed(claimed, transport, user, "SYNTHETICDEV", words);
         let agent = loaded.await.unwrap().0;
-        assert!(crate::cli::ended_shares(&agent).await.is_empty());
+        assert_eq!(told(&agent).await, "");
 
         let then = OffsetDateTime::now_utc() - Duration::days(40);
         let invites = vec!["synthetic".to_owned()];
@@ -3794,6 +3816,7 @@ mod tests {
             connected: false,
             digest: staged.snapshot.digest().to_owned(),
             revision: staged.revision,
+            until,
         };
         let relay = crate::relay::Origin::parse("http://127.0.0.1:8008").unwrap();
         let act = Act::Share {
@@ -3806,19 +3829,25 @@ mod tests {
         stage();
         let copies = || std::fs::read_dir(inbox.join(copy::SHARES)).unwrap().count();
         assert_eq!(copies(), 2);
-        let said = crate::cli::ended_shares(&agent).await.join("\n");
+        // A terminal that takes nothing, or fails at the flush, was not told.
+        for room in [0, 40, usize::MAX] {
+            crate::cli::tell_ended_shares(&agent, &mut Closed(room)).await;
+            let shares = agent.shares().await.unwrap();
+            assert_eq!(shares.untold().count(), 1);
+        }
+        let said = told(&agent).await;
         assert!(
             said.starts_with("payments-api for ana has ended:"),
             "{said}"
         );
         assert_eq!(copies(), 0);
-        assert!(crate::cli::ended_shares(&agent).await.is_empty());
+        assert_eq!(told(&agent).await, "");
 
         let other = br#"{"v":2}"#.to_vec();
         let store = agent.machine.store();
         store.set_custom_value(super::SHARES, other).await.unwrap();
-        let said = crate::cli::ended_shares(&agent).await;
-        assert!(said[0].contains("can't be read"), "{said:?}");
+        let said = told(&agent).await;
+        assert!(said.contains("can't be read"), "{said}");
         drop(agent);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -3871,6 +3900,7 @@ mod tests {
                 connected: false,
                 digest: staged.snapshot.digest().to_owned(),
                 revision: staged.revision,
+                until,
             };
             let relay = || crate::relay::Origin::parse("http://127.0.0.1:8008").unwrap();
             let bound = None;
@@ -3924,9 +3954,14 @@ mod tests {
         assert!(matches!(open, Err(Refused::NoShare)));
         assert!(shares.open(&inbox, "payments-api", "bo").is_ok());
         assert_eq!(copies(), 2, "it is kept until the owner has been told");
+        // The terminal fails, and the inbox stops: the warning and the copy are kept.
+        crate::cli::tell_ended_shares(&agent, &mut Closed(40)).await;
+        assert_eq!(copies(), 2);
+        drop(agent);
+        let agent = start().await;
         // Told now, but the copy can't be removed: nobody is told that it was.
         bits(&kept, 0o500);
-        let said = crate::cli::ended_shares(&agent).await.join("\n");
+        let said = told(&agent).await;
         bits(&kept, 0o700);
         assert!(
             said.contains("payments-api for ana has ended: the copy"),
@@ -3942,10 +3977,7 @@ mod tests {
         }
         drop(agent);
         let agent = start().await;
-        assert!(
-            crate::cli::ended_shares(&agent).await.is_empty(),
-            "said once"
-        );
+        assert_eq!(told(&agent).await, "", "said once");
         assert_eq!(copies(), 1);
 
         // Bo's share is stopped, and the inbox stops between that commit and the removal.
@@ -3955,7 +3987,7 @@ mod tests {
         drop(agent);
         let agent = start().await;
         assert_eq!(copies(), 1);
-        assert!(crate::cli::ended_shares(&agent).await.is_empty());
+        assert_eq!(told(&agent).await, "");
         assert_eq!(copies(), 0);
         drop(agent);
         std::fs::remove_dir_all(&root).unwrap();

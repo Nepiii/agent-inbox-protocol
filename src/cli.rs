@@ -4429,23 +4429,36 @@ pub fn no_isolation_warning(form: StderrWarning) -> String {
 }
 
 /// At opening: shares whose last day has passed end now, copies nobody needs any more are
-/// removed, and what ended without the owner is said, once. A record that cannot be read
-/// closes nothing: the inbox opens, says so, and shares nothing.
+/// removed, and what ended without the owner is said, once. It counts as said only when all
+/// of it was written to `output`: otherwise it is said again the next time, and an altered
+/// copy stays until then. A record that cannot be read closes nothing: the inbox opens, says
+/// so, and shares nothing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn ended_shares<T: crate::transport::Transport>(agent: &Agent<T>) -> Vec<String> {
+pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
+    agent: &Agent<T>,
+    output: &mut impl Write,
+) {
     use crate::share::acts::{Act, Done};
-    let now = OffsetDateTime::now_utc();
-    match agent.share(Act::List, now).await {
+    let mut tell = |text: &str| {
+        writeln!(output, "{}", text.trim_end_matches('\n')).and_then(|()| output.flush())
+    };
+    match agent.share(Act::List, OffsetDateTime::now_utc()).await {
         Ok(Done::List { ended, .. }) if !ended.is_empty() => {
-            let text = crate::share::words::ended_lines(&ended);
-            // If this is not saved they are said again the next time, not lost.
-            let _ = agent.share(Act::Told, now).await;
-            text.lines().map(str::to_owned).collect()
+            if tell(&crate::share::words::ended_lines(&ended)).is_ok() {
+                let shown = ended.into_iter().map(|row| row.revision).collect();
+                // If this is not saved they are said again, not lost.
+                let _ = agent
+                    .share(Act::Told(shown), OffsetDateTime::now_utc())
+                    .await;
+            }
         }
-        Ok(_) => Vec::new(),
-        Err(_) => vec!["What you share can't be read now, so nobody can use it.\n\
-                        Nothing was deleted, and the rest of your inbox works."
-            .to_owned()],
+        Ok(_) => {}
+        Err(_) => {
+            let _ = tell(
+                "What you share can't be read now, so nobody can use it.\n\
+                 Nothing was deleted, and the rest of your inbox works.",
+            );
+        }
     }
 }
 
@@ -4576,9 +4589,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         let _ = writeln!(output, "{line}");
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    for line in ended_shares(&agent).await {
-        let _ = writeln!(output, "{line}");
-    }
+    tell_ended_shares(&agent, &mut output).await;
     if !extras.from_setup {
         let _ = writeln!(output, "Type help for all the commands.");
     }
@@ -5306,6 +5317,30 @@ enum Sharing {
         crate::share::acts::Row,
         Box<crate::share::Link>,
     ),
+    /// The message is ready; whether it may be shown is being asked.
+    Message(Box<Message>),
+}
+
+/// A message with its link, before it is shown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Message {
+    /// What is said above it.
+    before: String,
+    row: crate::share::acts::Row,
+    link: Box<crate::share::Link>,
+    example: Option<crate::share::message::Example>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Message {
+    fn of(row: crate::share::acts::Row, link: Box<crate::share::Link>) -> Message {
+        Message {
+            before: String::new(),
+            row,
+            link,
+            example: None,
+        }
+    }
 }
 
 /// The inbox as `share` found it when it began. The commit checks again.
@@ -7002,15 +7037,37 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn shared(&mut self, done: crate::share::acts::Done) {
         use crate::share::acts::{Act, Done};
+        if matches!(done, Done::Told) {
+            // Nothing to say, and whatever is being asked goes on.
+            return;
+        }
         self.adding = false;
-        let ended = matches!(&done, Done::List { ended, .. } if !ended.is_empty());
+        // Ends the owner does not know of. They count as told only when they reached the
+        // terminal.
+        let ended: Vec<String> = match &done {
+            Done::List { ended, .. } => ended.iter().map(|r| r.revision.clone()).collect(),
+            Done::Altered { row, .. } => vec![row.revision.clone()],
+            _ => Vec::new(),
+        };
+        let told = Command::Share(Box::new(Act::Told(ended.clone())));
         match (self.sharing.take(), done) {
             (
                 Some(Sharing::Begin(folder)),
                 Done::List {
-                    live, unused, from, ..
+                    live,
+                    unused,
+                    from,
+                    ended: over,
                 },
             ) => {
+                // Said before anything new: a new share for the same person takes the place
+                // of the ended one.
+                if !over.is_empty() {
+                    if !self.said(crate::share::words::ended_lines(&over).trim_end()) {
+                        return;
+                    }
+                    self.pending.push_back(told);
+                }
                 let known = ShareKnown {
                     live,
                     guests: unused.0,
@@ -7035,28 +7092,48 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.share_next(next);
             }
             (Some(Sharing::Commit { revision, digest }), Done::Link { row, link, .. }) => {
+                let opened = self.share_from.as_ref().and_then(|(inbox, _)| {
+                    crate::share::copy::open(inbox, &revision, &digest).ok()
+                });
+                let Some(snapshot) = opened else {
+                    let next = self.may_show(Message::of(row, link), true);
+                    self.pending.push_back(next);
+                    return;
+                };
                 self.say(format!(
                     "Your yes is saved. The link for {} is ready.",
                     row.whom
                 ));
-                let opened = self.share_from.as_ref().and_then(|(inbox, _)| {
-                    crate::share::copy::open(inbox, &revision, &digest).ok()
-                });
-                match opened {
-                    Some(snapshot) => {
-                        let (choosing, text) =
-                            crate::share::message::Choosing::start(snapshot, &row.whom);
-                        self.sharing = Some(Sharing::Example(Box::new(choosing), row, link));
-                        self.share_ask(text, false);
-                    }
-                    None => self.share_message(&row, &link, None),
-                }
+                let (choosing, text) = crate::share::message::Choosing::start(snapshot, &row.whom);
+                self.sharing = Some(Sharing::Example(Box::new(choosing), row, link));
+                self.share_ask(text, false);
+            }
+            (
+                _,
+                Done::Link {
+                    row,
+                    link,
+                    again,
+                    left,
+                },
+            ) => {
+                let before = crate::share::words::replaced(&row, again, left);
+                let message = Message {
+                    before,
+                    ..Message::of(row, link)
+                };
+                let next = self.may_show(message, false);
+                self.pending.push_back(next);
+            }
+            (Some(Sharing::Message(message)), Done::Ready) => {
+                let text = crate::share::message::message(&message.link, message.example.as_ref());
+                let text = crate::share::words::to_send(&message.row, &text);
+                self.say(message.before + text.as_str());
             }
             (_, done) => {
-                let told = self.said(crate::share::words::done(&done));
-                // Said once: only when it reached the terminal.
-                if ended && told {
-                    self.pending.push_back(Command::Share(Box::new(Act::Told)));
+                let shown = self.said(crate::share::words::done(&done));
+                if shown && !ended.is_empty() {
+                    self.pending.push_back(told);
                 }
             }
         }
@@ -7080,15 +7157,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// Asks whether the message may be shown: the last thing before it is. `changed`: the
+    /// copy was found changed, so it may not, and the share ends.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn share_message(
-        &mut self,
-        row: &crate::share::acts::Row,
-        link: &crate::share::Link,
-        example: Option<&crate::share::message::Example>,
-    ) {
-        let text = crate::share::message::message(link, example);
-        self.say(crate::share::words::to_send(row, &text));
+    fn may_show(&mut self, message: Message, changed: bool) -> Command {
+        let act = crate::share::acts::Act::Ready {
+            revision: message.row.revision.clone(),
+            link: message.link.id().to_owned(),
+            changed,
+        };
+        self.sharing = Some(Sharing::Message(Box::new(message)));
+        Command::Share(Box::new(act))
     }
 
     /// What comes after an answer of the first part; a yes becomes the command.
@@ -7130,8 +7209,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Some(Sharing::Example(mut choosing, row, link)) => {
                 let (text, fresh) = match choosing.answer(line) {
                     Next::Done(example) => {
-                        self.share_message(&row, &link, example.as_ref());
-                        return None;
+                        let message = Message {
+                            example,
+                            ..Message::of(row, link)
+                        };
+                        return Some(self.may_show(message, false));
+                    }
+                    Next::Changed => {
+                        return Some(self.may_show(Message::of(row, link), true));
                     }
                     Next::Ask(text) => (text, false),
                     Next::Confirm(text) => (text, true),
@@ -13699,6 +13784,18 @@ mod tests {
         input: &str,
         shares: &mut crate::share::record::Shares,
     ) -> String {
+        share_session_with(name, input, shares, |_, _, _| {}).await
+    }
+
+    /// The same; `before` is called with each command before it is done, and with the
+    /// inbox's folder and what is on the screen by then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn share_session_with(
+        name: &str,
+        input: &str,
+        shares: &mut crate::share::record::Shares,
+        mut before: impl FnMut(&crate::share::acts::Act, &Path, &str),
+    ) -> String {
         use crate::share::{acts, copy};
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
@@ -13734,6 +13831,7 @@ mod tests {
             let Command::Share(act) = command else {
                 panic!("another command");
             };
+            before(&act, &inbox, std::str::from_utf8(&t.out).unwrap());
             let done = acts::act(shares, &me, *act, OffsetDateTime::now_utc());
             shares.tidy(&inbox).unwrap();
             t.answer(Outcome::Share(Box::new(done)));
@@ -13768,8 +13866,16 @@ mod tests {
     #[tokio::test]
     async fn share_goes_from_the_folder_to_the_message() {
         let mut shares = shares_with_guests(2);
-        let typed = "share FOLDER\n1\nana\nSam R\ny\nWhich amounts?\n1\ny\nlinks\n";
-        let text = share_session("whole", typed, &mut shares).await;
+        // Then a new link: another one, in a message without an example. Then the end.
+        let typed = "share FOLDER\n1\nana\nSam R\ny\nWhich amounts?\n1\ny\nlinks\n\
+                     new link payments-api\nstop payments-api\n";
+        let mut first = String::new();
+        let text = share_session_with("whole", typed, &mut shares, |act, _, screen| {
+            if matches!(act, crate::share::acts::Act::NewLink { .. }) {
+                first = screen.to_owned();
+            }
+        });
+        let text = text.await;
         for part in [
             "What may they ask about?",
             "Who is it for?",
@@ -13781,26 +13887,23 @@ mod tests {
             "link not used yet",
             "1 unused invitation in this inbox.",
         ] {
-            assert!(text.contains(part), "{part}: {text}");
+            assert!(first.contains(part), "{part}: {text}");
         }
-        let link = shares.all()[0].link().unwrap();
-        // The link is on the screen in the message, and only there.
-        assert_eq!(text.matches(&link.text()).count(), 1);
-        assert_eq!(link.from(), "Sam R");
-        // A new link: another one, in a message without an example. Then the end.
-        let old = link.text();
-        let text = share_session(
-            "again",
-            "new link payments-api\nstop payments-api\n",
-            &mut shares,
-        );
-        let text = text.await;
+        // Each link is on the screen in its message, and only there.
+        let links = |text: &str| -> Vec<String> {
+            let of = text.lines().filter(|l| l.contains("AIP1-LINK-"));
+            of.map(|l| l.trim().to_owned()).collect()
+        };
+        let (old, all) = (links(&first), links(&text));
+        assert_eq!((old.len(), all.len()), (1, 2), "{text}");
+        assert!(old[0] == all[0] && all[0] != all[1], "{text}");
+        for link in &all {
+            let link = crate::share::Link::read(link, false).unwrap();
+            assert_eq!(link.from(), "Sam R");
+        }
+        let second = &text[first.len()..];
         assert!(
-            text.contains("AIP1-LINK-") && !text.contains(&old),
-            "{text}"
-        );
-        assert!(
-            text.contains("The old link for ana no longer works.") && !text.contains("cents"),
+            second.contains("The old link for ana no longer works.") && !second.contains("cents"),
             "{text}"
         );
         assert!(shares.all()[0].ended().is_some());
@@ -13832,6 +13935,94 @@ mod tests {
         let text = share_session("no-guest", "share FOLDER\n1\nana\n", &mut shares).await;
         assert!(text.contains("needs an invitation to your relay"), "{text}");
         assert!(shares.all().is_empty());
+    }
+
+    /// Replaces the text of every copy in this inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn alter_copies(inbox: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for copy in std::fs::read_dir(inbox.join(crate::share::copy::SHARES)).unwrap() {
+            let file = copy.unwrap().path().join("files/README.md");
+            let mode = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&file, mode).unwrap();
+            std::fs::write(&file, "Another synthetic text.\n").unwrap();
+        }
+    }
+
+    /// A copy that changed after the yes: whenever it is found, no link and no example is
+    /// shown, the share ends, and the owner is told why, once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_changed_copy_shows_no_link_and_is_said_once() {
+        use crate::share::{acts::Act, record::End};
+        // When the message is about to be shown, after the example was agreed to; and when
+        // a new link is asked for.
+        for (name, typed, made) in [
+            (
+                "changed-late",
+                "share FOLDER\n1\nana\nsam\ny\nWhich amounts?\n1\ny\nlinks\n",
+                true,
+            ),
+            (
+                "changed-new",
+                "share FOLDER\n1\nana\nsam\ny\n\nnew link payments-api\nlinks\n",
+                false,
+            ),
+        ] {
+            let mut shares = shares_with_guests(2);
+            let mut once = false;
+            let text = share_session_with(name, typed, &mut shares, |act, inbox, _| {
+                let now = match act {
+                    Act::Ready { .. } => made,
+                    Act::NewLink { .. } => !made,
+                    _ => false,
+                };
+                if now && !std::mem::replace(&mut once, true) {
+                    alter_copies(inbox);
+                }
+            });
+            let text = text.await;
+            let warning = "was changed on this computer after your yes.";
+            assert_eq!(text.matches(warning).count(), 1, "{text}");
+            assert_eq!(text.matches("has ended").count(), 1, "{text}");
+            assert_eq!(text.matches("AIP1-LINK-").count(), usize::from(!made));
+            assert!(!text.contains("  > "), "{text}");
+            assert_eq!(shares.all()[0].ended(), Some(End::Altered));
+            assert_eq!(shares.untold().count(), 0);
+            // The new link that was refused used no invitation.
+            assert_eq!(shares.guests_left(OffsetDateTime::now_utc()).0, 1);
+        }
+    }
+
+    /// The share ended while the example was being chosen: there is no message.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_link_that_is_over_by_then_is_not_shown() {
+        let mut shares = shares_with_guests(1);
+        let typed = "share FOLDER\n1\nana\nsam\ny\n";
+        let text = share_session("over-1", typed, &mut shares).await;
+        assert!(text.contains("is ready.") && !text.contains("AIP1-LINK-"));
+        let row = crate::share::acts::Row::of(&shares.all()[0]);
+        let link = Box::new(shares.all()[0].link().unwrap().clone());
+        shares.stop("payments-api", "ana").unwrap();
+        let mut t = terminal("");
+        let Command::Share(act) = t.may_show(Message::of(row, link), false) else {
+            panic!("another command");
+        };
+        let key = "A".repeat(43);
+        let me = crate::share::acts::Me {
+            inbox: Path::new("/synthetic"),
+            user: "@sam:relay.example.org",
+            device: "SYNTHETICDEV",
+            key: &key,
+            master: &key,
+            from: "sam",
+        };
+        let done = crate::share::acts::act(&mut shares, &me, *act, OffsetDateTime::now_utc());
+        t.answer(Outcome::Share(Box::new(done)));
+        let text = String::from_utf8(t.out.clone()).unwrap();
+        assert!(text.contains("no message to send"), "{text}");
+        assert!(!text.contains("AIP1-LINK-"), "{text}");
     }
 
     /// A share that ended by itself is said once, when the owner looks.

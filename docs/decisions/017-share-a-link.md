@@ -503,7 +503,13 @@ of a known version).
 | superseded, ended, quarantined, discarded | removed, by the rule below |
 
 **When a revision and what came from it are removed** (the note's proposal). A discarded
-staging is removed at once. A quarantined revision is removed once the owner has been told. A
+staging is removed at once. A quarantined revision is removed once the owner has been told. A change is looked for before
+a new link is made, before an example is taken from the copy, and once more right before a message
+with a link is shown; a change found there ends the share, no link or example is shown, and a new
+link that was refused uses no invitation. The owner counts as told of a share's end only when the
+whole text was written to their terminal, and only of the shares it named: another that ended
+meanwhile is still told. A share ends when the screen with the yes said, however long the yes took.
+A
 superseded revision is removed when no waiting reply, no prepared, handed or unknown send (the
 "sent" record, below) and no live grant cites it. When the link ends (`unlink`, expiry) its revisions,
 search data, waiting drafts and any per-question scratch are removed at once; only the "sent"
@@ -557,7 +563,8 @@ that is malformed, not HTTPS or ambiguous. An acceptable origin is:
   port). *To verify before building* against the pilot relay's server name; a relay whose user
   IDs name a different host is refused until this rule is revisited;
 - in isolated development only (the inbox's development setting), also
-  `http://127.0.0.1:<port>` or `http://localhost:<port>`, as the pilot transport accepts today.
+  `http://127.0.0.1:<port>`: the number, as the program's own rule for a relay has it. The name
+  `localhost`, and any name below it, is refused with either scheme.
 
 **What is pinned.** The requester's consent screen names the canonical relay origin (in the
 form above) and the owner's account, and says "linked, not verified". It shows no digits of the

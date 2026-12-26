@@ -53,6 +53,8 @@ pub struct Agreed {
     pub connected: bool,
     pub revision: String,
     pub digest: String,
+    /// The end the screen showed.
+    pub until: OffsetDateTime,
 }
 
 /// What comes after an answer.
@@ -353,6 +355,7 @@ impl Talk {
                     connected,
                     digest: staged.snapshot.digest().to_owned(),
                     revision: staged.revision,
+                    until: self.until,
                 }),
                 (_, staged, _) => {
                     self.staged = staged;
