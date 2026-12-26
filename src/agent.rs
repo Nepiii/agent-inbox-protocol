@@ -247,6 +247,9 @@ const RELAY_BINDING: &str = "agent-inbox.relay-binding";
 /// 1, "One secret"): kept with the store's encrypted values, under the passphrase, as a
 /// record bound to the account and the relay origin it was made for. Never anywhere else.
 const ACCOUNT_PASSWORD: &str = "agent-inbox.account-password";
+/// The account a link is making (Decision 017): it holds secrets.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const NEW_ACCOUNT: &str = "agent-inbox.new-account";
 /// What this inbox shares, with its links and unused invitations (Decision 017): secrets, so
 /// kept with the store's encrypted values, never in `state.json`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -717,6 +720,33 @@ impl<T: Transport> Loaded<T> {
         self.0.account_password_record().await
     }
 
+    /// Before the account exists: all that a later opening needs is written, and nothing is
+    /// sent. `password`: the kept account password's record.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn prepare(
+        &mut self,
+        account: &crate::share::account::Account,
+        password: Vec<u8>,
+    ) -> Result<(), AgentError> {
+        self.0.set_account_password_record(password).await?;
+        self.0.set_new_account(Some(account)).await?;
+        self.0.save()
+    }
+
+    /// The account being made by a link, if this inbox's is not settled yet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn new_account(&self) -> Result<Option<crate::share::account::Account>, AgentError> {
+        self.0.new_account().await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn set_new_account(
+        &self,
+        account: &crate::share::account::Account,
+    ) -> Result<(), AgentError> {
+        self.0.set_new_account(Some(account)).await
+    }
+
     /// Checks the store's own identity (and publishes it if it is not published yet);
     /// only then is the agent handed out.
     pub async fn start(self, setup_password: Option<&str>) -> Result<Agent<T>, AgentError> {
@@ -1077,6 +1107,29 @@ impl<T: Transport> Agent<T> {
         // was removed.
         let _ = shares.tidy(&self.dir);
         Ok(done)
+    }
+
+    /// The account being made by a link (Decision 017), if it is not settled yet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn new_account(&self) -> Result<Option<crate::share::account::Account>, AgentError> {
+        let stored = self.machine.store().get_custom_value(NEW_ACCOUNT).await;
+        let stored = stored.map_err(crypto_err)?;
+        let read = stored.as_deref().map(crate::share::account::Account::read);
+        read.transpose()
+            .map_err(|why| AgentError::State(why.into()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn set_new_account(
+        &self,
+        account: Option<&crate::share::account::Account>,
+    ) -> Result<(), AgentError> {
+        let store = self.machine.store();
+        match account {
+            Some(account) => store.set_custom_value(NEW_ACCOUNT, account.bytes()).await,
+            None => store.remove_custom_value(NEW_ACCOUNT).await,
+        }
+        .map_err(crypto_err)
     }
 
     /// The kept account password's record (Decision 015, 1), if any: read from the

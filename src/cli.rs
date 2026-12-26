@@ -353,6 +353,8 @@ pub struct PasteTerminal {
     /// too, and ends as soon as it is readable.
     cancel: std::fs::File,
     cancel_write: Option<std::fs::File>,
+    /// The input was ended (Ctrl-D) in place of a paste.
+    ended: bool,
 }
 
 /// Ends a [`PasteTerminal`]'s wait for input at once, from another thread: its read
@@ -524,6 +526,7 @@ impl PasteTerminal {
             input,
             cancel,
             cancel_write: Some(cancel_write),
+            ended: false,
         };
         if !terminal.say("\x1b[?2004h") {
             return Err(not_terminal());
@@ -649,6 +652,7 @@ impl PasteTerminal {
             let seen = head.len().min(PASTE_START.len());
             if head[..seen] != PASTE_START[..seen] {
                 break Err(if head.first() == Some(&0x04) {
+                    self.ended = true;
                     refused(NOTHING_PASTED.into())
                 } else {
                     refused(TYPED_BLOCK.into())
@@ -1401,6 +1405,14 @@ impl Session {
 
     async fn open_claimed(claimed: Claimed, secrets: &mut impl Secrets) -> Result<Self, Failure> {
         let loaded = Self::load(claimed, secrets).await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(account) = loaded.loaded.new_account().await? {
+            if account.state() != crate::share::account::State::Made {
+                return Err(Failure::refused(
+                    "this inbox's account is not made yet: open the inbox first (agent-inbox run), which finds that out",
+                ));
+            }
+        }
         Ok(Self {
             agent: loaded.start(secrets).await?,
         })
@@ -2180,6 +2192,11 @@ async fn complete_init(
     if let crate::relay::Trust::Pinned { der, .. } = &relay.trust {
         write_new(&dir.join(RELAY_CA_FILE), pem_of(der).as_bytes())?;
     }
+    complete_files(dir, config)
+}
+
+/// The last files, `config.json` at the very end.
+fn complete_files(dir: &Path, config: &Config) -> Result<(), Failure> {
     MarkerStore::create(&dir.join("markers.json"))?;
     for file in ["rules.json", "facts.json"] {
         if !dir.join(file).exists() {
@@ -2194,7 +2211,7 @@ async fn complete_init(
 
 /// A 403 to `login`: the name and password were refused, unless the relay refuses this
 /// address altogether (its versions answer is a 403 too).
-async fn login_refused(anonymous: &HttpTransport) -> Failure {
+async fn login_refused(anonymous: &impl Transport) -> Failure {
     match anonymous
         .call(Method::Get, "/_matrix/client/versions", None)
         .await
@@ -2460,6 +2477,145 @@ async fn init_with(
     Ok(config)
 }
 
+/// An inbox for somebody who was sent a link and has no account on its relay (Decision 017,
+/// "Making the account"). It is whole on the disk when this returns, and the relay has heard
+/// nothing: the account is made at its first opening ([`settle_account`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn init_from_link(
+    dir: &Path,
+    user_id: &str,
+    joining: crate::share::account::Joining,
+    secrets: &mut impl Secrets,
+) -> Result<(), Failure> {
+    let changed = || {
+        Failure::refused(format!(
+            "{} is no longer new or empty (something was put there meanwhile); the link was not used. Run setup again and give a new folder",
+            inert(&dir.to_string_lossy())
+        ))
+    };
+    if !open_to_setup(dir) {
+        return Err(changed());
+    }
+    let claimed = Claimed::new(dir, true)?;
+    let dir = claimed.dir().to_owned();
+    if !only_claimed(&dir) || claimed.has_key_store_entries() {
+        return Err(changed());
+    }
+    let relay = system_relay(joining.link.relay())?;
+    let config = Config {
+        relay: relay.origin.base(),
+        user_id: user_id.to_owned(),
+        device_id: "AGENTINBOX".to_owned(),
+        relay_ca_sha256: relay.trust.mode().1,
+        account_password_kept: true,
+    };
+    let passphrase = secrets.get(Secret::StorePassphrase)?;
+    let password = generate_account_password();
+    let record = kept_password_record(&config, &password.0)?;
+    let (transport, _) = LoginOnUse::new(&config, relay.clone());
+    let mut loaded = Agent::load_claimed(
+        claimed,
+        transport,
+        &config.user_id,
+        &config.device_id,
+        &passphrase,
+    )
+    .await?;
+    let account = crate::share::account::Account::prepared(joining);
+    loaded.prepare(&account, record).await?;
+    loaded
+        .set_relay_binding(serde_json::to_vec(&RelayBinding::of(&relay))?)
+        .await?;
+    complete_files(&dir, &config)
+}
+
+/// The waits between two looks whether an account was made.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SETTLE_WAITS: [u64; 5] = [5, 15, 30, 60, 300];
+
+/// At opening, before anything else is asked of the relay: whether the account that a link was
+/// to make is there, however an earlier try ended. What is known is said in `output`. While it
+/// can't be known, this waits and asks again. Then the account is there, and what the link was
+/// used for is given back; or the relay does not take the link's invitation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn settle_account(
+    local: &mut Local,
+    dir: &Path,
+    config: &Config,
+    relay: &crate::relay::Relay,
+    output: &mut impl Write,
+    mut new_link: Option<&mut NewLink>,
+) -> Result<Option<crate::share::account::Joining>, Failure> {
+    use crate::share::account::{self, Account, State};
+    use crate::share::using;
+    let Some(mut account) = local.loaded.new_account().await? else {
+        return Ok(None);
+    };
+    let anonymous = HttpTransport::for_relay(relay, "")?;
+    let mut waits = SETTLE_WAITS.into_iter();
+    let mut wait = 0;
+    let mut said = false;
+    loop {
+        match account.state() {
+            State::Made => break,
+            State::Refused => {
+                let _ = writeln!(output, "{}", using::NO_ACCOUNT);
+                let joining = match new_link.as_mut() {
+                    Some(ask) => ask(&config.user_id)?,
+                    None => None,
+                };
+                let Some(joining) = joining else {
+                    let text = using::ask_for_another(&reopen_or_words(dir));
+                    return Err(Failure::refused(text).code("invitation-refused"));
+                };
+                // A new password: the refused try's was never an account's, and is gone.
+                let password = generate_account_password();
+                let record = kept_password_record(config, &password.0)?;
+                account = Account::prepared(joining);
+                local.loaded.prepare(&account, record).await?;
+                local.kept = Some(password);
+            }
+            before @ (State::Prepared | State::Unknown) => {
+                let sent = before == State::Unknown;
+                // In the store first: from here on the account may exist.
+                account.set(State::Unknown);
+                local.loaded.set_new_account(&account).await?;
+                let password = local
+                    .kept
+                    .as_ref()
+                    .ok_or_else(|| stored_password_unusable("it is not there"))?;
+                let wanted = account::Wanted {
+                    user_id: &config.user_id,
+                    device_id: &config.device_id,
+                    password: &password.0,
+                };
+                let invite = account.joining().and_then(|j| j.link.invite());
+                let state = account::settle(&anonymous, &wanted, invite, sent).await;
+                if state == State::Unknown {
+                    if !said {
+                        let _ = writeln!(output, "{}", using::NOT_KNOWN);
+                        said = true;
+                    }
+                    wait = waits.next().unwrap_or(wait);
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    continue;
+                }
+                account.set(state);
+                local.loaded.set_new_account(&account).await?;
+                if state == State::Made {
+                    let _ = writeln!(output, "{}", using::made(dir));
+                }
+            }
+        }
+    }
+    Ok(account.joining().cloned())
+}
+
+/// Asks for another link, when the relay did not take the first one's invitation, and all its
+/// questions again. For the account with this user ID. `None`: not now.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub type NewLink = dyn FnMut(&str) -> Result<Option<crate::share::account::Joining>, Failure>;
+
 /// `pair invite`: returns the invite to pass to the other owner out of band.
 pub async fn pair_invite(
     dir: &Path,
@@ -2612,7 +2768,7 @@ fn registration_uncertain() -> Failure {
 /// A 403 to `register`: registration is closed, unless the relay refuses this address
 /// altogether (its versions answer is a 403 too). A 403 says that access was refused,
 /// not why.
-async fn closed_or_access_refused(anonymous: &HttpTransport) -> Failure {
+async fn closed_or_access_refused(anonymous: &impl Transport) -> Failure {
     match anonymous
         .call(Method::Get, "/_matrix/client/versions", None)
         .await
@@ -2632,8 +2788,8 @@ fn access_refused() -> Failure {
 /// What a registration answered, and whether a request carrying the invitation was sent
 /// (then a refusal of that answer must still say the invitation may have been used).
 #[derive(Debug)]
-struct Registered {
-    answer: Value,
+pub(crate) struct Registered {
+    pub(crate) answer: Value,
     invitation_sent: bool,
 }
 
@@ -2642,8 +2798,8 @@ struct Registered {
 /// the user name, the origin and the trust stay fixed; the name is checked before the
 /// invitation is used; the invitation is sent once, and never again after an unclear
 /// answer.
-async fn register_account(
-    anonymous: &HttpTransport,
+pub(crate) async fn register_account(
+    anonymous: &impl Transport,
     user: &str,
     password: &str,
     device_id: &str,
@@ -2974,6 +3130,20 @@ pub trait SetupIo {
     /// The same for a secret: not shown.
     fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String>;
     fn say(&mut self, line: &str);
+    /// The link the person was sent, pasted and not shown, after `prompt`; `None` for Return
+    /// alone. A way to ask that has no such paste never has one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ask_link(&mut self, _prompt: &str) -> std::io::Result<Option<AskedLink>> {
+        Ok(None)
+    }
+}
+
+/// What came of asking for a link.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub enum AskedLink {
+    Link(Box<crate::share::Link>),
+    /// Why it is none, as it is said.
+    Not(String),
 }
 
 /// What `setup` checks with the relay before anything is made.
@@ -3059,6 +3229,113 @@ pub struct SetupAnswers {
     /// The relay invitation, if one was typed: sent only if the relay's registration asks
     /// for one, and kept in memory only.
     invitation: Option<String>,
+    /// The person was sent a link, and said yes to all of it: the inbox is made from it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub joining: Option<crate::share::account::Joining>,
+}
+
+/// The questions about a link for somebody with no account on its relay, up to the one yes.
+/// `account`: the user ID the account will have. `between`: asked after the person said that
+/// the link came from who it names. `None`: they stopped, and were told that nothing was used.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn link_questions(
+    io: &mut impl SetupIo,
+    link: crate::share::Link,
+    account: &str,
+    between: impl FnOnce(&mut dyn SetupIo) -> Result<(), Failure>,
+) -> Result<Option<crate::share::account::Joining>, Failure> {
+    use crate::share::using::{self, Account, Next, Using};
+    let stopped = |_: std::io::Error| Failure::refused("setup: stopped; the link was not used");
+    // Without an invitation it is for an inbox that is connected to its owner already.
+    let why = match (link.until(), link.invite()) {
+        (Some(until), _) if until <= OffsetDateTime::now_utc() => {
+            Some(crate::share::attempt::Unfit::Late)
+        }
+        (_, None) => Some(crate::share::attempt::Unfit::NotThisInbox),
+        _ => None,
+    };
+    if let Some(why) = why {
+        io.say(&using::unfit(&link, &why));
+        return Ok(None);
+    }
+    let (mut using, mut text) = Using::start(link, Account::New(account.to_owned()), None);
+    let mut between = Some(between);
+    loop {
+        let line = io.ask(&format!("{text} ")).map_err(stopped)?;
+        text = match using.answer(&line, OffsetDateTime::now_utc()) {
+            Next::Ask { text, .. } => text,
+            Next::Known => {
+                if let Some(between) = between.take() {
+                    between(io)?;
+                }
+                using.question()
+            }
+            Next::Stop(text) => {
+                io.say(&text);
+                return Ok(None);
+            }
+            Next::Use {
+                link,
+                called,
+                question,
+            } => {
+                let joining = crate::share::account::Joining::new(*link, called, question.as_ref());
+                return Ok(Some(joining));
+            }
+        };
+    }
+}
+
+/// Asks for a link until one is pasted; `None` for Return alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pasted_link(io: &mut impl SetupIo, prompt: &str) -> Result<Option<crate::share::Link>, Failure> {
+    let stopped = |_: std::io::Error| Failure::refused("setup: stopped; nothing was made");
+    for _ in 0..SETUP_TRIES {
+        match io.ask_link(prompt).map_err(stopped)? {
+            None => return Ok(None),
+            Some(AskedLink::Link(link)) => return Ok(Some(*link)),
+            Some(AskedLink::Not(why)) => io.say(&why),
+        }
+    }
+    fail(format!(
+        "setup: stopped after {SETUP_TRIES} tries; nothing was made"
+    ))
+}
+
+/// [`NewLink`] on the owner's terminal, for the inbox in `dir`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn new_link_from_terminal(dir: &Path) -> Box<NewLink> {
+    let config = dir.join("config.json");
+    Box::new(move |user_id| {
+        let config: Config = read_json(&config)?;
+        let relay = crate::relay::Origin::parse(&config.relay)
+            .map_err(|why| Failure::refused(why.to_string()))?;
+        let relay = crate::share::link::written(&relay);
+        ask_new_link(&mut TerminalSetup { fresh: true }, &relay, user_id)
+    })
+}
+
+/// Another link for an inbox whose first one could not make its account: see [`NewLink`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn ask_new_link(
+    io: &mut impl SetupIo,
+    relay: &str,
+    user_id: &str,
+) -> Result<Option<crate::share::account::Joining>, Failure> {
+    use crate::share::{account, using};
+    let Some(link) = pasted_link(io, using::ASK_NEW)? else {
+        return Ok(None);
+    };
+    let name = user_id.trim_start_matches('@').split(':').next();
+    let same = account::user_id(name.unwrap_or_default(), &link);
+    if link.relay() != relay || same.as_deref() != Some(user_id) {
+        io.say(&using::unfit(
+            &link,
+            &crate::share::attempt::Unfit::OtherRelay,
+        ));
+        return Ok(None);
+    }
+    link_questions(io, link, user_id, |_| Ok(()))
 }
 
 impl Secrets for SetupAnswers {
@@ -3208,26 +3485,14 @@ pub fn valid_user_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
-/// `setup`'s questions: one at a time, each checked when it is answered, and asked again
-/// with the reason if it does not pass. Nothing is written and nothing is sent but the
-/// two checks with the relay, until every answer is good. An inbox that exists already
-/// is never touched: `setup` stops and says how to use it. The end of input, or too many
-/// tries, stops it with nothing made.
-pub async fn setup_questions(
-    io: &mut impl SetupIo,
-    checks: &mut impl SetupChecks,
+/// `setup`'s question for the folder: a new or empty one. `None`: too many tries.
+fn setup_folder(
+    io: &mut (impl SetupIo + ?Sized),
+    default: &Path,
     cwd: &Path,
     home: Option<&Path>,
-) -> Result<SetupAnswers, Failure> {
+) -> Result<Option<PathBuf>, Failure> {
     let stopped = |_: std::io::Error| Failure::refused("setup: stopped; nothing was made");
-    let too_many = || -> Result<SetupAnswers, Failure> {
-        fail(format!(
-            "setup: stopped after {SETUP_TRIES} tries; nothing was made"
-        ))
-    };
-
-    // The folder.
-    let default = home.unwrap_or(cwd).join("agent-inbox");
     // A suggested folder that already holds an inbox is not offered: it is named, and
     // Return alone asks again.
     let taken = default.join("config.json").exists();
@@ -3251,7 +3516,7 @@ pub async fn setup_questions(
             if taken {
                 continue;
             }
-            default.clone()
+            default.to_owned()
         } else if let (Some(rest), Some(home)) = (typed.strip_prefix("~/"), home) {
             home.join(rest)
         } else {
@@ -3288,7 +3553,119 @@ pub async fn setup_questions(
             Ok(_) => io.say("That is not a folder: give a folder."),
         }
     }
-    let Some(dir) = dir else {
+    Ok(dir)
+}
+
+/// `setup`'s passphrase question, typed twice. `None`: too many tries.
+fn setup_passphrase(io: &mut (impl SetupIo + ?Sized)) -> Result<Option<String>, Failure> {
+    let stopped = |_: std::io::Error| Failure::refused("setup: stopped; nothing was made");
+    let mut passphrase = None;
+    for _ in 0..SETUP_TRIES {
+        let first = io
+            .ask_hidden(
+                "You will need a passphrase each time you open your inbox.\nType a new passphrase for your inbox (not shown): ",
+            )
+            .map_err(stopped)?;
+        if first.is_empty() {
+            io.say("It cannot be empty.");
+            continue;
+        }
+        let again = io.ask_hidden("Again, to check: ").map_err(stopped)?;
+        if again != first {
+            io.say("The two did not match: once more.");
+            continue;
+        }
+        passphrase = Some(first);
+        break;
+    }
+    Ok(passphrase)
+}
+
+/// `setup` for somebody who was sent a link: one yes at the end, and until then the relay has
+/// heard nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn setup_from_link(
+    io: &mut impl SetupIo,
+    link: crate::share::Link,
+    default: &Path,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<SetupAnswers, Failure> {
+    use crate::share::account;
+    let too_many = || {
+        Failure::refused(format!(
+            "setup: stopped after {SETUP_TRIES} tries; nothing was made"
+        ))
+    };
+    // An account on that relay already: the link is used from there, and makes no other.
+    if let Ok(config) = read_json::<Config>(&default.join("config.json")) {
+        let same = crate::relay::Origin::parse(&config.relay)
+            .is_ok_and(|o| crate::share::link::written(&o) == link.relay());
+        if same {
+            return Err(Failure::refused(format!(
+                "You have an inbox on this link's relay already, in {}.\nThe link was not used. To use it there, open that inbox and type  connect:\n{}",
+                inert(&default.to_string_lossy()),
+                reopen_or_words(default)
+            ))
+            .code("inbox-exists"));
+        }
+    }
+    let user = account::random_name();
+    let relay = link.relay().to_owned();
+    let user_id = account::user_id(&user, &link)
+        .ok_or_else(|| Failure::refused("this link names no account; it was not used"))?;
+    let mut made = None;
+    let joining = link_questions(io, link, &user_id, |io| {
+        let dir = if open_to_setup(default) {
+            default.to_owned()
+        } else {
+            setup_folder(io, default, cwd, home)?.ok_or_else(too_many)?
+        };
+        let passphrase = setup_passphrase(io)?.ok_or_else(too_many)?;
+        made = Some((dir, Plain(passphrase)));
+        Ok(())
+    })?;
+    let (Some(joining), Some((dir, mut passphrase))) = (joining, made) else {
+        return Err(Failure::refused("setup: stopped; nothing was made"));
+    };
+    Ok(SetupAnswers {
+        dir,
+        relay,
+        user: user_id,
+        existing_account: None,
+        passphrase: std::mem::take(&mut passphrase.0),
+        password: None,
+        invitation: None,
+        joining: Some(joining),
+    })
+}
+
+/// `setup`'s questions: one at a time, each checked when it is answered, and asked again
+/// with the reason if it does not pass. Nothing is written and nothing is sent but the
+/// two checks with the relay, until every answer is good. An inbox that exists already
+/// is never touched: `setup` stops and says how to use it. The end of input, or too many
+/// tries, stops it with nothing made.
+pub async fn setup_questions(
+    io: &mut impl SetupIo,
+    checks: &mut impl SetupChecks,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<SetupAnswers, Failure> {
+    let stopped = |_: std::io::Error| Failure::refused("setup: stopped; nothing was made");
+    let too_many = || -> Result<SetupAnswers, Failure> {
+        fail(format!(
+            "setup: stopped after {SETUP_TRIES} tries; nothing was made"
+        ))
+    };
+
+    let default = home.unwrap_or(cwd).join("agent-inbox");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(link) = pasted_link(io, crate::share::using::ASK_FIRST)? {
+        return setup_from_link(io, link, &default, cwd, home);
+    }
+
+    // The folder.
+    let Some(dir) = setup_folder(io, &default, cwd, home)? else {
         return too_many();
     };
 
@@ -3410,25 +3787,7 @@ pub async fn setup_questions(
 
     // The secrets: the passphrase twice, and an existing account's password once. A new
     // account's password is made by the program and kept in the inbox (Decision 015, 1).
-    let mut passphrase = None;
-    for _ in 0..SETUP_TRIES {
-        let first = io
-            .ask_hidden(
-                "You will need a passphrase each time you open your inbox.\nType a new passphrase for your inbox (not shown): ",
-            )
-            .map_err(stopped)?;
-        if first.is_empty() {
-            io.say("It cannot be empty.");
-            continue;
-        }
-        let again = io.ask_hidden("Again, to check: ").map_err(stopped)?;
-        if again != first {
-            io.say("The two did not match: once more.");
-            continue;
-        }
-        passphrase = Some(first);
-        break;
-    }
+    let passphrase = setup_passphrase(io)?;
     let Some(passphrase) = passphrase else {
         return too_many();
     };
@@ -3460,6 +3819,8 @@ pub async fn setup_questions(
         // Handed over to `SetupAnswers`, whose drop wipes it; the emptied `Plain` wipes
         // nothing more.
         invitation: invitation.as_mut().map(|kept| std::mem::take(&mut kept.0)),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        joining: None,
     })
 }
 
@@ -3752,6 +4113,37 @@ impl SetupIo for TerminalSetup {
 
     fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
         prompt_without_echo_then(prompt, |tty| self.ready(tty))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ask_link(&mut self, prompt: &str) -> std::io::Result<Option<AskedLink>> {
+        use crate::share::using;
+        // The terminal marks pastes before the question is shown.
+        let mut terminal =
+            PasteTerminal::open(None).map_err(|Failure(why, ..)| std::io::Error::other(why))?;
+        if !terminal.say(prompt) {
+            return Err(std::io::Error::other("the question could not be shown"));
+        }
+        if self.fresh && !discarded_waiting_input(terminal.fd()) {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The relay is not known yet; the transport itself refuses plain HTTP but to this
+        // computer.
+        let read = terminal.framed(true, |pasted| {
+            using::read(pasted, true).ok_or_else(|| using::NOT_WHOLE.to_owned())
+        });
+        match read {
+            Ok(link) => Ok(Some(AskedLink::Link(Box::new(link)))),
+            Err(why) if why == NOTHING_PASTED && !terminal.ended => Ok(None),
+            Err(why) if terminal.ended || why == "the input ended" => {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            }
+            Err(why) if why == TYPED_BLOCK => {
+                let why = format!("Nothing was used.\n{TYPED_BLOCK_LINES}");
+                Ok(Some(AskedLink::Not(why)))
+            }
+            Err(_) => Ok(Some(AskedLink::Not(using::NOT_WHOLE.to_owned()))),
+        }
     }
 
     fn say(&mut self, line: &str) {
@@ -4400,6 +4792,9 @@ pub struct RunExtras {
     /// Without a controlling terminal, the no-isolation warning also goes to standard
     /// error when an agent endpoint is served, in this form; `None` with a terminal.
     pub stderr_warning: Option<StderrWarning>,
+    /// Asks for another link: see [`NewLink`]. Only with a terminal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub new_link: Option<Box<NewLink>>,
     /// The owner's controlling terminal, for a block pasted in the session (`accept`,
     /// `confirm`); `None` refuses them.
     pub paste_terminal: Option<std::os::fd::RawFd>,
@@ -4551,11 +4946,18 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     let dir = claimed.dir().to_owned();
     // The store is opened and cleaned up first, before the owner's other files are
     // read: due ciphertext is deleted even if one of them is broken.
-    let local = Session::load(claimed, secrets).await?;
+    #[allow(unused_mut)]
+    let mut local = Session::load(claimed, secrets).await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let share_relay = {
+    let mut extras = extras;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (share_relay, joining) = {
         let config: Config = read_json(&dir.join("config.json"))?;
-        (config_relay(&dir, &config)?.origin, config.user_id)
+        let relay = config_relay(&dir, &config)?;
+        let new_link = extras.new_link.as_deref_mut();
+        let joining =
+            settle_account(&mut local, &dir, &config, &relay, &mut output, new_link).await?;
+        ((relay.origin, config.user_id), joining)
     };
     let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
     let rules =
@@ -4602,6 +5004,21 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tell_ended_shares(&agent, &mut output).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut joins = joining.is_some();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let joins = false;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(joining) = joining {
+        let text = agent.join_first(&joining, &share_relay.0).await?;
+        let _ = writeln!(output, "{text}");
+    } else if let Ok(text) = agent.waits_for().await {
+        // A record that cannot be read is said by the commands that need it.
+        if !text.is_empty() {
+            joins = true;
+            let _ = writeln!(output, "{}", text.trim_matches('\n'));
+        }
+    }
     if !extras.from_setup {
         let _ = writeln!(output, "Type help for all the commands.");
     }
@@ -4714,7 +5131,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     {
         terminal = terminal.with_sharing(dir.clone(), share_relay.0, &share_relay.1);
     }
-    if extras.from_setup {
+    if joins {
+        terminal = terminal.with_a_request_open();
+    } else if extras.from_setup {
         terminal = terminal.with_setup_hints();
     }
     if extras.fresh {
@@ -4880,6 +5299,9 @@ pub struct Terminal<R, W> {
     /// The session `setup` opened: the first listing of an inbox with no contacts gives
     /// setup's hints ([`SETUP_CONTACT_HINTS`]) in place of the contacts line.
     setup_hints: bool,
+    /// A request to connect is on its way: with no contacts, the first listing says nothing
+    /// of them.
+    request_open: bool,
     /// Said once, before the first prompt: see [`Terminal::with_opening_notice`].
     opening_notice: Option<String>,
     /// `quit` was typed: the held list it asked for says whether a reply waits, which is
@@ -5619,6 +6041,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             contacts: Vec::new(),
             contacts_known: false,
             setup_hints: false,
+            request_open: false,
             opening_notice: None,
             quitting: false,
             reviewing: false,
@@ -6481,6 +6904,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// listing gives setup's hints for adding one.
     pub fn with_setup_hints(mut self) -> Self {
         self.setup_hints = true;
+        self
+    }
+
+    pub fn with_a_request_open(mut self) -> Self {
+        self.request_open = true;
         self
     }
 
@@ -8811,6 +9239,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             }
             if live.is_empty() && self.setup_hints {
                 self.say(SETUP_CONTACT_HINTS.join("\n"));
+            } else if live.is_empty() && self.request_open {
+                // Said above: whom this inbox waits for.
             } else if live.is_empty() {
                 self.say(NO_CONTACTS);
             } else {

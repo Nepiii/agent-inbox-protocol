@@ -343,6 +343,8 @@ async fn run_session(
         from_setup,
         fresh,
         paste_terminal,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        new_link: paste_terminal.map(|_| cli::new_link_from_terminal(dir)),
         machine: machine_input(),
         machine_json: mode.json,
         stop: Some(stop),
@@ -735,6 +737,24 @@ async fn command(
             )
             .await?;
             let dir = answers.dir.clone();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(joining) = answers.joining.take() {
+                // Whole on the disk first; the relay hears of it when the inbox opens, now.
+                let user_id = answers.user.clone();
+                cli::init_from_link(&dir, &user_id, joining, &mut answers).await?;
+                eprintln!("{}\n{}", cli::CREATING_LINE, cli::KEYS_HERE_LINE);
+                let mut secrets = answers.into_session_secrets();
+                return Ok(run_session(
+                    &dir,
+                    mode,
+                    None,
+                    false,
+                    true,
+                    from_installer,
+                    &mut secrets,
+                )
+                .await?);
+            }
             let (relay, user) = (answers.relay.clone(), answers.user.clone());
             if let Some(account) = answers.existing_account.clone() {
                 // The account exists (Decision 009, 2b): nothing is registered, the login

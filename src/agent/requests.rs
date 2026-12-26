@@ -89,6 +89,34 @@ impl<T: Transport> Agent<T> {
         Ok(Ok(id))
     }
 
+    /// After the account that a link made is there: the request to connect, which the one yes
+    /// covered as well. What to say about it. The record of the new account goes only when the
+    /// request is saved in its own, so a stop in between only repeats this.
+    pub async fn join_first(
+        &mut self,
+        joining: &crate::share::account::Joining,
+        relay: &crate::relay::Origin,
+    ) -> Result<String, AgentError> {
+        use crate::share::using;
+        let (link, question) = (&joining.link, joining.question());
+        let relay = crate::share::link::written(relay);
+        let now = OffsetDateTime::now_utc();
+        let used = self.use_link(link, &relay, &joining.called, question.as_ref(), now);
+        let used = used.await?;
+        self.set_new_account(None).await?;
+        let id = match used {
+            Ok(id) => id,
+            // Saved before the program stopped: it goes on by itself, and `links` shows it.
+            Err(Unfit::Here) => return Ok("To see how far your link is:  links".into()),
+            Err(why) => return Ok(using::unfit(link, &why)),
+        };
+        let line = self.asked_line(&id).await?;
+        Ok(match line.as_ref().map(|l| (l, &l.digits)) {
+            Some((line, Some(digits))) => using::waiting(&line.project, &line.from, digits, None),
+            _ => using::unsent(link.from()),
+        })
+    }
+
     /// One act of this inbox's person on a link they were sent.
     pub(super) async fn mine(
         &mut self,
@@ -178,6 +206,13 @@ impl<T: Transport> Agent<T> {
         } else {
             acts::Done::WhichWay { rows, mine }
         }))
+    }
+
+    /// What waits to be connected, with its digits, for the opening of the inbox.
+    pub async fn waits_for(&self) -> Result<String, AgentError> {
+        let mut lines = self.lines().await?;
+        lines.retain(|l| !l.connected);
+        Ok(crate::share::using::list(&lines))
     }
 
     /// Every request and connection that is not over, those of one person together.

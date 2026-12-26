@@ -454,6 +454,36 @@ pub fn waiting(project: &str, from: &str, digits: &str, ends: Option<&str>) -> S
     fit(&text)
 }
 
+/// `setup`'s first question.
+pub const ASK_FIRST: &str =
+    "Were you sent a link? Paste it here (it is not shown).\nNo link: press Return.\n";
+
+/// The same, when the first link could not make the account.
+pub const ASK_NEW: &str =
+    "If you have a new link, paste it here (it is not shown).\nNot yet: press Return.\n";
+
+/// No answer settled it yet.
+pub const NOT_KNOWN: &str = "I don't know yet whether your account was made. Keep this inbox\n\
+                             running. It can check again when the relay answers.";
+
+/// The relay does not take the invitation in the link, and the account is not there.
+pub const NO_ACCOUNT: &str =
+    "This link can't make an account. Ask the person who sent it for a new one.";
+
+pub fn ask_for_another(reopen: &str) -> String {
+    format!("No account was made with the link.\nWhen you have a new one, open your inbox again:\n{reopen}")
+}
+
+/// The account is there.
+pub fn made(dir: &std::path::Path) -> String {
+    fit(&format!(
+        "Your account is made. To open your inbox again on this computer you need your \
+         passphrase, and this folder:\n  {}\nKeep the passphrase safe.\nIf you forget it, Agent \
+         Inbox can't recover it for you.",
+        inert_text(&dir.to_string_lossy())
+    ))
+}
+
 /// The request is saved, and the relay may or may not have it.
 pub fn unsent(from: &str) -> String {
     fit(&format!(

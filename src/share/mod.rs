@@ -1,6 +1,7 @@
 //! Sharing a project (Decision 017, layer 1): a copy of the files an owner chose, what it
 //! holds, and finding the passages in it that may answer a question.
 //!
+//! - [`account`]: the account a link makes for somebody new.
 //! - [`acts`]: what an owner can do with shares, each as one commit.
 //! - [`attempt`]: a request to connect, on the side of the person who was sent a link.
 //! - [`choose`]: which files are offered, and which names never are.
@@ -23,6 +24,7 @@
 //!
 //! Nothing here sends anything. The questions that come through a share are a later part.
 
+pub mod account;
 pub mod acts;
 pub mod arrivals;
 pub mod attempt;
