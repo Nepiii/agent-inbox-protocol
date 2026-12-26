@@ -182,6 +182,16 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
     not connect that device or send it a reply, and to check with Ana on a number already known, also when the chat announced a change. A claim like that changes nothing about the shares Ana has. After that check, another
     account of Ana's gets a new share under a new name. **Changing the device or key of a contact needs a procedure of its own, which this version does not have;** no screen offers ending the contact as the way to do it.
   - **Sam typed a new name, and the account is a contact's but its device or key is another:** the same as the last case. A known account never becomes a new contact.
+  - **Two links for the same new person,** made before either was used, are both kept as "somebody new" with the same typed name. The first match makes the contact. A claim by the second is then judged by the contacts there are at that moment:
+    the same account, device and key go under that contact, after digits of their own; anything else is a mismatch, as the name is a contact's now. When both claims wait at once, each has its own screen and digits, and the one that is matched
+    second is judged again in its commit.
+  - **The order, for a link made for somebody new.** First the typed name:
+    1. it is a contact's by now: only the four pins of that very contact go on. Anything else is a mismatch, also when the pins are those of another contact;
+    2. it is free, and the four pins are those of exactly one linked contact: under that contact;
+    3. it is free, and the account is known with another device or key: a mismatch;
+    4. it is free, and the account is not known: a new contact with that name.
+  - **The screen names where the share will go, and the commit goes there or nowhere.** If that has changed when the digits are typed, nothing is committed: Sam sees the new place first and types the digits again. Tries and the end
+    stay as they were: no try is lost, none is given back, and no time is added.
   - **A claim that does not fit ends only the link it came by.** That is not a change of the contact's pin: when Sam's inbox itself finds that the pinned device or key of a contact has changed, all shares of that contact stop.
   - **Ana's inbox** says that a link names the account of a contact only when the relay, account, device and key in it are the pinned ones, and checks that again when it connects. It never says that Sam made the link. The same account with
     another device or key: the link is not used.
@@ -332,6 +342,9 @@ the pull request that depends on it.
   the same with a project that contact already has: no digits asked, nothing put anywhere; another account, another device and another key, each alone, under the typed name of a contact: no digits asked, not connected, the link ended, the first share untouched; the same account with another device or key under a new typed name: the same, and no new contact; a contact ended with a link not used and a claim waiting, then retired, then its name given again: the old link and claim get silence;
   a link without an invitation when that contact has ended or is there twice: not used, not connected; the same three in a link for Ana's inbox: not used; a claim that fails authentication: no notice;
   the pin changed between the screen and the match: not connected; an agent allowed for one share: refused for the other.
+- **Two links for one new person,** both made before either was used: used one after the other, and both claims waiting at once, in either order: one contact with two shares, each after its own digits; the second used by another account, device or key: a mismatch,
+  and the first share untouched; two people who claim at once under the same typed name: the first match takes the name, the other is not connected; the typed name is Ana's by now and the claim has the four pins of another contact, Ben: a mismatch, and nothing goes under either;
+  the place changed between the screen and the digits: nothing committed, the new place shown, tries and end unchanged.
 - **An account used again:** the second share refused, and expired before it was answered: the account logs in, the first share asks and is answered, no recovery state was written, and no screen or command suggested removing or deactivating anything; for a link with an invitation and one without.
 - **A contact paired by codes:** refused on Sam's side before a copy or a link exists, and on Ana's before anything is used, saved or sent; an envelope from such an account all the same: silence, the link still live.
 - **The question before the link is used:** Return, `n` or anything but `y` stops, with nothing used, saved or sent to the relay.
