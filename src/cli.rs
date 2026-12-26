@@ -4740,6 +4740,20 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
 /// A step of `accept` or `confirm` in the session (Decision 011 A, Decision 015 1), each
 /// read from the owner's controlling terminal on a blocking task that is kept here until
 /// it ends, so that a dropped `next` loses nothing.
+/// Which secret is waited for.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Invitations,
+    Link,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Pasted {
+    Invitations(crate::share::invitations::Batch),
+    Link(Box<crate::share::Link>),
+}
+
 enum PairStep {
     /// The block, read by the terminal's paste marks. The task gives the terminal back,
     /// still marking pastes, for the question and its answer.
@@ -4747,13 +4761,12 @@ enum PairStep {
         crate::pairfile::Kind,
         tokio::task::JoinHandle<(PasteTerminal, Result<Vec<u8>, Failure>)>,
     ),
-    /// `add invitations`: the block, read as the one above. It is secret, and never shown.
+    /// `add invitations` and `connect`: the block or the link, read as the one above. It is
+    /// secret, and never shown.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Invitations(
-        tokio::task::JoinHandle<(
-            PasteTerminal,
-            Result<crate::share::invitations::Batch, String>,
-        )>,
+    Secret(
+        Wanted,
+        tokio::task::JoinHandle<(PasteTerminal, Result<Pasted, String>)>,
     ),
     /// The typed answer to the code's question, which was written in full to the owner's
     /// terminal while it still marked pastes: only then is this step started. The terminal
@@ -4777,7 +4790,7 @@ impl<R, W> Drop for Terminal<R, W> {
             let task_done = || match &step {
                 PairStep::Block(_, task) => task.is_finished(),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                PairStep::Invitations(task) => task.is_finished(),
+                PairStep::Secret(_, task) => task.is_finished(),
                 PairStep::Answer(_, _, task) => task.is_finished(),
             };
             let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -5020,10 +5033,17 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     RunCommand {
+        name: "connect",
+        args: &[],
+        machine: false,
+        about: "use a link you were sent (it is asked for, and not shown)",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
         name: "links",
         args: &[],
         machine: false,
-        about: "list what you share, with whom, until when",
+        about: "list what you share, and what is shared with you",
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     RunCommand {
@@ -5361,6 +5381,10 @@ enum Sharing {
         Box<crate::share::record::Shown>,
         Box<crate::share::acts::Asked>,
     ),
+    /// The questions about a link that was sent to this inbox.
+    Using(Box<crate::share::using::Using>),
+    /// Whether to end what is shared with this inbox: the request's ID.
+    Leaving(String),
     /// The message is ready; whether it may be shown is being asked.
     Message(Box<Message>),
 }
@@ -5976,7 +6000,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            ["share" | "links" | "stop" | "new" | "digits" | "add" | "my", ..] => {
+            ["share" | "connect" | "links" | "stop" | "new" | "digits" | "add" | "my", ..] => {
                 self.share_command(line.trim(), &words)
             }
             ["held"] => Some(Command::Summary),
@@ -6865,7 +6889,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         match self.pairing.take() {
             Some(PairStep::Block(_, task)) => drop(task.await),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Some(PairStep::Invitations(task)) => drop(task.await),
+            Some(PairStep::Secret(_, task)) => drop(task.await),
             Some(PairStep::Answer(_, _, task)) => drop(task.await),
             None => {}
         }
@@ -7149,6 +7173,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     unused,
                     from,
                     ended: over,
+                    ..
                 },
             ) => {
                 // Said and saved before anything new: a new share for the same person takes
@@ -7225,6 +7250,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say(message.before + text.as_str());
             }
             (_, Done::Look(asked, look)) => self.digits_screen(asked, look, false),
+            (_, Done::Mine(done)) => self.link_used(*done),
             (Some(Sharing::Digits(_, asked)), Done::Unsure(shown)) => {
                 self.sharing = Some(Sharing::Digits(shown, asked));
                 self.share_ask(crate::share::digits::unsure(), false);
@@ -7237,6 +7263,43 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 if shown && !ended.is_empty() {
                     self.pending.push_back(told);
                 }
+            }
+        }
+    }
+
+    /// What came of an act on a link that was sent to this inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_used(&mut self, done: crate::share::attempt::Done) {
+        use crate::share::attempt::Done;
+        use crate::share::using::{self, Account, Beside, Using};
+        match done {
+            Done::Fits {
+                link,
+                account,
+                contact,
+                taken,
+            } => {
+                let beside = contact.map(|name| Beside {
+                    name,
+                    projects: taken,
+                });
+                let (using, text) = Using::start(*link, Account::Kept(account), beside);
+                self.sharing = Some(Sharing::Using(Box::new(using)));
+                self.share_ask(text, true);
+            }
+            Done::Unfit(link, why) => self.say(using::unfit(&link, &why)),
+            Done::Used(line) => self.say(match &line.digits {
+                Some(digits) => using::waiting(&line.project, &line.from, digits, None),
+                None => using::unsent(&line.from),
+            }),
+            Done::Leaving(line) => {
+                let text = using::leaving(&line);
+                self.sharing = Some(Sharing::Leaving(line.id));
+                self.share_ask(text, true);
+            }
+            Done::Left(line) => self.say(using::left(&line)),
+            Done::None => {
+                self.say("There is no such connection. Nothing was ended.\nTo see them:  links")
             }
         }
     }
@@ -7402,6 +7465,40 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.sharing = Some(Sharing::Example(choosing, row, link));
                 self.share_ask(text, fresh);
             }
+            Some(Sharing::Using(mut using)) => {
+                use crate::share::{attempt, using::Next};
+                let (text, fresh) = match using.answer(line, OffsetDateTime::now_utc()) {
+                    Next::Ask { text, fresh } => (text, fresh),
+                    Next::Known => (using.question(), false),
+                    Next::Stop(text) => {
+                        self.say(text);
+                        return None;
+                    }
+                    Next::Use {
+                        link,
+                        called,
+                        question,
+                    } => {
+                        let (_, relay) = self.share_from.clone()?;
+                        let act = attempt::Act::Use {
+                            link,
+                            relay,
+                            called,
+                            question,
+                        };
+                        return Some(Command::Share(Box::new(crate::share::acts::Act::Mine(act))));
+                    }
+                };
+                self.sharing = Some(Sharing::Using(using));
+                self.share_ask(text, fresh);
+            }
+            Some(Sharing::Leaving(id)) => {
+                if matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+                    let act = crate::share::attempt::Act::Leave(id);
+                    return Some(Command::Share(Box::new(crate::share::acts::Act::Mine(act))));
+                }
+                self.say("Kept. Nothing was ended.");
+            }
             Some(Sharing::Digits(shown, asked)) => {
                 use crate::share::{connect::Digits, digits};
                 let line = line.trim();
@@ -7424,36 +7521,57 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         None
     }
 
-    /// `add invitations`: asks for the block and starts reading it from the terminal.
+    /// `add invitations` and `connect`: asks for the block or the link and starts reading it
+    /// from the terminal.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn ask_invitations(&mut self, relay: &crate::relay::Origin) {
+    fn ask_secret(&mut self, wanted: Wanted, relay: &crate::relay::Origin) {
+        let (command, end) = match wanted {
+            Wanted::Invitations => ("add invitations", "Nothing was added."),
+            Wanted::Link => ("connect", "Nothing was used."),
+        };
         let Some(fd) = self.paste_terminal else {
-            self.say("add invitations needs this inbox's own terminal. Nothing was added.");
+            self.say(format!("{command} needs this inbox's own terminal. {end}"));
             return;
         };
         let mut terminal = match PasteTerminal::open(Some(fd)) {
             Ok(terminal) => terminal,
             Err(Failure(why, ..)) => {
-                self.say(format!("{why}.\nNothing was added."));
+                self.say(format!("{why}.\n{end}"));
                 return;
             }
         };
-        if !self.said(crate::share::invitations::ask(relay)) {
+        let asked = match wanted {
+            Wanted::Invitations => crate::share::invitations::ask(relay),
+            Wanted::Link => crate::share::using::ASK.to_owned(),
+        };
+        if !self.said(asked) {
             return;
         }
+        let development = !relay.https;
         self.pairing_cancel = terminal.canceller();
         let task = tokio::task::spawn_blocking(move || {
-            let read = terminal.framed(true, crate::share::invitations::Batch::read);
+            let read = terminal.framed(true, |pasted| match wanted {
+                Wanted::Invitations => {
+                    crate::share::invitations::Batch::read(pasted).map(Pasted::Invitations)
+                }
+                Wanted::Link => crate::share::using::read(pasted, development)
+                    .map(|link| Pasted::Link(Box::new(link)))
+                    .ok_or_else(|| "it is no link".to_owned()),
+            });
             (terminal, read)
         });
-        self.pairing = Some(PairStep::Invitations(task));
+        self.pairing = Some(PairStep::Secret(wanted, task));
     }
 
-    /// Waits for that block, or for the session's stop.
+    /// Waits for that paste, or for the session's stop.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn invitations_read(&mut self) -> Option<Command> {
-        let Some(PairStep::Invitations(task)) = &mut self.pairing else {
+    async fn secret_read(&mut self) -> Option<Command> {
+        let Some(PairStep::Secret(wanted, task)) = &mut self.pairing else {
             return None;
+        };
+        let (end, not_whole) = match wanted {
+            Wanted::Invitations => ("Nothing was added.", crate::share::invitations::NOT_WHOLE),
+            Wanted::Link => ("Nothing was used.", crate::share::using::NOT_WHOLE),
         };
         let stop = &mut self.stop;
         let read = tokio::select! {
@@ -7480,18 +7598,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         });
         let (_, relay) = self.share_from.clone()?;
         let batch = match read {
-            Ok(Ok(batch)) => batch,
+            Ok(Ok(Pasted::Invitations(batch))) => batch,
+            Ok(Ok(Pasted::Link(link))) => {
+                let act = crate::share::attempt::Act::Fits { link, relay };
+                return Some(Command::Share(Box::new(crate::share::acts::Act::Mine(act))));
+            }
             Ok(Err(why)) if why == NOTHING_PASTED => {
-                self.say("Nothing was added.");
+                self.say(end);
                 return None;
             }
             Ok(Err(why)) if why == TYPED_BLOCK => {
-                self.say(format!("Nothing was added.\n{TYPED_BLOCK_LINES}"));
+                self.say(format!("{end}\n{TYPED_BLOCK_LINES}"));
                 return None;
             }
             // Never why, in detail: that could repeat a part of a secret.
             _ => {
-                self.say(crate::share::invitations::NOT_WHOLE);
+                self.say(not_whole);
                 return None;
             }
         };
@@ -7532,9 +7654,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             },
             ["links"] => Act::List,
             ["add", "invitations"] => {
-                self.ask_invitations(&relay);
+                self.ask_secret(Wanted::Invitations, &relay);
                 return None;
             }
+            ["connect"] => {
+                self.ask_secret(Wanted::Link, &relay);
+                return None;
+            }
+            // Never what was typed: it may be the link.
+            ["connect", ..] => {
+                self.say("Type  connect  alone. The link is asked for then, and not shown.");
+                return None;
+            }
+            ["stop", project, "from", name] => Act::Mine(crate::share::attempt::Act::Stop {
+                project: owned(project),
+                name: owned(name),
+            }),
             ["add", ..] => {
                 self.say("To add invitations from your relay's operator:  add invitations");
                 return None;
@@ -8300,8 +8435,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 return None;
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if matches!(self.pairing, Some(PairStep::Invitations(_))) {
-                if let Some(command) = self.invitations_read().await {
+            if matches!(self.pairing, Some(PairStep::Secret(..))) {
+                if let Some(command) = self.secret_read().await {
                     return Some(command);
                 }
                 continue;
@@ -8315,7 +8450,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     match step {
                         PairStep::Block(_, task) => Ok(task.await),
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        PairStep::Invitations(_) => unreachable!("read above"),
+                        PairStep::Secret(..) => unreachable!("read above"),
                         PairStep::Answer(_, _, task) => Err(task.await),
                     }
                 };
@@ -8748,6 +8883,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 name,
                 known,
             } => self.say(format!("* {}", digits::connected(&project, &name, known))),
+            LinkNews::Sent(line) => {
+                if let Some(digits) = &line.digits {
+                    let (project, from) = (&line.project, &line.from);
+                    let text = crate::share::using::waiting(project, from, digits, None);
+                    self.say(format!("* {text}"));
+                }
+            }
             LinkNews::Accepted { project, from } => {
                 self.say(format!("* {}", joining::accepted(&project, &from)));
             }

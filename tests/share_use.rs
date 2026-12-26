@@ -6,7 +6,7 @@ mod common;
 use agent_inbox::pairing::PairingState;
 use agent_inbox::share::{
     acts::{Act, Done, LinkNews},
-    attempt::{Over, State, Unfit},
+    attempt::{self, Over, State, Unfit},
     connect::{Kind, Question},
     record::{Entered, Look},
     talk::Agreed,
@@ -53,8 +53,16 @@ async fn use_link(ana: &mut Party, link: &Link) -> Result<String, Unfit> {
     let now = OffsetDateTime::now_utc();
     let question = Question::ask("Can a refund be partial?", now).unwrap();
     let relay = link.relay().to_owned();
-    let used = ana.agent.use_link(link, &relay, Some(&question), now).await;
+    let used = ana
+        .agent
+        .use_link(link, &relay, link.project(), Some(&question), now)
+        .await;
     used.unwrap()
+}
+
+async fn act(of: &mut Party, act: Act) -> Done {
+    let now = OffsetDateTime::now_utc();
+    Channel::share(&mut of.agent, act, now).await.unwrap()
 }
 
 async fn state(ana: &Party, id: &str) -> State {
@@ -168,9 +176,40 @@ async fn two_inboxes_connect_and_a_second_project_goes_under_the_same_contact() 
     assert_eq!(news.last(), Some(&joined("design-notes", true)));
 
     // Ana ends the first by herself: nothing is sent, and the second stays.
+    let Done::List { live, mine, .. } = act(&mut ana, Act::List).await else {
+        panic!("no list");
+    };
+    let named: Vec<_> = mine.iter().map(|l| (&*l.project, &*l.name)).collect();
+    assert!(live.is_empty() && mine.iter().all(|l| l.connected));
+    assert_eq!(
+        named,
+        [("payments-api", "sam-r"), ("design-notes", "sam-r")]
+    );
     let before = ana.tap.calls().len();
-    assert!(ana.agent.leave_link(&id).await.unwrap());
-    assert!(!ana.agent.leave_link(&id).await.unwrap());
+    let stop = |whom: Option<&str>| Act::Stop {
+        project: "Payments-API".into(),
+        whom: whom.map(str::to_owned),
+    };
+    assert!(matches!(
+        act(&mut ana, stop(Some("bo"))).await,
+        Done::Refused(_)
+    ));
+    let Done::Mine(asked) = act(&mut ana, stop(None)).await else {
+        panic!("not asked");
+    };
+    let attempt::Done::Leaving(line) = *asked else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(line.id, id);
+    let leave = || Act::Mine(attempt::Act::Leave(id.clone()));
+    let Done::Mine(done) = act(&mut ana, leave()).await else {
+        panic!("no answer");
+    };
+    assert!(matches!(*done, attempt::Done::Left(_)));
+    let Done::Mine(done) = act(&mut ana, leave()).await else {
+        panic!("no answer");
+    };
+    assert!(matches!(*done, attempt::Done::None));
     assert_eq!(ana.tap.calls().len(), before);
     let state = |id: &str| ana.agent.pairing_state(id).cloned();
     assert_eq!(state("pairing-0001"), Some(PairingState::Revoked));
@@ -230,6 +269,8 @@ async fn digits_are_shown_only_when_the_relay_has_the_request() {
     let mut ana = restart(ana).await;
     ana.agent.sync_once(0).await.unwrap();
     assert_eq!(state(&ana, &id).await, State::Sent {});
+    let news = Channel::link_news(&mut ana.agent);
+    assert!(matches!(&news[..], [LinkNews::Sent(line)] if line.digits.is_some()));
     let all = ana.agent.attempts().await.unwrap();
     let again = all.get(&id).unwrap().request(OffsetDateTime::now_utc());
     assert!(again == Some(request));

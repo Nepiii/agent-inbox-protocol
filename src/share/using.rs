@@ -4,10 +4,12 @@
 
 use time::OffsetDateTime;
 
-use super::attempt::Unfit;
+use super::acts::Row;
+use super::attempt::{Line, Unfit};
 use super::connect::{text_fits, Question, MAX_TEXT};
 use super::digits::fit;
-use super::link::Link;
+use super::link::{name_fits, Link, MAX_NAME, PREFIX};
+use super::record::same_project;
 use crate::cli::inert_text;
 
 /// The account the request comes from.
@@ -19,16 +21,18 @@ pub enum Account {
     Kept(String),
 }
 
-/// A contact the link's owner is already, and a project connected with them.
+/// A contact the link's owner is already, and the projects with them, as they are called here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beside {
     pub name: String,
-    pub project: Option<String>,
+    pub projects: Vec<String>,
 }
 
 enum Step {
     /// Whether the link came from the person it names.
     Sender,
+    /// Another name for the project, as one with this person has it already.
+    Name,
     Question,
     /// Other words for the question, to be added to it.
     Words(String),
@@ -39,6 +43,9 @@ enum Step {
 pub struct Using {
     link: Link,
     account: Account,
+    beside: Option<Beside>,
+    /// What the project is called here.
+    called: String,
     step: Step,
 }
 
@@ -54,6 +61,7 @@ pub enum Next {
     /// The one yes.
     Use {
         link: Box<Link>,
+        called: String,
         question: Option<Question>,
     },
 }
@@ -94,13 +102,13 @@ fn yes(line: &str) -> bool {
 
 impl Using {
     /// The first question. The link fits this inbox.
-    pub fn start(link: Link, account: Account, beside: Option<&Beside>) -> (Using, String) {
+    pub fn start(link: Link, account: Account, beside: Option<Beside>) -> (Using, String) {
         let (project, from) = (inert_text(link.project()), inert_text(link.from()));
         let head = format!("{project}, shared by {from}\n(names typed by whoever made the link)");
-        let about = match (beside, &account) {
+        let about = match (&beside, &account) {
             (Some(b), _) => {
                 let owner = inert_text(link.owner());
-                let beside = match &b.project {
+                let beside = match b.projects.first() {
                     Some(p) => format!(
                         "This link names the same account as {}: {owner}. {project} comes beside \
                          it.",
@@ -136,8 +144,10 @@ impl Using {
              the link.\nGo on? [y = yes / Return = stop]"
         ));
         let using = Using {
-            link,
             account,
+            called: link.project().to_owned(),
+            beside,
+            link,
             step: Step::Sender,
         };
         (using, text)
@@ -158,7 +168,34 @@ impl Using {
     pub fn answer(&mut self, line: &str, now: OffsetDateTime) -> Next {
         let ask = |text: String, fresh| Next::Ask { text, fresh };
         match std::mem::replace(&mut self.step, Step::Question) {
-            Step::Sender if yes(line) => Next::Known,
+            Step::Sender if yes(line) => match self.taken(&self.called) {
+                Some(name) => {
+                    self.step = Step::Name;
+                    ask(self.other_name(&name), false)
+                }
+                None => Next::Known,
+            },
+            Step::Name => {
+                let name = line.trim();
+                if name.is_empty() {
+                    return Next::Stop(self.stopped());
+                }
+                self.step = Step::Name;
+                if !name_fits(name) {
+                    return ask(
+                        fit(&format!(
+                            "A name is one line of 1 to {MAX_NAME} characters.\nType another name, \
+                             or press Return to stop:"
+                        )),
+                        false,
+                    );
+                }
+                if let Some(person) = self.taken(name) {
+                    return ask(self.other_name(&person), false);
+                }
+                (self.called, self.step) = (name.to_owned(), Step::Question);
+                Next::Known
+            }
             Step::Sender => Next::Stop(fit(&format!(
                 "Stopped. This inbox hasn't used the link, and nobody was told.\nAsk {} another \
                  way whether they sent it.",
@@ -197,13 +234,33 @@ impl Using {
             }
             Step::Yes(question) if yes(line) => Next::Use {
                 link: Box::new(self.link.clone()),
+                called: self.called.clone(),
                 question,
             },
-            Step::Yes(_) => Next::Stop(fit(
-                "Stopped. Nothing was made or sent, and this inbox hasn't used the link.\nYou can \
-                 paste it again until its last day.",
-            )),
+            Step::Yes(_) => Next::Stop(self.stopped()),
         }
+    }
+
+    fn stopped(&self) -> String {
+        fit(
+            "Stopped. Nothing was made or sent, and this inbox hasn't used the link.\nYou can \
+             paste it again until its last day.",
+        )
+    }
+
+    /// The contact who has a project of this name here already.
+    fn taken(&self, name: &str) -> Option<String> {
+        let beside = self.beside.as_ref()?;
+        let has = beside.projects.iter().any(|p| same_project(p, name));
+        has.then(|| beside.name.clone())
+    }
+
+    fn other_name(&self, person: &str) -> String {
+        fit(&format!(
+            "You already have a {} with {person}.\nType another name for this one, or press \
+             Return to stop:",
+            inert_text(self.link.project())
+        ))
     }
 
     fn too_long(&self) -> String {
@@ -219,6 +276,10 @@ impl Using {
             inert_text(self.link.project()),
             inert_text(self.link.from()),
         );
+        let called = match &self.called {
+            same if same == self.link.project() => String::new(),
+            other => format!(", called {} here", inert_text(other)),
+        };
         // Long values stand whole on lines of their own: a line that starts with two spaces is
         // not broken.
         let account = match &self.account {
@@ -230,7 +291,7 @@ impl Using {
             }
         };
         let mut text = format!(
-            "This is what your yes does:\n\n  Relay      {}\n{account}\n  Project    {project}\n  \
+            "This is what your yes does:\n\n  Relay      {}\n{account}\n  Project    {project}{called}\n  \
              Shared by  {from} ({})\n",
             inert_text(self.link.relay()),
             inert_text(self.link.owner()),
@@ -265,6 +326,118 @@ fn capital(name: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// What is asked before the paste.
+pub const ASK: &str = "Paste the link you were sent. It is not shown.\n\
+                       Never give a link to an agent.\n\
+                       Paste it, then press Return (only Return = stop):";
+
+pub const NOT_WHOLE: &str = "This is not a whole link. Nothing was used.\n\
+                             Copy it again, from AIP1-LINK to its last character.";
+
+/// The link in what was pasted: alone, or once in the message it came with.
+pub fn read(pasted: &[u8], development: bool) -> Option<Link> {
+    let text = std::str::from_utf8(pasted).ok()?;
+    let mut links = text.split_whitespace().filter(|w| w.starts_with(PREFIX));
+    match (links.next(), links.next()) {
+        (Some(link), None) => Link::read(link, development).ok(),
+        _ => None,
+    }
+}
+
+/// What others share with this inbox, for the list.
+pub fn list(mine: &[Line]) -> String {
+    let mut text = String::new();
+    let mut last = None;
+    for line in mine {
+        let (project, name) = (inert_text(&line.project), &line.name);
+        if last != Some(&line.owner) {
+            text.push_str(&format!(
+                "\nFrom {name} ({}), linked, not verified\n",
+                inert_text(&line.owner)
+            ));
+            last = Some(&line.owner);
+        }
+        let state = match (&line.digits, line.connected) {
+            (_, true) => "connected".to_owned(),
+            (Some(digits), _) => format!("waits for {name}. Your 4 digits: {digits}"),
+            (None, _) => "not connected yet".to_owned(),
+        };
+        text.push_str(&format!("  {project}    {state}\n"));
+    }
+    text
+}
+
+/// The same name both ways, or several times: complete commands, one for each.
+pub fn which(rows: &[Row], mine: &[Line]) -> String {
+    let project = mine.first().map(|l| inert_text(&l.project));
+    let count = rows.len() + mine.len();
+    let count = if count == 2 {
+        "two".to_owned()
+    } else {
+        count.to_string()
+    };
+    let mut lines = Vec::new();
+    for row in rows {
+        let whom = &row.whom;
+        lines.push((
+            format!("  stop {} {whom}", row.project),
+            format!("you share it with {whom}"),
+        ));
+    }
+    for line in mine {
+        let name = &line.name;
+        // The same person both ways: only `from` tells the two apart.
+        let from = if rows.iter().any(|r| r.whom == *name) {
+            "from "
+        } else {
+            ""
+        };
+        lines.push((
+            format!("  stop {} {from}{name}", inert_text(&line.project)),
+            format!("{name} shares it with you"),
+        ));
+    }
+    let wide = lines.iter().map(|(c, _)| c.chars().count()).max();
+    let wide = wide.unwrap_or_default();
+    let mut text = format!(
+        "There are {count} called {}. Which one do you mean?\n",
+        project.unwrap_or_default()
+    );
+    for (command, what) in lines {
+        text.push_str(&format!("{command:<wide$}    {what}\n"));
+    }
+    text + "Nothing was ended."
+}
+
+/// Whether to end it.
+pub fn leaving(line: &Line) -> String {
+    let (project, name) = (inert_text(&line.project), &line.name);
+    fit(&if line.connected {
+        format!(
+            "End your connection to {project}, shared by {name}? You and your agent can't ask it \
+             any more. You will not see answers to questions you already sent.\nTo connect again \
+             you need a new link from {name}.\n[y = yes / Return = keep]"
+        )
+    } else {
+        format!(
+            "Give up your request to connect to {project}? The 4 digits then connect nobody. To \
+             try again you need a new link from {name}.\n[y = yes / Return = keep]"
+        )
+    })
+}
+
+pub fn left(line: &Line) -> String {
+    let (project, name) = (inert_text(&line.project), &line.name);
+    let what = if line.connected {
+        format!("You are no longer connected to {project}.")
+    } else {
+        format!("Your request to connect to {project} has ended.")
+    };
+    fit(&format!(
+        "{what} No message goes to {name} about this: if {name} should know, tell them yourself."
+    ))
 }
 
 /// The digits, once the relay has the request. `ends`: when the question ends, in words.

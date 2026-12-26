@@ -15,8 +15,10 @@ pub fn done(done: &Done) -> String {
             ended,
             unused,
             from,
+            mine,
         } => {
             let mut text = list(live, ended, *unused);
+            text.push_str(&super::using::list(mine));
             if let Some(name) = from {
                 text.push_str(&format!(
                     "\nPeople you share with see:  {}",
@@ -109,6 +111,9 @@ pub fn done(done: &Done) -> String {
              To share it with a new last day:  share {}",
             inert_text(folder)
         ),
+        // Asked and said in the window.
+        Done::Mine(_) => String::new(),
+        Done::WhichWay { rows, mine } => super::using::which(rows, mine),
         Done::Ready | Done::Told => String::new(),
         Done::Refused(why) => refused(why),
     }
@@ -366,6 +371,7 @@ mod tests {
         };
         let live = vec![row("ana", true), row("bo", false)];
         let list = |live: Vec<Row>, ended: Vec<Row>, guests| Done::List {
+            mine: Vec::new(),
             live,
             ended,
             unused: (guests, Some(OffsetDateTime::UNIX_EPOCH), true),

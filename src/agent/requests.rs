@@ -10,10 +10,10 @@ use std::time::Instant;
 use super::links::Members;
 use super::*;
 use crate::pairing::Linked;
-use crate::share::acts::LinkNews;
-use crate::share::attempt::{Attempt, Attempts, Heard, Over, State as Asked, Unfit};
+use crate::share::acts::{self, LinkNews};
+use crate::share::attempt::{self, Attempt, Attempts, Heard, Line, Over, State as Asked, Unfit};
 use crate::share::connect::{Device, Envelope, Kind, Question};
-use crate::share::record::{Contact, How};
+use crate::share::record::{same_project, Contact, How};
 use crate::share::Link;
 
 /// The links this inbox's person used: secrets, so in the store's encrypted values.
@@ -60,6 +60,7 @@ impl<T: Transport> Agent<T> {
         &mut self,
         link: &Link,
         relay: &str,
+        called: &str,
         question: Option<&Question>,
         now: OffsetDateTime,
     ) -> Result<Result<String, Unfit>, AgentError> {
@@ -71,6 +72,7 @@ impl<T: Transport> Agent<T> {
             master: own.master_key,
         };
         let mut attempts = self.attempts().await?;
+        let called = called.to_owned();
         let begun = attempts
             .begin(link, me, relay, question, &self.contacts(), now)
             .map_err(state_err)?;
@@ -78,9 +80,138 @@ impl<T: Transport> Agent<T> {
             Ok(attempt) => attempt.id().to_owned(),
             Err(why) => return Ok(Err(why)),
         };
+        attempts.call(&id, &called);
         self.set_attempts(&attempts).await?;
         self.follow_requests(|_| false).await?;
+        // The caller shows the digits.
+        self.link_news
+            .retain(|n| !matches!(n, LinkNews::Sent(line) if line.id == id));
         Ok(Ok(id))
+    }
+
+    /// One act of this inbox's person on a link they were sent.
+    pub(super) async fn mine(
+        &mut self,
+        act: attempt::Act,
+        now: OffsetDateTime,
+    ) -> Result<attempt::Done, AgentError> {
+        use crate::share::link::written;
+        use attempt::{Act, Done};
+        match act {
+            Act::Fits { link, relay } => {
+                let contact = match self.link_fits(&link, &written(&relay), now) {
+                    Ok(contact) => contact,
+                    Err(why) => return Ok(Done::Unfit(link, why)),
+                };
+                let lines = self.lines().await?;
+                let same = |l: &&Line| contact.as_ref() == Some(&l.name);
+                let mut taken: Vec<String> = lines
+                    .iter()
+                    .filter(same)
+                    .map(|l| l.project.clone())
+                    .collect();
+                for share in self.shares().await?.all() {
+                    if share.ended().is_none() && contact.as_deref() == Some(share.whom()) {
+                        taken.push(share.project().to_owned());
+                    }
+                }
+                Ok(Done::Fits {
+                    link,
+                    account: self.user_id.to_string(),
+                    contact,
+                    taken,
+                })
+            }
+            Act::Use {
+                link,
+                relay,
+                called,
+                question,
+            } => {
+                let relay = written(&relay);
+                let used = self.use_link(&link, &relay, &called, question.as_ref(), now);
+                let id = match used.await? {
+                    Ok(id) => id,
+                    Err(why) => return Ok(Done::Unfit(link, why)),
+                };
+                Ok(self.asked_line(&id).await?.map_or(Done::None, Done::Used))
+            }
+            Act::Stop { project, name } => {
+                let lines = self.lines().await?;
+                let is = |l: &Line| same_project(&l.project, &project) && l.name == name;
+                let line = lines.into_iter().find(is);
+                Ok(line.map_or(Done::None, Done::Leaving))
+            }
+            Act::Leave(id) => {
+                let Some(line) = self.asked_line(&id).await? else {
+                    return Ok(Done::None);
+                };
+                self.leave_link(&id).await?;
+                Ok(Done::Left(line))
+            }
+        }
+    }
+
+    /// `stop <project> [<person>]` may mean a project of this inbox's, or one that is shared
+    /// with it. What to say or ask, unless only the first can be meant.
+    pub(super) async fn stop_means(
+        &self,
+        project: &str,
+        whom: Option<&str>,
+    ) -> Result<Option<acts::Done>, AgentError> {
+        let mut mine = self.lines().await?;
+        mine.retain(|l| {
+            same_project(&l.project, project) && whom.is_none_or(|whom| l.name == whom)
+        });
+        if mine.is_empty() {
+            return Ok(None);
+        }
+        let shares = self.shares().await?;
+        let rows = shares.all().iter().filter(|s| {
+            s.ended().is_none()
+                && same_project(s.project(), project)
+                && whom.is_none_or(|whom| s.whom() == whom)
+        });
+        let rows: Vec<acts::Row> = rows.map(acts::Row::of).collect();
+        Ok(Some(if rows.is_empty() && mine.len() == 1 {
+            acts::Done::Mine(Box::new(attempt::Done::Leaving(mine.remove(0))))
+        } else {
+            acts::Done::WhichWay { rows, mine }
+        }))
+    }
+
+    /// Every request and connection that is not over, those of one person together.
+    pub(super) async fn lines(&self) -> Result<Vec<Line>, AgentError> {
+        let attempts = self.attempts().await?;
+        let mut contacts = self.contacts();
+        let mut lines = Vec::new();
+        for asked in attempts.all() {
+            if matches!(asked.state(), Asked::Over { .. }) {
+                continue;
+            }
+            let same = |c: &&Contact| c.relay == asked.relay() && c.who == *asked.owner();
+            let name = match contacts.iter().find(same) {
+                Some(c) => c.name.clone(),
+                None => {
+                    // What it will be called, unless a contact takes that name before.
+                    let name = free_name(asked.from(), &contacts);
+                    contacts.push(Contact {
+                        name: name.clone(),
+                        relay: asked.relay().to_owned(),
+                        who: asked.owner().clone(),
+                        how: How::Linked,
+                    });
+                    name
+                }
+            };
+            lines.push(asked.line(name));
+        }
+        lines.sort_by(|a, b| (&a.name, &a.owner).cmp(&(&b.name, &b.owner)));
+        Ok(lines)
+    }
+
+    async fn asked_line(&self, id: &str) -> Result<Option<Line>, AgentError> {
+        Ok(self.lines().await?.into_iter().find(|l| l.id == id))
     }
 
     /// Ends a request, or a connection through a link, at the word of this inbox's person.
@@ -167,6 +298,8 @@ impl<T: Transport> Agent<T> {
             let mut attempts = self.attempts().await?;
             if attempts.sent(asked.id()) {
                 self.set_attempts(&attempts).await?;
+                let line = self.asked_line(asked.id()).await?;
+                self.link_news.extend(line.map(LinkNews::Sent));
             }
         }
         Ok(())

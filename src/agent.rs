@@ -1068,6 +1068,10 @@ impl<T: Transport> Agent<T> {
         if shares != before {
             self.set_shares(&shares).await?;
         }
+        let mut done = done;
+        if let acts::Done::List { mine, .. } = &mut done {
+            *mine = self.lines().await?;
+        }
         // If it does not work now, the next act or the next start tries again. Until then the
         // share stays ended: nothing can be asked of such a copy, and nobody is told that it
         // was removed.
@@ -3740,7 +3744,22 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         act: crate::share::acts::Act,
         now: OffsetDateTime,
     ) -> Result<crate::share::acts::Done, String> {
-        use crate::share::{acts::Done, record::Entered};
+        use crate::share::acts::{Act, Done};
+        use crate::share::record::Entered;
+        let act = match act {
+            Act::Mine(act) => {
+                let done = self.mine(act, now).await.map_err(|e| e.to_string())?;
+                return Ok(Done::Mine(Box::new(done)));
+            }
+            Act::Stop { project, whom } => {
+                let means = self.stop_means(&project, whom.as_deref()).await;
+                if let Some(done) = means.map_err(|e| e.to_string())? {
+                    return Ok(done);
+                }
+                Act::Stop { project, whom }
+            }
+            act => act,
+        };
         let done = Agent::share(self, act, now)
             .await
             .map_err(|e| e.to_string())?;

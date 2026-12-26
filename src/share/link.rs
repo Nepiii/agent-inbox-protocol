@@ -252,7 +252,7 @@ fn authority(origin: &Origin) -> String {
     }
 }
 
-pub(super) fn written(origin: &Origin) -> String {
+pub(crate) fn written(origin: &Origin) -> String {
     let scheme = if origin.https { "https" } else { "http" };
     format!("{scheme}://{}", authority(origin))
 }

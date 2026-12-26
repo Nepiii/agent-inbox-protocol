@@ -59,7 +59,7 @@ fn only_two_yeses_use_the_link_and_the_question_is_the_one_shown() {
     ] {
         assert!(flat(&all).contains(part), "{part}: {all}");
     }
-    let Next::Use { question, link } = using.answer("y", now()) else {
+    let Next::Use { question, link, .. } = using.answer("y", now()) else {
         panic!("not used");
     };
     let question = question.unwrap();
@@ -108,15 +108,16 @@ fn an_account_that_exists_is_kept_and_nobody_is_told_of_a_new_one() {
     let kept = || Account::Kept("@ana:relay.example.org".into());
     let beside = Beside {
         name: "sam".into(),
-        project: Some("payments-api".into()),
+        projects: vec!["payments-api".into()],
     };
-    for beside in [None, Some(&beside)] {
+    for beside in [None, Some(beside)] {
+        let known = beside.is_some();
         let (mut using, first) = Using::start(link("design-notes", "sam"), kept(), beside);
         assert!(flat(&first).contains("You keep the account you have. No new one is made."));
         assert!(!first.contains("you get an account"));
         assert_eq!(
             flat(&first).contains("names the same account as payments-api: @sam:relay.example.org"),
-            beside.is_some()
+            known
         );
         using.answer("y", now());
         let (all, _) = asked(using.answer("", now()));
@@ -162,4 +163,110 @@ fn every_line_fits_and_no_screen_has_the_invitation() {
         assert!(!text.contains("synthetic-invite"), "{text}");
         assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
     }
+}
+
+#[test]
+fn a_name_that_is_taken_with_this_person_is_asked_for_again() {
+    let kept = Account::Kept("@ana:relay.example.org".into());
+    let beside = Beside {
+        name: "sam".into(),
+        projects: vec!["payments-api".into(), "notes".into()],
+    };
+    let (mut using, _) = Using::start(link("Payments-API", "sam"), kept, Some(beside));
+    let (text, _) = asked(using.answer("y", now()));
+    assert!(flat(&text).starts_with("You already have a Payments-API with sam. Type another name"));
+    for bad in ["PAYMENTS-api", "notes", &"x".repeat(65), "a\u{202e}b"] {
+        asked(using.answer(bad, now()));
+    }
+    assert!(matches!(using.answer("sams-api", now()), Next::Known));
+    let (all, _) = asked(using.answer("", now()));
+    assert!(all.contains("Payments-API, called sams-api here"), "{all}");
+    let Next::Use { called, .. } = using.answer("y", now()) else {
+        panic!("not used");
+    };
+    assert_eq!(called, "sams-api");
+}
+
+#[test]
+fn a_link_is_read_alone_or_once_in_its_message() {
+    let one = link("payments-api", "sam");
+    let text = one.text();
+    let message = format!("Hi!\n\nYour link:\n  {text}\n\nIt works once.\n");
+    for good in [&text, &message] {
+        assert!(read(good.as_bytes(), false).as_ref() == Some(&one));
+    }
+    let cut = &text[..text.len() - 3];
+    for bad in [
+        "",
+        "AIP1-LINK-",
+        cut,
+        &format!("{text} {text}"),
+        &format!("x{text}"),
+    ] {
+        assert!(read(bad.as_bytes(), false).is_none());
+    }
+    assert!(!NOT_WHOLE.contains(&text));
+}
+
+fn line(project: &str, name: &str, digits: Option<&str>, connected: bool) -> Line {
+    Line {
+        id: "0".repeat(32),
+        project: project.into(),
+        from: name.into(),
+        name: name.into(),
+        owner: format!("@{name}:relay.example.org"),
+        digits: digits.map(str::to_owned),
+        connected,
+        until: None,
+    }
+}
+
+#[test]
+fn the_list_shows_the_digits_only_while_they_are_waited_for() {
+    let text = list(&[
+        line("notes", "sam", Some("0482"), false),
+        line("payments-api", "sam", None, true),
+        line("other", "zoe", None, false),
+    ]);
+    assert_eq!(text.matches("From sam").count(), 1);
+    for part in [
+        "notes    waits for sam. Your 4 digits: 0482",
+        "payments-api    connected",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(text.contains("From zoe (@zoe:relay.example.org), linked, not verified\n"));
+    assert!(text.contains("other    not connected yet") && list(&[]).is_empty());
+}
+
+#[test]
+fn each_line_of_which_one_is_a_command_that_means_one() {
+    let row = |whom: &str| Row {
+        project: "payments-api".into(),
+        folder: "/synthetic".into(),
+        whom: whom.into(),
+        until: now(),
+        link: super::super::acts::LinkState::Connected,
+        revision: String::new(),
+        ended: None,
+        lost: None,
+        link_id: None,
+    };
+    let mine = [line("payments-api", "sam", None, true)];
+    assert_eq!(
+        which(&[row("ana")], &mine),
+        "There are two called payments-api. Which one do you mean?\n\
+         \x20 stop payments-api ana    you share it with ana\n\
+         \x20 stop payments-api sam    sam shares it with you\n\
+         Nothing was ended."
+    );
+    let both = which(&[row("sam")], &mine);
+    assert!(
+        both.contains("  stop payments-api sam         you share"),
+        "{both}"
+    );
+    assert!(
+        both.contains("  stop payments-api from sam    sam shares"),
+        "{both}"
+    );
 }

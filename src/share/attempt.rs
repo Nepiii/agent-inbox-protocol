@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use super::connect::{random_id, Claimant, Device, Digits, Envelope, Kind, Question};
 use super::link::Link;
 use super::record::{Contact, How};
+use crate::relay::Origin;
 
 /// How far one request is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,63 @@ pub struct Row {
     pub why: Over,
 }
 
+/// A request or a connection of this inbox, as the screens show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub id: String,
+    pub project: String,
+    /// What the owner called themself.
+    pub from: String,
+    /// The contact, or what it will be called.
+    pub name: String,
+    pub owner: String,
+    /// To send to the owner, until the owner's inbox has answered.
+    pub digits: Option<String>,
+    pub connected: bool,
+    /// The last moment to connect.
+    pub until: Option<OffsetDateTime>,
+}
+
+/// What this inbox's person does with a link they were sent.
+pub enum Act {
+    /// Is it for this inbox? Nothing is used. `relay`: the one this session is on.
+    Fits { link: Box<Link>, relay: Origin },
+    /// The one yes. `called`: what the project is called here.
+    Use {
+        link: Box<Link>,
+        relay: Origin,
+        called: String,
+        question: Option<Question>,
+    },
+    /// To be asked about first: ending the connection to a project of this person's.
+    Stop { project: String, name: String },
+    /// The yes to that: the request's ID.
+    Leave(String),
+}
+
+/// What that did.
+#[derive(Debug)]
+pub enum Done {
+    Fits {
+        link: Box<Link>,
+        /// This inbox's own.
+        account: String,
+        /// The contact its owner is already.
+        contact: Option<String>,
+        /// What the projects of that contact are called here.
+        taken: Vec<String>,
+    },
+    /// Not for this inbox: nothing was used.
+    Unfit(Box<Link>, Unfit),
+    /// Saved, and sent if there are digits.
+    Used(Line),
+    /// Whether to end it is to be asked.
+    Leaving(Line),
+    Left(Line),
+    /// Nothing of that name.
+    None,
+}
+
 /// What an answer did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
@@ -143,6 +201,21 @@ impl Attempt {
             from: self.from.clone(),
             why,
         })
+    }
+
+    /// `name`: the contact's.
+    pub fn line(&self, name: String) -> Line {
+        let waits = matches!(self.state, State::Sent {});
+        Line {
+            id: self.id().to_owned(),
+            project: self.project.clone(),
+            from: self.from.clone(),
+            name,
+            owner: self.owner.user.clone(),
+            digits: self.digits().filter(|_| waits).map(|d| d.text()),
+            connected: matches!(self.state, State::Connected { .. }),
+            until: self.until(),
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -327,6 +400,13 @@ impl Attempts {
             state: State::Saved {},
         });
         Ok(Ok(self.attempts.last().expect("just added")))
+    }
+
+    /// What the project is called here, if the owner's name for it is taken already.
+    pub fn call(&mut self, id: &str, name: &str) {
+        if let Some(a) = self.at(id) {
+            a.project = name.to_owned();
+        }
     }
 
     /// The relay took the request.
