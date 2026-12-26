@@ -778,8 +778,18 @@ effect. Its MAC would then carry that room's ID, in the encoding above.
 
 Until it is connected, refused or expired, the requester's inbox re-sends the same envelope at
 growing intervals (the note's proposal: from 1 minute, doubling, at most hourly), and sends
-nothing else. After an acknowledgment, `until` no longer stops the re-sending; the grant's end
-does.
+nothing else. The re-sending stops at `until`, also after an acknowledgment, because the owner's
+inbox answers nothing about a link from then on. An acknowledged request does not expire: an
+announcement that the relay still holds is taken in later. If none ever comes, it stays "not
+connected yet" until the person ends it with `stop`.
+
+**The requester's own end.** `stop` ends an attempt or a connection in the requester's inbox alone.
+Nothing is sent and the room is not left, so the screen says that no message goes to the owner. The
+attempt's secret, digits and question are deleted with it.
+
+**No signature before the room.** Sending the request takes on nothing about the owner. The owner's
+identity is signed only when the requester's inbox is in the room and has found there, in one
+reading of its state, the owner who made it, encryption, and nobody else.
 
 **Tests before the connect code merges:**
 - **a create that commits late:** the create's response is lost, a joined-room read right after
