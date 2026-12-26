@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 use super::connect::Question;
 use super::link::Link;
@@ -92,6 +93,14 @@ impl Account {
 
     pub fn joining(&self) -> Option<&Joining> {
         self.joining.as_ref()
+    }
+
+    /// Deletes the first question once its own time is over, whether or not the relay can be
+    /// reached. The link has ended by then as well: it lasts no longer than a question.
+    pub fn forget(&mut self, now: OffsetDateTime) -> bool {
+        let ended = |j: &&mut Joining| j.question().is_none_or(|q| q.until() <= now);
+        let joining = self.joining.as_mut().filter(ended);
+        joining.is_some_and(|j| j.question.take().is_some())
     }
 
     pub fn set(&mut self, state: State) {
@@ -217,6 +226,37 @@ pub fn user_id(name: &str, link: &Link) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_is_kept_until_its_own_end_and_no_longer() {
+        let now = OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap();
+        let relay = crate::relay::Origin::parse("https://relay.example.org").unwrap();
+        let making = crate::share::link::Making {
+            relay: &relay,
+            owner: "@sam:relay.example.org",
+            device: "SAMDEV",
+            key: &"A".repeat(43),
+            master: &"I".repeat(43),
+            invite: Some("synthetic-invite"),
+            until: now + time::Duration::days(7),
+            project: "payments-api",
+            from: "sam",
+        };
+        let link = Link::make(making, false).unwrap();
+        let question = Question::ask("Can a refund be partial?", now).unwrap();
+        let ends = question.until();
+        assert!(
+            link.until().unwrap() <= ends,
+            "the link does not outlast it"
+        );
+        let joining = Joining::new(link, "payments-api".into(), Some(&question));
+        let mut account = Account::prepared(joining);
+        assert!(!account.forget(ends - time::Duration::nanoseconds(1)));
+        assert!(account.forget(ends) && !account.forget(ends));
+        let stored = String::from_utf8(account.bytes()).unwrap();
+        assert!(!stored.contains("refund"), "{stored}");
+        assert!(Account::read(&account.bytes()).unwrap().joining().is_some());
+    }
 
     #[test]
     fn a_name_is_random_and_one_a_relay_takes() {

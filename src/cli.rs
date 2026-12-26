@@ -2556,6 +2556,9 @@ async fn settle_account(
     let mut wait = 0;
     let mut said = false;
     loop {
+        if account.forget(OffsetDateTime::now_utc()) {
+            local.loaded.set_new_account(&account).await?;
+        }
         match account.state() {
             State::Made => break,
             State::Refused => {
@@ -5016,7 +5019,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(joining) = joining {
         let text = agent.join_first(&joining, &share_relay.0).await?;
-        let _ = writeln!(output, "{text}");
+        if !text.is_empty() {
+            let _ = writeln!(output, "{text}");
+        }
     } else if let Ok(text) = agent.waits_for().await {
         // A record that cannot be read is said by the commands that need it.
         if !text.is_empty() {

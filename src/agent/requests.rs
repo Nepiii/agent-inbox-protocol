@@ -117,13 +117,14 @@ impl<T: Transport> Agent<T> {
         let id = match used {
             Ok(id) => id,
             // Saved before the program stopped: it goes on by itself, and `links` shows it.
-            Err(Unfit::Here) => return Ok("To see how far your link is:  links".into()),
+            Err(why @ Unfit::Here { over: false }) => return Ok(using::unfit(link, &why)),
             Err(why) => return Ok(using::unfit(link, &why)),
         };
         let line = self.asked_line(&id).await?;
-        Ok(match line.as_ref().map(|l| (l, &l.digits)) {
-            Some((line, Some(digits))) => using::waiting(&line.project, &line.from, digits, None),
-            _ => using::unsent(link.from()),
+        Ok(match line {
+            Some(line) => using::to_send(&line).unwrap_or_else(|| using::unsent(link.from())),
+            // It came to nothing at once: its news says why.
+            None => String::new(),
         })
     }
 
