@@ -2,7 +2,8 @@
 
 Status: **accepted** (2026-12-11): the Product Lead's decision, after review-security's security
 design sign-off; both implementations (the installer, and the program's `self-install`) are
-reviewed separately before rollout. Issue #238 (the 0.2 gate: a Mac newcomer to a first answered
+reviewed separately before rollout. **Amended 2026-12-25** (below: "Amendment: where the line is
+given"). Issue #238 (the 0.2 gate: a Mac newcomer to a first answered
 question in under 15 minutes, one install command, provenance still checked). Synthetic data only.
 
 ## The problem
@@ -73,7 +74,11 @@ POSIX shell script, reviewed with each release and kept in the repository (`scri
 - It says exactly what matched: "Built by the project's release workflow from commit …" only
   after a verified attestation; otherwise "Matches the SHA-256 pinned in the authenticated
   installer for <tag>", never claiming an attestation. A failed check stops with one line naming
-  it, in square brackets, and "nothing was installed".
+  it, in square brackets, and "nothing was installed". One refusal says more (from v0.2.1): when
+  `~/aip` is a real folder already, four more lines say that this same version, if the person
+  knows that is what it is, is opened with the line its install printed; that an older one is
+  upgraded first; and to run nothing if unsure. They name no path and claim nothing about what is
+  in the folder.
 
 **3. The verified program installs itself.** The guarantees today's `install-release.py` gives
 (every folder above the destination owned by the person or root and writable by no one else, by
@@ -116,6 +121,15 @@ exact line that reopens it by full path, for example `~/aip/agent-inbox …` wit
 folder, so that pasting that one line is all it takes. The installer prints it after a successful
 install (just before `Next: agent-inbox setup`); the program prints it when an inbox closes
 (build-protocol's, in design-ux's words, as part of the lean path).
+
+**From v0.2.1 the installer opens the way itself.** After a verified install, and once its staging
+folder is gone, it runs the installed program by its full path (`agent-inbox first-start`,
+[cli.md](../cli.md)). The program prints the line to reopen first, and then starts `setup`, but
+only for a person at that terminal, with no secret in the environment, and with nothing in the
+default folder yet, or only what a `setup` that stopped before it made any key left there (an empty
+`agent.lock` and an empty `crypto` folder). It never opens an inbox that is there, gives no agent access, and never asks for
+a link. One consequence: the pasted command's last part, which sets PATH, runs only after that
+inbox closes, and not after Control-C; so none of these lines uses the short name `agent-inbox`.
 
 ## Implementation boundaries
 
@@ -169,3 +183,29 @@ On the user's path, apart from the source tests and CI:
 
 The program's own lean path (#238: one terminal, contacts by name, plain ask and approve), which
 is build-protocol's; the guide's rewrite to design-ux's golden path.
+
+## Amendment: where the line is given (2026-12-25)
+
+The Product Lead's decision, with review-security's conditions. Where this section and the text above
+differ, this section holds.
+
+**What changed.** A release's text is never edited after publication, so that it can be compared with its
+file in `docs/releases/`. The line pins the installer's SHA-256, and the installer pins the archives, which exist
+only after the tag is built. So the release's text cannot hold the line. **Its source is now
+[`docs/install.md`](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md) on GitHub**, or, as before, the
+operator's message through an authenticated channel.
+
+**What stays.** The line does not come from the site that serves the installer. The site shows the same page as a copy,
+labelled as one, and the guide links to GitHub in full.
+
+**What is lost.** A release's text is bound to its tag; a page on `main` is not. Whoever can change `main` can change
+the line. The page is a changeable index: only the version in the line's address and the SHA-256 in it are
+fixed.
+
+**So, for each release:**
+- a section that names the version, kept when later versions are added; each line is labelled with its version, which
+  is also in its address (`install-<tag>`);
+- a reader takes only the line labelled with the version they want. If there is none, they wait, and never take another
+  version's;
+- a line on `main` is public at once. So the installer is served first; then both exact lines are checked
+  independently against the tag, the commit, the four archives and the served bytes; only then are they merged.

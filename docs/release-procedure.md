@@ -202,7 +202,8 @@ the site.
 |---|---|
 | `README.md` | The status line and "Nothing has been released": name the release, for the local pilot only |
 | `SECURITY.md` | "No release has been published yet": the latest release is the supported one |
-| `docs/install.md` | The "No release has been published yet" note: the current release and its tag |
+| `docs/install.md` | The "No release has been published yet" note: the current release and its tag. In a second pull request, after the installer is served and checked: this version's own section with its two install lines ([Decision 016](decisions/016-install-in-one-command.md), the amendment) |
+| `site/public/install-<tag>.txt` | The installer that `scripts/install-compose.py` makes from the published archives, served at `/install-<tag>`. Merged and deployed first, with no install line on any page yet |
 | `docs/guide/limits.md` | "Nothing has been released", the "No release assurance" section, and the two-machine row (the result of #48, only from its independently checked evidence) |
 | `docs/guide/README.md`, `docs/guide/quickstart.md` | "Nothing has been released" in their status lines |
 | `site/src/lib/site.ts` | The status shown on every page ("not released") |

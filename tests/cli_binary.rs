@@ -108,9 +108,9 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     bob_records(&bob.dir, "pairing-0001");
 
     let mut b = Running::start_separate(bob.command(&["run"]));
-    let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let mut bt = b.wait_for(0, "T| Your inbox is open in this window.").1;
     let mut a = Running::start_separate(alice.command(&["run"]));
-    let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    let mut at = a.wait_for(0, "T| Your inbox is open in this window.").1;
     at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
@@ -144,7 +144,9 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
         .1;
     bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
     b.type_terminal(&format!("approve 1 {}", revision(&header)));
-    bt = b.wait_for(bt, ": sent.").1;
+    bt = b
+        .wait_for(bt, "T| * Your reply to pairing-0001 was sent.")
+        .1;
     at = a
         .wait_for(
             at,
@@ -260,7 +262,7 @@ fn a_stalled_standard_output_never_holds_up_the_owner() {
         "--agent-endpoint",
         endpoint.to_str().unwrap(),
     ]));
-    // The endpoint line is printed once its socket is bound ("agent-inbox is running"
+    // The endpoint line is printed once its socket is bound ("Your inbox is open in this window"
     // comes before the endpoint is served).
     let at = a.wait_for(0, "T| Agent endpoint: ").1;
     assert!(socket.exists(), "the endpoint did not start");
@@ -325,9 +327,9 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     bob_records(&bob.dir, "pairing-0001");
 
     let mut b = bob.run();
-    b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
+    b.wait_for(0, "Your inbox is open in this window. It holds 3 facts.");
     let mut a = alice.run();
-    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
     at = until_active(&mut a, at, false);
 
     // 1. An authorised question: answered automatically, with its source.
@@ -340,7 +342,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         lines,
         [
             format!("   {DEADLINE}"),
-            "   source note:example-001, recorded 2030-02-10T09:00:00Z".to_owned()
+            "   source note:example-001, dated 2030-02-10T09:00:00Z".to_owned()
         ]
     );
     at = next;
@@ -389,12 +391,10 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     assert_eq!(revision(&header), edited);
     bt = b.wait_for(next, &format!("1. {EDITED}")).1;
     b.type_line(&format!("approve 1 {edited}"));
-    bt = b
-        .wait_for(
-            bt,
-            &format!("Reply to request {billing} from pairing-0001: sent."),
-        )
-        .1;
+    // Said in words, with no request ID.
+    let (sent, next) = b.wait_for(bt, "* Your reply to pairing-0001 was sent.");
+    assert!(!sent.contains(&billing), "{sent}");
+    bt = next;
     let (lines, next) = answer_lines(
         &a,
         at,
@@ -405,7 +405,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         lines,
         [
             format!("   {EDITED}"),
-            "   source note:example-003, recorded 2026-11-01T12:00:00Z".to_owned()
+            "   source note:example-003, dated 2026-11-01T12:00:00Z".to_owned()
         ]
     );
     at = next;
@@ -422,13 +422,23 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         "pairing-0001",
         "What did the owner work on for the seed order?",
     );
-    // Bob's screen says so, with identifiers only.
+    // Bob's screen says so, in words: who, and what they learn; no request ID or type.
     let (denied, next) = b.wait_for(
         bt,
-        " from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)",
+        "* A question from pairing-0001 was refused (project example-garden-app):",
     );
-    assert!(denied.starts_with("* Reply to request req-"), "{denied}");
-    bt = next;
+    assert!(
+        !denied.contains("req-") && !denied.contains("activity.query"),
+        "{denied}"
+    );
+    let next = b.wait_for(next, "  your permissions do not cover it.").1;
+    // What it says if it arrives; nothing is claimed of its delivery.
+    bt = b
+        .wait_for(
+            next,
+            "  If the refusal reaches pairing-0001, it will not say why.",
+        )
+        .1;
 
     // 4. Bob refuses a held reply: Alice gets the same uniform refusal.
     a.type_line("ask pairing-0001 --type billing.question --project example-garden-app");
@@ -443,16 +453,12 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         listed.contains(" from pairing-0001: billing.question"),
         "{listed}"
     );
-    let refused = held_request_id(&listed);
     bt = next;
     b.type_line("show 1");
     let (header, next) = b.wait_for(bt, "Revision ");
     bt = next;
     b.type_line(&format!("refuse 1 {}", revision(&header)));
-    b.wait_for(
-        bt,
-        &format!("Reply to request {refused} from pairing-0001: refused (the peer gets the uniform refusal)."),
-    );
+    b.wait_for(bt, "* Your refusal of pairing-0001's question is recorded.");
     at = refusal(&a, at, "pairing-0001", "Is invoice 7 paid?");
 
     // 5. Revocation: at once, and a question on the revoked pairing is not sent.
@@ -467,7 +473,13 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
-    a.wait_for(at, "Not done: that pairing is not active");
+    let next = a
+        .wait_for(
+            at,
+            "Not done: pairing-0001 is not an active contact (ended, paused or not known).",
+        )
+        .1;
+    a.wait_for(next, "Nothing was sent.");
 
     // Both stop cleanly.
     for (owner, mut running) in [("alice", a), ("bob", b)] {
@@ -523,7 +535,7 @@ fn run_agent_serves_the_endpoint_that_connect_probes() {
         Probe::DidNotAnswer("there is no endpoint socket: run --agent is not running")
     );
     let mut a = Running::start_on_terminal(alice.command(&["run", "--agent"]));
-    let at = a.wait_for(0, "agent-inbox is running.").1;
+    let at = a.wait_for(0, "Your inbox is open in this window.").1;
     a.wait_for(
         at,
         "no isolation: the agent runs as you and can read everything you can",
@@ -626,13 +638,13 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     let socket = endpoint.join("inbox.sock");
 
     let mut b = bob.run();
-    b.wait_for(0, "3 rule(s), 3 fact(s) loaded");
+    b.wait_for(0, "Your inbox is open in this window. It holds 3 facts.");
     let mut a = Running::start_on_terminal(alice.command(&[
         "run",
         "--agent-endpoint",
         endpoint.to_str().unwrap(),
     ]));
-    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
     at = a
         .wait_for(
             at,
@@ -661,7 +673,7 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     at = a
         .wait_for(
             at,
-            "Every input value your agent chooses is sent to the peer",
+            "Every input value your agent chooses is sent to the other person",
         )
         .1;
     at = a.wait_for(at, "Type yes to grant exactly this").1;
@@ -737,7 +749,7 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     at = a
         .wait_for(
             at,
-            "* Your agent asked pairing-0001 (fact.lookup / example-garden-app) under g-",
+            "* Your agent asked pairing-0001, with your template delivery-date (grant: ",
         )
         .1;
     let started = std::time::Instant::now();
@@ -767,7 +779,9 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
         4,
         "only isolation, status, untrusted, statements: {keys:?}"
     );
-    at = a.wait_for(at, "was handed to your agent.").1;
+    at = a
+        .wait_for(at, "* pairing-0001's answer was handed to your agent.")
+        .1;
     let spent = mcp.tool("inbox_answer", serde_json::json!({ "handle": handle }));
     assert_eq!(spent["error"], "unknown-handle", "handed off once");
     assert!(
@@ -858,9 +872,9 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     bob_records(&bob.dir, "pairing-0001");
 
     let mut b = Running::start_separate(bob.command(&["--json", "run"]));
-    let bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let bt = b.wait_for(0, "T| Your inbox is open in this window.").1;
     let mut a = Running::start_separate(alice.command(&["run"]));
-    let at = a.wait_for(0, "T| agent-inbox is running.").1;
+    let at = a.wait_for(0, "T| Your inbox is open in this window.").1;
     let at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
@@ -930,7 +944,9 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     assert_eq!(revision(&header), held_revision);
     let bt = b.wait_for(next, "T| To send exactly this").1;
     b.type_terminal(&format!("approve 1 {held_revision}"));
-    let bt = b.wait_for(bt, ": sent.").1;
+    let bt = b
+        .wait_for(bt, "T| * Your reply to pairing-0001 was sent.")
+        .1;
     a.wait_for(
         at,
         "T| * pairing-0001 answered your question \"What is the synthetic run-json invoice amount?\":",
@@ -989,7 +1005,7 @@ fn run_json_needs_a_pipe_and_non_interactive_never_reads_the_terminal() {
     assert!(b.text().contains("from a pipe or a file"), "{}", b.text());
 
     let mut b = Running::start_on_terminal(bob.command(&["--non-interactive", "run"]));
-    let bt = b.wait_for(0, "agent-inbox is running.").1;
+    let bt = b.wait_for(0, "Your inbox is open in this window.").1;
     b.type_line("quit");
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(
@@ -997,7 +1013,11 @@ fn run_json_needs_a_pipe_and_non_interactive_never_reads_the_terminal() {
         "a line typed on the terminal was read: {}",
         b.text()
     );
-    assert!(!b.text()[..].contains("passphrase:"), "{}", b.text());
+    assert!(
+        !b.text()[..].contains("passphrase (not shown):"),
+        "{}",
+        b.text()
+    );
     let _ = bt;
     assert!(Command::new("kill")
         .args(["-TERM", &b.child.id().to_string()])
@@ -1019,7 +1039,7 @@ fn run_json_closes_standard_input_on_an_over_long_line_at_once() {
     let bob = Owner::new(&root, "bob");
     bob.once(&["init", "--relay", &relay.url, "--user", "bob"], "");
     let mut b = Running::start_separate(bob.command(&["--json", "run"]));
-    let bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let bt = b.wait_for(0, "T| Your inbox is open in this window.").1;
     b.type_machine(r#"{"command":"peers","id":"p1"}"#);
     let bt = b.wait_for(bt, r#""id":"p1""#).1;
     // 64 KiB and one byte, no newline, the pipe left open.
@@ -1033,7 +1053,7 @@ fn run_json_closes_standard_input_on_an_over_long_line_at_once() {
     b.type_machine(r#"{"command":"peers","id":"p2"}"#);
     // The owner still has control.
     b.type_terminal("peers");
-    b.wait_for(bt, "T| No pairings.");
+    b.wait_for(bt, "T| No contacts yet.");
     std::thread::sleep(std::time::Duration::from_millis(500));
     let text = b.text();
     assert!(
@@ -1098,7 +1118,7 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
     // `run` opens the inbox's markers; once it is running, SIGTERM stops it.
     for owner in [&alice, &bob] {
         let mut running = Running::start(loose(owner, &["run"]));
-        running.wait_for(0, "agent-inbox is running.");
+        running.wait_for(0, "Your inbox is open in this window.");
         assert!(Command::new("kill")
             .args(["-TERM", &running.child.id().to_string()])
             .status()
@@ -1165,9 +1185,9 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
     bob_records(&bob.dir, "pairing-0001");
 
     let b = bob.run();
-    b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
+    b.wait_for(0, "Your inbox is open in this window. It holds 3 facts.");
     let mut a = alice.run();
-    let at = a.wait_for(0, "agent-inbox is running.").1;
+    let at = a.wait_for(0, "Your inbox is open in this window.").1;
     // At once, without waiting: a sample of the pairing's state at this `peers`, which
     // cannot show where the question itself falls.
     a.type_line("peers");
@@ -1495,14 +1515,19 @@ fn status_reports_the_inbox_without_secrets_or_changes() {
 /// of a question and the line typed when the screen shows it (`^D` ends the input).
 /// Returns what the screen showed, and `EXIT <code>` on a last line.
 fn setup_on_a_terminal(root: &Path, pairs: &[&str]) -> String {
+    on_a_terminal(root, "setup", pairs)
+}
+
+/// The same for `command`: `setup`, or the installer's `first-start`.
+fn on_a_terminal(root: &Path, command: &str, pairs: &[&str]) -> String {
     let helper = r#"
 import os, pty, select, sys, time
-program, pairs = sys.argv[1], sys.argv[2:]
+program, command, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
 steps = [(pairs[i].encode(), pairs[i + 1].encode()) for i in range(0, len(pairs), 2)]
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["HOME"] = "/nonexistent-synthetic-home"
-    os.execv(program, [program, "setup"])
+    os.execv(program, [program, command])
 seen = b""
 answered = 0
 status = None
@@ -1550,6 +1575,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
         "-c".to_owned(),
         helper.to_owned(),
         env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
+        command.to_owned(),
     ];
     args.extend(pairs.iter().map(|p| (*p).to_owned()));
     let out = Command::new("python3")
@@ -1557,6 +1583,11 @@ sys.stdout.write("\nEXIT %d\n" % code)
         .current_dir(root)
         .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
         .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .env_remove("AGENT_INBOX_REGISTRATION_TOKEN")
+        // The screen is compared line by line: no shared-terminal reminder from the
+        // window the tests run in (bare_on_a_terminal tests it with TMUX and STY set).
+        .env_remove("TMUX")
+        .env_remove("STY")
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -1584,7 +1615,7 @@ fn setup_makes_an_inbox_by_asking() {
         "",
         "Your name on the relay: ",
         &name,
-        "A passphrase for your inbox",
+        "Type a new passphrase for your inbox",
         "synthetic setup passphrase",
         "Again, to check",
         "synthetic setup passphrase",
@@ -1604,13 +1635,16 @@ fn setup_makes_an_inbox_by_asking() {
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut at = 0;
     for expected in [
-        "Your relay is the service that carries your sealed messages. Its operator gave you",
-        "the relay's address and, for most relays, a relay invitation that works once.",
+        "Your relay is the service that carries your encrypted messages.",
+        "Its operator gave you the relay's address and, for most relays,",
+        "a relay invitation that works once.",
         &format!("Relay address: {}", relay.url),
         "A relay answered.",
-        "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+        "If you were given no relay invitation, just press Return.",
+        "Relay invitation (not shown as you paste it): ",
         &format!("Your name on the relay: {name}"),
-        "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+        "You will need a passphrase each time you open your inbox.",
+        "Type a new passphrase for your inbox (not shown): ",
         "Again, to check: ",
     ] {
         let found = lines[at..]
@@ -1620,10 +1654,13 @@ fn setup_makes_an_inbox_by_asking() {
         at += found + 1;
     }
     let last = [
-        "Creating your account and your keys…",
-        "Your passphrase also opens your relay account: there is no second password to remember.",
+        "Creating your account on the relay and your inbox's private keys…",
+        "Your inbox keeps its private keys on this computer.",
+        "Your inbox saves the relay password here. Your passphrase unlocks it, so",
+        "you need only your passphrase and this inbox folder.",
         "Your inbox is ready and open in this window.",
-        "Closing this window stops your inbox. To open it again, in any window, paste this line:",
+        "Closing this window stops your inbox.",
+        "To open it again, in any window, paste this line:",
         reopen.as_str(),
         "",
         "To add a contact:",
@@ -1636,10 +1673,11 @@ fn setup_makes_an_inbox_by_asking() {
         .unwrap_or_else(|| panic!("no last lines in {screen}"))
         + at;
     assert_eq!(&lines[first..first + last.len()], last, "{screen}");
+    own_lines_within_80(&screen);
     assert!(lines[first + last.len()].starts_with("inbox> "), "{screen}");
     for gone in [
         "setup: done",
-        "agent-inbox is running.",
+        "Your inbox is open in this window.",
         "Type help for all the commands.",
         "No contacts yet.",
     ] {
@@ -1683,7 +1721,7 @@ fn setup_makes_an_inbox_by_asking() {
         .current_dir(&elsewhere)
         .env("AGENT_INBOX_STORE_PASSPHRASE", "synthetic setup passphrase");
     let mut again = Running::start_on_terminal(shell);
-    let at = again.wait_for(0, "agent-inbox is running.").1;
+    let at = again.wait_for(0, "Your inbox is open in this window.").1;
     again.type_line("quit");
     again.wait_for(at, "Your inbox is closed.");
 
@@ -1699,13 +1737,15 @@ fn setup_makes_an_inbox_by_asking() {
         "",
         "Your name on the relay: ",
         &format!("dora{}", std::process::id()),
-        "A passphrase for your inbox",
+        "Type a new passphrase for your inbox",
         "^D",
     ]);
     assert!(screen.contains("EXIT 1"), "{screen}");
     assert!(screen.contains("nothing was made"), "{screen}");
     assert_eq!(
-        screen.matches("A passphrase for your inbox").count(),
+        screen
+            .matches("Type a new passphrase for your inbox")
+            .count(),
         1,
         "asked again: {screen}"
     );
@@ -1761,6 +1801,64 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
     found
 }
 
+/// Started by the installer (`first-start`), setup ends in the open inbox too. A line pasted
+/// behind its last answer, and one typed while a slow relay is signing in, are no commands
+/// there; what is typed at `inbox>` is. Started by hand, both are commands (the control).
+#[test]
+fn what_is_typed_before_the_first_prompt_is_no_command_after_the_install() {
+    use common::front::{Front, Rule};
+    let root = scratch("cli-first-start");
+    let relay = DevRelay::start(&format!("t-{}-firststart", std::process::id()));
+    let front = Front::start(
+        &relay.url,
+        Rule {
+            login_takes: Some(std::time::Duration::from_secs(3)),
+            ..Rule::default()
+        },
+    );
+    let passphrase = "synthetic first-start passphrase";
+    let behind = format!("{passphrase}\nsynthetic-pasted-line");
+    for (command, taken) in [("first-start", 0), ("setup", 2)] {
+        let inbox = root.join(command);
+        let name = format!("{command}{}", std::process::id());
+        let screen = on_a_terminal(
+            &root,
+            command,
+            &[
+                "keep its files?",
+                inbox.to_str().unwrap(),
+                "Relay address: ",
+                &front.base,
+                "Relay invitation (not shown",
+                "",
+                "Your name on the relay: ",
+                &name,
+                "Type a new passphrase for your inbox",
+                passphrase,
+                "Again, to check",
+                &behind,
+                // The last line before the session opens, which then signs in, slowly.
+                "you need only your passphrase and this inbox folder.",
+                "synthetic-typed-line",
+                "inbox> ",
+                "quit",
+            ],
+        );
+        assert!(screen.contains("EXIT 0"), "{command}: {screen}");
+        assert!(screen.contains("Your inbox is closed."), "{screen}");
+        assert_eq!(
+            screen.matches("Not a command.").count(),
+            taken,
+            "{command}: {screen}"
+        );
+        let typed = screen.find("synthetic-typed-line").unwrap();
+        assert!(
+            typed < screen.find("Your inbox is ready and open").unwrap(),
+            "typed too late to show anything: {screen}"
+        );
+    }
+}
+
 /// Decision 015, 1, "One secret": `setup` for a new account asks no relay password, makes
 /// one, and keeps it in the encrypted store only, bound to the account and the relay.
 /// Reopening asks only the passphrase (the password variable is not read) and logs in
@@ -1789,7 +1887,7 @@ fn setup_keeps_one_secret_for_a_new_account() {
             "",
             "Your name on the relay: ",
             &name,
-            "A passphrase for your inbox",
+            "Type a new passphrase for your inbox",
             passphrase,
             "Again, to check",
             passphrase,
@@ -1801,9 +1899,7 @@ fn setup_keeps_one_secret_for_a_new_account() {
     assert!(!screen.contains("Password"), "{screen}");
     assert_eq!(
         screen
-            .matches(
-                "Your passphrase also opens your relay account: there is no second password to remember."
-            )
+            .matches("you need only your passphrase and this inbox folder.")
             .count(),
         1,
         "{screen}"
@@ -1883,7 +1979,7 @@ fn setup_keeps_one_secret_for_a_new_account() {
     // is not read, the kept one logs in, once.
     let mut session =
         Running::start_on_terminal(command(&["run"], Some("synthetic-wrong-relay-password")));
-    let at = session.wait_for(0, "agent-inbox is running.").1;
+    let at = session.wait_for(0, "Your inbox is open in this window.").1;
     session.type_line("quit");
     session.wait_for(at, "Your inbox is closed.");
     assert!(!session.text().contains("Password"), "{}", session.text());
@@ -2026,7 +2122,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         .unwrap()
         .block_on(common::register_without_device(&relay.url, &name, password));
     let folder = inbox.to_str().unwrap();
-    let question = "That name is taken on this relay. Is it an account made for this inbox";
+    let question = "Is it an account made for this inbox";
     let screen = setup_on_a_terminal(
         &root,
         &[
@@ -2051,7 +2147,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             &name,
             "Its full Matrix ID",
             &user_id,
-            "A passphrase for your inbox",
+            "Type a new passphrase for your inbox",
             "synthetic setup passphrase",
             "Again, to check",
             "synthetic setup passphrase",
@@ -2078,17 +2174,21 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         "{screen}"
     );
     assert!(
-        screen.contains("Logging in to your account and making your keys"),
+        screen.contains(
+            "Logging in to your account on the relay and making your inbox's private keys…"
+        ),
         "{screen}"
     );
     assert!(
         !screen.contains("a new one, for this relay only")
-            && !screen.contains("Creating your account"),
+            && !screen.contains("Creating your account")
+            && screen.contains("Your inbox keeps its private keys on this computer."),
         "{screen}"
     );
     assert!(
-        screen.contains("Logging in to your account and making your keys…")
-            && screen.contains("Your inbox is ready and open in this window."),
+        screen.contains(
+            "Logging in to your account on the relay and making your inbox's private keys…"
+        ) && screen.contains("Your inbox is ready and open in this window."),
         "{screen}"
     );
     assert!(
@@ -2101,7 +2201,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         serde_json::from_slice(&std::fs::read(inbox.join("config.json")).unwrap()).unwrap();
     assert_eq!(config["userId"], user_id.as_str(), "{config}");
     // Decision 015, 1: an existing account's password is never kept, and still asked.
-    assert!(!screen.contains("there is no second password"), "{screen}");
+    assert!(!screen.contains("saves the relay password"), "{screen}");
     assert!(config.get("accountPasswordKept").is_none(), "{config}");
     assert!(kept_record(&inbox, "synthetic setup passphrase").is_none());
     assert!(files_holding(&inbox, password.as_bytes()).is_empty());
@@ -2356,6 +2456,48 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
     relay.stop();
 }
 
+/// Every line the program writes of its own is at most 80 characters: a new Terminal window
+/// on a Mac is 80 wide. Not its own: paths to copy, pasted or printed blocks, IDs, a
+/// question's words, and a reason that is shown escaped, on one line.
+fn own_lines_within_80(screen: &str) {
+    let mut long = Vec::new();
+    for line in without_controls(screen).lines() {
+        let line = line.trim_end().trim_start_matches("inbox> ");
+        let other = line.trim_start().starts_with(['/', '\''])
+            || line.contains("keep its files?")
+            || line.contains("setup: done")
+            || line.starts_with("Not done: ")
+            || line.contains(": pairing-")
+            || line.contains(". request ")
+            || line.starts_with("Request ")
+            || line.contains("  | \"")
+            || !line.contains(' ');
+        if line.chars().count() > 80 && !other {
+            long.push(line.to_owned());
+        }
+    }
+    assert!(long.is_empty(), "longer than 80 characters: {long:#?}");
+}
+
+/// The screen without the terminal's own control sequences.
+fn without_controls(screen: &str) -> String {
+    let mut out = String::new();
+    let mut chars = screen.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: up to its final letter.
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Runs the program with no argument on a pseudo-terminal, with `home` as its home folder
 /// and these variables: when the screen shows `wait_for`, `answer` is typed (`^D`: end of
 /// input). Returns the screen and the exit code.
@@ -2457,6 +2599,20 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
         "a folder was made: {screen}"
     );
 
+    // Only what a stopped setup leaves there: no inbox either, so setup starts, in the same
+    // folder, and leaves it as it was.
+    let left = root.join("left");
+    let folder = left.join("agent-inbox");
+    std::fs::create_dir_all(folder.join("crypto")).unwrap();
+    std::fs::write(folder.join("agent.lock"), b"").unwrap();
+    let (screen, code) = bare_on_a_terminal(&left, &[], "keep its files?", "^D");
+    assert!(
+        screen.contains("You have no inbox yet. Let's make one."),
+        "{screen}"
+    );
+    assert_eq!(code, 1, "{screen}");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
     // Something at ~/agent-inbox that is not a finished inbox: refused before any
     // question, with what to do; nothing is changed.
     let refused = |home: &Path| {
@@ -2474,6 +2630,7 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     };
     let partial = root.join("partial");
     std::fs::create_dir_all(partial.join("agent-inbox/crypto")).unwrap();
+    std::fs::write(partial.join("agent-inbox/crypto/keys"), b"synthetic").unwrap();
     let err = refused(&partial);
     assert!(err.contains("not a finished inbox"), "{err}");
     assert!(err.contains(&format!("{program} setup")), "{err}");
@@ -2524,7 +2681,8 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
         "{}",
         String::from_utf8_lossy(&made.stderr)
     );
-    let (screen, code) = bare_on_a_terminal(&home, &env, "agent-inbox is running.", "quit");
+    let (screen, code) =
+        bare_on_a_terminal(&home, &env, "Your inbox is open in this window.", "quit");
     assert_eq!(code, 0, "{screen}");
     assert!(
         screen.contains("Closing this window stops your inbox."),
@@ -2534,6 +2692,42 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     let reopen = format!("  {program}\r\n");
     assert_eq!(screen.matches(&reopen).count(), 2, "{reopen:?} / {screen}");
     assert!(!screen.contains(" --dir "), "{screen}");
+    // v0.2.1, A2 and A3: the opening line says what it holds, with no rule count; with
+    // neither TMUX nor STY set, no shared-terminal reminder.
+    const SHARED: &str = "This looks like a shared terminal.\r\nIf an agent can control this window, it can type approvals here.";
+    assert!(
+        screen.contains("Your inbox is open in this window. It holds no facts yet.\r\n"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("rule(s)") && !screen.contains("could not be read"),
+        "{screen}"
+    );
+    assert!(!screen.contains(SHARED), "{screen}");
+    // With TMUX or STY set: the reminder, once, at opening, set off by an empty line as
+    // the last line before the first prompt; it blocks nothing (quit still closes the
+    // inbox).
+    for variable in ["TMUX", "STY"] {
+        let mut shared = env.to_vec();
+        shared.push((variable, "synthetic-session"));
+        let (screen, code) = bare_on_a_terminal(&home, &shared, "inbox> ", "quit");
+        assert_eq!(code, 0, "{variable}: {screen}");
+        assert_eq!(screen.matches(SHARED).count(), 1, "{variable}: {screen}");
+        assert!(
+            screen.contains(&format!(
+                "No contacts yet.\r\nTo add one, type:  invite  (or  accept  if you were sent a block)\r\n\r\n{SHARED}\r\ninbox> "
+            )),
+            "{variable}: {screen}"
+        );
+        assert!(
+            screen.find(SHARED) > screen.find("Type help for all the commands."),
+            "{variable}: {screen}"
+        );
+        assert!(
+            screen.contains("Your inbox is closed."),
+            "{variable}: {screen}"
+        );
+    }
 
     // --help: the usage, as before.
     let help = Command::new(program).arg("--help").output().unwrap();
@@ -2594,9 +2788,9 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     }
     bob_records(&bob.dir, "pairing-0001");
     let mut a = alice.run();
-    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
     let mut b = bob.run();
-    let mut bt = b.wait_for(0, "agent-inbox is running.").1;
+    let mut bt = b.wait_for(0, "Your inbox is open in this window.").1;
 
     // Alice invites.
     a.type_line("invite");
@@ -2637,9 +2831,16 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     b.type_raw("\x1b[200~y\n\x1b[201~");
     bt = b
-        .wait_for(bt, "Nothing was done: the answer was pasted, not typed")
+        .wait_for(bt, "Nothing was done: the answer was pasted, not typed.")
         .1;
-    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    bt = b.wait_for(bt, "Type  accept,  paste the block again,").1;
+    bt = b.wait_for(bt, "and type the answer yourself.").1;
+    assert!(
+        !b.text()
+            .contains("Accepted, but the name could not be saved"),
+        "{}",
+        b.text()
+    );
     // An answer that is not a completed line (y, then Ctrl-D): nothing accepted.
     b.type_line("accept");
     bt = b.wait_for(bt, "Paste the block you were sent").1;
@@ -2647,15 +2848,56 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "Is it the same, every digit?").1;
     b.type_raw("y\u{4}");
     bt = b.wait_for(bt, "Nothing was done: no answer was typed").1;
-    assert!(!b.text().contains("Accepted as"), "{}", b.text());
-    // Again, and this time the y is typed. Then Bob names the contact (Decision 015,
-    // 3): a malformed name and the reserved form are refused and asked again.
+    assert!(
+        !b.text()
+            .contains("Accepted, but the name could not be saved"),
+        "{}",
+        b.text()
+    );
+    // The block pasted without a final line ending is taken at once, and the Return
+    // pressed after it out of habit lands on the question: asked once more. A second
+    // Return cancels.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    b.type_raw(&format!("\x1b[200~{}\x1b[201~", invite.join("\n")));
+    bt = b.wait_for(bt, "Is it the same, every digit? [y/n]").1;
+    b.type_line("");
+    bt = b.wait_for(bt, "n or Return cancels. [y/N]").1;
+    b.type_line("");
+    bt = b
+        .wait_for(bt, "The codes were not confirmed, so nothing was done")
+        .1;
+    bt = b
+        .wait_for(
+            bt,
+            "If you pressed Return by mistake, type accept, paste the same block",
+        )
+        .1;
+    // After a typed n that is never offered: the codes may really differ. Nor was it after
+    // the answers refused above.
     b.type_line("accept");
     bt = b.wait_for(bt, "Paste the block you were sent").1;
     paste(&mut b, &invite);
-    bt = b.wait_for(bt, "Is it the same, every digit?").1;
+    bt = b.wait_for(bt, "Is it the same, every digit? [y/n]").1;
+    b.type_line("n");
+    bt = b
+        .wait_for(bt, "The codes were not confirmed, so nothing was done")
+        .1;
+    // Again, the same way, and this time the y is typed at the second asking. Then Bob
+    // names the contact (Decision 015, 3): a malformed name and the reserved form are
+    // refused and asked again.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    b.type_raw(&format!("\x1b[200~{}\x1b[201~", invite.join("\n")));
+    bt = b.wait_for(bt, "Is it the same, every digit? [y/n]").1;
+    b.type_line("");
+    bt = b.wait_for(bt, "n or Return cancels. [y/N]").1;
     b.type_line("y");
     bt = b.wait_for(bt, "What do you call this contact?").1;
+    // Return alone asks again: the call and its code are not lost. A `quit` typed with it,
+    // before the question was there again, is neither the name nor a command.
+    b.type_raw("\nquit\n");
+    bt = b.wait_for(bt, "A name is needed. Type a short name").1;
     b.type_line("Alice Smith");
     bt = b.wait_for(bt, "A name starts with a lowercase letter").1;
     b.type_line("pairing-0007");
@@ -2663,6 +2905,12 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("alice");
     let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
     bt = next;
+    assert_eq!(
+        b.text().matches("If you pressed Return by mistake").count(),
+        1,
+        "{}",
+        b.text()
+    );
     assert!(
         b.text()
             .contains("You named this contact alice. Not paired yet: one more exchange."),
@@ -2671,12 +2919,35 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     );
     assert!(b.text().contains("Send alice this block"), "{}", b.text());
 
-    // Alice confirms with the second code.
+    // Alice confirms with the second code. First she presses Return twice: nothing is
+    // done, and the same block can be pasted again.
+    a.type_line("confirm");
+    at = a.wait_for(at, "Paste the block you were sent").1;
+    paste(&mut a, &acceptance);
+    at = a.wait_for(at, "Is it the same, every digit? [y/n]").1;
+    a.type_line("");
+    at = a.wait_for(at, "n or Return cancels. [y/N]").1;
+    a.type_line("");
+    at = a
+        .wait_for(at, "The codes were not confirmed, so nothing was done")
+        .1;
+    at = a
+        .wait_for(
+            at,
+            "If you pressed Return by mistake, type confirm, paste the same block",
+        )
+        .1;
     a.type_line("confirm");
     at = a.wait_for(at, "Paste the block you were sent").1;
     paste(&mut a, &acceptance);
     at = a.wait_for(at, "Is it the same, every digit?").1;
-    assert!(a.text().contains("a second code"), "{}", a.text());
+    assert!(
+        a.text().contains(
+            "The second code, for the block you just received (each block has its own code):"
+        ),
+        "{}",
+        a.text()
+    );
     assert!(a.text().contains(&acceptance_code), "{}", a.text());
     a.type_line("y");
     at = a.wait_for(at, "What do you call this contact?").1;
@@ -2684,10 +2955,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     at = a.wait_for(at, "Paired with bob.").1;
     // Bob, who accepted, is told once Alice's side has confirmed; Alice is not told that
     // Bob "confirmed" (he accepted; she confirmed).
-    b.wait_for(
-        bt,
-        "* alice's inbox joined the pairing. You are paired with alice.",
-    );
+    b.wait_for(bt, "* You are paired with alice.");
 
     // The same sessions: Alice asks by name and gets Bob's answer, shown by name.
     at = until_active(&mut a, at, false);
@@ -2713,7 +2981,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("bank statement");
     bt = b.wait_for(bt, "The date of that source").1;
     b.type_line("2029-11-02");
-    bt = b.wait_for(bt, "[y/N]").1;
+    bt = b.wait_for(bt, "[y = yes / Return = no]").1;
     b.type_line("y");
     bt = b.wait_for(bt, "about the project example-garden-app:").1;
     b.type_line("y");
@@ -2732,15 +3000,18 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "The date of that source").1;
     b.type_line("2029-12-01");
     bt = b
-        .wait_for(bt, "Have you checked the fact against that source? [y/N]")
+        .wait_for(
+            bt,
+            "Have you checked the fact against that source? [y = yes / Return = no]",
+        )
         .1;
     b.type_line("y");
-    bt = b.wait_for(bt, "source order email, recorded 2029-12-01").1;
+    bt = b.wait_for(bt, "source order email, dated 2029-12-01").1;
     b.type_line("y");
     bt = b
         .wait_for(
             bt,
-            "Saved. For now, you'll need to approve any reply that includes this fact.",
+            "Saved. A reply that includes this fact waits for your approval.",
         )
         .1;
     // Bob's example rules already name alice's pairing: no hint to allow her.
@@ -2751,21 +3022,14 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // Bob's line names her and the command that allows her, and nothing of the question.
     a.type_line("ask bob When is the seed order due?");
     at = a
-        .wait_for(
-            at,
-            "Asked bob. No answer yet: bob may need to approve it. It stays open for 60 minutes. The answer will appear here.",
-        )
+        .wait_for(at, "Asked bob. No answer yet: bob may need to approve it.")
         .1;
-    let (refused, next) = b.wait_for(
-        bt,
-        "* A question from alice was refused: you have not allowed alice to get answers.",
-    );
+    at = a.wait_for(at, "  It stays open for 60 minutes.").1;
+    let (refused, next) = b.wait_for(bt, "* A question from alice was refused:");
     let next = b
-        .wait_for(
-            next,
-            "  To allow it, with each reply waiting for you:  allow alice",
-        )
+        .wait_for(next, "  you have not allowed alice to get answers.")
         .1;
+    let next = b.wait_for(next, "    allow alice").1;
     assert!(
         !refused.contains("req-") && !refused.contains("seed") && !refused.contains("fact.lookup"),
         "{refused}"
@@ -2795,7 +3059,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         lines,
         [
             "   The seed order is due on 2030-03-01.",
-            "   source order email, recorded 2029-12-01"
+            "   source order email, dated 2029-12-01"
         ]
     );
     at = next;
@@ -2827,7 +3091,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         "alice is your name for the contact you paired on ",
         "These are the only facts it could receive, each with the source details shown:",
         "   1. The seed order is due on 2030-03-01.",
-        "      source order email, recorded 2029-12-01",
+        "      source order email, dated 2029-12-01",
         "That is all of it: 1 fact.",
         "To go back to reviewing each reply:  allow alice",
     ] {
@@ -2839,7 +3103,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             screen,
-            "Nothing was allowed, and nothing changed. Some replies to alice can still go out without asking you.",
+            "Some replies to alice can still go out without asking you.",
         )
         .1;
     b.type_line("allow alice --without-asking");
@@ -2850,9 +3114,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             bt,
-            "alice's inbox now gets automatic replies about general, from this 1 fact only.",
+            "alice's inbox now gets automatic replies about general,",
         )
         .1;
+    bt = b.wait_for(bt, "from this 1 fact only.").1;
     a.type_line("ask bob When is the seed order due?");
     at = a.wait_for(at, &asked("bob")).1;
     let (lines, next) = answer_lines(&a, at, "bob", "When is the seed order due?");
@@ -2880,9 +3145,9 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("order email");
     bt = b.wait_for(bt, "The date of that source").1;
     b.type_line("2029-12-05");
-    bt = b.wait_for(bt, "[y/N]").1;
+    bt = b.wait_for(bt, "[y = yes / Return = no]").1;
     b.type_line("y");
-    bt = b.wait_for(bt, "Save this fact? [y/N]").1;
+    bt = b.wait_for(bt, "Save this fact? [y = yes / Return = no]").1;
     b.type_line("y");
     bt = b
         .wait_for(
@@ -2896,11 +3161,9 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // Going back asks its own question, and review-first holds again.
     b.type_line("allow alice");
     bt = b
-        .wait_for(
-            bt,
-            "Switch alice's inbox back to review-first for general? [y/N]",
-        )
+        .wait_for(bt, "Switch alice's inbox back to review-first for general?")
         .1;
+    bt = b.wait_for(bt, "[y = yes / Return = no]").1;
     b.type_line("y");
     bt = b
         .wait_for(bt, "Replies about general now wait for your review.")
@@ -2921,18 +3184,17 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // is told, with her question and its validity.
     a.type_line("ask bob --minutes 1 When is the seed harvest due?");
     at = a
-        .wait_for(
-            at,
-            "Asked bob. No answer yet: bob may need to approve it. It stays open for 1 minute. The answer will appear here.",
-        )
+        .wait_for(at, "Asked bob. No answer yet: bob may need to approve it.")
         .1;
+    at = a.wait_for(at, "  It stays open for 1 minute.").1;
     bt = b.wait_for(bt, WAITING).1;
     at = a
         .wait_for(
             at,
-            "* Your question to bob \"When is the seed harvest due?\" got no answer before its time ran out (1 minute).",
+            "* Your question to bob \"When is the seed harvest due?\" got no answer before",
         )
         .1;
+    at = a.wait_for(at, "  its time ran out (1 minute).").1;
     at = a.wait_for(at, "  Ask again if you still need it.").1;
 
     // A rename changes only the name: the pairing ID still works, the new name too.
@@ -2944,11 +3206,11 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.wait_for(0, "Your inbox is closed.");
     // Bob quits with two replies waiting for him (the seed delivery and the last seed
     // order question): asked first. Return stays; y quits.
-    let quit_question =
-        "2 replies to alice are waiting and will be dropped; alice will not be told.";
+    let quit_question = "2 replies to alice are waiting and will be dropped;";
     let quit_choice = "  Review them first, or quit anyway? [y = quit / Return = stay]";
     b.type_line("quit");
     bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, "  alice will not be told.").1;
     bt = b.wait_for(bt, quit_choice).1;
     b.type_line("");
     b.type_line("peers");
@@ -2956,17 +3218,16 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     assert!(!b.text().contains("Your inbox is closed."), "{}", b.text());
     b.type_line("quit");
     bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, "  alice will not be told.").1;
     bt = b.wait_for(bt, quit_choice).1;
     b.type_line("y");
     b.wait_for(bt, "Your inbox is closed.");
     // Reopened, an inbox says who is in it, by name.
     let mut again = alice.run();
-    again.wait_for(0, "Your contacts: robert.");
-    again.type_line("quit");
-    again.wait_for(0, "Your inbox is closed.");
+    let gt = again.wait_for(0, "Your contacts: robert.").1;
     // Bob's fact and rule were written: his inbox opened again loads one more of each.
     let mut bob_again = bob.run();
-    bob_again.wait_for(0, "4 rule(s), 5 fact(s) loaded");
+    bob_again.wait_for(0, "Your inbox is open in this window. It holds 5 facts.");
     // Who may ask, after the contacts: not alice. `allow` gave her a rule whose replies
     // wait, but Bob's example rules also answer her without asking in another project, so
     // "each reply waits for you" would not be true of her and is not said.
@@ -2980,7 +3241,38 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     );
     let _ = bt;
 
+    own_lines_within_80(&a.text());
+    own_lines_within_80(&b.text());
+    own_lines_within_80(&bob_again.text());
+
+    // The relay goes away while Alice's inbox is open. Her question waits in it, and after
+    // a while she is told so, once. Quitting would lose it: asked first. Return stays; y
+    // quits.
     relay.stop();
+    again.type_line("ask robert Is the seed delivery on time?");
+    let not_yet = "Your inbox cannot yet confirm whether your question to robert was sent.";
+    let gt = again.wait_for(gt, &format!("* {not_yet}")).1;
+    let gt = again
+        .wait_for(
+            gt,
+            "  Keep this inbox open. It can retry while the question is open.",
+        )
+        .1;
+    let mut gt = again
+        .wait_for(gt, "  If you ask again, robert may get it twice.")
+        .1;
+    let choice = "  Quit anyway? [y = quit / Return = stay]";
+    for answer in ["", "y"] {
+        again.type_line("quit");
+        gt = again.wait_for(gt, not_yet).1;
+        gt = again.wait_for(gt, "  If you quit now, it may be lost.").1;
+        gt = again.wait_for(gt, choice).1;
+        again.type_line(answer);
+    }
+    again.wait_for(gt, "Your inbox is closed.");
+    assert!(!again.text().contains("Asked robert."), "{}", again.text());
+    assert_eq!(again.text().matches("* Your inbox cannot yet").count(), 1);
+    own_lines_within_80(&again.text());
 }
 
 /// Decision 015, 1: a session stopped (SIGTERM) while `accept` waits for the pasted block,
@@ -2995,7 +3287,7 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
         owner.once(&["init", "--relay", &relay.url, "--user", name], "");
     }
     let mut a = alice.run();
-    let at = a.wait_for(0, "agent-inbox is running.").1;
+    let at = a.wait_for(0, "Your inbox is open in this window.").1;
     a.type_line("invite");
     let (invite, _, _) = block_and_code(&a, at, "AIP1-INVITE");
 
@@ -3003,7 +3295,7 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
         let mut command = bob.command(&["run"]);
         command.env("PTY_BRIDGE_REPORT_MODE", "1");
         let mut b = Running::start_on_terminal(command);
-        let mut bt = b.wait_for(0, "agent-inbox is running.").1;
+        let mut bt = b.wait_for(0, "Your inbox is open in this window.").1;
         b.type_line("accept");
         bt = b.wait_for(bt, "Paste the block you were sent").1;
         if answer_step {
@@ -3027,7 +3319,10 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
         assert!(shown.contains("TTY-MODE icanon=1"), "{shown:?}");
         let (on, off) = (shown.rfind("\x1b[?2004h"), shown.rfind("\x1b[?2004l"));
         assert!(on.is_some() && off > on, "paste marking left on: {shown:?}");
-        assert!(!shown.contains("Accepted as"), "{shown}");
+        assert!(
+            !shown.contains("Accepted, but the name could not be saved"),
+            "{shown}"
+        );
         let (status, _) = bob.once(&["status"], "");
         assert!(status.contains("status: 0 pairings"), "{status}");
     }
@@ -3053,7 +3348,7 @@ fn a_name_that_cannot_be_saved_stops_the_inbox() {
     }
     pair_by_code(&alice, &bob);
     let mut a = alice.run();
-    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
     // The inbox's folder can no longer be written: the next state write fails.
     let mode = std::fs::metadata(&alice.dir).unwrap().permissions().mode();
     std::fs::set_permissions(&alice.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -3088,7 +3383,7 @@ fn a_name_that_cannot_be_saved_stops_the_inbox() {
     );
     // Opened again: the file's mapping, which never got a name.
     let mut again = alice.run();
-    let ot = again.wait_for(0, "agent-inbox is running.").1;
+    let ot = again.wait_for(0, "Your inbox is open in this window.").1;
     again.type_line("peers");
     again.wait_for(ot, "pairing-0001 (no name yet: rename pairing-0001 <name>)");
     again.type_line("quit");
