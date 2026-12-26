@@ -226,7 +226,7 @@ async fn the_owner_types_the_digits_and_only_the_right_ones_use_the_link() {
         "Type the 4 digits, for example 0482.",
         "Nobody is connected yet. 2 tries left.",
         "The relay gave no clear answer",
-        "The digits match. ana is connected to payments-api: linked, not verified.",
+        "The digits match. Connecting ana to payments-api.",
     ] {
         let flat = text.replace('\n', " ");
         assert_eq!(flat.matches(part).count(), 1, "{part}: {text}");

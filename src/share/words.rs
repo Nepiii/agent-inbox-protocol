@@ -30,7 +30,7 @@ pub fn done(done: &Done) -> String {
         Done::Stopped { row, still } => {
             let (project, whom) = (&row.project, &row.whom);
             let mut text = match row.link {
-                LinkState::Unused(_) | LinkState::Claimed(_) => format!(
+                LinkState::Unused(_) | LinkState::Claimed(_) | LinkState::Connecting => format!(
                     "The link for {whom} no longer works. {whom} can't ask {project} with it."
                 ),
                 LinkState::None => format!("You no longer share {project} with {whom}."),
@@ -159,6 +159,7 @@ fn state(row: &Row) -> String {
             crate::cli::local_soon(until, OffsetDateTime::now_utc())
         ),
         LinkState::Claimed(None) => "someone used the link; the digits are not typed yet".into(),
+        LinkState::Connecting => format!("connecting, waits for {}'s inbox", row.whom),
         LinkState::Connected => format!("connected, until {}", day(row.until)),
         LinkState::None => format!("no working link, share ends {}", day(row.until)),
     }
@@ -325,6 +326,9 @@ mod tests {
             assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
         }
         assert!(!with(LinkState::Connected).contains("For a new one"));
+        let text = with(LinkState::Connecting);
+        assert!(text.contains("  payments-api    connecting, waits for ana's inbox\n"));
+        assert!(!text.contains("connected"), "{text}");
     }
 
     #[test]

@@ -19,6 +19,7 @@ use time::{Duration, OffsetDateTime};
 use super::connect::{Claimant, Device};
 use super::copy;
 use super::link::{Link, Making};
+use super::setup::Setup;
 use super::snapshot::Snapshot;
 use crate::relay::Origin;
 
@@ -113,6 +114,10 @@ enum State {
     Used {
         link: Box<Link>,
         by: Claimant,
+        /// The room for the two, as far as it is made.
+        setup: Setup,
+        /// The question that came with the request, until the room is ready.
+        question: Option<String>,
     },
     /// The share goes on without a link that works, until the owner makes a new one.
     Unlinked {
@@ -217,6 +222,14 @@ impl Share {
     pub fn used_by(&self) -> Option<&Claimant> {
         match &self.state {
             State::Used { by, .. } => Some(by),
+            _ => None,
+        }
+    }
+
+    /// How far the room for the two is, once the digits matched.
+    pub fn setup(&self) -> Option<&Setup> {
+        match &self.state {
+            State::Used { setup, .. } => Some(setup),
             _ => None,
         }
     }

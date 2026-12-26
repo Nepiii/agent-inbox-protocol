@@ -196,17 +196,41 @@ pub fn unsure() -> String {
 pub fn matched(shown: &Shown) -> String {
     let (project, typed, name) = (&shown.project, &shown.typed, &shown.place.name);
     let place = if shown.place.known {
-        format!("{project} is now under {name}")
+        format!("{project} under {name}")
     } else {
-        format!("{name} is connected to {project}")
+        format!("{name} to {project}")
     };
     let unused = if typed == name {
         String::new()
     } else {
-        format!(" The name {typed} is not used.")
+        format!("\nThe name {typed} is not used.")
     };
     fit(&format!(
-        "The digits match. {place}: linked, not verified.{unused}"
+        "The digits match. Connecting {place}.\nThis finishes once {name}'s inbox is running and \
+         online. You need do nothing.{unused}"
+    ))
+}
+
+/// The room is ready. `known`: the contact was there before this share.
+pub fn connected(project: &str, name: &str, known: bool) -> String {
+    let what = if known {
+        format!("{project} is now under {name}")
+    } else {
+        format!("{name} is connected to {project}")
+    };
+    fit(&format!("{what}: linked, not verified."))
+}
+
+/// The relay never said whether it made the room.
+pub fn unmade(about: About<'_>) -> String {
+    fit(&format!(
+        "The relay did not confirm this connection within 24 hours. This link has ended, and \
+         {} can't ask {} with it.\n{}{}{}",
+        about.typed,
+        about.project,
+        ready(about),
+        again(about),
+        stop(about)
     ))
 }
 
@@ -269,6 +293,10 @@ pub fn none(project: &str, whom: &str, state: super::acts::LinkState) -> String 
         LinkState::Unused(until) => format!(
             "No request for that link has reached your inbox yet. It works until {}.",
             day(until)
+        ),
+        LinkState::Connecting => format!(
+            "{whom} is being connected to {project}. There is nothing to type.\nThis finishes \
+             once {whom}'s inbox is running and online."
         ),
         LinkState::Connected => {
             format!("{whom} is connected to {project} already. There is nothing to type.")
@@ -334,7 +362,13 @@ mod tests {
         ] {
             texts.push(misfit(about, &why(name.into()), has));
         }
-        let ends = [LinkState::Unused(at()), LinkState::Connected];
+        texts.extend([unmade(about), connected(project, name, false)]);
+        texts.push(connected(project, name, true));
+        let ends = [
+            LinkState::Unused(at()),
+            LinkState::Connecting,
+            LinkState::Connected,
+        ];
         texts.extend(ends.map(|s| none(project, typed, s)));
         texts.push(none(project, typed, LinkState::None));
         texts
@@ -407,5 +441,7 @@ mod tests {
         assert!(flat.contains("under ana, beside payments-api."), "{known}");
         let after = matched(&s).replace('\n', " ");
         assert!(after.ends_with("The name ana-m is not used."), "{after}");
+        assert!(after.starts_with("The digits match. Connecting design-notes under ana."));
+        assert!(!after.contains("connected"), "only a ready room is that");
     }
 }

@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::share::connect::{Claimant, Device, Digits, Envelope, Kind, Question};
+use crate::share::setup::Step;
 
 /// How many wrong entries end a link.
 pub const TRIES: u8 = 3;
@@ -29,6 +30,8 @@ pub enum Lost {
     Late,
     /// Somebody used it who can't be the person it is for.
     Misfit,
+    /// The relay never said whether it made the room.
+    Room,
 }
 
 /// A link in use by one request that waits for its digits.
@@ -295,6 +298,35 @@ impl Shares {
         })
     }
 
+    /// The rooms that are still being made.
+    pub fn connecting(&self) -> impl Iterator<Item = &Share> {
+        let open = |s: &&Share| s.setup().is_some_and(|w| !w.ready());
+        self.shares.iter().filter(open)
+    }
+
+    /// Records the next step of making a share's room. False, and nothing changed, if the
+    /// share has ended meanwhile or the step does not follow.
+    pub fn step(&mut self, share: &str, operation: &str, to: Step) -> bool {
+        self.shares.iter_mut().any(|s| match &mut s.state {
+            State::Used { setup, .. } if s.id == share && setup.operation() == operation => {
+                setup.advance(to.clone())
+            }
+            _ => false,
+        })
+    }
+
+    /// Ends the links whose room never showed itself. The shares stay.
+    pub fn give_up(&mut self, now: OffsetDateTime) -> bool {
+        let lost = |s: &Share| s.setup().is_some_and(|w| w.given_up(now));
+        let lost: Vec<usize> = (0..self.shares.len())
+            .filter(|at| lost(&self.shares[*at]))
+            .collect();
+        for at in &lost {
+            self.unlink(*at, Lost::Room);
+        }
+        !lost.is_empty()
+    }
+
     /// Who made the attempt that is shown, while it still waits.
     pub fn claimant(&self, shown: &Shown) -> Option<&Claimant> {
         let share = self.shares.iter().find(|s| s.id == shown.share)?;
@@ -355,8 +387,10 @@ impl Shares {
         let late = asked.as_ref().is_some_and(|q| q.until() <= now);
         let question = asked.filter(|_| !late);
         share.state = State::Used {
+            setup: Setup::new(link.id(), &by.connect),
             link: link.clone(),
             by: by.clone(),
+            question: question.as_ref().map(Question::object),
         };
         share.whom.clone_from(&shown.place.name);
         // An ended share of that project and person gives its place to this one.
@@ -439,7 +473,7 @@ impl Shares {
     /// question are gone with this; the share stays, without a link.
     pub(super) fn unlink(&mut self, at: usize, why: Lost) {
         // The owner is told at once of what ends while they type, and `links` shows the rest.
-        let told = why != Lost::Late;
+        let told = !matches!(why, Lost::Late | Lost::Room);
         self.shares[at].state = State::Unlinked { why, told };
     }
 
@@ -472,7 +506,7 @@ impl Shares {
             let share = &self.shares[at];
             let bound = |b: &Bound| contact.is(&b.relay, &b.device());
             let theirs = share.bound.as_ref().is_some_and(bound)
-                || matches!(&share.state, State::Used { link, by }
+                || matches!(&share.state, State::Used { link, by, .. }
                     if contact.is(link.relay(), &by.who));
             let claims = matches!(&share.state, State::Claimed { link, claim }
                 if contact.is(link.relay(), &claim.by.who));
@@ -494,7 +528,7 @@ impl Shares {
         for share in &mut self.shares {
             let bound = |b: &Bound| contact.is(&b.relay, &b.device());
             let theirs = share.bound.as_ref().is_some_and(bound)
-                || matches!(&share.state, State::Used { link, by }
+                || matches!(&share.state, State::Used { link, by, .. }
                     if contact.is(link.relay(), &by.who));
             if theirs {
                 name.clone_into(&mut share.whom);

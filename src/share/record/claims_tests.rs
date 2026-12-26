@@ -639,3 +639,77 @@ fn a_copy_that_was_changed_connects_nobody() {
     let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
     assert_eq!(done, Entered::Moved(Look::Nothing));
 }
+
+/// A share whose digits matched, with a question that came along.
+fn matched(name: &str) -> (Disk, Shares) {
+    let p = Disk::new(name);
+    let mut shares = one(&p);
+    let ana = by("ana", "DEV1", 'b');
+    let e = request(&shares, 0, &ana, true);
+    assert_eq!(shares.take(&e, &ana.who, &[], now()), Taken::Claimed);
+    let screen = shown(&mut shares, 0, &[], now());
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    assert!(matches!(done, Entered::Matched { .. }), "{done:?}");
+    (p, shares)
+}
+
+#[test]
+fn a_room_is_made_step_by_step_across_restarts_and_only_for_its_own_attempt() {
+    let (_p, shares) = matched("steps");
+    let mut shares = restarted(&shares);
+    let one = shares.connecting().next().unwrap();
+    let (id, operation) = (
+        one.id().to_owned(),
+        one.setup().unwrap().operation().to_owned(),
+    );
+    let since = now();
+    assert!(!shares.step(&id, "another", Step::InFlight { since }));
+    assert!(!shares.step("another", &operation, Step::InFlight { since }));
+    let room = "!synthetic:relay.example".to_owned();
+    for step in [
+        Step::InFlight { since },
+        Step::Created { room: room.clone() },
+        Step::Invited { room: room.clone() },
+        Step::Announced { room: room.clone() },
+        Step::Ready { room },
+    ] {
+        assert_eq!(shares.connecting().count(), 1);
+        assert!(shares.step(&id, &operation, step.clone()));
+        shares = restarted(&shares);
+        assert_eq!(shares.all()[0].setup().unwrap().step(), &step);
+    }
+    assert_eq!(shares.connecting().count(), 0);
+}
+
+#[test]
+fn a_room_that_never_shows_itself_ends_the_link_and_not_the_share() {
+    let (_p, mut shares) = matched("lost-room");
+    let one = shares.connecting().next().unwrap();
+    let (id, operation) = (
+        one.id().to_owned(),
+        one.setup().unwrap().operation().to_owned(),
+    );
+    assert!(shares.step(&id, &operation, Step::InFlight { since: now() }));
+    assert!(!shares.give_up(now() + Duration::hours(23)));
+    assert!(shares.give_up(now() + Duration::hours(24)));
+    let one = &shares.all()[0];
+    assert!(one.any_link().is_none() && one.used_by().is_none() && one.ended().is_none());
+    assert_eq!(one.lost(), Some(Lost::Room));
+    assert!(!stored(&shares).contains("refund"), "the question is gone");
+    // The room that appears after all is nobody's.
+    let room = "!late:relay.example".to_owned();
+    assert!(!shares.step(&id, &operation, Step::Created { room }));
+}
+
+#[test]
+fn a_share_that_is_stopped_while_it_connects_takes_no_further_step() {
+    let (_p, mut shares) = matched("stopped");
+    let one = shares.connecting().next().unwrap();
+    let (id, operation) = (
+        one.id().to_owned(),
+        one.setup().unwrap().operation().to_owned(),
+    );
+    shares.end(0, End::Stopped);
+    assert!(!shares.step(&id, &operation, Step::InFlight { since: now() }));
+    assert_eq!(shares.connecting().count(), 0);
+}

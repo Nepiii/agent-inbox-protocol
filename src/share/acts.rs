@@ -98,6 +98,9 @@ pub enum LinkState {
     Unused(OffsetDateTime),
     /// Used, and the digits are still to be typed: until when, once the owner was asked.
     Claimed(Option<OffsetDateTime>),
+    /// The digits matched; the room for the two is not ready yet.
+    Connecting,
+    /// The room is ready: questions can be asked.
     Connected,
     /// It is over; the share goes on without one.
     None,
@@ -113,7 +116,8 @@ impl Row {
             link: match share.link().and_then(Link::until) {
                 Some(until) => LinkState::Unused(until),
                 None if share.claimed() => LinkState::Claimed(share.digits_until()),
-                None if share.used_by().is_some() => LinkState::Connected,
+                None if share.setup().is_some_and(|s| s.ready()) => LinkState::Connected,
+                None if share.used_by().is_some() => LinkState::Connecting,
                 None => LinkState::None,
             },
             revision: share.revision().to_owned(),
