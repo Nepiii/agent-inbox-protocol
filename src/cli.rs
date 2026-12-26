@@ -433,6 +433,8 @@ fn answer_refused(why: &str) -> Failure {
 /// Why a block that did not come as a marked paste is refused, in a one-line error; and the
 /// same as the inbox says it, within 80 characters a line.
 #[cfg(unix)]
+/// Why no block was read when the wait for it was ended.
+const NOTHING_PASTED: &str = "nothing was pasted";
 const TYPED_BLOCK: &str = "it was typed, or this terminal does not mark a paste: paste the whole block at once, in a terminal that marks pastes (macOS Terminal, iTerm2 and most Linux terminals do)";
 #[cfg(unix)]
 const TYPED_BLOCK_LINES: &str = "It was typed, or this terminal does not mark a paste.\nPaste the whole block at once, in a terminal that marks pastes\n(macOS Terminal, iTerm2 and most Linux terminals do).";
@@ -609,10 +611,21 @@ impl PasteTerminal {
     /// cannot be told from typing, nothing is accepted. The read is bounded as it goes.
     /// Afterwards, the terminal's waiting input is discarded.
     pub fn block(&mut self, kind: crate::pairfile::Kind) -> Result<Vec<u8>, Failure> {
-        let refused = |why: String| {
-            Failure::refused(format!("that is not an {} block: {why}", kind.word()))
-                .code("pairing-file-invalid")
-        };
+        self.framed(false, |text| crate::pairtext::decode(kind, text))
+            .map_err(|why| {
+                Failure::refused(format!("that is not an {} block: {why}", kind.word()))
+                    .code("pairing-file-invalid")
+            })
+    }
+
+    /// One paste, and what `decode` makes of it. With `return_stops`, a Return before
+    /// anything was pasted ends the wait.
+    fn framed<D>(
+        &mut self,
+        return_stops: bool,
+        decode: impl FnOnce(&[u8]) -> Result<D, String>,
+    ) -> Result<D, String> {
+        let refused = |why: String| why;
         let mut got: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
         let read = loop {
@@ -630,10 +643,13 @@ impl PasteTerminal {
                 .position(|b| !matches!(b, b'\r' | b'\n'))
                 .unwrap_or(got.len());
             let head = &got[start..];
+            if return_stops && head.is_empty() {
+                break Err(NOTHING_PASTED.into());
+            }
             let seen = head.len().min(PASTE_START.len());
             if head[..seen] != PASTE_START[..seen] {
                 break Err(if head.first() == Some(&0x04) {
-                    refused("nothing was pasted".into())
+                    refused(NOTHING_PASTED.into())
                 } else {
                     refused(TYPED_BLOCK.into())
                 });
@@ -657,7 +673,7 @@ impl PasteTerminal {
             if !inner[end + PASTE_END.len()..].is_empty() {
                 break Err(refused("something came after the paste".into()));
             }
-            break crate::pairtext::decode(kind, &inner[..end]).map_err(refused);
+            break decode(&inner[..end]);
         };
         discard_pending_input(self.fd());
         read
@@ -4412,6 +4428,40 @@ pub fn no_isolation_warning(form: StderrWarning) -> String {
     }
 }
 
+/// At opening: shares whose last day has passed end now, copies nobody needs any more are
+/// removed, and what ended without the owner is said, once. It counts as said only when all
+/// of it was written to `output`: otherwise it is said again the next time, and an altered
+/// copy stays until then. A record that cannot be read closes nothing: the inbox opens, says
+/// so, and shares nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
+    agent: &Agent<T>,
+    output: &mut impl Write,
+) {
+    use crate::share::acts::{Act, Done};
+    let mut tell = |text: &str| {
+        writeln!(output, "{}", text.trim_end_matches('\n')).and_then(|()| output.flush())
+    };
+    match agent.share(Act::List, OffsetDateTime::now_utc()).await {
+        Ok(Done::List { ended, .. }) if !ended.is_empty() => {
+            if tell(&crate::share::words::ended_lines(&ended)).is_ok() {
+                let shown = ended.into_iter().map(|row| row.revision).collect();
+                // If this is not saved they are said again, not lost.
+                let _ = agent
+                    .share(Act::Told(shown), OffsetDateTime::now_utc())
+                    .await;
+            }
+        }
+        Ok(_) => {}
+        Err(_) => {
+            let _ = tell(
+                "What you share can't be read now, so nobody can use it.\n\
+                 Nothing was deleted, and the rest of your inbox works.",
+            );
+        }
+    }
+}
+
 /// The session's refusal when the inbox is already open elsewhere (`store-in-use`).
 pub const STORE_IN_USE_BY_SESSION: &str =
     "This inbox is already open in another window. Use that window, or type quit there first.";
@@ -4490,6 +4540,11 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // The store is opened and cleaned up first, before the owner's other files are
     // read: due ciphertext is deleted even if one of them is broken.
     let local = Session::load(claimed, secrets).await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let share_relay = {
+        let config: Config = read_json(&dir.join("config.json"))?;
+        (config_relay(&dir, &config)?.origin, config.user_id)
+    };
     let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
     let rules =
         RuleTable::new(rules).map_err(|_| Failure::refused("rules.json has a rule twice"))?;
@@ -4533,6 +4588,8 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     for line in opening_lines(&dir) {
         let _ = writeln!(output, "{line}");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tell_ended_shares(&agent, &mut output).await;
     if !extras.from_setup {
         let _ = writeln!(output, "Type help for all the commands.");
     }
@@ -4641,6 +4698,10 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if let Some(fd) = extras.paste_terminal {
         terminal = terminal.with_paste_terminal(fd);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        terminal = terminal.with_sharing(dir.clone(), share_relay.0, &share_relay.1);
+    }
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
     }
@@ -4674,6 +4735,14 @@ enum PairStep {
         crate::pairfile::Kind,
         tokio::task::JoinHandle<(PasteTerminal, Result<Vec<u8>, Failure>)>,
     ),
+    /// `add invitations`: the block, read as the one above. It is secret, and never shown.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Invitations(
+        tokio::task::JoinHandle<(
+            PasteTerminal,
+            Result<crate::share::invitations::Batch, String>,
+        )>,
+    ),
     /// The typed answer to the code's question, which was written in full to the owner's
     /// terminal while it still marked pastes: only then is this step started. The terminal
     /// is put back when it ends.
@@ -4695,6 +4764,8 @@ impl<R, W> Drop for Terminal<R, W> {
         if let Some(step) = self.pairing.take() {
             let task_done = || match &step {
                 PairStep::Block(_, task) => task.is_finished(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                PairStep::Invitations(task) => task.is_finished(),
                 PairStep::Answer(_, _, task) => task.is_finished(),
             };
             let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -4756,6 +4827,17 @@ pub struct Terminal<R, W> {
     last_seen: std::collections::BTreeMap<ItemKey, u64>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
+    /// This inbox's folder and relay, for `share`; `None` refuses it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    share_from: Option<(PathBuf, crate::relay::Origin)>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    share_name: String,
+    /// `add invitations` waits for its result.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    adding: bool,
+    /// `share` under way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sharing: Option<Sharing>,
     /// The grant whose preview was asked for, until it is shown.
     previewing: Option<GrantSpec>,
     /// The owner's controlling terminal, read directly for a pasted block (`accept`,
@@ -4875,6 +4957,9 @@ enum Waiting {
         key: ItemKey,
         revision: u64,
     },
+    /// A question of `share` was asked: [`Terminal::sharing`] holds which.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share,
     /// `quit` while replies wait for review asked first: `y` closes the inbox, anything
     /// else stays.
     QuitConfirm,
@@ -4914,6 +4999,48 @@ pub struct RunCommand {
 }
 
 pub const RUN_COMMANDS: &[RunCommand] = &[
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "share",
+        args: &["<folder>"],
+        machine: false,
+        about: "let someone ask a project's text files",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "links",
+        args: &[],
+        machine: false,
+        about: "list what you share, with whom, until when",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "stop",
+        args: &["<project>", "[<person>]"],
+        machine: false,
+        about: "end one share, now",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "add invitations",
+        args: &[],
+        machine: false,
+        about: "take in your relay operator's invitations, for share",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "my name",
+        args: &["<name>"],
+        machine: false,
+        about: "the name people see in your next links",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "new link",
+        args: &["<project>", "[<person>]"],
+        machine: false,
+        about: "a new link; the old one stops working",
+    },
     RunCommand {
         name: "held",
         args: &[],
@@ -5175,6 +5302,111 @@ fn run_help() -> String {
     text
 }
 
+/// `share` under way in the window.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Sharing {
+    /// What is shared now was asked for, before the first question about this folder.
+    Begin(PathBuf),
+    /// The questions up to the yes.
+    Talk(Box<crate::share::talk::Talk>, ShareKnown),
+    /// The yes to exactly this copy is being recorded.
+    Commit { revision: String, digest: String },
+    /// It is shared; the example for the message is asked about.
+    Example(
+        Box<crate::share::message::Choosing>,
+        crate::share::acts::Row,
+        Box<crate::share::Link>,
+    ),
+    /// The message is ready; whether it may be shown is being asked.
+    Message(Box<Message>),
+}
+
+/// A message with its link, before it is shown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Message {
+    /// What is said above it.
+    before: String,
+    row: crate::share::acts::Row,
+    link: Box<crate::share::Link>,
+    example: Option<crate::share::message::Example>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Message {
+    fn of(row: crate::share::acts::Row, link: Box<crate::share::Link>) -> Message {
+        Message {
+            before: String::new(),
+            row,
+            link,
+            example: None,
+        }
+    }
+}
+
+/// The inbox as `share` found it when it began. The commit checks again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ShareKnown {
+    live: Vec<crate::share::acts::Row>,
+    contacts: Vec<String>,
+    folder: String,
+    guests: usize,
+    from: Option<String>,
+    /// The first part of the account's name.
+    account: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl crate::share::talk::Known for ShareKnown {
+    fn other_folder(&self, project: &str) -> Option<String> {
+        let same = |r: &&crate::share::acts::Row| {
+            crate::share::record::same_project(&r.project, project) && r.folder != self.folder
+        };
+        self.live.iter().find(same).map(|r| r.folder.clone())
+    }
+
+    fn invitations(&self) -> usize {
+        self.guests
+    }
+
+    fn from(&self) -> (String, bool) {
+        match &self.from {
+            Some(name) => (name.clone(), true),
+            None => (self.account.clone(), false),
+        }
+    }
+
+    fn whom(&self, project: &str, name: &str) -> crate::share::talk::Whom {
+        use crate::share::talk::Whom;
+        let same = |r: &&crate::share::acts::Row| {
+            crate::share::record::same_project(&r.project, project) && r.whom == name
+        };
+        if let Some(row) = self.live.iter().find(same) {
+            return Whom::Shared(row.until);
+        }
+        // Every contact there is today was paired by comparing codes.
+        if self.contacts.iter().any(|c| c == name) {
+            Whom::Coded
+        } else {
+            Whom::New
+        }
+    }
+}
+
+/// The folder as typed: `~/` is the home folder, and links on the way are followed once,
+/// here, so that one folder has one name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn share_folder(typed: &str) -> Result<PathBuf, String> {
+    let path = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(typed),
+    };
+    match path.canonicalize() {
+        Ok(folder) if folder.is_dir() => Ok(folder),
+        Ok(_) => Err("That is not a folder.".into()),
+        Err(_) => Err(format!("There is no folder {}", inert(typed))),
+    }
+}
+
 /// What a command does to a held reply.
 enum Change {
     Approve,
@@ -5274,6 +5506,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             shown: std::collections::BTreeMap::new(),
             last_seen: std::collections::BTreeMap::new(),
             waiting: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            share_from: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            share_name: String::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            adding: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            sharing: None,
             previewing: None,
             paste_terminal: None,
             pairing: None,
@@ -5401,6 +5641,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         .map(|acceptance| Command::Confirm(Box::new(acceptance), name.to_owned())),
                 };
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Some(Waiting::Share) => return self.share_answer(line),
             Some(Waiting::QuitConfirm) => {
                 return (line.trim() == "y").then_some(Command::Stop);
             }
@@ -5658,6 +5900,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 self.start_paste(kind);
                 None
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ["share" | "links" | "stop" | "new" | "add" | "my", ..] => {
+                self.share_command(line.trim(), &words)
             }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
@@ -6147,6 +6393,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
+    /// Lets `share` and its commands work: for the inbox in this folder, on this relay.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_sharing(
+        mut self,
+        inbox: PathBuf,
+        relay: crate::relay::Origin,
+        user_id: &str,
+    ) -> Self {
+        let name = user_id.trim_start_matches('@').split(':').next();
+        self.share_name = name.unwrap_or_default().to_owned();
+        self.share_from = Some((inbox, relay));
+        self
+    }
+
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
         // The owner's own terminal: the inbox shows its prompt there.
@@ -6521,6 +6781,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
         match self.pairing.take() {
             Some(PairStep::Block(_, task)) => drop(task.await),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Some(PairStep::Invitations(task)) => drop(task.await),
             Some(PairStep::Answer(_, _, task)) => drop(task.await),
             None => {}
         }
@@ -6771,9 +7033,362 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
+    /// What a share command did, in the words of [`crate::share::words`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn shared(&mut self, done: crate::share::acts::Done) {
+        use crate::share::acts::{Act, Done};
+        if matches!(done, Done::Told) {
+            // Nothing to say, and whatever is being asked goes on.
+            return;
+        }
+        self.adding = false;
+        // Ends the owner does not know of. They count as told only when they reached the
+        // terminal.
+        let ended: Vec<String> = match &done {
+            Done::List { ended, .. } => ended.iter().map(|r| r.revision.clone()).collect(),
+            Done::Altered { row, .. } => vec![row.revision.clone()],
+            _ => Vec::new(),
+        };
+        let told = Command::Share(Box::new(Act::Told(ended.clone())));
+        match (self.sharing.take(), done) {
+            (
+                Some(Sharing::Begin(folder)),
+                Done::List {
+                    live,
+                    unused,
+                    from,
+                    ended: over,
+                },
+            ) => {
+                // Said and saved before anything new: a new share for the same person takes
+                // the place of the ended one, and saving removes every copy no share needs,
+                // which one made for this share would be until its yes. Then it begins again.
+                if !over.is_empty() {
+                    if self.said(crate::share::words::ended_lines(&over).trim_end()) {
+                        self.sharing = Some(Sharing::Begin(folder));
+                        self.pending.push_back(told);
+                        self.pending.push_back(Command::Share(Box::new(Act::List)));
+                    }
+                    return;
+                }
+                let known = ShareKnown {
+                    live,
+                    guests: unused.0,
+                    from,
+                    account: self.share_name.clone(),
+                    contacts: self
+                        .contacts
+                        .iter()
+                        .filter_map(|p| p.name.clone())
+                        .collect(),
+                    folder: folder.to_string_lossy().into_owned(),
+                };
+                let Some((inbox, _)) = &self.share_from else {
+                    return;
+                };
+                let until = OffsetDateTime::now_utc()
+                    + time::Duration::days(crate::share::record::SHARE_DAYS);
+                let (talk, next) = crate::share::talk::Talk::start(&folder, inbox, until, &known);
+                if let Some(talk) = talk {
+                    self.sharing = Some(Sharing::Talk(Box::new(talk), known));
+                }
+                self.share_next(next);
+            }
+            (Some(Sharing::Commit { revision, digest }), Done::Link { row, link, .. }) => {
+                let opened = self.share_from.as_ref().and_then(|(inbox, _)| {
+                    crate::share::copy::open(inbox, &revision, &digest).ok()
+                });
+                let Some(snapshot) = opened else {
+                    let next = self.may_show(Message::of(row, link), true);
+                    self.pending.push_back(next);
+                    return;
+                };
+                self.say(format!(
+                    "Your yes is saved. The link for {} is ready.",
+                    row.whom
+                ));
+                let (choosing, text) = crate::share::message::Choosing::start(snapshot, &row.whom);
+                self.sharing = Some(Sharing::Example(Box::new(choosing), row, link));
+                self.share_ask(text, false);
+            }
+            (
+                _,
+                Done::Link {
+                    row,
+                    link,
+                    again,
+                    left,
+                },
+            ) => {
+                let before = crate::share::words::replaced(&row, again, left);
+                let message = Message {
+                    before,
+                    ..Message::of(row, link)
+                };
+                let next = self.may_show(message, false);
+                self.pending.push_back(next);
+            }
+            (Some(Sharing::Message(message)), Done::Ready) => {
+                let text = crate::share::message::message(&message.link, message.example.as_ref());
+                let text = crate::share::words::to_send(&message.row, &text);
+                self.say(message.before + text.as_str());
+            }
+            (_, done) => {
+                let shown = self.said(crate::share::words::done(&done));
+                if shown && !ended.is_empty() {
+                    self.pending.push_back(told);
+                }
+            }
+        }
+    }
+
+    /// Shows a question of `share`. `fresh`: it is a yes or no, so what was typed before
+    /// it was written in full is discarded and is no answer to it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share_ask(&mut self, text: String, fresh: bool) {
+        let shown = self.said(text.trim_end_matches([' ', '\n']));
+        if fresh && !self.paste_terminal.is_none_or(discarded_waiting_input) {
+            self.input_unusable = true;
+            self.sharing = None;
+            self.say("Nothing was done: this terminal's input could not be cleared.");
+            return;
+        }
+        if shown {
+            self.waiting = Some(Waiting::Share);
+        } else {
+            self.sharing = None;
+        }
+    }
+
+    /// Asks whether the message may be shown: the last thing before it is. `changed`: the
+    /// copy was found changed, so it may not, and the share ends.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn may_show(&mut self, message: Message, changed: bool) -> Command {
+        let act = crate::share::acts::Act::Ready {
+            revision: message.row.revision.clone(),
+            link: message.link.id().to_owned(),
+            changed,
+        };
+        self.sharing = Some(Sharing::Message(Box::new(message)));
+        Command::Share(Box::new(act))
+    }
+
+    /// What comes after an answer of the first part; a yes becomes the command.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share_next(&mut self, next: crate::share::talk::Next) -> Option<Command> {
+        use crate::share::talk::Next;
+        match next {
+            Next::Ask(text) => self.share_ask(text, false),
+            Next::Confirm(text) => self.share_ask(text, true),
+            Next::Over(text) => {
+                self.sharing = None;
+                self.say(text);
+            }
+            Next::Agreed(agreed) => {
+                let (_, relay) = self.share_from.clone()?;
+                self.sharing = Some(Sharing::Commit {
+                    revision: agreed.revision.clone(),
+                    digest: agreed.digest.clone(),
+                });
+                return Some(Command::Share(Box::new(crate::share::acts::Act::Share {
+                    agreed,
+                    bound: None,
+                    relay,
+                })));
+            }
+        }
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share_answer(&mut self, line: &str) -> Option<Command> {
+        use crate::share::message::Next;
+        match self.sharing.take() {
+            Some(Sharing::Talk(mut talk, known)) => {
+                let next = talk.answer(line, &known);
+                self.sharing = Some(Sharing::Talk(talk, known));
+                return self.share_next(next);
+            }
+            Some(Sharing::Example(mut choosing, row, link)) => {
+                let (text, fresh) = match choosing.answer(line) {
+                    Next::Done(example) => {
+                        let message = Message {
+                            example,
+                            ..Message::of(row, link)
+                        };
+                        return Some(self.may_show(message, false));
+                    }
+                    Next::Changed => {
+                        return Some(self.may_show(Message::of(row, link), true));
+                    }
+                    Next::Ask(text) => (text, false),
+                    Next::Confirm(text) => (text, true),
+                };
+                self.sharing = Some(Sharing::Example(choosing, row, link));
+                self.share_ask(text, fresh);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// `add invitations`: asks for the block and starts reading it from the terminal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ask_invitations(&mut self, relay: &crate::relay::Origin) {
+        let Some(fd) = self.paste_terminal else {
+            self.say("add invitations needs this inbox's own terminal. Nothing was added.");
+            return;
+        };
+        let mut terminal = match PasteTerminal::open(Some(fd)) {
+            Ok(terminal) => terminal,
+            Err(Failure(why, ..)) => {
+                self.say(format!("{why}.\nNothing was added."));
+                return;
+            }
+        };
+        if !self.said(crate::share::invitations::ask(relay)) {
+            return;
+        }
+        self.pairing_cancel = terminal.canceller();
+        let task = tokio::task::spawn_blocking(move || {
+            let read = terminal.framed(true, crate::share::invitations::Batch::read);
+            (terminal, read)
+        });
+        self.pairing = Some(PairStep::Invitations(task));
+    }
+
+    /// Waits for that block, or for the session's stop.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn invitations_read(&mut self) -> Option<Command> {
+        let Some(PairStep::Invitations(task)) = &mut self.pairing else {
+            return None;
+        };
+        let stop = &mut self.stop;
+        let read = tokio::select! {
+            biased;
+            _ = async {
+                match stop.as_mut() {
+                    Some(stop) => { let _ = stop.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => None,
+            read = task => Some(read),
+        };
+        let Some(read) = read else {
+            self.stop = None;
+            self.end_pairing().await;
+            return Some(Command::Stop);
+        };
+        self.pairing = None;
+        self.pairing_cancel = None;
+        // The terminal goes back to typing before anything is said.
+        let read = read.map(|(terminal, read)| {
+            drop(terminal);
+            read
+        });
+        let (_, relay) = self.share_from.clone()?;
+        let batch = match read {
+            Ok(Ok(batch)) => batch,
+            Ok(Err(why)) if why == NOTHING_PASTED => {
+                self.say("Nothing was added.");
+                return None;
+            }
+            Ok(Err(why)) if why == TYPED_BLOCK => {
+                self.say(format!("Nothing was added.\n{TYPED_BLOCK_LINES}"));
+                return None;
+            }
+            // Never why, in detail: that could repeat a part of a secret.
+            _ => {
+                self.say(crate::share::invitations::NOT_WHOLE);
+                return None;
+            }
+        };
+        match batch.for_relay(&relay, OffsetDateTime::now_utc()) {
+            Ok((invites, until)) => {
+                self.adding = true;
+                Some(Command::Share(Box::new(
+                    crate::share::acts::Act::AddGuests { invites, until },
+                )))
+            }
+            Err(why) => {
+                self.say(why);
+                None
+            }
+        }
+    }
+
+    /// `share`, `links`, `stop` and `new link`, as typed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share_command(&mut self, line: &str, words: &[&str]) -> Option<Command> {
+        use crate::share::acts::Act;
+        let owned = |w: &&str| (*w).to_owned();
+        let Some((_, relay)) = self.share_from.clone() else {
+            self.say("This inbox can't share from here. Nothing was done.");
+            return None;
+        };
+        let act = match words {
+            // The folder is the rest of the line: its name may have spaces.
+            ["share", _, ..] => match share_folder(line["share".len()..].trim()) {
+                Ok(folder) => {
+                    self.sharing = Some(Sharing::Begin(folder));
+                    Act::List
+                }
+                Err(why) => {
+                    self.say(format!("{why}\nNothing was shared."));
+                    return None;
+                }
+            },
+            ["links"] => Act::List,
+            ["add", "invitations"] => {
+                self.ask_invitations(&relay);
+                return None;
+            }
+            ["add", ..] => {
+                self.say("To add invitations from your relay's operator:  add invitations");
+                return None;
+            }
+            // The rest of the line: a name may have spaces.
+            ["my", "name", _, ..] => {
+                let name = line["my".len()..].trim_start()["name".len()..].trim();
+                Act::Name(name.to_owned())
+            }
+            ["my", ..] => {
+                self.say("To change the name in your next links:  my name <name>");
+                return None;
+            }
+            ["stop", project, whom @ ..] if whom.len() <= 1 => Act::Stop {
+                project: owned(project),
+                whom: whom.first().map(owned),
+            },
+            ["new", "link", project, whom @ ..] if whom.len() <= 1 => Act::NewLink {
+                project: owned(project),
+                whom: whom.first().map(owned),
+                relay,
+            },
+            ["share"] => {
+                self.say("Name the project's folder, for example:  share ~/work/payments-api");
+                return None;
+            }
+            ["stop", ..] => {
+                self.say(
+                    "To end one share:    stop <project>, or  stop <project> <person>\n\
+                     To stop your inbox:  quit\nNothing was ended.",
+                );
+                return None;
+            }
+            _ => {
+                self.say("For a new link:  new link <project>, or  new link <project> <person>");
+                return None;
+            }
+        };
+        Some(Command::Share(Box::new(act)))
+    }
+
     /// The answer to a command, written where `writing_to_machine` says.
     fn answer_now(&mut self, outcome: Outcome) {
         match outcome {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Outcome::Share(done) => self.shared(*done),
             Outcome::Invited(invite) => {
                 let bytes = crate::pairfile::to_file(&*invite);
                 let bytes = crate::pairfile::significant(&bytes);
@@ -7096,6 +7711,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Outcome::Done => self.say("Done."),
             Outcome::Failed(why) => {
                 self.previewing = None;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    self.sharing = None;
+                    if std::mem::take(&mut self.adding) {
+                        self.say(crate::share::words::NOT_CONFIRMED);
+                        return;
+                    }
+                }
                 self.quitting = false;
                 self.quiet_done = false;
                 self.asking = None;
@@ -7462,6 +8085,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             if self.input_unusable {
                 return None;
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if matches!(self.pairing, Some(PairStep::Invitations(_))) {
+                if let Some(command) = self.invitations_read().await {
+                    return Some(command);
+                }
+                continue;
+            }
             // accept or confirm under way: nothing else reads the terminal until its step
             // ends. A stop still ends the session.
             if self.pairing.is_some() {
@@ -7470,6 +8100,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 let wait = async {
                     match step {
                         PairStep::Block(_, task) => Ok(task.await),
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        PairStep::Invitations(_) => unreachable!("read above"),
                         PairStep::Answer(_, _, task) => Err(task.await),
                     }
                 };
@@ -13145,6 +13777,270 @@ mod tests {
             }
         }
         assert!(USAGE.contains("--help --json"));
+    }
+
+    /// `share` from the first word to the message: what is typed, what the loop is asked, and
+    /// what is on the screen. The loop is played with the real acts on a record in memory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn share_session(
+        name: &str,
+        input: &str,
+        shares: &mut crate::share::record::Shares,
+    ) -> String {
+        share_session_with(name, input, shares, |_, _, _| {}).await
+    }
+
+    /// The same; `before` is called with each command before it is done, and with the
+    /// inbox's folder and what is on the screen by then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn share_session_with(
+        name: &str,
+        input: &str,
+        shares: &mut crate::share::record::Shares,
+        mut before: impl FnMut(&crate::share::acts::Act, &Path, &str),
+    ) -> String {
+        use crate::share::{acts, copy};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("window-{name}-{}", std::process::id()));
+        let (folder, inbox) = (root.join("payments-api"), root.join("inbox"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(folder.join("README.md"), "Amounts are in cents.\n").unwrap();
+        let input = input.replace("FOLDER", folder.to_str().unwrap());
+        let relay = crate::relay::Origin::parse("https://relay.example.org").unwrap();
+        let mut t = terminal(Box::leak(input.into_boxed_str())).with_sharing(
+            inbox.clone(),
+            relay,
+            "@sam:relay.example.org",
+        );
+        t.contacts = vec![crate::owner::Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("coded".into()),
+            user_id: "@synthetic:relay.example.org".into(),
+            state: "active",
+            paired_on: None,
+        }];
+        let key = "A".repeat(43);
+        let me = acts::Me {
+            inbox: &inbox,
+            user: "@sam:relay.example.org",
+            device: "SYNTHETICDEV",
+            key: &key,
+            master: &key,
+            from: "sam",
+        };
+        while let Some(command) = t.next().await {
+            let Command::Share(act) = command else {
+                panic!("another command");
+            };
+            before(&act, &inbox, std::str::from_utf8(&t.out).unwrap());
+            let done = acts::act(shares, &me, *act, OffsetDateTime::now_utc());
+            shares.tidy(&inbox).unwrap();
+            t.answer(Outcome::Share(Box::new(done)));
+        }
+        let text = String::from_utf8(t.out.clone()).unwrap();
+        for line in text.lines() {
+            // Only a path, a link or an address may be wider.
+            let free = ["target/tmp", "AIP1-LINK-", "https://"];
+            if !free.iter().any(|f| line.contains(f)) {
+                within_80(line.to_owned());
+            }
+        }
+        drop(t);
+        copy::sweep(&inbox, &[]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        text
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn shares_with_guests(n: usize) -> crate::share::record::Shares {
+        let names: Vec<String> = (0..n).map(|i| format!("synthetic-{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut shares = crate::share::record::Shares::default();
+        let until = OffsetDateTime::now_utc() + time::Duration::days(20);
+        shares
+            .add_guests(&names, until, OffsetDateTime::now_utc())
+            .unwrap();
+        shares
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn share_goes_from_the_folder_to_the_message() {
+        let mut shares = shares_with_guests(2);
+        // Then a new link: another one, in a message without an example. Then the end.
+        let typed = "share FOLDER\n1\nana\nSam R\ny\nWhich amounts?\n1\ny\nlinks\n\
+                     new link payments-api\nstop payments-api\n";
+        let mut first = String::new();
+        let text = share_session_with("whole", typed, &mut shares, |act, _, screen| {
+            if matches!(act, crate::share::acts::Act::NewLink { .. }) {
+                first = screen.to_owned();
+            }
+        });
+        let text = text.await;
+        for part in [
+            "What may they ask about?",
+            "Who is it for?",
+            "Share it? [y = yes / Return = no]",
+            "Your yes is saved. The link for ana is ready.",
+            "Include this example",
+            "Paste this to ana, privately:",
+            "  > Amounts are in cents.",
+            "link not used yet",
+            "1 unused invitation in this inbox.",
+        ] {
+            assert!(first.contains(part), "{part}: {text}");
+        }
+        // Each link is on the screen in its message, and only there.
+        let links = |text: &str| -> Vec<String> {
+            let of = text.lines().filter(|l| l.contains("AIP1-LINK-"));
+            of.map(|l| l.trim().to_owned()).collect()
+        };
+        let (old, all) = (links(&first), links(&text));
+        assert_eq!((old.len(), all.len()), (1, 2), "{text}");
+        assert!(old[0] == all[0] && all[0] != all[1], "{text}");
+        for link in &all {
+            let link = crate::share::Link::read(link, false).unwrap();
+            assert_eq!(link.from(), "Sam R");
+        }
+        let second = &text[first.len()..];
+        assert!(
+            second.contains("The old link for ana no longer works.") && !second.contains("cents"),
+            "{text}"
+        );
+        assert!(shares.all()[0].ended().is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn share_without_a_yes_shares_nothing() {
+        for (typed, says) in [
+            ("share FOLDER\n1\nana\n\n\n", "Nothing was shared."),
+            ("share FOLDER\n1\nana\n\n", "Share it?"),
+            ("share FOLDER\n1\ncoded\n", "No share was created."),
+            ("share FOLDER/README.md\n", "That is not a folder."),
+            ("share /synthetic/none\n", "There is no folder"),
+            ("share\n", "Name the project's folder"),
+            ("stop\n", "To stop your inbox:  quit"),
+            ("stop a b c\n", "Nothing was ended."),
+            ("new\n", "For a new link:"),
+            ("links\n", "You share nothing now."),
+        ] {
+            let mut shares = shares_with_guests(1);
+            let before = shares.clone();
+            let text = share_session("none", typed, &mut shares).await;
+            assert!(text.contains(says), "{says}: {text}");
+            assert!(!text.contains("AIP1-LINK-") && shares == before, "{typed}");
+        }
+        // A yes without an invitation left is said, and nothing is shared.
+        let mut shares = shares_with_guests(0);
+        let text = share_session("no-guest", "share FOLDER\n1\nana\n", &mut shares).await;
+        assert!(text.contains("needs an invitation to your relay"), "{text}");
+        assert!(shares.all().is_empty());
+    }
+
+    /// Replaces the text of every copy in this inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn alter_copies(inbox: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for copy in std::fs::read_dir(inbox.join(crate::share::copy::SHARES)).unwrap() {
+            let file = copy.unwrap().path().join("files/README.md");
+            let mode = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&file, mode).unwrap();
+            std::fs::write(&file, "Another synthetic text.\n").unwrap();
+        }
+    }
+
+    /// A copy that changed after the yes: whenever it is found, no link and no example is
+    /// shown, the share ends, and the owner is told why, once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_changed_copy_shows_no_link_and_is_said_once() {
+        use crate::share::{acts::Act, record::End};
+        // When the message is about to be shown, after the example was agreed to; and when
+        // a new link is asked for.
+        for (name, typed, made) in [
+            (
+                "changed-late",
+                "share FOLDER\n1\nana\nsam\ny\nWhich amounts?\n1\ny\nlinks\n",
+                true,
+            ),
+            (
+                "changed-new",
+                "share FOLDER\n1\nana\nsam\ny\n\nnew link payments-api\nlinks\n",
+                false,
+            ),
+        ] {
+            let mut shares = shares_with_guests(2);
+            let mut once = false;
+            let text = share_session_with(name, typed, &mut shares, |act, inbox, _| {
+                let now = match act {
+                    Act::Ready { .. } => made,
+                    Act::NewLink { .. } => !made,
+                    _ => false,
+                };
+                if now && !std::mem::replace(&mut once, true) {
+                    alter_copies(inbox);
+                }
+            });
+            let text = text.await;
+            let warning = "was changed on this computer after your yes.";
+            assert_eq!(text.matches(warning).count(), 1, "{text}");
+            assert_eq!(text.matches("has ended").count(), 1, "{text}");
+            assert_eq!(text.matches("AIP1-LINK-").count(), usize::from(!made));
+            assert!(!text.contains("  > "), "{text}");
+            assert_eq!(shares.all()[0].ended(), Some(End::Altered));
+            assert_eq!(shares.untold().count(), 0);
+            // The new link that was refused used no invitation.
+            assert_eq!(shares.guests_left(OffsetDateTime::now_utc()).0, 1);
+        }
+    }
+
+    /// The share ended while the example was being chosen: there is no message.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_link_that_is_over_by_then_is_not_shown() {
+        let mut shares = shares_with_guests(1);
+        let typed = "share FOLDER\n1\nana\nsam\ny\n";
+        let text = share_session("over-1", typed, &mut shares).await;
+        assert!(text.contains("is ready.") && !text.contains("AIP1-LINK-"));
+        let row = crate::share::acts::Row::of(&shares.all()[0]);
+        let link = Box::new(shares.all()[0].link().unwrap().clone());
+        shares.stop("payments-api", "ana").unwrap();
+        let mut t = terminal("");
+        let Command::Share(act) = t.may_show(Message::of(row, link), false) else {
+            panic!("another command");
+        };
+        let key = "A".repeat(43);
+        let me = crate::share::acts::Me {
+            inbox: Path::new("/synthetic"),
+            user: "@sam:relay.example.org",
+            device: "SYNTHETICDEV",
+            key: &key,
+            master: &key,
+            from: "sam",
+        };
+        let done = crate::share::acts::act(&mut shares, &me, *act, OffsetDateTime::now_utc());
+        t.answer(Outcome::Share(Box::new(done)));
+        let text = String::from_utf8(t.out.clone()).unwrap();
+        assert!(text.contains("no message to send"), "{text}");
+        assert!(!text.contains("AIP1-LINK-"), "{text}");
+    }
+
+    /// A share that ended by itself is said once, when the owner looks.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn an_ended_share_is_said_once() {
+        let mut shares = shares_with_guests(1);
+        share_session("ends", "share FOLDER\n1\nana\n\ny\n\n", &mut shares).await;
+        shares.expire(OffsetDateTime::now_utc() + time::Duration::days(40));
+        let text = share_session("ended", "links\nlinks\n", &mut shares).await;
+        assert_eq!(
+            text.matches("payments-api for ana has ended").count(),
+            1,
+            "{text}"
+        );
     }
 
     /// Every command in run's table is reached by the owner's parser, and no other word

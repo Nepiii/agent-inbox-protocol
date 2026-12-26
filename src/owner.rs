@@ -115,6 +115,15 @@ pub trait Channel: Outbox {
     fn joined(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Shares, ends or lists (Decision 017). Local: nothing is sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share(
+        &mut self,
+        _act: crate::share::acts::Act,
+        _now: OffsetDateTime,
+    ) -> impl Future<Output = Result<crate::share::acts::Done, String>> {
+        async { Err("this inbox cannot share".to_owned()) }
+    }
     /// Gives a pairing the owner's own name for its contact (Decision 015, 3): local, never
     /// sent.
     fn name_pairing(&mut self, _pairing_id: &str, _name: &str) -> Result<(), String> {
@@ -341,6 +350,9 @@ pub enum Command {
         pairing_id: String,
         name: String,
     },
+    /// Shares, ends or lists shares (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share(Box<crate::share::acts::Act>),
     /// Adds a fact (its ID is chosen when it is written), written first, then used.
     AddFact(Box<crate::inbox::Fact>),
     /// Writes a rule in place of any for the same pairing, type and project, then uses it.
@@ -432,6 +444,10 @@ pub enum Outcome {
     /// The pairing ID, the name it was given (`None` if naming it failed after the
     /// pairing was made) and the acceptance to pass back.
     Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
+    /// What a share command did; if it is not [`crate::share::acts::Done::Refused`], it is
+    /// committed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share(Box<crate::share::acts::Done>),
     /// The pairing ID and the name it was given.
     Confirmed(String, Option<String>),
     /// A fact was written and is used from now on: its project, and whether any contact
@@ -2011,6 +2027,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(why) => Outcome::Failed(why),
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Share(act) => match self.channel.share(*act, now).await {
+                Ok(done) => Outcome::Share(Box::new(done)),
+                Err(e) => Outcome::Failed(e),
+            },
             Command::Rename { pairing_id, name } => {
                 match self.channel.name_pairing(&pairing_id, &name) {
                     Ok(()) => Outcome::Done,
