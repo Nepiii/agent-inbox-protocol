@@ -45,7 +45,7 @@ clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the 
 | `open` | The explicit, separate step that lets any address reach the relay. It asks for the name, typed back. |
 | `restrict --allow-from <address>…` | Back to restricted, at once. |
 | `invite [--days <n>]` | One single-use invitation (a registration token), valid 7 days unless said otherwise. |
-| `invite --batch <n> [--days <n>]` | 2 to 20 single-use invitations in one block, valid 30 days unless said otherwise, for one person who shares projects (Decision 017): they paste it in their inbox with `add invitations`. It asks before it starts. |
+| `invite --batch <n> [--days <n>]` | **Coming in 0.3, not in 0.2.x.** 2 to 20 single-use invitations in one block, valid 30 days unless said otherwise, for one person who shares projects (Decision 017): they paste it in their inbox with `add invitations`. It asks before it starts. |
 | `invites`, `uninvite <handle>` | Lists invitations by a short handle (never the token), with their uses and expiry; or revokes one by its handle. |
 | `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
 | `stop`, `start` | The emergency stop, which lasts until `start`; and `start`. |
@@ -177,13 +177,13 @@ panics is ended and a fresh one started after a longer wait, up to five times; a
 ever retried. Every failed attempt ends its console and everything it started.
 
 `invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
-seconds each; `invite --batch` for longer (20 invitations took 38 seconds on a test relay).
+seconds each; `invite --batch`, coming in 0.3, for longer (20 invitations took 38 seconds on a test relay).
 
 ## Invitations and accounts
 
 - `invite` prints the token once, to the terminal only (refused if standard output is not a
   terminal), never in a log, a file or a command line.
-- `invite --batch` prints its block under the same rules. The block names the relay, the first
+- `invite --batch` (coming in 0.3, not in 0.2.x) prints its block under the same rules. The block names the relay, the first
   end the relay gave and the tokens. It is all or nothing. The relay's list must be understood
   in full, with as many tokens as it says, before anything is made and again afterwards. If the
   relay made fewer than were asked for, those it named as made are revoked, no earlier one is
