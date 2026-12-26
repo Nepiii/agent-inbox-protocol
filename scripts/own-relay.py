@@ -5,7 +5,7 @@ Run on a fresh Debian 12 server, as root, from a clone of the project:
 
   sudo python3 -I scripts/own-relay.py install <name> --ssh-from <addr>... --allow-from <addr>...
   sudo python3 -I scripts/own-relay.py open | restrict --allow-from <addr>...
-  sudo python3 -I scripts/own-relay.py invite [--days N] | invites | uninvite <handle>
+  sudo python3 -I scripts/own-relay.py invite [--batch N] [--days N] | invites | uninvite <handle>
   sudo python3 -I scripts/own-relay.py accounts | disable <account>
   sudo python3 -I scripts/own-relay.py stop | start | rollback | status | teardown
 
@@ -15,6 +15,7 @@ tag v2.1.0). Nothing here reads or changes anything at the server's provider.
 from __future__ import annotations
 
 import argparse
+import base64
 import calendar
 import errno
 import fcntl
@@ -1665,6 +1666,103 @@ def cmd_invite(host: Host, days: int) -> None:
     say("give it to one person privately, as you would a password. It is not shown again.")
 
 
+MOST_IN_BATCH = 20  # each is a console command of its own, and the relay is stopped meanwhile
+NONE_MADE = "No invitation was made."
+SOME_MADE = ("Some invitations may have been made. No block is shown. See them:\n"
+             "  sudo python3 -I scripts/own-relay.py invites\nand cancel those that are not wanted.")
+
+
+def when(expires: str) -> time.struct_time:
+    return time.strptime(expires, "%Y-%m-%d %H:%M:%S")  # UTC, as the relay prints it
+
+
+def day(at_: time.struct_time) -> str:
+    months = ("January", "February", "March", "April", "May", "June", "July", "August",
+              "September", "October", "November", "December")
+    return f"{at_.tm_mday} {months[at_.tm_mon - 1]}"
+
+
+def invitation_block(name: str, entries: list[dict]) -> str:
+    """The block an owner pastes in their inbox (Decision 017). Its members stand in this order,
+    without spaces: the inbox refuses anything else. Its end is the first one the relay gave."""
+    until = time.strftime("%Y-%m-%dT%H:%M:%SZ", min(when(e["expires"]) for e in entries))
+    text = json.dumps({"v": 1, "relay": f"https://{name}", "until": until,
+                       "invites": [e["token"] for e in entries]}, separators=(",", ":"))
+    body = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "\n".join(["AIP1-INVITATIONS", *lines, "AIP1-END"])
+
+
+def issue_batch(op: AdminOp, count: int, days: int) -> list[dict]:
+    """Exactly `count` new invitations, or none: a short batch is cancelled in the same stop."""
+    # The list before and after says what is new, whatever the answers in between looked like.
+    out = op.console(["token list", *[f"token issue --once --max-age {days}d"] * count, "token list"])
+    old = {e["token"] for e in parse_tokens(out[0])}
+    entries = parse_tokens(out[-1])
+    new = [e for e in entries if e["token"] not in old]
+    said = [ISSUED_RE.search(re.sub(r"\s*\n\s*", " ", o)) for o in out[1:-1]]
+    whole = (len(new) == count and {m and m.group(1) for m in said} == {e["token"] for e in new}
+             and all(e["max"] == 1 and usable(e) for e in new))
+    if not whole and new:
+        out = op.console([*[f"token revoke {e['token']}" for e in new], "token list"])
+        entries = parse_tokens(out[-1])
+    record_invites(entries)
+    set_registration(any(usable(e) for e in entries))
+    op.commit()
+    if whole:
+        return new
+    left = {e["token"] for e in new} & {e["token"] for e in entries}
+    unseen = any(m and m.group(1) not in {e["token"] for e in new} for m in said)
+    raise Stop(SOME_MADE if left or unseen else NONE_MADE)
+
+
+def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
+    if not (sys.stdout.isatty() and sys.stdin.isatty()):
+        raise Stop("invite shows the block once, on a terminal only: run it at a terminal")
+    if not 2 <= count <= MOST_IN_BATCH:
+        raise Stop(f"--batch is 2 to {MOST_IN_BATCH}")
+    if not 1 <= days <= 30:
+        raise Stop("--days is 1 to 30")
+    name = name_of()
+    print(f"This makes {count} invitations for new accounts on {name}.\n"
+          "The relay stops while they are made, usually for less than a minute.", flush=True)
+    try:
+        yes = confirm(f"Each works once, until {day(time.gmtime(time.time() + days * 86400))}. "
+                      "Go on? [y = yes / Return = no] ")
+    except EOFError:
+        yes = ""
+    if yes.strip().lower() not in ("y", "yes"):
+        print(NONE_MADE, flush=True)
+        return
+    begun = False
+    try:
+        with AdminOp(host) as op:
+            begun = True
+            new = issue_batch(op, count, days)
+        if not stopped():  # stopped by the operator before: it stays so
+            if backend_registration() != "on":
+                raise Stop("registration did not turn on: check status")
+            print("The relay is running again.", flush=True)
+    except (Stop, OSError) as exc:
+        if begun and str(exc) not in (SOME_MADE, NONE_MADE):
+            raise Stop(f"{exc}\n{SOME_MADE}") from None
+        raise
+    print(f"""
+{count} invitations, in one block. It is shown only once.
+Whoever has it can make up to {count} accounts on this relay. Send it privately
+to the one person who will share projects, never to a group or an agent.
+If that is you, copy it into your own inbox.
+
+{invitation_block(name, new)}
+
+Copy all of it, from AIP1-INVITATIONS to AIP1-END.
+In Agent Inbox, type:  add invitations   and paste it there.
+When it says "Saved in your inbox", clear this screen and your clipboard.
+
+To see which are unused:  sudo python3 -I scripts/own-relay.py invites
+To cancel one:            sudo python3 -I scripts/own-relay.py uninvite <handle>""", flush=True)
+
+
 def cmd_invites(host: Host) -> None:
     with AdminOp(host) as op:
         entries = parse_tokens(op.console(["token list"])[0])
@@ -1854,7 +1952,8 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("restrict")
     r.add_argument("--allow-from", nargs="+", required=True)
     v = sub.add_parser("invite")
-    v.add_argument("--days", type=int, default=7)
+    v.add_argument("--days", type=int)
+    v.add_argument("--batch", type=int, metavar="N")
     sub.add_parser("invites")
     u = sub.add_parser("uninvite")
     u.add_argument("handle")
@@ -1877,7 +1976,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "restrict":
             cmd_restrict(host, args.allow_from)
         elif args.cmd == "invite":
-            cmd_invite(host, args.days)
+            if args.batch is None:
+                cmd_invite(host, 7 if args.days is None else args.days)
+            else:
+                cmd_invite_batch(host, args.batch, 30 if args.days is None else args.days)
         elif args.cmd == "invites":
             cmd_invites(host)
         elif args.cmd == "uninvite":

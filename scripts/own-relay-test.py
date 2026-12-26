@@ -7,9 +7,12 @@ console, and the front's access rules are also run for real, on loopback and thr
 What only a real server shows (the certificate, the firewall, reboots, systemd) is the
 rehearsal's: Decision 008, "What must be shown before it is published".
 """
+import base64
+import contextlib
 import http.client
 import http.server
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -987,6 +990,100 @@ class Faults(unittest.TestCase):
         self.assertFalse(r.at(f"{r.ETC}/Caddyfile").exists(), "its own file went")
         self.assertFalse(r.at(r.DATA).exists(), "the service-written data folder went whole")
 
+    def batch(self, count, answers=("y",), fail=(), revoke=True, forget=(), old=(), broken=False):
+        """Runs `invite --batch` against a console that keeps its own list of tokens."""
+        relay = {t: "2099-01-03 00:00:00" for t in old}
+        ran, issued = [], []
+
+        def console(op, commands):
+            if broken:
+                raise r.Stop("the relay's console did not answer")
+            out = []
+            for c in commands:
+                ran.append(c)
+                if c.startswith("token issue"):
+                    n = len(issued)
+                    issued.append(f"synthetic{n}")
+                    if n in fail:
+                        out.append("an error")
+                        continue
+                    end = f"2099-01-02 00:00:{59 - n:02}"
+                    if n not in forget:
+                        relay[issued[n]] = end
+                    out.append(f"New registration token issued: {issued[n]} - Token used 0 times. "
+                               f"Expires after 1 uses or in 29 days ({end}).")
+                elif c.startswith("token revoke"):
+                    if revoke:
+                        del relay[c.split()[-1]]
+                    out.append("revoked successfully")
+                else:
+                    out.append("\n".join(f"• {t} --- Token used 0 times. Expires after 1 uses or in "
+                                         f"29 days ({e})." for t, e in relay.items()))
+            return out
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        for owner, name, fn in [(r.AdminOp, "console", console), (r, "stop_services", lambda *a: None),
+                                (r, "stop_stray_consoles", lambda h: None),
+                                (r, "commit_and_start", lambda h: r.marker(r.MARK_INCOMPLETE, False)),
+                                (r, "backend_registration", lambda: "on")]:
+            self.addCleanup(setattr, owner, name, getattr(owner, name))
+            setattr(owner, name, fn)
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        shown, asked, typed, stop = Terminal(), [], iter(answers), None
+        self.addCleanup(setattr, sys, "stdin", sys.stdin)
+        sys.stdin = Terminal()
+        with contextlib.redirect_stdout(shown):
+            try:
+                r.cmd_invite_batch(FakeHost(), count, 30, lambda q: asked.append(q) or next(typed))
+            except r.Stop as exc:
+                stop = str(exc)
+        return shown.getvalue(), stop, relay, ran
+
+    def test_a_batch_is_one_block_with_the_first_end_the_relay_gave(self):
+        shown, stop, relay, _ = self.batch(3, old=("earlier",))
+        self.assertIsNone(stop)
+        lines = shown.splitlines()
+        block = lines[lines.index("AIP1-INVITATIONS") + 1:lines.index("AIP1-END")]
+        body = "".join(block)
+        self.assertEqual(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode(),
+                         '{"v":1,"relay":"https://relay.example.org","until":"2099-01-02T00:00:57Z",'
+                         '"invites":["synthetic0","synthetic1","synthetic2"]}')
+        self.assertTrue(all(len(line) <= 80 for line in lines), "it fits a window of 80 columns")
+        self.assertNotIn("synthetic", shown, "no invitation is shown outside the block")
+        self.assertNotIn("synthetic", r.at(r.INVITES).read_text(), "only handles are kept")
+        self.assertEqual(len(relay), 4)
+        self.assertLess(shown.index("The relay is running again."), shown.index("AIP1-INVITATIONS"))
+        r.marker(r.MARK_STOPPED, True)
+        self.assertNotIn("running again", self.batch(3)[0], "it was stopped, and stays so")
+
+    def test_a_short_batch_is_cancelled_and_never_shown(self):
+        for case in ({"fail": (1,)}, {"fail": (0, 1, 2)}):
+            with self.subTest(case):
+                shown, stop, relay, _ = self.batch(3, old=("earlier",), **case)
+                self.assertEqual((stop, list(relay)), (r.NONE_MADE, ["earlier"]))
+                self.assertNotIn("AIP1", shown)
+        # Not sure that none is left: said, and still no block.
+        for case in ({"fail": (1,), "revoke": False}, {"forget": (1,)}, {"broken": True}):
+            with self.subTest(case):
+                shown, stop, _, _ = self.batch(3, **case)
+                self.assertIn(r.SOME_MADE, stop)
+                self.assertNotIn("synthetic", shown + stop)
+                self.assertNotIn("AIP1", shown)
+                r.marker(r.MARK_INCOMPLETE, False)
+
+    def test_a_batch_makes_nothing_without_a_yes_or_a_terminal(self):
+        for answer in ("", "n", "10"):
+            shown, stop, _, ran = self.batch(3, answers=(answer,))
+            self.assertEqual((stop, ran), (None, []))
+            self.assertTrue(shown.endswith(r.NONE_MADE + "\n"))
+        for count in (0, 1, r.MOST_IN_BATCH + 1):
+            _, stop, _, ran = self.batch(count)
+            self.assertEqual((stop, ran), (f"--batch is 2 to {r.MOST_IN_BATCH}", []))
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(r.Stop):
+            r.cmd_invite_batch(FakeHost(), 3, 30, lambda q: self.fail("asked without a terminal"))
+
     def test_teardown_needs_the_name(self):
         r.Manifest().own("paths", f"{r.ETC}/x")
         r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
@@ -1023,6 +1120,26 @@ class RealRelay(unittest.TestCase):
         self.assertIn("revoked successfully", c.command(f"token revoke {token}"))
         self.assertEqual(r.parse_tokens(c.command("token list")), [])
         self.assertEqual(c.shutdown(), 0)
+
+    def test_the_relay_makes_a_whole_batch_in_one_stop(self):
+        class Op:
+            def console(op, commands):
+                c = r.Console(str(self.conf), as_user=None, binary=TUWUNEL)
+                try:
+                    out = [c.command(line) for line in commands]
+                    self.assertEqual(c.shutdown(), 0)
+                finally:
+                    c.kill()
+                return out
+
+            def commit(op):
+                pass
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        begun = time.time()
+        new = r.issue_batch(Op(), r.MOST_IN_BATCH, 30)
+        print(f"{r.MOST_IN_BATCH} invitations: the relay is stopped for {time.time() - begun:.0f} s", file=sys.stderr)
+        self.assertEqual(len({e["token"] for e in new}), r.MOST_IN_BATCH)
+        self.assertTrue(r.invitation_block("relay.example.org", new).startswith("AIP1-INVITATIONS\n"))
 
 
 class _Echo(http.server.BaseHTTPRequestHandler):
