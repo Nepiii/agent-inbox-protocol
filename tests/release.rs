@@ -898,6 +898,35 @@ async fn a_declined_reply_is_refused() {
     assert_eq!(owner.desk.held().count(), 0);
 }
 
+/// v0.2.1: a decline while the transport cannot take the refusal is still the owner's
+/// recorded refusal (`Released::Refused`), with nothing handed over yet: the owner's lines
+/// for it must say only that it is recorded and what it says if it arrives.
+#[tokio::test]
+async fn a_decline_is_refused_locally_while_the_transport_is_down() {
+    let mut owner = Owner::new("declined-down");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    owner.outbox.fail = true;
+    let world = World {
+        time: now(),
+        rules: &owner.rules,
+        facts: &owner.facts,
+    };
+    let released = owner
+        .desk
+        .decline(&key("req-b1"), review.revision, &world, &mut owner.outbox)
+        .await
+        .unwrap();
+    assert_eq!(released, Released::Refused);
+    assert!(owner.outbox.out.is_empty(), "nothing was handed over");
+    assert_eq!(owner.desk.held().count(), 0);
+}
+
 // ---- the facts behind a held reply (G3a) -------------------------------------------------
 
 /// A held, approved reply is refused if a fact behind it is no longer the stored fact it

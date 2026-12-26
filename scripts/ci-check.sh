@@ -72,6 +72,7 @@ python3 -I "$here/spec-examples-check.py" || note spec-examples-check.py
 "$here/test-only-scan-test.sh" || note test-only-scan-test.sh
 # The Linux release checks fail closed on an unreadable or unexpected program.
 "$here/linux-release-check-test.sh" || note linux-release-check-test.sh
+"$here/ubuntu-archive-install-test.sh" || note ubuntu-archive-install-test.sh
 
 # Disk guard tests: failure summary, JSON line, entry points, nothing started.
 "$here/disk-guard-test.sh" || note disk-guard-test.sh

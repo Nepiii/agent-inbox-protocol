@@ -8,7 +8,8 @@
 # 1. The platform: macOS on Apple silicon, Linux x86_64 or Linux aarch64 (--musl: the static
 #    build, Linux x86_64 only). Anything else stops before any download.
 # 2. The destination, ~/aip, must not exist (checked here for a clear message; the program's
-#    own exclusive publish is the check that counts).
+#    own exclusive publish is the check that counts). For a real folder there, it adds how an
+#    earlier install is opened; nothing in the folder is looked at.
 # 3. A private staging folder of its own, made in the person's home folder (never in TMPDIR) only
 #    after the home folder and every folder above it are shown to be real folders owned by root
 #    or the person, not writable by others unless sticky, with no access-control entry that
@@ -34,6 +35,9 @@
 #    checks the folders above ~/aip, hashes exactly the bytes it copies against those pins, runs
 #    itself once, and publishes ~/aip with one exclusive atomic rename, or stops with nothing
 #    installed. Not as root: it installs into the person's own home folder.
+# 9. The staging folder is removed, without an error, and seen to be gone. Then the installed program is run by its
+#    full path (agent-inbox first-start): it says how to open the inbox, and makes one with the
+#    person when they are at a terminal and have none. It never opens an inbox that is there.
 #
 # No start-up file is changed. Any stop prints one line in the program's own format, ending with
 # the check's code in square brackets: "agent-inbox install: <what> Nothing was installed. [<code>]".
@@ -64,6 +68,7 @@ stop() {
     exit 1
 }
 
+# shellcheck disable=SC2329  # called by the EXIT trap
 cleanup() {
     if [ -n "$stage" ] && [ -d "$stage" ]; then
         rm -rf "$stage"
@@ -112,7 +117,14 @@ case "${HOME-}" in
 esac
 dest="$HOME/aip"
 if [ -e "$dest" ] || [ -L "$dest" ]; then
-    stop destination-exists "$dest already exists. Nothing in it was changed."
+    (stop destination-exists "$dest already exists. Nothing in it was changed.")
+    # Only for a real folder, as an install makes it: it names no path and vouches for nothing,
+    # because what is in it was not looked at. An earlier version is upgraded, not opened.
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+        printf 'If you know this is the %s you installed here,\nopen it with the line printed at the end of that install.\n' "$TAG" >&2
+        printf 'For an older version, first follow "How to upgrade" on the install page.\nIf unsure, stop and run nothing.\n' >&2
+    fi
+    exit 1
 fi
 
 if command -v shasum >/dev/null 2>&1; then
@@ -297,7 +309,23 @@ reopen="$dest/agent-inbox"
 case "$reopen" in
     *[!A-Za-z0-9/._-]*) reopen="'$(printf '%s' "$reopen" | sed "s/'/'\\\\''/g")'" ;;
 esac
-printf 'Installed.\n'
-printf 'Next, in this window:  agent-inbox setup\n'
-printf 'Another day, in a new window, this one line opens your inbox:\n'
-printf '  %s\n' "$reopen"
+not_started() {
+    printf 'Installed, but not started.\nTo start it, paste this line:\n  %s\n' "$reopen"
+    exit 1
+}
+
+# The staging folder is gone, and seen to be gone, before anything else starts.
+if ! rm -rf "$stage" 2>/dev/null || [ -e "$stage" ] || [ -L "$stage" ]; then
+    not_started
+fi
+stage=''
+
+# The installed program says the rest, by its full path. It starts setup only in the foreground
+# of a terminal, with no secret in the environment and nothing in the default folder yet; it
+# never opens an inbox that is there. 126 and 127: it could not be run.
+"$dest/agent-inbox" first-start
+status=$?
+case "$status" in
+    126 | 127) not_started ;;
+esac
+exit "$status"

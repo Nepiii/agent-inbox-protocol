@@ -442,6 +442,19 @@ class PostDeployCheckTest(unittest.TestCase):
         self.assertIn("5 path(s) serve the reviewed bytes exactly", run.stdout)
         self.assertIn("content-type: text/html", run.stdout)
 
+    def test_a_release_installer_must_also_come_without_its_extension(self):
+        data, manifest = b"#!/bin/sh\n", json.loads(self.manifest.read_text())
+        (FakeSite.dist / "install-v1.2.3.txt").write_bytes(data)
+        self.manifest.write_text(json.dumps({**manifest, "install-v1.2.3.txt": hashlib.sha256(data).hexdigest()}))
+        run = self.check(bound="0")                                     # only the file itself is served
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("/install-v1.2.3: HTTP 404, expected 200", run.stderr)
+        self.assertNotIn("/install-v1.2.3.txt:", run.stderr)
+        (FakeSite.dist / "install-v1.2.3").write_bytes(data)            # what the Worker answers with
+        run = self.check()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("7 path(s) serve the reviewed bytes exactly", run.stdout)
+
     def test_each_host_change_fails(self):
         for tamper, needle in (("beacon", "/: bytes differ from the reviewed build (Cloudflare Web Analytics beacon)"),
                                ("cookie", "/docs/: sets a cookie (__cf_bm)"),

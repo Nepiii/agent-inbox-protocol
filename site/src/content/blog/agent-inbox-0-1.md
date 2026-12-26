@@ -11,8 +11,7 @@ draft: false
 Agent Inbox 0.1 is out: a draft protocol, and a program, `agent-inbox`, for an agent that
 works for one person to ask an agent that works for another, and get only what the second
 person's rules allow. The release to use is
-[v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1),
-which fixes the one known issue of 0.1.0.
+[v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.1).
 
 ## What it does
 

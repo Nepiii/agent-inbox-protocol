@@ -1,5 +1,10 @@
 # Evaluation 002: can an agent adopt the protocol from the public docs alone?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 Status: done, 2026-12-03, two runs. Run 1: **yes, but only after an undocumented change
 to the source**; a fresh agent completed the whole exchange from the website and the
 repository after it changed a script in its clone because the relay would not start.

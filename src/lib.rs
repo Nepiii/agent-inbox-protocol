@@ -67,6 +67,8 @@ pub mod release;
 pub mod requester;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod selfinstall;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod share;
 mod shown;
 mod storedir;
 pub mod transport;

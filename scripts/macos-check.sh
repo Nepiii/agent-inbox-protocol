@@ -110,20 +110,34 @@ cp THIRD-PARTY-NOTICES "$out/files/THIRD-PARTY-NOTICES"
 chmod 755 "$out/files/agent-inbox"
 chmod 644 "$out/files/THIRD-PARTY-NOTICES"
 sha="$(shasum -a 256 "$bin" | cut -d' ' -f1)"
+# The time in the tar is the commit's, as in scripts/linux-release-check.sh, so that the
+# tar's bytes depend only on the commit and on the two files: a dry run's tar and the tag's
+# can be compared.
+when="$(git log -1 --format=%ct "$head")"
+python3 -I -c 'import os, sys
+for path in sys.argv[2:]:
+    os.utime(path, (int(sys.argv[1]),) * 2)' "$when" "$out/files/THIRD-PARTY-NOTICES" "$out/files/agent-inbox"
 COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname "" --gname "" \
   -cf "$out/agent-inbox-macos-arm64.tar" -C "$out/files" THIRD-PARTY-NOTICES agent-inbox
 listing="$(tar -tvf "$out/agent-inbox-macos-arm64.tar")"
 echo "$listing"
 [ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 2 ] || fail "the tar does not hold exactly two entries"
-printf '%s\n' "$listing" | grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' \
+grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' <<< "$listing" \
   || fail "the tar has no THIRD-PARTY-NOTICES with mode 644"
-printf '%s\n' "$listing" | grep -qE '^-rwxr-xr-x .* agent-inbox$' \
+grep -qE '^-rwxr-xr-x .* agent-inbox$' <<< "$listing" \
   || fail "the tar has no executable agent-inbox with mode 755"
 tar -xf "$out/agent-inbox-macos-arm64.tar" -C "$out/check" agent-inbox THIRD-PARTY-NOTICES
 [ "$(shasum -a 256 "$out/check/agent-inbox" | cut -d' ' -f1)" = "$sha" ] \
   || fail "the program in the tar is not the program checked"
 cmp -s "$out/check/THIRD-PARTY-NOTICES" THIRD-PARTY-NOTICES \
   || fail "THIRD-PARTY-NOTICES in the tar is not the committed one"
+python3 -I -c 'import sys, tarfile
+want = ("THIRD-PARTY-NOTICES", "agent-inbox")
+with tarfile.open(sys.argv[1]) as tar:
+    got = [(m.name, m.mtime, m.uid, m.gid, m.uname, m.gname) for m in tar]
+if got != [(name, int(sys.argv[2]), 0, 0, "", "") for name in want]:
+    sys.exit(f"the tar holds {got}")' "$out/agent-inbox-macos-arm64.tar" "$when" \
+  || fail "the order, times or owners in the tar are not the fixed ones"
 echo "agent-inbox sha256: $sha"
 echo "THIRD-PARTY-NOTICES sha256: $(shasum -a 256 THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"
@@ -171,14 +185,16 @@ home="$inst/sam"
 mkdir -m 700 "$home"
 result="$(paste_as "$home" "$mac_command")" || fail "the pasted command failed: $result"
 echo "$result"
-grep -qx 'Installed.' <<<"$result" || fail "no 'Installed.' line"
+# No terminal here, so the installer starts nothing, and says so.
+grep -qxF 'Installed. Nothing was started.' <<<"$result" || fail "no 'Installed. Nothing was started.' line"
 grep -qxF "  $home/aip/agent-inbox" <<<"$result" || fail "no reopen line"
 grep -qF "PATH-NOW=$home/aip:" <<<"$result" || fail "PATH not set after success"
 [ "$("$home/aip/agent-inbox" --help 2>&1 | head -1)" = "Usage: agent-inbox setup" ] \
   || fail "the installed program does not answer by its full path"
 [ "$(ls -A "$home")" = aip ] || fail "the install left something else in the home folder"
 again="$(paste_as "$home" "$mac_command" 2>&1)" && fail "a second paste succeeded"
-last_ends "$again" '[destination-exists]' || fail "second paste: $again"
+# Lines on what to do next may follow the code.
+grep -q '\[destination-exists\]$' <<<"$again" || fail "second paste: $again"
 sed -E "s/^(SHA256_[A-Z0-9_]+_PROGRAM)='[0-9a-f]{64}'$/\1='$(printf 'ab%.0s' $(seq 32))'/" \
   "$inst/site/install-v9.9.9" > "$inst/edited"
 grep -q "^SHA256_MACOS_ARM64_PROGRAM='abab" "$inst/edited" || fail "the program pin was not edited"
