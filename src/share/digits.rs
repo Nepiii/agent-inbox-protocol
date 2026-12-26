@@ -218,7 +218,10 @@ pub fn connected(project: &str, name: &str, known: bool) -> String {
     } else {
         format!("{name} is connected to {project}")
     };
-    fit(&format!("{what}: linked, not verified."))
+    // Goes when questions through a share are built.
+    fit(&format!(
+        "{what}: linked, not verified.\nThis version can't show or answer {name}'s questions yet."
+    ))
 }
 
 /// Somebody used a link just now. A question over what the owner may be typing would take
