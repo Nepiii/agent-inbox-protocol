@@ -96,6 +96,29 @@ for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {
 }
 const sitemap = fs.existsSync(path.join(dist, 'sitemap-0.xml')) ? fs.readFileSync(path.join(dist, 'sitemap-0.xml'), 'utf8') : '';
 if (/\/404\//.test(sitemap)) errors.push('sitemap lists the 404 page');
+// The welcome page (Decision 017, amendment 1): no script, no input, nothing loaded but the site's
+// icon, and left out of search. The places on the install page that it and the program's private
+// message lead to exist on that page, once each.
+const joinPage = path.join(dist, 'join', 'index.html');
+if (!fs.existsSync(joinPage)) errors.push('the welcome page /join/ is missing');
+else {
+  const src = fs.readFileSync(joinPage, 'utf8');
+  if (/<(script|form|input|textarea|button|iframe|img|object|embed|video|audio)\b|\son[a-z]+=|javascript:|@import|url\(/i.test(src)) fail(joinPage, 'has a script, an input or something it loads');
+  const links = [...src.matchAll(/<link\b[^>]*\brel="([^"]+)"/g)].map(m => m[1]).sort().join();
+  if (links !== 'canonical,icon') fail(joinPage, `links to more than its icon: ${links}`);
+  if (!src.includes('<meta name="robots" content="noindex">')) fail(joinPage, 'is not marked noindex');
+  if (sitemap.includes('/join')) errors.push('sitemap lists /join/');
+  const page = 'https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md';
+  const slug = h => h.toLowerCase().replace(/[^\w\- ]/g, '').replace(/ /g, '-');
+  const headings = [...fs.readFileSync(path.resolve('..', 'docs/install.md'), 'utf8').matchAll(/^#{1,6} (.+)$/gm)].map(m => slug(m[1]));
+  const wanted = [...src.matchAll(/href="([^"]+)"/g)].map(m => m[1]).filter(h => h.startsWith('https:') && !h.startsWith(origin));
+  if (!wanted.includes(`${page}#install`)) fail(joinPage, 'does not lead to the install section');
+  for (const href of wanted) {
+    const [to, anchor] = href.split('#');
+    if (to !== page) fail(joinPage, `leads somewhere else: ${href}`);
+    else if (headings.filter(h => h === anchor).length !== 1) fail(joinPage, `docs/install.md has no single heading for #${anchor}`);
+  }
+}
 for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blog/']) {
   if (!sitemap.includes(`${origin}${page}<`)) errors.push(`sitemap is missing ${page}`);
 }

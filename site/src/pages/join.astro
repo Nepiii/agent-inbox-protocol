@@ -1,0 +1,98 @@
+---
+// The welcome page for a person who was sent a link to a project (Decision 017, amendment 1, "The
+// message and the welcome page"). Its address says nothing about the link. The page is the same for
+// everybody: no script, no input, nothing measured, nothing loaded but the site's own icon, so it
+// uses no shared layout. Page counts, if the site ever has them, leave this page out.
+const INSTALL = 'https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md';
+const title = 'Someone shared a project with you';
+const description = 'You can ask it questions, and so can your coding agent if you allow it. The person who shared it reads each answer before it is sent.';
+const canonical = new URL(Astro.url.pathname, Astro.site).href;
+---
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{`${title} · Agent Inbox`}</title>
+<meta name="description" content={description}>
+<link rel="canonical" href={canonical}>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#1739b8">
+<meta property="og:title" content={title}>
+<meta property="og:description" content={description}>
+<style is:inline>
+:root{--paper:#efe4cc;--paper-2:#e7d8b9;--ink:#1739b8;--ink-3:#0a1d66;--text:#17224d;--muted:#4b5580;--line:rgba(23,57,184,.22);--on-ink:#f6efe0;
+--sans:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;--serif:'Iowan Old Style','Palatino Linotype',Palatino,'Book Antiqua',Georgia,serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--text);font:17px/1.6 var(--sans)}
+main{max-width:640px;margin:0 auto;padding:clamp(36px,8vw,88px) 20px 56px}
+h1{font:400 clamp(2.3rem,7vw,3.5rem)/1.04 var(--serif);letter-spacing:-.02em;color:var(--ink-3);margin:0 0 .45em;text-wrap:balance}
+.lead{font-size:1.14rem;margin:0 0 .5em}
+h2{font:400 1.6rem/1.2 var(--serif);color:var(--ink-3);margin:0 0 .3em}
+a{color:var(--ink);text-underline-offset:.18em}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:2px}
+.steps{list-style:none;margin:38px 0 34px;padding:0;border-top:1px solid var(--line)}
+.steps>li{padding:26px 0;border-bottom:1px solid var(--line)}
+.steps p{margin:.35em 0}
+.btn{display:inline-block;margin:12px 0 8px;padding:15px 22px;border-radius:4px;background:var(--ink-3);color:var(--on-ink);font:600 16px/1.1 var(--sans);text-decoration:none}
+.btn:hover{background:#071450}
+.small{font-size:.94rem;color:var(--muted)}
+code{font:.9em var(--mono);background:rgba(23,57,184,.08);padding:.1em .35em;border-radius:3px;overflow-wrap:anywhere}
+details{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;padding:14px 0;font-weight:600;color:var(--ink-3)}
+details ul,details ol{margin:0 0 18px;padding-left:1.25em}
+details li{margin:.4em 0}
+details p{margin:0 0 18px}
+footer{margin-top:34px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Someone shared a project with you</h1>
+  <p class="lead">You can ask it questions, and so can your coding agent if you allow it. The person who shared it can read every question, and reads each answer before it is sent to you.</p>
+  <p class="lead">Ask only what you could publish. Put nothing confidential in your questions, including those your agent sends.</p>
+  <p class="small">On a phone? Open this page and your message on the computer where you work.</p>
+
+  <ol class="steps">
+    <li>
+      <h2>1. Install Agent Inbox</h2>
+      <p>Copy the line for your computer from our page on GitHub, and paste it into Terminal.</p>
+      <a class="btn" href={`${INSTALL}#install`} rel="noreferrer">Get the install line on GitHub</a>
+      <p class="small">Check the address there. It must be exactly <code>{INSTALL}</code>, and may end with <code>#install</code>. If in doubt, use the one in your message instead. You need a Mac with Apple silicon (macOS 14 or later) or Linux. There is no version for Windows.</p>
+      <p class="small">Already have Agent Inbox? Open the inbox you use already, type <code>connect</code>, and go to step 2. If it does not know that word, <a href={`${INSTALL}#how-to-upgrade-from-01x`} rel="noreferrer">upgrade</a> first.</p>
+    </li>
+    <li>
+      <h2>2. Paste your link</h2>
+      <p>When Agent Inbox has opened and asks for your link, paste the line that starts with <code>AIP1-LINK-</code>. Paste it only at that question, never at the Terminal's own prompt, in a browser or to an agent: it is a secret.</p>
+      <p>You choose a passphrase and can ask your first question. It can reach the other person's computer before the two of you are connected.</p>
+      <p>Then you see a line with the project's name and 4 digits, like <code>payments-api: 4821</code>. Send it back in the chat where you got the link, and soon: the digits stop working 24 hours after the other person's inbox first shows that you used the link. You are connected when the other person has typed the digits and their inbox confirms it.</p>
+      <p>An answer can take a while: the other person reads and approves each one, and their inbox works only while it is running and their computer is awake and online. A question waits up to 7 days.</p>
+      <p class="small">No email address and no phone number.</p>
+    </li>
+  </ol>
+
+  <details>
+    <summary>Is this safe?</summary>
+    <p>You are about to run a program because of a message, so ask yourself whether it really came from somebody you know. Check with them before you install, in a way you already use.</p>
+    <p>Agent Inbox is open source, and a pilot. This page is the same for everybody. It runs no script, sets no cookie and measures nothing. Our web host sees that a page was asked for, as for any website.</p>
+  </details>
+  <details>
+    <summary>What it puts on your computer</summary>
+    <ul>
+      <li>The program, in a new folder <code>~/aip</code>.</li>
+      <li>Your inbox, in <code>~/agent-inbox</code>: your keys, and your questions and answers.</li>
+      <li>If you say yes to it, a connection in your coding agent's settings.</li>
+    </ul>
+    <p>It asks for no administrator password. It never starts by itself: after a restart you open it again. You also get an account on the relay named in your link, or use the one you have there. Questions and answers are designed to be encrypted between the two inboxes. The relay sees which accounts exchange messages, when and how much.</p>
+  </details>
+  <details>
+    <summary>How to remove it</summary>
+    <p>The order matters: first end your connections, while your keys still exist. Then stop your inbox, disconnect your coding agent, and only then delete the folders this install made. The exact steps are <a href={`${INSTALL}#remove-it`} rel="noreferrer">on GitHub</a>.</p>
+    <p>That removes it from your computer. The relay, the person you asked and your agent's provider may keep what they already have.</p>
+  </details>
+
+  <footer class="small">Nobody sent you a link? <a href="/">See what Agent Inbox is</a></footer>
+</main>
+</body>
+</html>

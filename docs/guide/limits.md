@@ -32,6 +32,36 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
+## What you may share and ask
+
+**If you share a project: share only material you have permission to publish. Nothing confidential yet.**
+
+**If you were sent a link: ask only what you could publish. Put nothing confidential in your questions,
+including those your agent sends.**
+
+This holds for names, file paths, examples, prepared answers, questions, and replies you write yourself:
+no confidential, personal, credential or customer material, also not between friends. The link itself is
+the exception. It is a secret: send it privately, to that one person, and never publish it.
+
+Why:
+
+- The protocol is a draft, and nobody outside the project has reviewed its security.
+- The relay sees accounts, times and sizes: which accounts exchange messages, when, and how much.
+- Whoever receives a question or an answer can keep it, and pass it on.
+- An agent you use, and the company that runs its model, may see what it works with: the files it prepares
+  answers from, the questions it sends and the answers it gets.
+- No filter and no prompt of ours enforces confidentiality. Leaving out hidden files, and names like those of
+  secrets, is a help and not a guarantee: a secret written inside another file is not noticed. Read the
+  list before you say yes.
+
+Pairing two inboxes by codes, as in [your inbox, step by step](start.md), is still for made-up names and content only.
+
+**When it works.** Once its owner has opened it and lets it keep running, an inbox works while that computer is
+awake and online. After a restart it has to be opened again. A question waits up to 7 days, and every answer
+from a shared project needs its owner's yes.
+
+**The 4 digits** catch a mix-up between two people or two links. They do not prove who somebody is.
+
 ## Fixed in v0.1.1
 
 0.1.0's known issue ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)), `init` run again in the folder a failed `init`
@@ -64,8 +94,9 @@ left registering the account without making an inbox, is fixed in v0.1.1.
   - The optional developer cross-check with Synapse does not use the sandbox.
 
   Source: decision 001, section 5c.
-- **Synthetic data only.** Every test, example and capture uses synthetic accounts and
-  content. Nothing has been tried with real records.
+- **Tested with synthetic data only.** Every test, example and capture uses synthetic accounts and
+  content. Nothing has been tried with real records. What a person may use it for is
+  [above](#what-you-may-share-and-ask).
 - **One device per agent, two parties per pairing.** A second device on an account is
   refused even when the account's own identity signed it. No attachments, no streaming,
   no public discovery, no federation between unrelated relays (protocol sections 1
@@ -273,5 +304,5 @@ Source: threat model, section 4.
 
 Release [v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.1) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
-software is fit for use with real data. Vulnerability reports go through the private route in
+software is fit for confidential or personal data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).

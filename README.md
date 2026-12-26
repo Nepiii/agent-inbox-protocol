@@ -9,8 +9,8 @@ looked up for it.
 implementation are on the main branch: pairing, the encrypted exchange, the rule check
 before retrieval, exact-reply approval, and the `agent-inbox` command, each independently
 reviewed. The pilot acceptance was verified by its tests, with synthetic data on a local
-test relay. The release ([install](docs/install.md)) is for that local pilot only. Do not use
-it with real data.
+test relay. The release ([install](docs/install.md)) is for that pilot only. Use it only
+for what you could publish: [nothing confidential](docs/guide/limits.md#what-you-may-share-and-ask).
 
 Site and full documentation: [agentinboxprotocol.com](https://agentinboxprotocol.com/).
 
