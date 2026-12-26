@@ -136,8 +136,10 @@ fn every_line_fits_and_no_screen_has_the_invitation() {
             Unfit::Own,
             Unfit::Late,
             Unfit::OtherRelay,
-            Unfit::Here,
+            Unfit::Here { over: false },
+            Unfit::Here { over: true },
             Unfit::NotThisInbox,
+            Unfit::Taken("payments-api".into(), "sam".into()),
             Unfit::Coded("sam".into()),
             Unfit::Changed("sam".into()),
         ] {
@@ -175,8 +177,15 @@ fn a_name_that_is_taken_with_this_person_is_asked_for_again() {
     let (mut using, _) = Using::start(link("Payments-API", "sam"), kept, Some(beside));
     let (text, _) = asked(using.answer("y", now()));
     assert!(flat(&text).starts_with("You already have a Payments-API with sam. Type another name"));
-    for bad in ["PAYMENTS-api", "notes", &"x".repeat(65), "a\u{202e}b"] {
-        asked(using.answer(bad, now()));
+    for (bad, says) in [
+        ("PAYMENTS-api", "You already have a PAYMENTS-api with sam."),
+        ("notes", "You already have a notes with sam."),
+        ("my notes", "A name is one word"),
+        (&"x".repeat(65), "A name is one word"),
+        ("a\u{202e}b", "A name is one word"),
+    ] {
+        let (text, _) = asked(using.answer(bad, now()));
+        assert!(text.starts_with(says), "{text}");
     }
     assert!(matches!(using.answer("sams-api", now()), Next::Known));
     let (all, _) = asked(using.answer("", now()));
@@ -212,11 +221,15 @@ fn line(project: &str, name: &str, digits: Option<&str>, connected: bool) -> Lin
     Line {
         id: "0".repeat(32),
         project: project.into(),
+        theirs: project.into(),
         from: name.into(),
         name: name.into(),
         owner: format!("@{name}:relay.example.org"),
         digits: digits.map(str::to_owned),
         connected,
+        linked: connected,
+        asks: false,
+        question_until: None,
         until: None,
     }
 }
@@ -224,18 +237,27 @@ fn line(project: &str, name: &str, digits: Option<&str>, connected: bool) -> Lin
 #[test]
 fn the_list_shows_the_digits_only_while_they_are_waited_for() {
     let text = list(&[
-        line("notes", "sam", Some("0482"), false),
+        Line {
+            linked: true,
+            ..line("notes", "sam", Some("0482"), false)
+        },
         line("payments-api", "sam", None, true),
+        Line {
+            theirs: "payments-api".into(),
+            ..line("kims-api", "kim", Some("4821"), false)
+        },
         line("other", "zoe", None, false),
     ]);
     assert_eq!(text.matches("From sam").count(), 1);
     for part in [
         "notes    waits for sam. Your 4 digits: 0482",
         "payments-api    connected",
+        "From sam (@sam:relay.example.org), linked, not verified\n",
+        "kims-api    waits for kim. Send kim:  payments-api: 4821",
     ] {
         assert!(text.contains(part), "{text}");
     }
-    assert!(text.contains("From zoe (@zoe:relay.example.org), linked, not verified\n"));
+    assert!(text.contains("From zoe (@zoe:relay.example.org), not connected yet\n"));
     assert!(text.contains("other    not connected yet") && list(&[]).is_empty());
 }
 
@@ -253,20 +275,26 @@ fn each_line_of_which_one_is_a_command_that_means_one() {
         link_id: None,
     };
     let mine = [line("payments-api", "sam", None, true)];
-    assert_eq!(
-        which(&[row("ana")], &mine),
-        "There are two called payments-api. Which one do you mean?\n\
-         \x20 stop payments-api ana    you share it with ana\n\
-         \x20 stop payments-api sam    sam shares it with you\n\
-         Nothing was ended."
-    );
-    let both = which(&[row("sam")], &mine);
-    assert!(
-        both.contains("  stop payments-api sam         you share"),
-        "{both}"
-    );
-    assert!(
-        both.contains("  stop payments-api from sam    sam shares"),
-        "{both}"
-    );
+    // Each line says whose it is, also when the same person shares both ways.
+    for whom in ["ana", "sam"] {
+        assert_eq!(
+            which(&[row(whom)], &mine),
+            format!(
+                "There are two called payments-api. Which one do you mean?\n\
+                 \x20 stop payments-api with {whom}    you share it with {whom}\n\
+                 \x20 stop payments-api from sam    sam shares it with you\n\
+                 Nothing was ended."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_project_whose_name_no_command_can_take_gets_one_that_can() {
+    let (mut using, _) = Using::start(link("my notes", "sam"), new(), None);
+    let (text, _) = asked(using.answer("y", now()));
+    assert!(text.starts_with("A name is one word: letters, digits, - or _."));
+    assert!(matches!(using.answer("notes", now()), Next::Known));
+    let (all, _) = asked(using.answer("", now()));
+    assert!(all.contains("my notes, called notes here"), "{all}");
 }

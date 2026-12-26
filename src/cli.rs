@@ -7288,10 +7288,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.share_ask(text, true);
             }
             Done::Unfit(link, why) => self.say(using::unfit(&link, &why)),
-            Done::Used(line) => self.say(match &line.digits {
-                Some(digits) => using::waiting(&line.project, &line.from, digits, None),
-                None => using::unsent(&line.from),
-            }),
+            Done::Used(line) => {
+                let text = using::to_send(&line).unwrap_or_else(|| using::unsent(&line.from));
+                self.say(text);
+            }
+            // Its news says why, once.
+            Done::Over => {}
             Done::Leaving(line) => {
                 let text = using::leaving(&line);
                 self.sharing = Some(Sharing::Leaving(line.id));
@@ -7670,6 +7672,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 project: owned(project),
                 name: owned(name),
             }),
+            ["stop", project, "with", whom] => Act::StopWith {
+                project: owned(project),
+                whom: owned(whom),
+            },
             ["add", ..] => {
                 self.say("To add invitations from your relay's operator:  add invitations");
                 return None;
@@ -8884,9 +8890,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 known,
             } => self.say(format!("* {}", digits::connected(&project, &name, known))),
             LinkNews::Sent(line) => {
-                if let Some(digits) = &line.digits {
-                    let (project, from) = (&line.project, &line.from);
-                    let text = crate::share::using::waiting(project, from, digits, None);
+                if let Some(text) = crate::share::using::to_send(&line) {
                     self.say(format!("* {text}"));
                 }
             }
@@ -8897,7 +8901,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 project,
                 name,
                 known,
-            } => self.say(format!("* {}", joining::joined(&project, &name, known))),
+                asks,
+            } => self.say(format!(
+                "* {}",
+                joining::joined(&project, &name, known, asks)
+            )),
             LinkNews::NotConnected(row) => {
                 if self.said(format!("* {}", joining::not_connected(&row))) {
                     let told = Command::Share(Box::new(Act::Heard(row.id)));
@@ -15614,6 +15622,61 @@ approve 1
         t.answer(Outcome::Failed("bad\u{1b}]0;x\u{7}".into()));
         let out = printed(&t);
         assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    }
+
+    /// The same person shares a project of one name both ways: each line that is offered then,
+    /// typed as it stands, is a command for exactly one of the two.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn each_offered_stop_line_means_one_direction() {
+        use crate::share::{acts, attempt, using};
+        let row = acts::Row {
+            project: "payments-api".into(),
+            folder: "/synthetic".into(),
+            whom: "sam".into(),
+            until: OffsetDateTime::UNIX_EPOCH,
+            link: acts::LinkState::Connected,
+            revision: String::new(),
+            ended: None,
+            lost: None,
+            link_id: None,
+        };
+        let line = attempt::Line {
+            id: "0".repeat(32),
+            project: "payments-api".into(),
+            theirs: "payments-api".into(),
+            from: "sam".into(),
+            name: "sam".into(),
+            owner: "@sam:relay.example.org".into(),
+            digits: None,
+            connected: true,
+            linked: true,
+            asks: false,
+            question_until: None,
+            until: None,
+        };
+        let text = using::which(&[row], &[line]);
+        let offered = text.lines().filter(|l| l.starts_with("  stop "));
+        let typed = ["stop payments-api with sam", "stop payments-api from sam"];
+        for (offered, typed) in offered.clone().zip(typed) {
+            assert!(offered.trim().starts_with(&format!("{typed}  ")), "{text}");
+        }
+        assert_eq!(offered.count(), 2);
+        let mut t = terminal("stop payments-api with sam\nstop payments-api from sam\n");
+        t.share_from = Some((
+            std::path::PathBuf::new(),
+            crate::relay::Origin::parse("https://relay.example.org").unwrap(),
+        ));
+        let Some(Command::Share(act)) = t.next().await else {
+            panic!("no command");
+        };
+        assert!(matches!(*act, acts::Act::StopWith { whom, .. } if whom == "sam"));
+        let Some(Command::Share(act)) = t.next().await else {
+            panic!("no command");
+        };
+        let from =
+            matches!(*act, acts::Act::Mine(attempt::Act::Stop { name, .. }) if name == "sam");
+        assert!(from);
     }
 
     /// A malformed relay-password variable does not stand in the way of a valid

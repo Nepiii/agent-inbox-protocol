@@ -6,12 +6,15 @@
 //! anything is sent, joined or shown because of it.
 
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::connect::{random_id, Claimant, Device, Digits, Envelope, Kind, Question};
 use super::link::Link;
 use super::record::{Contact, How};
 use crate::relay::Origin;
+
+/// How long the connecting may take once the owner has accepted, whatever the link's end.
+pub const FINISH: Duration = Duration::hours(24);
 
 /// How far one request is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,10 @@ pub enum Over {
     Stopped,
     /// The owner's account shows another device or key than the link.
     Changed,
+    /// The owner accepted, and the room was not ready within [`FINISH`].
+    Unfinished,
+    /// The room is not one for these two alone, made by the owner and encrypted.
+    Room,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,9 +72,17 @@ pub struct Attempt {
     /// The owner's words, to be shown inert.
     project: String,
     from: String,
+    /// What it is called here, if not that.
+    called: Option<String>,
     digits: Option<String>,
     /// The first question's object, as it was approved.
     question: Option<String>,
+    /// There was one: it is known after the question itself is gone.
+    asks: bool,
+    /// When the connecting ends if it isn't done: set once, by the owner's first proven accept
+    /// or room.
+    #[serde(with = "time::serde::rfc3339::option")]
+    finish: Option<OffsetDateTime>,
     state: State,
 }
 
@@ -85,10 +100,15 @@ pub enum Unfit {
     Late,
     /// For another relay than this inbox's.
     OtherRelay,
-    /// It was used here before.
-    Here,
+    /// It was used here before. `over`: that has ended.
+    Here {
+        over: bool,
+    },
     /// It makes no account and is only for an inbox that is connected to its owner.
     NotThisInbox,
+    /// The owner has a project of this name here already, connected or waiting: the name, and
+    /// the owner's.
+    Taken(String, String),
     /// Its owner is a contact paired by codes.
     Coded(String),
     /// Its owner is a contact by a link, with another device or key.
@@ -102,13 +122,18 @@ pub struct Row {
     pub project: String,
     pub from: String,
     pub why: Over,
+    /// A question had gone along.
+    pub asks: bool,
 }
 
 /// A request or a connection of this inbox, as the screens show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub id: String,
+    /// What the project is called here.
     pub project: String,
+    /// What its owner calls it: they know it by no other name.
+    pub theirs: String,
     /// What the owner called themself.
     pub from: String,
     /// The contact, or what it will be called.
@@ -117,6 +142,12 @@ pub struct Line {
     /// To send to the owner, until the owner's inbox has answered.
     pub digits: Option<String>,
     pub connected: bool,
+    /// Its owner is a contact by a link already, through this project or another.
+    pub linked: bool,
+    /// A question went along.
+    pub asks: bool,
+    /// When that question ends, while it is kept.
+    pub question_until: Option<OffsetDateTime>,
     /// The last moment to connect.
     pub until: Option<OffsetDateTime>,
 }
@@ -157,6 +188,8 @@ pub enum Done {
     /// Whether to end it is to be asked.
     Leaving(Line),
     Left(Line),
+    /// It was saved, and came to nothing at once: the news says why.
+    Over,
     /// Nothing of that name.
     None,
 }
@@ -197,23 +230,28 @@ impl Attempt {
         };
         Some(Row {
             id: self.id().to_owned(),
-            project: self.project.clone(),
+            project: self.project().to_owned(),
             from: self.from.clone(),
             why,
+            asks: self.asks,
         })
     }
 
-    /// `name`: the contact's.
-    pub fn line(&self, name: String) -> Line {
+    /// `name`: the contact's. `linked`: it is one already.
+    pub fn line(&self, name: String, linked: bool) -> Line {
         let waits = matches!(self.state, State::Sent {});
         Line {
             id: self.id().to_owned(),
-            project: self.project.clone(),
+            project: self.project().to_owned(),
+            theirs: self.project.clone(),
             from: self.from.clone(),
             name,
             owner: self.owner.user.clone(),
             digits: self.digits().filter(|_| waits).map(|d| d.text()),
             connected: matches!(self.state, State::Connected { .. }),
+            linked,
+            asks: self.asks,
+            question_until: self.question().map(|q| q.until()),
             until: self.until(),
         }
     }
@@ -234,8 +272,14 @@ impl Attempt {
         &self.owner
     }
 
+    /// What the project is called here.
     pub fn project(&self) -> &str {
-        &self.project
+        self.called.as_ref().unwrap_or(&self.project)
+    }
+
+    /// Whether a question went along.
+    pub fn asks(&self) -> bool {
+        self.asks
     }
 
     pub fn from(&self) -> &str {
@@ -257,6 +301,11 @@ impl Attempt {
         Question::read(self.question.as_deref()?).ok()
     }
 
+    /// The last moment to join, sign and connect, once the owner has accepted.
+    pub fn finish(&self) -> Option<OffsetDateTime> {
+        self.finish
+    }
+
     /// The room, once the owner named it.
     pub fn room(&self) -> Option<&str> {
         match &self.state {
@@ -266,7 +315,8 @@ impl Attempt {
     }
 
     /// The request, the same each time, while it is to be sent: until the owner named the
-    /// room, and never past the link's last moment, after which nobody answers it.
+    /// room, and never past the link's last moment, after which nobody answers it. Never without
+    /// the question that went along at first: past that question's end it is not sent again.
     pub fn request(&self, now: OffsetDateTime) -> Option<Envelope> {
         let waits = matches!(
             self.state,
@@ -277,6 +327,9 @@ impl Attempt {
             return None;
         }
         let (digits, question) = (Digits::read(self.digits.as_ref()?)?, self.question());
+        if self.asks && question.as_ref().is_none_or(|q| q.until() <= now) {
+            return None;
+        }
         Envelope::connect(link, &self.by, &digits, question.as_ref()).ok()
     }
 
@@ -367,6 +420,14 @@ impl Attempts {
         self.attempts.iter_mut().find(|a| a.id() == id)
     }
 
+    /// Whether this link was used here before.
+    pub fn used(&self, link: &Link) -> Option<Unfit> {
+        let asked = self.attempts.iter().find(|a| a.link_id == link.id())?;
+        Some(Unfit::Here {
+            over: matches!(asked.state, State::Over { .. }),
+        })
+    }
+
     /// A new request, after the one yes. It draws the digits. The link's invitation is not
     /// kept: it is for making the account, which is done by now or was not needed.
     pub fn begin(
@@ -378,8 +439,8 @@ impl Attempts {
         contacts: &[Contact],
         now: OffsetDateTime,
     ) -> std::io::Result<Result<&Attempt, Unfit>> {
-        if self.attempts.iter().any(|a| a.link_id == link.id()) {
-            return Ok(Err(Unfit::Here));
+        if let Some(why) = self.used(link) {
+            return Ok(Err(why));
         }
         if let Err(why) = fits(link, &me.user, relay, contacts, now) {
             return Ok(Err(why));
@@ -394,18 +455,21 @@ impl Attempts {
             owner: owner(link),
             project: link.project().to_owned(),
             from: link.from().to_owned(),
+            called: None,
             link: Some(link.without_invite()),
             digits: Some(Digits::draw()?.text()),
             question: question.map(Question::object),
+            asks: question.is_some(),
+            finish: None,
             state: State::Saved {},
         });
         Ok(Ok(self.attempts.last().expect("just added")))
     }
 
-    /// What the project is called here, if the owner's name for it is taken already.
+    /// What the project is called here, if the owner's name for it can't be used.
     pub fn call(&mut self, id: &str, name: &str) {
         if let Some(a) = self.at(id) {
-            a.project = name.to_owned();
+            a.called = Some(name.to_owned()).filter(|n| *n != a.project);
         }
     }
 
@@ -421,7 +485,13 @@ impl Attempts {
     /// An answer that was decrypted from `sender`: the account, device and keys the relay
     /// shows now and the message was encrypted by. It counts only if it was made with the
     /// link's secret, for this very request, and by the owner's device that the link names.
-    pub fn hear(&mut self, kind: Kind, answer: &Envelope, sender: &Device) -> Heard {
+    pub fn hear(
+        &mut self,
+        kind: Kind,
+        answer: &Envelope,
+        sender: &Device,
+        now: OffsetDateTime,
+    ) -> Heard {
         let by = answer.by();
         let Some(a) = self.at(&by.connect) else {
             return Heard::Nothing;
@@ -432,6 +502,7 @@ impl Attempts {
         }
         match (kind, &a.state) {
             (Kind::Accept, State::Saved {} | State::Sent {}) => {
+                a.finish.get_or_insert(now + FINISH);
                 a.state = State::Accepted {};
                 Heard::Accepted
             }
@@ -442,6 +513,7 @@ impl Attempts {
             // The first room that is named is the only one.
             (Kind::Room, State::Saved {} | State::Sent {} | State::Accepted {}) => {
                 let room = answer.room_id().to_owned();
+                a.finish.get_or_insert(now + FINISH);
                 a.state = State::Announced { room: room.clone() };
                 Heard::Room(room)
             }
@@ -449,9 +521,12 @@ impl Attempts {
         }
     }
 
-    /// The room was joined and the owner's device seen in it.
-    pub fn connected(&mut self, id: &str) -> bool {
-        let Some(a) = self.at(id) else { return false };
+    /// The room was joined and the owner's device seen in it, in time.
+    pub fn connected(&mut self, id: &str, now: OffsetDateTime) -> bool {
+        let in_time = |a: &&mut Attempt| a.finish.is_some_and(|f| now < f);
+        let Some(a) = self.at(id).filter(in_time) else {
+            return false;
+        };
         let State::Announced { room } = &a.state else {
             return false;
         };
@@ -478,21 +553,39 @@ impl Attempts {
                 continue;
             }
             if !a.open() {
-                ended.push(a.project.clone());
+                ended.push(a.project().to_owned());
             }
             a.end(why);
         }
         ended
     }
 
-    /// Ends what waited for an answer past its link's last moment. Only after everything the
+    /// Deletes each question whose own time is over, whatever became of its request.
+    pub fn forget(&mut self, now: OffsetDateTime) -> bool {
+        let mut any = false;
+        for a in &mut self.attempts {
+            let ended = a.question().is_none_or(|q| q.until() <= now);
+            any |= ended && a.question.take().is_some();
+        }
+        any
+    }
+
+    /// Ends what waited for an answer past its link's last moment, and what was accepted and
+    /// not done in its own time. Only after everything the
     /// relay kept was taken in: an answer from before that moment counts.
     pub fn expire(&mut self, now: OffsetDateTime) -> bool {
         let mut any = false;
         for a in &mut self.attempts {
             let waits = matches!(a.state, State::Saved {} | State::Sent {});
-            if waits && a.until().is_none_or(|u| u <= now) {
+            // Not taken by the relay before its question ended: it can't be sent any more.
+            let unsent = a.state == State::Saved {} && a.asks && a.question.is_none();
+            if unsent || waits && a.until().is_none_or(|u| u <= now) {
                 a.end(Over::Late);
+                any = true;
+            }
+            let connecting = matches!(a.state, State::Accepted {} | State::Announced { .. });
+            if connecting && a.finish.is_none_or(|f| f <= now) {
+                a.end(Over::Unfinished);
                 any = true;
             }
         }

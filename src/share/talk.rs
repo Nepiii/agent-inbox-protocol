@@ -112,6 +112,11 @@ pub fn project_name(folder: &str) -> Option<String> {
     (!word.is_empty() && word.len() <= 64).then(|| word.to_owned())
 }
 
+/// Whether a command can take this name.
+pub(super) fn is_word(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(fits)
+}
+
 fn fits(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }

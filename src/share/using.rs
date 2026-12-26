@@ -8,8 +8,9 @@ use super::acts::Row;
 use super::attempt::{Line, Unfit};
 use super::connect::{text_fits, Question, MAX_TEXT};
 use super::digits::fit;
-use super::link::{name_fits, Link, MAX_NAME, PREFIX};
+use super::link::{name_fits, Link, PREFIX};
 use super::record::same_project;
+use super::talk::is_word;
 use crate::cli::inert_text;
 
 /// The account the request comes from.
@@ -78,8 +79,15 @@ pub fn unfit(link: &Link, why: &Unfit) -> String {
              {unused} To use it, make a second inbox with  setup  in a folder of its own.",
             inert_text(link.relay())
         ),
-        Unfit::Here => format!(
-            "This link was used here before, and each works only once.\nAsk {from} for a new one."
+        Unfit::Here { over: false } => {
+            "You used this link here already. To see where it stands:  links".to_owned()
+        }
+        Unfit::Here { over: true } => {
+            format!("You used this link here already. Ask {from} for a new one.")
+        }
+        Unfit::Taken(called, name) => format!(
+            "You already have a {} with {name}. {unused} Paste it again, and type another name.",
+            inert_text(called)
         ),
         Unfit::NotThisInbox => format!(
             "This link is for an inbox that is connected to {from} already, and this one isn't. \
@@ -130,10 +138,10 @@ impl Using {
                     }
                 };
                 format!(
-                    "You can ask it up to 20 questions a day. Your coding agent can ask, too, \
-                     only if you allow it later. {} can read every question. {made} Your inbox \
-                     encrypts questions and answers before sending them. The relay still sees \
-                     which accounts write to each other, when, and how much.",
+                    "You can send one question along now. This version can't show its answer or \
+                     send more. {} can read it. {made} Your inbox encrypts the question before \
+                     sending it. The relay still sees which accounts write to each other, when, \
+                     and how much.",
                     capital(&from)
                 )
             }
@@ -168,10 +176,10 @@ impl Using {
     pub fn answer(&mut self, line: &str, now: OffsetDateTime) -> Next {
         let ask = |text: String, fresh| Next::Ask { text, fresh };
         match std::mem::replace(&mut self.step, Step::Question) {
-            Step::Sender if yes(line) => match self.taken(&self.called) {
-                Some(name) => {
+            Step::Sender if yes(line) => match self.unusable(&self.called) {
+                Some(why) => {
                     self.step = Step::Name;
-                    ask(self.other_name(&name), false)
+                    ask(why, false)
                 }
                 None => Next::Known,
             },
@@ -181,17 +189,8 @@ impl Using {
                     return Next::Stop(self.stopped());
                 }
                 self.step = Step::Name;
-                if !name_fits(name) {
-                    return ask(
-                        fit(&format!(
-                            "A name is one line of 1 to {MAX_NAME} characters.\nType another name, \
-                             or press Return to stop:"
-                        )),
-                        false,
-                    );
-                }
-                if let Some(person) = self.taken(name) {
-                    return ask(self.other_name(&person), false);
+                if let Some(why) = self.unusable(name) {
+                    return ask(why, false);
                 }
                 (self.called, self.step) = (name.to_owned(), Step::Question);
                 Next::Known
@@ -255,12 +254,20 @@ impl Using {
         has.then(|| beside.name.clone())
     }
 
-    fn other_name(&self, person: &str) -> String {
-        fit(&format!(
-            "You already have a {} with {person}.\nType another name for this one, or press \
-             Return to stop:",
-            inert_text(self.link.project())
-        ))
+    /// Why the project can't be called this here, and the question for another name: every
+    /// command takes it as one word.
+    fn unusable(&self, name: &str) -> Option<String> {
+        if !is_word(name) || !name_fits(name) {
+            return Some(fit(
+                "A name is one word: letters, digits, - or _.\nType a name for this project, or \
+                 press Return to stop:",
+            ));
+        }
+        let person = self.taken(name)?;
+        Some(fit(&format!(
+            "You already have a {name} with {person}.\nType another name for this one, or press \
+             Return to stop:"
+        )))
     }
 
     fn too_long(&self) -> String {
@@ -300,7 +307,7 @@ impl Using {
             text.push_str(&format!(
                 "\nYour question:\n{}\n\nAsk only what you could publish. Put nothing \
                  confidential in your questions, including those your agent sends. This one \
-                 reaches {from}'s computer before the digits are compared.\n",
+                 can reach {from}'s computer before the digits are compared.\n",
                 inert_text(question.text())
             ));
         }
@@ -320,7 +327,7 @@ fn relay_name(link: &Link) -> String {
 }
 
 /// A name at the start of a sentence.
-fn capital(name: &str) -> String {
+pub(super) fn capital(name: &str) -> String {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -353,15 +360,27 @@ pub fn list(mine: &[Line]) -> String {
     for line in mine {
         let (project, name) = (inert_text(&line.project), &line.name);
         if last != Some(&line.owner) {
+            let how = if line.linked {
+                "linked, not verified"
+            } else {
+                "not connected yet"
+            };
             text.push_str(&format!(
-                "\nFrom {name} ({}), linked, not verified\n",
+                "\nFrom {name} ({}), {how}\n",
                 inert_text(&line.owner)
             ));
             last = Some(&line.owner);
         }
         let state = match (&line.digits, line.connected) {
             (_, true) => "connected".to_owned(),
-            (Some(digits), _) => format!("waits for {name}. Your 4 digits: {digits}"),
+            (Some(digits), _) if line.theirs == line.project => {
+                format!("waits for {name}. Your 4 digits: {digits}")
+            }
+            // To be sent under the name its owner knows.
+            (Some(digits), _) => format!(
+                "waits for {name}. Send {name}:  {}: {digits}",
+                inert_text(&line.theirs)
+            ),
             (None, _) => "not connected yet".to_owned(),
         };
         text.push_str(&format!("  {project}    {state}\n"));
@@ -382,20 +401,14 @@ pub fn which(rows: &[Row], mine: &[Line]) -> String {
     for row in rows {
         let whom = &row.whom;
         lines.push((
-            format!("  stop {} {whom}", row.project),
+            format!("  stop {} with {whom}", row.project),
             format!("you share it with {whom}"),
         ));
     }
     for line in mine {
         let name = &line.name;
-        // The same person both ways: only `from` tells the two apart.
-        let from = if rows.iter().any(|r| r.whom == *name) {
-            "from "
-        } else {
-            ""
-        };
         lines.push((
-            format!("  stop {} {from}{name}", inert_text(&line.project)),
+            format!("  stop {} from {name}", inert_text(&line.project)),
             format!("{name} shares it with you"),
         ));
     }
@@ -422,8 +435,8 @@ pub fn leaving(line: &Line) -> String {
         )
     } else {
         format!(
-            "Give up your request to connect to {project}? The 4 digits then connect nobody. To \
-             try again you need a new link from {name}.\n[y = yes / Return = keep]"
+            "Give up your request to connect to {project}? It stops here. What was already sent \
+             may still reach {name}. To try again you need a new link from {name}.\n[y = yes / Return = keep]"
         )
     })
 }
@@ -433,11 +446,22 @@ pub fn left(line: &Line) -> String {
     let what = if line.connected {
         format!("You are no longer connected to {project}.")
     } else {
-        format!("Your request to connect to {project} has ended.")
+        let question = super::joining::question_ended(line.asks);
+        format!("Your request to connect to {project} has ended.{question}")
     };
     fit(&format!(
         "{what} No message goes to {name} about this: if {name} should know, tell them yourself."
     ))
+}
+
+/// [`waiting`] for one that is waited for: with the name its owner knows, and with the end of
+/// the question that is kept for it.
+pub fn to_send(line: &Line) -> Option<String> {
+    let ends = line
+        .question_until
+        .map(|u| format!("on {}", super::talk::day(u)));
+    let digits = line.digits.as_ref()?;
+    Some(waiting(&line.theirs, &line.from, digits, ends.as_deref()))
 }
 
 /// The digits, once the relay has the request. `ends`: when the question ends, in words.

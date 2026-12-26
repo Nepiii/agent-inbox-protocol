@@ -123,14 +123,21 @@ fn only_the_owners_own_answer_to_this_request_counts() {
         ),
     ] {
         let mut tried = all.clone();
-        assert_eq!(tried.hear(kind, &answer, &from), Heard::Nothing, "{what}");
+        assert_eq!(
+            tried.hear(kind, &answer, &from, now()),
+            Heard::Nothing,
+            "{what}"
+        );
         assert!(tried == all, "{what}");
     }
     let mut all = all;
-    assert_eq!(all.hear(Kind::Accept, &good, &sam), Heard::Accepted);
-    assert_eq!(all.hear(Kind::Accept, &good, &sam), Heard::Nothing);
+    assert_eq!(all.hear(Kind::Accept, &good, &sam, now()), Heard::Accepted);
+    assert_eq!(all.hear(Kind::Accept, &good, &sam, now()), Heard::Nothing);
     let refusal = Envelope::answer(&link, &by, false).unwrap();
-    assert_eq!(all.hear(Kind::Refuse, &refusal, &sam), Heard::Nothing);
+    assert_eq!(
+        all.hear(Kind::Refuse, &refusal, &sam, now()),
+        Heard::Nothing
+    );
 }
 
 #[test]
@@ -139,25 +146,35 @@ fn connected_only_after_the_first_room_named_and_then_the_secret_is_gone() {
     let (mut all, id) = begun(&link);
     let sam = device("sam");
     let by = all.get(&id).unwrap().request(now()).unwrap().by();
-    assert!(!all.connected(&id));
+    assert!(!all.connected(&id, now()));
     all.hear(
         Kind::Accept,
         &Envelope::answer(&link, &by, true).unwrap(),
         &sam,
+        now(),
     );
-    assert!(!all.connected(&id), "accepted is not connected");
+    assert!(!all.connected(&id, now()), "accepted is not connected");
     let room = Envelope::room(&link, &by, ROOM).unwrap();
-    assert_eq!(all.hear(Kind::Room, &room, &sam), Heard::Room(ROOM.into()));
+    assert_eq!(
+        all.hear(Kind::Room, &room, &sam, now()),
+        Heard::Room(ROOM.into())
+    );
     let other = Envelope::room(&link, &by, "!another:relay.example.org").unwrap();
-    assert_eq!(all.hear(Kind::Room, &other, &sam), Heard::Nothing);
+    assert_eq!(all.hear(Kind::Room, &other, &sam, now()), Heard::Nothing);
     assert_eq!(all.get(&id).unwrap().room(), Some(ROOM));
     assert!(stored(&all).contains(link.secret()));
-    assert!(all.connected(&id));
+    assert!(all.connected(&id, now()));
     let a = all.get(&id).unwrap();
     assert!(!a.open() && a.digits().is_none() && a.request(now()).is_none());
     assert_eq!(a.owner(), &sam);
     assert_eq!(a.question().unwrap().text(), "Can a refund be partial?");
     assert!(!stored(&all).contains(link.secret()));
+    // The question lasts until its own end, connected or not, and no longer.
+    let mut later = all.clone();
+    let ends = a.question().unwrap().until();
+    assert!(!later.forget(ends - Duration::nanoseconds(1)));
+    assert!(later.forget(ends) && !later.forget(ends));
+    assert!(!stored(&later).contains("refund") && later.get(&id).unwrap().asks());
     let mut left = all.clone();
     assert!(left.stop(&id, Over::Stopped) && !left.stop(&id, Over::Stopped));
     assert!(left.get(&id).unwrap().question().is_none());
@@ -180,7 +197,7 @@ fn each_end_takes_the_secret_the_digits_and_the_question_and_is_told_once() {
         (
             "refused",
             Box::new(|all| {
-                let heard = all.hear(Kind::Refuse, &refusal, &device("sam"));
+                let heard = all.hear(Kind::Refuse, &refusal, &device("sam"), now());
                 assert_eq!(heard, Heard::Refused);
             }),
             1,
@@ -218,8 +235,40 @@ fn each_end_takes_the_secret_the_digits_and_the_question_and_is_told_once() {
         Kind::Accept,
         &Envelope::answer(&link, &by, true).unwrap(),
         &device("sam"),
+        end() - Duration::hours(1),
     );
     assert!(!all.expire(end()));
+    // It has a time of its own, from the first answer on, and none later.
+    let finish = all.get(&id).unwrap().finish().unwrap();
+    assert_eq!(finish, end() - Duration::hours(1) + FINISH);
+    let room = Envelope::room(&link, &by, ROOM).unwrap();
+    let sam = device("sam");
+    all.hear(Kind::Room, &room, &sam, end());
+    assert_eq!(all.get(&id).unwrap().finish(), Some(finish));
+    assert!(!all.clone().connected(&id, finish));
+    assert!(all
+        .clone()
+        .connected(&id, finish - Duration::nanoseconds(1)));
+    assert!(!all.expire(finish - Duration::nanoseconds(1)) && all.expire(finish));
+    let row = all.get(&id).unwrap().over().unwrap();
+    assert!(row.why == Over::Unfinished && row.asks);
+    assert!(!all.connected(&id, now()), "nothing revives it");
+    assert_eq!(all.hear(Kind::Room, &room, &sam, now()), Heard::Nothing);
+}
+
+/// A repeat has the question the first sending had, or there is none.
+#[test]
+fn a_request_is_never_sent_again_without_its_question() {
+    let link = link("sam", Some("synthetic-invite"));
+    let (mut all, id) = begun(&link);
+    let ends = all.get(&id).unwrap().question().unwrap().until();
+    let mut sent = all.clone();
+    sent.sent(&id);
+    assert!(sent.forget(ends) && sent.get(&id).unwrap().request(now()).is_none());
+    assert!(!sent.expire(now()), "an answer may still come");
+    // The relay never had it: nothing can come of it any more.
+    assert!(all.forget(ends) && all.expire(now()));
+    assert_eq!(all.get(&id).unwrap().over().unwrap().why, Over::Late);
 }
 
 #[test]
@@ -266,7 +315,7 @@ fn a_link_that_does_not_fit_this_inbox_is_not_used() {
     let (mut all, id) = begun(&new);
     all.stop(&id, Over::Stopped);
     let again = all.begin(&new, device("ana"), RELAY, None, &[], now());
-    assert_eq!(again.unwrap().err(), Some(Unfit::Here));
+    assert_eq!(again.unwrap().err(), Some(Unfit::Here { over: true }));
     let late = all.begin(&more, device("ana"), RELAY, None, &[], now());
     assert_eq!(late.unwrap().err(), Some(Unfit::NotThisInbox));
     assert_eq!(all.all().len(), 1);

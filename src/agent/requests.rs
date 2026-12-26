@@ -72,6 +72,16 @@ impl<T: Transport> Agent<T> {
             master: own.master_key,
         };
         let mut attempts = self.attempts().await?;
+        // Again, though it was asked about: another link may have been used since.
+        if attempts.used(link).is_none() {
+            let (person, names) = self.names_of(link).await?;
+            if names.iter().any(|n| same_project(n, called)) {
+                return Ok(Err(Unfit::Taken(
+                    called.to_owned(),
+                    person.unwrap_or_default(),
+                )));
+            }
+        }
         let called = called.to_owned();
         let begun = attempts
             .begin(link, me, relay, question, &self.contacts(), now)
@@ -99,22 +109,16 @@ impl<T: Transport> Agent<T> {
         use attempt::{Act, Done};
         match act {
             Act::Fits { link, relay } => {
+                // Before anything is asked about it.
+                if let Some(why) = self.attempts().await?.used(&link) {
+                    return Ok(Done::Unfit(link, why));
+                }
                 let contact = match self.link_fits(&link, &written(&relay), now) {
                     Ok(contact) => contact,
                     Err(why) => return Ok(Done::Unfit(link, why)),
                 };
-                let lines = self.lines().await?;
-                let same = |l: &&Line| contact.as_ref() == Some(&l.name);
-                let mut taken: Vec<String> = lines
-                    .iter()
-                    .filter(same)
-                    .map(|l| l.project.clone())
-                    .collect();
-                for share in self.shares().await?.all() {
-                    if share.ended().is_none() && contact.as_deref() == Some(share.whom()) {
-                        taken.push(share.project().to_owned());
-                    }
-                }
+                let (person, taken) = self.names_of(&link).await?;
+                let contact = contact.or(person);
                 Ok(Done::Fits {
                     link,
                     account: self.user_id.to_string(),
@@ -134,7 +138,7 @@ impl<T: Transport> Agent<T> {
                     Ok(id) => id,
                     Err(why) => return Ok(Done::Unfit(link, why)),
                 };
-                Ok(self.asked_line(&id).await?.map_or(Done::None, Done::Used))
+                Ok(self.asked_line(&id).await?.map_or(Done::Over, Done::Used))
             }
             Act::Stop { project, name } => {
                 let lines = self.lines().await?;
@@ -150,6 +154,25 @@ impl<T: Transport> Agent<T> {
                 Ok(Done::Left(line))
             }
         }
+    }
+
+    /// What this link's owner is called here, as a contact or as who is waited for, and the
+    /// names of the projects there are with them, those that wait as well.
+    async fn names_of(&self, link: &Link) -> Result<(Option<String>, Vec<String>), AgentError> {
+        let lines = self.lines().await?;
+        let theirs = || lines.iter().filter(|l| l.owner == link.owner());
+        let contacts = self.contacts();
+        let mut linked = contacts.iter().filter(|c| c.how == How::Linked);
+        let contact = linked.find(|c| c.who.user == link.owner());
+        let person = contact.map(|c| c.name.clone());
+        let person = person.or_else(|| theirs().next().map(|l| l.name.clone()));
+        let mut names: Vec<String> = theirs().map(|l| l.project.clone()).collect();
+        for share in self.shares().await?.all() {
+            if share.ended().is_none() && person.as_deref() == Some(share.whom()) {
+                names.push(share.project().to_owned());
+            }
+        }
+        Ok((person, names))
     }
 
     /// `stop <project> [<person>]` may mean a project of this inbox's, or one that is shared
@@ -184,6 +207,7 @@ impl<T: Transport> Agent<T> {
     pub(super) async fn lines(&self) -> Result<Vec<Line>, AgentError> {
         let attempts = self.attempts().await?;
         let mut contacts = self.contacts();
+        let known = contacts.clone();
         let mut lines = Vec::new();
         for asked in attempts.all() {
             if matches!(asked.state(), Asked::Over { .. }) {
@@ -204,7 +228,8 @@ impl<T: Transport> Agent<T> {
                     name
                 }
             };
-            lines.push(asked.line(name));
+            let linked = known.iter().any(|c| c.how == How::Linked && same(&c));
+            lines.push(asked.line(name, linked));
         }
         lines.sort_by(|a, b| (&a.name, &a.owner).cmp(&(&b.name, &b.owner)));
         Ok(lines)
@@ -264,8 +289,17 @@ impl<T: Transport> Agent<T> {
                         return Err(e);
                     }
                 }
-                // Not the account, device and keys that the link names.
-                Err(AgentError::BindingFailed(_)) => self.end_request(id, Over::Changed).await?,
+                // Not the account, device and keys that the link names. If they were a
+                // contact's, everything with that contact ends, both ways.
+                Err(AgentError::BindingFailed(_)) => {
+                    let contact = self.contacts().into_iter().find(|c| {
+                        c.how == How::Linked && c.relay == asked.relay() && c.who == *asked.owner()
+                    });
+                    match contact {
+                        Some(contact) => self.end_changed(contact).await?,
+                        None => self.end_request(id, Over::Changed).await?,
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -275,7 +309,8 @@ impl<T: Transport> Agent<T> {
     /// After a batch was taken in: what waited past its link's last moment is over.
     pub(super) async fn late_requests(&mut self) -> Result<(), AgentError> {
         let mut attempts = self.attempts().await?;
-        if attempts.expire(OffsetDateTime::now_utc()) {
+        let now = OffsetDateTime::now_utc();
+        if attempts.forget(now) | attempts.expire(now) {
             self.set_attempts(&attempts).await?;
             self.news_of_ends(&attempts);
         }
@@ -305,15 +340,22 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
-    /// Joins the room the owner named, and only that one. Connected (true) once the owner's
-    /// account is in it, nobody else is, it is encrypted, the owner made it, and the owner's
-    /// account still has exactly the device and keys of the link.
+    /// Joins the room the owner named, and only that one. Connected (true) once the
+    /// relay's one answer shows this account and the owner's in it and nobody else, it is encrypted, the owner made it, and the owner's
+    /// account still has exactly the device and keys of the link. All of it before the request's own last
+    /// moment, which is read again after everything that takes time.
     async fn enter_room(&mut self, asked: &Attempt, room: &str) -> Result<bool, AgentError> {
         let pin = pin_of(asked.owner());
         let owner =
             UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
         if self.room_was_used(room) {
-            self.end_request(asked.id(), Over::Changed).await?;
+            self.end_request(asked.id(), Over::Room).await?;
+            return Ok(true);
+        }
+        let (clock, finish) = (self.clock.clone(), asked.finish());
+        let on = move |work: &'static str| finish.is_some_and(|f| clock.after(work) < f);
+        if !on("the record") {
+            self.end_request(asked.id(), Over::Unfinished).await?;
             return Ok(true);
         }
         let path = format!("{CS}/rooms/{}/join", enc(room));
@@ -333,7 +375,7 @@ impl<T: Transport> Agent<T> {
         let state = self.room_state(room).await?;
         match self.members_in(&state, &owner) {
             Members::Stranger => {
-                self.end_request(asked.id(), Over::Changed).await?;
+                self.end_request(asked.id(), Over::Room).await?;
                 return Ok(true);
             }
             Members::Alone | Members::Invited => return Ok(false),
@@ -342,18 +384,29 @@ impl<T: Transport> Agent<T> {
         let has = |kind: &str, holds: &dyn Fn(&Value) -> bool| {
             state.iter().any(|e| e["type"] == kind && holds(e))
         };
+        // This account as well, by the relay's own word: that the join was answered is not it.
+        let here = has("m.room.member", &|e| {
+            e["state_key"] == self.user_id.as_str() && e["content"]["membership"] == "join"
+        });
+        if !here {
+            return Ok(false);
+        }
         let made = has("m.room.create", &|e| e["sender"] == owner.as_str());
         let sealed = has("m.room.encryption", &|e| {
             e["content"]["algorithm"] == "m.megolm.v1.aes-sha2"
         });
         if !made || !sealed {
-            self.end_request(asked.id(), Over::Changed).await?;
+            self.end_request(asked.id(), Over::Room).await?;
             return Ok(true);
         }
-        self.bind(&pin, true).await?;
+        let bound = self.bind_while(&pin, true, &on).await?;
         let mut attempts = self.attempts().await?;
-        if attempts.connected(asked.id()) {
+        let now = self.clock.after("the last reading");
+        if bound && attempts.connected(asked.id(), now) {
             self.set_attempts(&attempts).await?;
+        } else {
+            // Not revived later: a new link is needed.
+            self.end_request(asked.id(), Over::Unfinished).await?;
         }
         Ok(true)
     }
@@ -402,7 +455,7 @@ impl<T: Transport> Agent<T> {
                 continue;
             }
             let id = asked.id().to_owned();
-            let heard = attempts.hear(kind, &answer, &owner);
+            let heard = attempts.hear(kind, &answer, &owner, OffsetDateTime::now_utc());
             if heard == Heard::Nothing {
                 continue;
             }
@@ -509,6 +562,7 @@ impl<T: Transport> Agent<T> {
                 project: asked.project().to_owned(),
                 name,
                 known,
+                asks: asked.asks(),
             });
         }
         let live = |id: &str| attempts.get(id).is_some_and(|a| connected(&a));
