@@ -462,3 +462,46 @@ async fn f6_a_stranger_s_direct_message_opens_only_after_their_keys_were_asked_f
         }
     }
 }
+
+/// F7, about the relay: a room keeps the operation ID its creator put in the creation
+/// content, the creator can read it back, and a room whose creation answer was lost is among
+/// the creator's joined rooms.
+#[tokio::test]
+async fn f7_a_room_whose_creation_answer_was_lost_is_found_by_its_operation_id() {
+    let sam = device("f7", "sam").await;
+    let create = async |operation: &str| {
+        let body = json!({
+            "preset": "private_chat",
+            "creation_content": { "aip1.operation": operation },
+            "initial_state": [{
+                "type": "m.room.encryption",
+                "state_key": "",
+                "content": { "algorithm": "m.megolm.v1.aes-sha2" }
+            }]
+        });
+        let path = "/_matrix/client/v3/createRoom";
+        sam.tap.call(Method::Post, path, Some(body)).await.unwrap()["room_id"].clone()
+    };
+    let other = create("synthetic-other").await;
+    // The answer is only looked at to check what is found without it.
+    let lost = create("synthetic-operation").await;
+    assert_ne!(other, lost);
+    let get = async |path: &str| sam.tap.call(Method::Get, path, None).await.unwrap();
+    let joined = get("/_matrix/client/v3/joined_rooms").await;
+    let mut found = Vec::new();
+    for room in joined["joined_rooms"].as_array().unwrap() {
+        let id = room
+            .as_str()
+            .unwrap()
+            .replace('!', "%21")
+            .replace(':', "%3A");
+        let made = get(&format!(
+            "/_matrix/client/v3/rooms/{id}/state/m.room.create/"
+        ))
+        .await;
+        if made["aip1.operation"] == "synthetic-operation" {
+            found.push(room.clone());
+        }
+    }
+    assert_eq!(found, [lost]);
+}
