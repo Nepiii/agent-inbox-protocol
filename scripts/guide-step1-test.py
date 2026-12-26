@@ -144,7 +144,15 @@ class Step1(unittest.TestCase):
 
     def test_each_version_has_the_composers_lines_for_the_installer_served(self):
         self.assertIn(CURRENT, versions())
-        self.assertEqual({f"install-{tag}.txt" for tag in versions()}, {f.name for f in (ROOT / "site/public").glob("install-*")})
+        files, lined = {f.name for f in (ROOT / "site/public").glob("install-*")}, {f"install-{tag}.txt" for tag in versions()}
+        self.assertEqual(lined - files, set(), "an install line whose installer is not served")
+        # A release's installer is served and checked first, and gets its lines after that
+        # (docs/release-procedure.md): one may wait for them, newer than the current release.
+        number = lambda name: [int(n) for n in re.fullmatch(r"install-v(\d+)\.(\d+)\.(\d+)\.txt", name).groups()]
+        waiting = sorted(files - lined)
+        self.assertLessEqual(len(waiting), 1, waiting)
+        for name in waiting:
+            self.assertGreater(number(name), number(f"install-{CURRENT}.txt"))
         for tag, section in versions().items():
             with self.subTest(tag):
                 sha = hashlib.sha256(served(tag).read_bytes()).hexdigest()

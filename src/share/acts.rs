@@ -52,8 +52,14 @@ pub enum Act {
     },
     /// The name in links made from now on.
     Name(String),
-    /// The owner has seen which shares ended.
-    Told,
+    /// Before the message is shown: may it be? See [`Shares::ready`].
+    Ready {
+        revision: String,
+        link: String,
+        changed: bool,
+    },
+    /// The owner has seen this. See [`Shares::told`].
+    Told(Vec<(String, Option<End>)>),
 }
 
 impl Act {
@@ -71,6 +77,8 @@ pub struct Row {
     pub whom: String,
     pub until: OffsetDateTime,
     pub link: LinkState,
+    /// The copy's own name: what tells two shares apart. Not shown.
+    pub revision: String,
     pub ended: Option<End>,
 }
 
@@ -87,7 +95,7 @@ pub enum LinkState {
 }
 
 impl Row {
-    fn of(share: &Share) -> Row {
+    pub(crate) fn of(share: &Share) -> Row {
         Row {
             project: share.project().to_owned(),
             folder: share.folder().to_owned(),
@@ -99,6 +107,7 @@ impl Row {
                 None if share.used_by().is_some() => LinkState::Connected,
                 None => LinkState::None,
             },
+            revision: share.revision().to_owned(),
             ended: share.ended(),
         }
     }
@@ -141,10 +150,20 @@ pub enum Done {
         known: usize,
         unused: Unused,
     },
-    /// No link: the copy was changed, and the share has ended.
-    AlteredCopy(Row),
     /// No link: the contact it was for has another device or key.
     OtherDevice(Row),
+    /// The message with the link may be shown.
+    Ready,
+    /// The copy was changed: the share has ended, and nothing of it is shown. `made`: it had
+    /// a new link by then.
+    Altered {
+        row: Row,
+        made: bool,
+    },
+    /// The end on the screen had passed by the yes: nothing was shared.
+    Passed {
+        folder: String,
+    },
     /// Taken; links made from now on carry it.
     Name(String),
     Told,
@@ -178,9 +197,15 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
                 bound: bound.map(|b| *b),
                 revision: &agreed.revision,
                 digest: &agreed.digest,
+                until: agreed.until,
             };
             let owner = me.on(&relay, &agreed.from);
             let made = shares.share(me.inbox, &owner, &yes, &agreed.digest, now);
+            if matches!(made, Err(Refused::Passed)) {
+                return Done::Passed {
+                    folder: agreed.folder,
+                };
+            }
             let made = made.map(Row::of);
             linked(shares, made, false, now)
         }
@@ -211,9 +236,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
                 .new_link_for(me.inbox, me.contacts, &owner, &row.project, &row.whom, now)
                 .map(Row::of);
             if matches!(made, Err(Refused::Altered)) {
-                // Said here, so not once more later.
-                shares.told_of(&row.project, &row.whom);
-                return Done::AlteredCopy(row);
+                return Done::Altered { row, made: false };
             }
             if matches!(made, Err(Refused::Changed)) {
                 return Done::OtherDevice(row);
@@ -237,8 +260,23 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             Ok(()) => Done::Name(name),
             Err(why) => Done::Refused(why),
         },
-        Act::Told => {
-            shares.told();
+        Act::Ready {
+            revision,
+            link,
+            changed,
+        } => {
+            let mut row = rows(shares, |s| s.revision() == revision);
+            match (
+                shares.ready(me.inbox, &revision, &link, changed, now),
+                row.pop(),
+            ) {
+                (Ok(()), _) => Done::Ready,
+                (Err(Refused::Altered), Some(row)) => Done::Altered { row, made: true },
+                (Err(why), _) => Done::Refused(why),
+            }
+        }
+        Act::Told(shown) => {
+            shares.told(&shown);
             Done::Told
         }
     }

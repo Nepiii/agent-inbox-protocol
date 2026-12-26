@@ -267,7 +267,13 @@ fn the_time_for_the_digits_starts_when_they_are_first_asked_for() {
     let done = late.enter(&p.inbox(), &first, &digits("0482"), &[], days(4));
     assert_eq!(done, Entered::Moved(Look::Late));
     assert_eq!(late.late().count(), 1);
-    late.told();
+    // The share ends before the receipt for this notice: that end is still to be told.
+    let notice = [(late.all()[0].revision().to_owned(), None)];
+    let mut over = late.clone();
+    over.expire(days(30));
+    over.told(&notice);
+    assert_eq!((over.late().count(), over.untold().count()), (0, 1));
+    late.told(&notice);
     assert_eq!(
         (late.late().count(), late.all()[0].lost()),
         (0, Some(Lost::Late))

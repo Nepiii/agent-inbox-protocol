@@ -49,6 +49,8 @@ pub enum Next {
     Confirm(String),
     /// Decided: with this example, or without one.
     Done(Option<Example>),
+    /// The copy is no longer the one the owner said yes to: no example, and no message.
+    Changed,
 }
 
 enum At {
@@ -118,8 +120,10 @@ impl Choosing {
         let mut text = String::new();
         let mut kept = Vec::new();
         for passage in found {
-            let Some(example) = self.example(question, &passage) else {
-                continue;
+            let example = match self.example(question, &passage) {
+                Ok(Some(example)) => example,
+                Ok(None) => continue,
+                Err(Changed) => return Next::Changed,
             };
             kept.push(passage);
             text.push_str(&format!("  {}  {}\n", kept.len(), example.place()));
@@ -142,40 +146,21 @@ impl Choosing {
 
     /// The passage's own lines, checked against the manifest again as they are read: from the
     /// first with text, up to the bounds. None if not one line fits.
-    fn example(&self, question: &str, passage: &Passage) -> Option<Example> {
-        let path = self.snapshot.path(passage.entry)?.to_owned();
-        let bytes = self
+    fn example(&self, question: &str, passage: &Passage) -> Result<Option<Example>, Changed> {
+        let read = self
             .snapshot
-            .verified_span(passage.entry, passage.first, passage.last)
-            .ok()?;
-        let text = String::from_utf8(bytes).ok()?;
-        let all: Vec<&str> = text.lines().collect();
-        let skip = all.iter().position(|l| !l.trim().is_empty())?;
-        let (mut lines, mut size) = (Vec::new(), 0);
-        for line in all[skip..].iter().take(MOST_LINES as usize) {
-            size += line.len();
-            if size > MOST_TEXT {
-                break;
-            }
-            lines.push(inert_text(line));
+            .verified_span(passage.entry, passage.first, passage.last);
+        match (read, self.snapshot.path(passage.entry)) {
+            (Ok(bytes), Some(path)) => Ok(cut(question, passage, path, bytes)),
+            _ => Err(Changed),
         }
-        while lines.last().is_some_and(|l| l.trim().is_empty()) {
-            lines.pop();
-        }
-        let first = passage.first + u32::try_from(skip).ok()?;
-        let last = first + u32::try_from(lines.len()).ok()?.checked_sub(1)?;
-        Some(Example {
-            question: inert_text(question),
-            lines,
-            path,
-            first,
-            last,
-        })
     }
 
     fn shown(&mut self, question: String, passage: &Passage) -> Next {
-        let Some(example) = self.example(&question, passage) else {
-            return Next::Ask("That could not be read again. [Return = skip] ".into());
+        let example = match self.example(&question, passage) {
+            Ok(Some(example)) => example,
+            Ok(None) => return Next::Ask("No line of that fits. [Return = skip] ".into()),
+            Err(Changed) => return Next::Changed,
         };
         let quote: String = example
             .lines
@@ -194,6 +179,36 @@ impl Choosing {
         self.at = At::Yes(example);
         Next::Confirm(text)
     }
+}
+
+/// The copy was no longer the one the owner said yes to.
+struct Changed;
+
+/// The lines of a passage that an example may show.
+fn cut(question: &str, passage: &Passage, path: &str, bytes: Vec<u8>) -> Option<Example> {
+    let text = String::from_utf8(bytes).ok()?;
+    let all: Vec<&str> = text.lines().collect();
+    let skip = all.iter().position(|l| !l.trim().is_empty())?;
+    let (mut lines, mut size) = (Vec::new(), 0);
+    for line in all[skip..].iter().take(MOST_LINES as usize) {
+        size += line.len();
+        if size > MOST_TEXT {
+            break;
+        }
+        lines.push(inert_text(line));
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let first = passage.first + u32::try_from(skip).ok()?;
+    let last = first + u32::try_from(lines.len()).ok()?.checked_sub(1)?;
+    Some(Example {
+        question: inert_text(question),
+        lines,
+        path: path.to_owned(),
+        first,
+        last,
+    })
 }
 
 /// The message, as the owner pastes it. It holds the link, so it is as secret as that.

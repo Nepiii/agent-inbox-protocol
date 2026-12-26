@@ -172,6 +172,11 @@ impl Share {
         self.until
     }
 
+    /// The copy it is about: its own, and never another share's.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
     /// The contact its link is for; `None` is somebody new.
     pub fn bound(&self) -> Option<&Bound> {
         self.bound.as_ref()
@@ -267,6 +272,10 @@ pub enum Refused {
     Connected,
     #[error("the contact is not the one the share was made for any more")]
     Changed,
+    #[error("the last day on the screen has passed")]
+    Passed,
+    #[error("the link is over, or is not the last one that was made")]
+    Over,
     #[error("more than {MOST}")]
     TooMany,
     #[error("a name or an invitation is not in the expected form")]
@@ -300,6 +309,8 @@ pub struct Yes<'a> {
     pub revision: &'a str,
     /// The digest of the copy the screen showed.
     pub digest: &'a str,
+    /// The end the screen showed: however long the yes took, the share lasts no longer.
+    pub until: OffsetDateTime,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +449,13 @@ impl Shares {
         if yes.digest != shown {
             return Err(Refused::OtherCopy);
         }
+        let until = whole(yes.until);
+        if until <= now {
+            return Err(Refused::Passed);
+        }
+        if until > whole(now + Duration::days(SHARE_DAYS)) {
+            return Err(Refused::Form);
+        }
         crate::names::check(yes.whom).map_err(|_| Refused::Form)?;
         if self.other_folder(yes.project, yes.folder).is_some() {
             return Err(Refused::OtherFolder);
@@ -453,7 +471,6 @@ impl Shares {
         if next.shares.len() >= MOST {
             return Err(Refused::TooMany);
         }
-        let until = whole(now + Duration::days(SHARE_DAYS));
         let link = next.new_link(owner, yes.project, yes.bound.is_some(), until, now)?;
         next.shares.push(Share {
             id: super::connect::random_id().map_err(Refused::Link)?,
@@ -559,6 +576,37 @@ impl Shares {
         Link::make(making, owner.development).map_err(Refused::Link)
     }
 
+    /// Whether the message with this link may be shown now: the share lasts, the link is its
+    /// last one and not over, and the copy is the one the owner said yes to. `changed`: a
+    /// reader of the copy found it changed, so it is over even if it reads well again.
+    pub fn ready(
+        &mut self,
+        inbox: &Path,
+        revision: &str,
+        link: &str,
+        changed: bool,
+        now: OffsetDateTime,
+    ) -> Result<(), Refused> {
+        let at = self.shares.iter().position(|s| s.revision == revision);
+        let at = at.ok_or(Refused::Over)?;
+        match self.shares[at].ended() {
+            Some(End::Altered) => return Err(Refused::Altered),
+            Some(_) => return Err(Refused::Over),
+            None => {}
+        }
+        if changed || copy::open(inbox, revision, &self.shares[at].digest).is_err() {
+            self.end(at, End::Altered);
+            return Err(Refused::Altered);
+        }
+        let last = self.shares[at].link().filter(|l| l.id() == link);
+        let lasts = |t: OffsetDateTime| t > now;
+        if last.and_then(Link::until).is_some_and(lasts) && lasts(self.shares[at].until) {
+            Ok(())
+        } else {
+            Err(Refused::Over)
+        }
+    }
+
     /// The other folder that is shared under this name now, if there is one.
     pub fn other_folder(&self, project: &str, folder: &str) -> Option<&str> {
         let mut live = self.shares.iter().filter(|s| s.ended().is_none());
@@ -624,19 +672,19 @@ impl Shares {
             .filter(|s| matches!(s.state, State::Unlinked { told: false, .. }))
     }
 
-    /// The owner was told how this share ended.
-    pub(super) fn told_of(&mut self, project: &str, whom: &str) {
-        let mut all = self.shares.iter_mut();
-        if let Some(State::Ended { told, .. }) =
-            all.find(|s| s.is(project, whom)).map(|s| &mut s.state)
-        {
-            *told = true;
-        }
-    }
-
-    /// The owner was shown every ended share.
-    pub fn told(&mut self) {
+    /// The owner was shown these: of each copy how its share ended, or that its link did
+    /// (none). What happened since is still to be told, also to the same share.
+    pub fn told(&mut self, shown: &[(String, Option<End>)]) {
         for share in &mut self.shares {
+            let was = |end: Option<End>| shown.contains(&(share.revision.clone(), end));
+            let seen = match &share.state {
+                State::Ended { why, .. } => was(Some(*why)),
+                State::Unlinked { .. } => was(None),
+                _ => false,
+            };
+            if !seen {
+                continue;
+            }
             if let State::Ended { told, .. } | State::Unlinked { told, .. } = &mut share.state {
                 *told = true;
             }

@@ -134,6 +134,8 @@ fn a_yes_names_the_copy_whose_list_was_shown() {
         ("payments-api", "ana")
     );
     assert!(yes.digest == digest && !yes.connected);
+    // The end is the one on the screen, not one counted from the yes.
+    assert_eq!(crate::share::talk::day(yes.until), "17 March");
     drop(talk);
     assert!(copy::open(&p.inbox(), &yes.revision, &yes.digest).is_ok());
 }
