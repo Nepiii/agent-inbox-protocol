@@ -247,6 +247,54 @@ async fn an_ended_question_is_gone_after_an_opening_without_the_relay() {
     assert!(account.joining().unwrap().question().is_none());
 }
 
+/// The question ends while the relay has the login, which then settles nothing: it is deleted
+/// when that call returns, before the next wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_ends_during_a_call_is_gone_before_the_next_wait() {
+    let week = time::Duration::days(7);
+    let asked = OffsetDateTime::now_utc() + time::Duration::seconds(8) - week;
+    let question = Question::ask("Can a refund be partial?", asked).unwrap();
+    let ends = question.until();
+    let first = Arc::new(Mutex::new(None));
+    let seen = first.clone();
+    let relay = Front::new(move |_, _| {
+        let now = OffsetDateTime::now_utc();
+        seen.lock().unwrap().get_or_insert(now);
+        if let Ok(left) = Duration::try_from(ends - now) {
+            std::thread::sleep(left + Duration::from_millis(50));
+        }
+        (500, json!({}))
+    });
+    let home = Home::new("during");
+    let dir = home.inbox();
+    let joining = joining(&relay.base, asked);
+    assert_eq!(joining.question().unwrap().until(), ends);
+    init_from_link(&dir, USER, joining, &mut secrets())
+        .await
+        .unwrap();
+    let (mut local, config, origin) = home.open().await;
+    let mut account = local.loaded.new_account().await.unwrap().unwrap();
+    account.set(State::Unknown);
+    local.loaded.set_new_account(&account).await.unwrap();
+
+    let mut said = Vec::new();
+    let settled = settle_account(&mut local, &dir, &config, &origin, &mut said, None);
+    // The first ordinary wait is 5 seconds: this ends before it would.
+    let stop = Duration::try_from(ends - OffsetDateTime::now_utc()).unwrap();
+    let waits = tokio::time::timeout(stop + Duration::from_secs(3), settled).await;
+    assert!(waits.is_err(), "it goes on asking");
+    assert!(
+        first.lock().unwrap().unwrap() < ends,
+        "asked before its end"
+    );
+    drop(local);
+
+    let (local, ..) = home.open().await;
+    let account = local.loaded.new_account().await.unwrap().unwrap();
+    assert_eq!(account.state(), State::Unknown);
+    assert!(account.joining().unwrap().question().is_none());
+}
+
 /// Refused: the password is deleted with the invitation, also if the program stopped between the
 /// two. The inbox opens again, and the next link makes the account with a password of its own.
 #[tokio::test(flavor = "multi_thread")]

@@ -107,11 +107,15 @@ impl Account {
     }
 
     /// How long to wait before the relay is asked again: `wait`, but not past the end of the
-    /// first question, which is deleted then.
+    /// first question, which is deleted then: from its end on, not at all. Without a question,
+    /// `wait`.
     pub fn next_look(&self, wait: Duration, now: OffsetDateTime) -> Duration {
         let question = self.joining.as_ref().and_then(Joining::question);
-        let left = question.and_then(|q| Duration::try_from(q.until() - now).ok());
-        left.map_or(wait, |left| wait.min(left))
+        question.map_or(wait, |q| {
+            // Negative once it is over.
+            let left = Duration::try_from(q.until() - now).unwrap_or(Duration::ZERO);
+            wait.min(left)
+        })
     }
 
     pub fn set(&mut self, state: State) {
@@ -308,13 +312,23 @@ mod tests {
         let mut account = Account::prepared(joining);
         assert!(!account.forget(ends - time::Duration::nanoseconds(1)));
         // The wait for the relay ends with it as well.
-        let look = |before| {
-            let wait = account.next_look(Duration::from_secs(300), ends - before);
-            wait.as_secs()
-        };
-        assert_eq!(look(time::Duration::hours(1)), 300);
-        assert_eq!(look(time::Duration::seconds(7)), 7);
+        let full = Duration::from_secs(300);
+        let nano = time::Duration::nanoseconds(1);
+        for (now, wait) in [
+            (ends - time::Duration::hours(1), full),
+            (ends - time::Duration::seconds(7), Duration::from_secs(7)),
+            (ends - nano, Duration::from_nanos(1)),
+            (ends, Duration::ZERO),
+            (ends + nano, Duration::ZERO),
+            (ends + time::Duration::days(1), Duration::ZERO),
+        ] {
+            assert_eq!(account.next_look(full, now), wait, "{}", now - ends);
+        }
         assert!(account.forget(ends) && !account.forget(ends));
+        // Nothing is left to delete: the ordinary wait.
+        for now in [ends - nano, ends, ends + nano] {
+            assert_eq!(account.next_look(full, now), full);
+        }
         let stored = String::from_utf8(account.bytes()).unwrap();
         assert!(!stored.contains("refund"), "{stored}");
         assert!(Account::read(&account.bytes()).unwrap().joining().is_some());

@@ -1293,13 +1293,15 @@ request that registers, the last step included, and at the end itself none is se
 earlier is still found by its login; where the login says that there is none, the answer is
 `refused`, and where it doesn't answer, `unknown`. An answer that names another account or device
 settles nothing. The first question is deleted at its own end here too: at an opening without the
-relay, and in an inbox that waits for it, which looks again no later than that.
+relay, and in an inbox that waits for it, which looks again no later than that. A call to the relay
+that is under way at that moment is not cut short: when it returns, the question is deleted before
+any further wait.
 
 | State | Meaning | Next |
 |---|---|---|
 | prepared | recovery state written; nothing was sent to the relay | unknown, before the first request; refused, if the link has ended |
 | made | the relay confirmed the registration, or a login with the stored name, password and device ID succeeds | connect (layer 1) |
-| refused | the relay says the invitation is used, expired or deleted, and the stored credentials do not log in | final; the password and invitation are deleted |
+| refused | the relay says the invitation is used, expired or deleted, or the link has ended by this inbox's own clock; and no account was made: none was asked for, or the stored credentials do not log in | final; the password and invitation are deleted |
 | unknown | a registration may have been sent, and no answer has settled it | made or refused, by its answer or by reconciliation |
 
 **A lost response, a crash or a timeout.** From `prepared`, her inbox registers at once: there is
