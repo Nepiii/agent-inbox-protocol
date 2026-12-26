@@ -20,8 +20,8 @@ before anything is published.
 | 0.1.x, all releases | No fixes for new reports after this policy change (see below): upgrade to the latest 0.2.x release |
 | `main` | Yes; reports against it are welcome |
 
-The latest release is [v0.2.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0).
-If you have any 0.1.x, upgrade: the steps are under "How to upgrade" in its notes, and you keep your
+The latest release is [v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.1).
+If you have v0.2.0 or any 0.1.x, upgrade: the steps are under "How to upgrade" in its notes, and you keep your
 inbox's folder. If you have v0.1.0 or v0.1.1, read the
 [upgrade notice](https://github.com/Nepiii/agent-inbox-protocol/issues/279) too.
 
