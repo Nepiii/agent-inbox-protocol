@@ -565,6 +565,8 @@ pub struct Tap {
     hang_when: Arc<Mutex<Option<HangWhen>>>,
     /// Requests whose path contains the fragment wait this long before they are sent.
     delay: Arc<Mutex<Option<(String, Duration)>>>,
+    /// Requests whose path contains the fragment are refused with this status and code.
+    refuse: Arc<Mutex<Option<(String, u16, String)>>>,
 }
 
 impl Tap {
@@ -581,6 +583,7 @@ impl Tap {
             hung: Arc::default(),
             hang_when: Arc::default(),
             delay: Arc::default(),
+            refuse: Arc::default(),
         }
     }
 
@@ -610,6 +613,12 @@ impl Tap {
     /// as over a slow relay. `None` restores normal service.
     pub fn delay(&self, slow: Option<(&str, Duration)>) {
         *self.delay.lock().unwrap() = slow.map(|(f, d)| (f.to_owned(), d));
+    }
+
+    /// Every later request whose path contains the fragment gets this refusal, and is noted
+    /// among those cut off. `None` restores normal service.
+    pub fn refuse(&self, with: Option<(&str, u16, &str)>) {
+        *self.refuse.lock().unwrap() = with.map(|(f, s, c)| (f.to_owned(), s, c.to_owned()));
     }
 
     pub fn clear_rewrite(&self) {
@@ -648,6 +657,12 @@ impl Transport for Tap {
             return Err(TransportError::Unreachable(
                 "interrupted by the test".into(),
             ));
+        }
+        let refused = self.refuse.lock().unwrap().clone();
+        if let Some((_, status, code)) = refused.filter(|(f, _, _)| path.contains(f.as_str())) {
+            self.cut_off.lock().unwrap().push(path.to_owned());
+            let body = json!({ "errcode": code });
+            return Err(TransportError::Status { status, body });
         }
         let hangs = self
             .hang

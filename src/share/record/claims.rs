@@ -315,16 +315,6 @@ impl Shares {
         })
     }
 
-    /// The relay refused to make the room and said so. See [`Setup::not_made`].
-    pub fn not_made(&mut self, share: &str, operation: &str) -> bool {
-        self.shares.iter_mut().any(|s| match &mut s.state {
-            State::Used { setup, .. } if s.id == share && setup.operation() == operation => {
-                setup.not_made()
-            }
-            _ => false,
-        })
-    }
-
     /// Ends the links whose room never showed itself. The shares stay.
     pub fn give_up(&mut self, now: OffsetDateTime) -> bool {
         let lost = |s: &Share| s.setup().is_some_and(|w| w.given_up(now));
@@ -523,8 +513,10 @@ impl Shares {
             if theirs && share.ended().is_none() {
                 ended.push(share.project.clone());
                 self.end(at, why);
-                // They read it in the answer to what they typed, or as the reason of the stop.
-                self.shares[at].state = State::Ended { why, told: true };
+                // An owner who ended the contact reads it in the answer. A device that changed
+                // is still to be told, also after a stop before the window could say it.
+                let told = why == End::Revoked;
+                self.shares[at].state = State::Ended { why, told };
             } else if claims {
                 self.unlink(at, Lost::Misfit);
             }

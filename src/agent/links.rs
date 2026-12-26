@@ -133,21 +133,10 @@ impl<T: Transport> Agent<T> {
                     if !self.step(id, operation, Step::InFlight { since }).await? {
                         return Ok(true);
                     }
-                    match self.make_room(operation).await {
-                        Ok(room) => Step::Created { room },
-                        Err(AgentError::Transport(TransportError::Status {
-                            status: 429,
-                            body,
-                        })) if body["errcode"] == "M_LIMIT_EXCEEDED" => {
-                            // The relay says itself that it did nothing.
-                            let mut shares = self.shares().await?;
-                            if shares.not_made(id, operation) {
-                                self.set_shares(&shares).await?;
-                            }
-                            return Ok(false);
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    // Whatever comes instead of a room, a refusal too, does not prove that
+                    // none was made: from here on it is only looked for.
+                    let room = self.make_room(operation).await?;
+                    Step::Created { room }
                 }
                 Step::InFlight { .. } => match self.find_room(operation).await? {
                     Some(room) => Step::Created { room },
@@ -360,20 +349,18 @@ impl<T: Transport> Agent<T> {
         let mut shares = self.shares().await?;
         let contact = shares.all().iter().find(|s| s.id() == id).and_then(linked);
         if let Some(contact) = contact {
+            let before: Vec<String> = shares.untold().map(|s| s.revision().to_owned()).collect();
             let projects = shares.end_contact(&contact, End::Changed);
+            let untold = shares.untold().map(|s| s.revision().to_owned());
+            let revisions = untold.filter(|r| !before.contains(r)).collect();
             self.set_shares(&shares).await?;
-            let theirs = |p: &Pairing| {
-                let link = p.linked.as_ref();
-                link.is_some_and(|l| l.relay == contact.relay) && p.pin == pin_of(&contact.who)
-            };
-            let listed = self.state.pairings.values().any(theirs);
             if !projects.is_empty() {
                 self.end_person(&contact)?;
                 self.link_news.push(LinkNews::Ended {
                     name: contact.name,
                     projects,
                     why: End::Changed,
-                    listed,
+                    revisions,
                 });
             }
         }
@@ -458,7 +445,7 @@ impl<T: Transport> Agent<T> {
             name: contact.name,
             projects,
             why: End::Revoked,
-            listed: true,
+            revisions: Vec::new(),
         });
         Ok(())
     }

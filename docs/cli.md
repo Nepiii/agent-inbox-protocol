@@ -416,8 +416,11 @@ a share are not built yet: until they are, a link cannot be used.
 - **When a share with a contact ends,** the person stays a contact, and you can share another project
   with them without a new invitation, until you end the contact.
 - **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
-  So does a changed device or key of theirs, by itself: call them on a number you already had,
-  then `retire` the contact and share again.
+  So does a changed device or key of theirs, by itself: call them on a number you already had.
+  This version can't move a contact to a new device or key.
+- **No questions yet.** The first question that comes with a request is kept and not shown. Until
+  questions through a share are built, a contact made by a link can ask you nothing else, and you
+  can't ask or answer them: what they send is not read, and nothing is sent to them.
 - **Where it is kept.** The record of shares, links and invitations is in the inbox's encrypted
   store. The copies are plain files in the inbox's folder, in `shares`, readable by your user
   only. When a share ends, nobody can ask its copy any more, and the copy is removed. That can wait:

@@ -97,20 +97,7 @@ pub fn done(done: &Done) -> String {
             "From now on, new links say:  {}\nPeople who are connected already see no change.",
             inert_text(name)
         ),
-        Done::Altered { row, made } => format!(
-            "The copy of {} for {} was changed on this computer after your yes.\n\
-             That share has ended, and {}.\n\
-             If you didn't change it, find out what did before you share it again:\n  \
-             share {}",
-            row.project,
-            row.whom,
-            if *made {
-                "its link does not work"
-            } else {
-                "no link was made"
-            },
-            inert_text(&row.folder)
-        ),
+        Done::Altered { row, made } => altered(row, *made),
         Done::OtherDevice(row) => format!(
             "{}'s device or key is not the one you connected. No link was made.\n\
              Call {} on a number you already had. This version can't move a contact to\n\
@@ -165,19 +152,41 @@ fn state(row: &Row) -> String {
     }
 }
 
+/// A copy was changed. `made`: its link was made already.
+fn altered(row: &Row, made: bool) -> String {
+    format!(
+        "The copy of {} for {} was changed on this computer after your yes.\n\
+         That share has ended, and {}.\n\
+         If you didn't change it, find out what did before you share it again:\n  \
+         share {}",
+        row.project,
+        row.whom,
+        if made {
+            "its link does not work"
+        } else {
+            "no link was made"
+        },
+        inert_text(&row.folder)
+    )
+}
+
 /// The shares that ended without the owner, each on lines of its own.
 pub fn ended_lines(ended: &[Row]) -> String {
     let mut text = String::new();
     for row in ended {
         let (project, whom) = (&row.project, &row.whom);
         text.push_str(&match row.ended {
-            Some(End::Altered) => format!(
-                "{project} for {whom} has ended: the copy on this computer was changed after you\n\
-                 said yes. Share it again to go on.\n"
-            ),
-            Some(End::Changed) => format!(
-                "{project} for {whom} has ended:\n{whom}'s device or key is not the one you connected.\n"
-            ),
+            Some(End::Altered) => altered(row, true) + "\n",
+            // All of one contact's together, at the first of them.
+            Some(End::Changed) => {
+                let theirs = |r: &&Row| r.ended == Some(End::Changed) && r.whom == row.whom;
+                let mut all = ended.iter().filter(theirs);
+                if all.clone().next() != Some(row) {
+                    continue;
+                }
+                let projects: Vec<String> = all.by_ref().map(|r| r.project.clone()).collect();
+                super::digits::changed(whom, &projects) + "\n"
+            }
             _ => format!(
                 "{project} for {whom} has ended: {} was its last day.\n",
                 day(row.until)
@@ -336,6 +345,19 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_device_is_told_whole_in_every_list() {
+        let over = |project: &str| Row {
+            project: project.into(),
+            ended: Some(End::Changed),
+            ..row("ana", true)
+        };
+        let text = ended_lines(&[over("payments-api"), over("design-notes")]);
+        assert_eq!(text.matches("Call ana").count(), 1, "{text}");
+        let flat = text.replace('\n', " ");
+        assert!(flat.contains("payments-api, design-notes."), "{text}");
+    }
+
+    #[test]
     fn every_answer_fits_the_window_and_says_what_happened() {
         let over = Row {
             ended: Some(End::Altered),
@@ -352,7 +374,7 @@ mod tests {
             (list(vec![], vec![], 0), "You share nothing now."),
             (
                 list(live.clone(), vec![over], 3),
-                "payments-api for cy has ended",
+                "The copy of payments-api for cy was changed",
             ),
             (
                 list(live.clone(), vec![], 3),

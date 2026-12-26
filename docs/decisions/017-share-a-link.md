@@ -718,10 +718,9 @@ the store as it completes:
      intervals for up to 24 hours. Found: **created**, with that room. Not found by then: the
      operation stays **unknown**, connecting stops with "this link could not be connected;
      Sam can make a new one", and the link is ended (its secret deleted). A room that appears
-     later with that operation ID is left and forgotten. One answer is clear in the other
-     direction: HTTP 429 with `M_LIMIT_EXCEEDED`, by which the relay says that it made nothing.
-     The operation is **not sent** again then, and is submitted later. No other refusal counts
-     as that. If the relay offers an idempotent
+     later with that operation ID is left and forgotten. No refusal is taken as
+     proof that nothing was made, HTTP 429 included: only an answer that names the room ends
+     the search. If the relay offers an idempotent
      create (to verify), it replaces this: the same request is re-sent with the same key.
    - **created:** the room ID is recorded; the next steps follow.
 2. **invite:** the requester's account is invited to that room, and to no other.

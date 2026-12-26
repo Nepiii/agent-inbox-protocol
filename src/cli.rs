@@ -6283,6 +6283,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
+                let linked = |p: &&Peer| p.pairing_id == pairing_id && p.projects.is_some();
+                if self.contacts.iter().any(|p| linked(&p)) {
+                    self.say(format!(
+                        "{} is connected by a link. This version can't ask them anything.\n\
+                         Nothing was asked.",
+                        self.who(&pairing_id)
+                    ));
+                    return None;
+                }
                 if !text.is_empty() {
                     // The question as typed after the contact, with its words as they were
                     // (only the spaces between them made single), without enclosing quotes.
@@ -7840,7 +7849,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         None => format!("{id} (no name yet: rename {id} <name>)"),
                     };
                     let state = match (&peer.projects, peer.state) {
-                        (Some(projects), "active" | "nothing-shared") => {
+                        (Some(projects), "linked" | "nothing-shared") => {
                             standing(projects)
                         }
                         (_, state) => state.to_owned(),
@@ -8741,8 +8750,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 name,
                 projects,
                 why: End::Changed,
-                listed,
-            } => self.say(format!("* {}", digits::changed(&name, &projects, listed))),
+                revisions,
+            } => {
+                let text = digits::changed(&name, &projects);
+                if self.said(format!("* {text}")) {
+                    let told = revisions.into_iter().map(|r| (r, Some(End::Changed)));
+                    let told = Act::Told(told.collect());
+                    self.pending.push_back(Command::Share(Box::new(told)));
+                }
+            }
             LinkNews::Ended { name, projects, .. } => self.say(digits::revoked(&name, &projects)),
         }
     }

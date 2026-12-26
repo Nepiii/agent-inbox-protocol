@@ -713,3 +713,23 @@ fn a_share_that_is_stopped_while_it_connects_takes_no_further_step() {
     assert!(!shares.step(&id, &operation, Step::InFlight { since: now() }));
     assert_eq!(shares.connecting().count(), 0);
 }
+
+/// The link that somebody else may have used is replaced, and the share stays.
+#[test]
+fn a_new_link_takes_the_place_of_one_that_waits_for_its_digits() {
+    let p = Disk::new("replaced");
+    let mut shares = one(&p);
+    let eve = by("eve", "DEV1", 'c');
+    let old = request(&shares, 0, &eve, true);
+    assert_eq!(shares.take(&old, &eve.who, &[], now()), Taken::Claimed);
+    let screen = shown(&mut shares, 0, &[], now());
+    let relay = origin();
+    let whom = "ana";
+    let made = shares.new_link_for(&p.inbox(), &[], &owner(&relay), "payments-api", whom, now());
+    made.unwrap();
+    assert!(shares.waiting().is_empty());
+    let silence = Taken::Silence { changed: false };
+    assert_eq!(shares.take(&old, &eve.who, &[], now()), silence);
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], now());
+    assert_eq!(done, Entered::Moved(Look::Nothing));
+}

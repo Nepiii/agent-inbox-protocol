@@ -124,7 +124,7 @@ pub fn wrong(shown: &Shown, left: u8) -> String {
     fit(&format!(
         "These are not the digits on that screen. Nobody is connected yet. {left} {tries} left. Ask \
          {name} to read them again.\nIf {name}'s digits stay different, someone else may have \
-         used the link. End it:\n  stop {} {}\nThe digits (Return = later):  ",
+         used the link. Call {name}, then replace it:\n  new link {} {}\nThe digits (Return = later):  ",
         shown.project, shown.typed
     ))
 }
@@ -243,21 +243,12 @@ pub fn revoked(name: &str, projects: &[String]) -> String {
     ))
 }
 
-/// The contact's device or key is another now, so all with this contact has ended. `listed`:
-/// the contact stands in the list, and its name is free only after `retire`.
-pub fn changed(name: &str, projects: &[String], listed: bool) -> String {
-    let afresh = if listed {
-        format!(
-            "\nIf it really is {name}'s new device, you can start afresh:\n  retire {name}\nand \
-             then share again, as with someone new."
-        )
-    } else {
-        format!("\nIf it really is {name}'s new device, share again, as with someone new.")
-    };
+/// The contact's device or key is another now, so all with this contact has ended.
+pub fn changed(name: &str, projects: &[String]) -> String {
     fit(&format!(
         "{name}'s device or key is not the one you connected. Ended with it: {}.\nWhat {name} \
          already received stays with {name}.\nCall {name} on a number you already had, even if \
-         {name} wrote to you about it.{afresh}",
+         {name} wrote to you about it.\nThis version can't move a contact to a new device or key.",
         projects.join(", ")
     ))
 }
@@ -403,8 +394,7 @@ mod tests {
         ] {
             texts.push(misfit(about, &why(name.into()), has));
         }
-        texts.extend([used(about), revoked(name, has), changed(name, has, true)]);
-        texts.push(changed(name, has, false));
+        texts.extend([used(about), revoked(name, has), changed(name, has)]);
         texts.extend([unmade(about), connected(project, name, false)]);
         texts.push(connected(project, name, true));
         let ends = [
@@ -464,18 +454,15 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_device_always_leaves_a_way_on() {
-        let has = ["payments-api".to_owned()];
-        let listed = changed("ana", &has, true);
-        assert!(listed.contains("\n  retire ana\n"), "{listed}");
-        let gone = changed("ana", &has, false);
+    fn a_changed_device_brings_the_call_and_no_way_round_it() {
+        let text = changed("ana", &["payments-api".to_owned()]);
         assert!(
-            !gone.contains("retire"),
-            "nobody is there to retire: {gone}"
+            text.contains("Call ana on a number you already had"),
+            "{text}"
         );
         assert!(
-            gone.ends_with("share again, as with someone new."),
-            "{gone}"
+            !text.contains("retire") && !text.contains("share again"),
+            "{text}"
         );
     }
 

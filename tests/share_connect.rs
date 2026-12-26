@@ -458,9 +458,12 @@ async fn after_the_digits_the_two_get_one_room_and_are_connected_when_ana_is_in_
         name: "ana".into(),
         projects: vec!["payments-api".into()],
         why: agent_inbox::share::record::End::Changed,
-        listed: true,
+        revisions: vec![shares.all()[0].revision().to_owned()],
     };
     assert_eq!(news.last(), Some(&ended));
+    // Not told yet: if the window went now, the next one says it whole.
+    let list = window(&sam, "links\nlinks\n", |_| {}).await;
+    assert_eq!(list.matches("Call ana").count(), 1, "{list}");
     assert!(agent_inbox::owner::Channel::suspended(&mut sam.agent).is_empty());
     sam.agent.retire("pairing-0001").unwrap();
 }
@@ -555,7 +558,7 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
         name: "anna".into(),
         projects: vec!["payments-api".into(), "design-notes".into()],
         why: agent_inbox::share::record::End::Revoked,
-        listed: true,
+        revisions: Vec::new(),
     };
     assert_eq!(Channel::link_news(&mut sam.agent), [ended]);
     let mut sam = restart(sam).await;
@@ -567,6 +570,71 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
     sam.agent.retire("pairing-0002").unwrap();
     assert_eq!(sam.agent.pairing_state("pairing-0001"), None);
     assert_eq!(sam.agent.pairing_state("pairing-0003"), None);
+}
+
+/// Until questions through a share are built, the room carries nothing: what Ana sends there
+/// is not even opened, and nothing ordinary leaves for her, also after a restart. The question
+/// that came with her request is kept once, and shown nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_room_carries_no_ordinary_question_and_no_ordinary_answer() {
+    use agent_inbox::{envelope, owner::Channel};
+    let (mut sam, ana, link, content) = matched("quiet").await;
+    sam.agent.sync_once(0).await.unwrap();
+    let got = heard(&ana, &sam.account, &mut None).await;
+    let room = join(&ana, &link, &got).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert_eq!(Channel::peers(&sam.agent)[0].state, "linked");
+    for _ in 0..2 {
+        let before = sam.agent.dropped_total();
+        let user = &sam.account.user_id;
+        let asked = json!({ "msgtype": "m.text", "body": "Synthetic." });
+        ana.send_encrypted(&room, user, "m.room.message", &asked)
+            .await;
+        // The same request once more, with the same question.
+        send_direct(&ana, &sam.account, Kind::Connect.label(), &content).await;
+        assert!(sam.agent.sync_once(0).await.unwrap().is_empty());
+        assert_eq!(sam.agent.dropped_total(), before, "it was not looked at");
+        assert!(Channel::arrived(&mut sam.agent).is_empty());
+
+        let sent = count(&sam, Method::Put, "/send/");
+        let message = json!({ "synthetic": true });
+        assert!(sam
+            .agent
+            .send_request("pairing-0001", message.clone())
+            .await
+            .is_err());
+        let any = envelope::Envelope::request(message);
+        assert!(sam
+            .agent
+            .send_unguarded("pairing-0001", &any)
+            .await
+            .is_err());
+        assert_eq!(count(&sam, Method::Put, "/send/"), sent);
+        let list = window(&sam, "links\ndigits payments-api\n", |_| {}).await;
+        assert!(!list.contains("\u{1d11e}") && !list.contains("question"));
+        sam = restart(sam).await;
+    }
+}
+
+/// A refusal of the room's creation, a 429 too, is no proof that nothing was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_creation_is_never_asked_again() {
+    use agent_inbox::share::setup::Step;
+    let (mut sam, ana, _link, _) = matched("refused").await;
+    sam.tap
+        .refuse(Some(("/createRoom", 429, "M_LIMIT_EXCEEDED")));
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(matches!(step(&sam).await, Step::InFlight { .. }));
+    sam.tap.refuse(None);
+    for _ in 0..2 {
+        sam = restart(sam).await;
+        sam.agent.sync_once(0).await.unwrap();
+        assert!(matches!(step(&sam).await, Step::InFlight { .. }));
+    }
+    assert_eq!(count(&sam, Method::Post, "/createRoom"), 0);
+    assert_eq!(sam.tap.cut_off.lock().unwrap().len(), 1, "asked once");
+    let got = heard(&ana, &sam.account, &mut None).await;
+    assert_eq!(kinds(&got), [Kind::Accept], "one accept, and no room");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2055,6 +2055,11 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
+    fn is_linked(&self, pairing_id: &str) -> bool {
+        let pairing = self.state.pairings.get(pairing_id);
+        pairing.is_some_and(|p| p.linked.is_some())
+    }
+
     /// What is shared now with a contact a link made; none for another.
     fn shared_with(&self, with: &Pairing) -> Option<Vec<String>> {
         with.linked.as_ref()?;
@@ -2473,6 +2478,10 @@ impl<T: Transport> Agent<T> {
         let (PairingState::Active, Some(room)) = (&pairing.state, &pairing.room_id) else {
             return Err(AgentError::PairingNotActive.into());
         };
+        // Nothing ordinary leaves through a share either: every send comes through here.
+        if pairing.linked.is_some() {
+            return Err(AgentError::PairingNotActive.into());
+        }
         let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
         let pin = pairing.pin.clone();
         let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::State("user ID".into()))?;
@@ -3106,6 +3115,11 @@ impl<T: Transport> Agent<T> {
             let timeline = events("/timeline/events");
             for event in events("/state/events").iter().chain(&timeline) {
                 self.check_membership(&pairing_id, event)?;
+            }
+            // What comes through a share has rules of its own (Decision 017), which are not
+            // built yet. Until then it is left unread: no desk, no answer of any kind.
+            if self.is_linked(&pairing_id) {
+                continue;
             }
             for event in &timeline {
                 if let Some(parsed) = self.accept_event(&pairing_id, room_id, event).await? {
@@ -3875,6 +3889,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                     PairingState::Revoked if p.linked.as_ref().is_some_and(|l| !l.ended) => {
                         "nothing-shared"
                     }
+                    PairingState::Active if p.linked.is_some() => "linked",
                     PairingState::Active => "active",
                     PairingState::AwaitingRoom => "awaiting-room",
                     PairingState::Suspended(_) => "suspended",
@@ -4453,7 +4468,7 @@ mod tests {
         let said = told(&agent).await;
         bits(&kept, 0o700);
         assert!(
-            said.contains("payments-api for ana has ended: the copy"),
+            said.contains("The copy of payments-api for ana was changed"),
             "{said}"
         );
         assert!(

@@ -127,8 +127,8 @@ pub enum LinkNews {
         name: String,
         projects: Vec<String>,
         why: End,
-        /// The contact stands in the list until it is retired.
-        listed: bool,
+        /// The copies of the ended shares, of whose end the owner is still to be told.
+        revisions: Vec<String>,
     },
 }
 
