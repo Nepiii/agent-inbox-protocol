@@ -122,7 +122,7 @@ pub fn later(about: About<'_>) -> String {
 pub fn wrong(shown: &Shown, left: u8) -> String {
     let (name, tries) = (&shown.place.name, if left == 1 { "try" } else { "tries" });
     fit(&format!(
-        "These are not the digits on that screen. Nothing was sent. {left} {tries} left. Ask \
+        "These are not the digits on that screen. Nobody is connected yet. {left} {tries} left. Ask \
          {name} to read them again.\nIf {name}'s digits stay different, someone else may have \
          used the link. End it:\n  stop {} {}\nThe digits (Return = later):  ",
         shown.project, shown.typed
@@ -154,7 +154,7 @@ fn stop(about: About<'_>) -> String {
 
 fn over(why: &str, about: About<'_>) -> String {
     fit(&format!(
-        "{why} This link has ended. Nothing was sent.\n{}{}{}",
+        "{why} This link has ended. Nobody was connected.\n{}{}{}",
         ready(about),
         again(about),
         stop(about)
@@ -169,6 +169,22 @@ pub fn last(about: About<'_>) -> String {
 /// Nobody typed the digits in time.
 pub fn late(about: About<'_>) -> String {
     over("The time for the digits is over.", about)
+}
+
+/// The account that asked has another device or key by now.
+pub fn gone(about: About<'_>) -> String {
+    over(
+        "The account that used the link has another device or key now.",
+        about,
+    )
+}
+
+/// The relay could not say whether the claim still stands.
+pub fn unsure() -> String {
+    fit(
+        "The relay gave no clear answer, so this could not be checked. Nobody is connected yet, \
+         and this used no try.\nType the digits again, or later. (Return = later)  ",
+    )
 }
 
 /// The digits match.
@@ -231,7 +247,7 @@ pub fn misfit(about: About<'_>, why: &Misfit, has: &[String]) -> String {
              know as {name}. Nothing was added for {typed} or {name}.\n\
              This link has ended. Did you send it to {name} by mistake?\n\n\
              Before sending another link, call {typed} on a number you already had, even if the \
-             chat announced a change.\nTo share with {name}:\n  share {folder}\n  and answer:  {name}\nTo share with {typed}, make a new link:\n  new link {project} {typed}"
+             chat announced a change.\nTo share with {name}:\n  share {folder}\n  and when it asks who it is for:  {name}\nTo share with {typed}, make a new link:\n  new link {project} {typed}"
         ),
         Misfit::Has(name) => format!(
             "The link you made for {typed} was used by the account and device you know as \
@@ -297,7 +313,14 @@ mod tests {
             texts.push(question(&s, has, "tomorrow, 08:05"));
             texts.extend([moved(&s, has), matched(&s), wrong(&s, 2), wrong(&s, 1)]);
         }
-        texts.extend([later(about), last(about), late(about), not_digits().into()]);
+        texts.extend([
+            later(about),
+            last(about),
+            late(about),
+            gone(about),
+            unsure(),
+            not_digits().into(),
+        ]);
         for why in [
             Misfit::Account as fn(String) -> Misfit,
             Misfit::Device,

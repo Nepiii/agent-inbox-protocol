@@ -1020,7 +1020,21 @@ impl<T: Transport> Agent<T> {
             from: &from,
             contacts: &self.contacts(),
         };
-        let done = acts::act(&mut shares, &me, act, now);
+        let done = match self.still_stands(&before, &act).await? {
+            Stands::Yes => acts::act(&mut shares, &me, act, now),
+            Stands::Unknown(shown) => acts::Done::Unsure(shown),
+            Stands::Gone(shown) => {
+                let row = shares.all().iter().find(|s| s.id() == shown.share);
+                match row.map(acts::Row::of) {
+                    None => acts::Done::Refused(crate::share::record::Refused::Over),
+                    Some(row) => {
+                        let look = crate::share::record::Look::Nothing;
+                        let asked = acts::asked(&shares, row, &look);
+                        acts::Done::Entered(asked, shares.gone(&shown))
+                    }
+                }
+            }
+        };
         if shares != before {
             self.set_shares(&shares).await?;
         }
@@ -2682,6 +2696,44 @@ impl<T: Transport> Agent<T> {
         self.line().sync(timeout_ms).await
     }
 
+    /// Whether four typed digits may be compared: the account that asked must still have the
+    /// same keys and that one device. Only reads.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn still_stands(
+        &self,
+        shares: &crate::share::record::Shares,
+        act: &crate::share::acts::Act,
+    ) -> Result<Stands, AgentError> {
+        let crate::share::acts::Act::Enter { shown, .. } = act else {
+            return Ok(Stands::Yes);
+        };
+        // What is over, or another attempt by now, is said by the act itself.
+        let Some(by) = shares.claimant(shown) else {
+            return Ok(Stands::Yes);
+        };
+        let Ok(user) = UserId::parse(&by.who.user) else {
+            return Ok(Stands::Gone(shown.clone()));
+        };
+        let pin = pin_of(&by.who);
+        let looked = match self.refresh_peer(&user, &pin).await {
+            Ok(()) => self.pinned_device(&user, &pin, false).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match looked {
+            Ok(()) => Ok(Stands::Yes),
+            // No answer about the account, or half of one, says nothing against it.
+            Err(
+                AgentError::BindingFailed(
+                    BindFailure::IncompleteKeyQuery | BindFailure::RejectedKeyAnswer,
+                )
+                | AgentError::Transport(_)
+                | AgentError::Protocol(_),
+            ) => Ok(Stands::Unknown(shown.clone())),
+            Err(AgentError::BindingFailed(_)) => Ok(Stands::Gone(shown.clone())),
+            Err(e) => Err(e),
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn contacts(&self) -> Vec<crate::share::record::Contact> {
         use crate::share::{connect::Device, record::Contact, record::How};
@@ -2801,12 +2853,7 @@ impl<T: Transport> Agent<T> {
             {
                 continue;
             }
-            let pin = Pin {
-                user_id: who.user.clone(),
-                device_id: who.device.clone(),
-                master_key: who.master.clone(),
-                device_key: who.key.clone(),
-            };
+            let pin = pin_of(&who);
             let user = &encryption_info.sender;
             if !passing(self.refresh_peer(user, &pin).await)?
                 || !passing(self.pinned_device(user, &pin, false).await.map(|_| ()))?
@@ -3304,6 +3351,25 @@ enum Publication {
     DeviceUnsigned,
     /// Another identity is there.
     Different,
+}
+
+/// Whether the relay still shows the account, device and keys a request was made with: asked
+/// once more before digits are compared, only by reading.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Stands {
+    Yes,
+    Unknown(Box<crate::share::record::Shown>),
+    Gone(Box<crate::share::record::Shown>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pin_of(who: &crate::share::connect::Device) -> Pin {
+    Pin {
+        user_id: who.user.clone(),
+        device_id: who.device.clone(),
+        master_key: who.master.clone(),
+        device_key: who.key.clone(),
+    }
 }
 
 /// Whether a look at a stranger's account came out well. What only says that it did not, or

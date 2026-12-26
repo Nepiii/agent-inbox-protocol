@@ -5,9 +5,11 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 
+use super::connect::Digits;
 use super::link::Link;
 use super::record::{
-    same_project, Bound, Contact, End, Owner, Refused, Share, Shares, Unused, Yes,
+    same_project, Bound, Contact, End, Entered, Look, Owner, Refused, Share, Shares, Shown, Unused,
+    Yes,
 };
 use super::talk::Agreed;
 use crate::relay::Origin;
@@ -58,6 +60,13 @@ pub enum Act {
         link: String,
         changed: bool,
     },
+    /// The digits of a claimed link are to be asked for. The first time starts their 24 hours.
+    Digits {
+        project: String,
+        whom: Option<String>,
+    },
+    /// Four digits, typed below that screen.
+    Enter { shown: Box<Shown>, typed: Digits },
     /// The owner has seen this. See [`Shares::told`].
     Told(Vec<(String, Option<End>)>),
 }
@@ -138,6 +147,8 @@ pub enum Done {
         /// Who still has this project.
         still: Vec<String>,
     },
+    /// The digits of several links are waited for: nothing changed.
+    WhichDigits(Vec<Row>),
     /// The project is shared with several people and none was named: nothing changed.
     Which {
         rows: Vec<Row>,
@@ -152,6 +163,12 @@ pub enum Done {
     },
     /// No link: the contact it was for has another device or key.
     OtherDevice(Row),
+    /// Somebody used the link: the question for the digits, or why there is none.
+    Look(Box<Asked>, Look),
+    /// What the digits did.
+    Entered(Box<Asked>, Entered),
+    /// The relay could not say now whether the claim still stands. No try was used.
+    Unsure(Box<Shown>),
     /// The message with the link may be shown.
     Ready,
     /// The copy was changed: the share has ended, and nothing of it is shown. `made`: it had
@@ -169,6 +186,30 @@ pub enum Done {
     Told,
     /// Nothing changed.
     Refused(Refused),
+}
+
+/// The share a digits screen is about, and what the contact it would go to has already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub row: Row,
+    pub has: Vec<String>,
+}
+
+/// The projects this contact is connected to by a link.
+fn has(shares: &Shares, name: &str) -> Vec<String> {
+    let of = |s: &&Share| s.ended().is_none() && s.used_by().is_some() && s.whom() == name;
+    let all = shares.all().iter().filter(of);
+    all.map(|s| s.project().to_owned()).collect()
+}
+
+pub(crate) fn asked(shares: &Shares, row: Row, look: &Look) -> Box<Asked> {
+    let name = match look {
+        Look::Digits(shown) => &shown.place.name,
+        Look::Misfit { why, .. } => why.name(),
+        Look::Late | Look::Nothing => &row.whom,
+    };
+    let has = has(shares, name);
+    Box::new(Asked { row, has })
 }
 
 pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> Done {
@@ -274,6 +315,42 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
                 (Err(Refused::Altered), Some(row)) => Done::Altered { row, made: true },
                 (Err(why), _) => Done::Refused(why),
             }
+        }
+        Act::Digits { project, whom } => {
+            let named = |s: &Share| {
+                same_project(s.project(), &project)
+                    && whom.as_deref().is_none_or(|w| w == s.whom())
+                    && s.ended().is_none()
+            };
+            // Of several, the ones that wait for digits are meant.
+            let waiting = |s: &Share| named(s) && s.claimed();
+            let some = shares.all().iter().any(waiting);
+            let mut found: Vec<(String, Row)> = shares
+                .all()
+                .iter()
+                .filter(|s| if some { waiting(s) } else { named(s) })
+                .map(|s| (s.id().to_owned(), Row::of(s)))
+                .collect();
+            if found.len() > 1 {
+                return Done::WhichDigits(found.into_iter().map(|(_, row)| row).collect());
+            }
+            let Some((id, row)) = found.pop() else {
+                return Done::Refused(Refused::NoShare);
+            };
+            let look = shares.look(&id, me.contacts, now);
+            Done::Look(asked(shares, row, &look), look)
+        }
+        Act::Enter { shown, typed } => {
+            let mut row = rows(shares, |s| s.id() == shown.share);
+            let Some(row) = row.pop() else {
+                return Done::Refused(Refused::Over);
+            };
+            let entered = shares.enter(me.inbox, &shown, &typed, me.contacts, now);
+            let look = match &entered {
+                Entered::Moved(look) => look.clone(),
+                _ => Look::Digits((*shown).clone()),
+            };
+            Done::Entered(asked(shares, row, &look), entered)
         }
         Act::Told(shown) => {
             shares.told(&shown);

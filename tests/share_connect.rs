@@ -165,3 +165,105 @@ async fn only_the_person_who_has_the_link_claims_it_and_nothing_is_sent_or_signe
     let pairings = agent_inbox::agent::read_pairings(&sam.dir).unwrap();
     assert!(pairings.is_empty());
 }
+
+/// Types `lines` in Sam's window, one at a time, each command done by the real agent.
+/// `before` runs before each command.
+async fn window(sam: &Party, lines: &str, mut before: impl FnMut(&Act)) -> String {
+    use agent_inbox::{
+        cli::Terminal,
+        owner::{Command, Console, Outcome},
+    };
+    let relay = agent_inbox::relay::Origin::parse(&sam.account.base).unwrap();
+    let input = tokio::io::BufReader::new(lines.as_bytes());
+    let mut screen = Vec::new();
+    let user = &sam.account.user_id;
+    let mut window = Terminal::new(input, &mut screen).with_sharing(sam.dir.clone(), relay, user);
+    while let Some(command) = window.next().await {
+        let Command::Share(act) = command else {
+            panic!("another command");
+        };
+        before(&act);
+        let done = sam.agent.share(*act, OffsetDateTime::now_utc()).await;
+        window.answer(Outcome::Share(Box::new(done.unwrap())));
+    }
+    drop(window);
+    String::from_utf8(screen).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_types_the_digits_and_only_the_right_ones_use_the_link() {
+    let test = "digits";
+    let mut sam = party(test, "sam").await;
+    let to = sam.account.clone();
+    let label = Kind::Connect.label();
+    let ana = person(test, "ana").await;
+    let link = share(&sam, "ana").await;
+    let nobody = window(&sam, "digits payments-api\n", |_| {}).await;
+    assert!(nobody.contains("No request for that link"), "{nobody}");
+
+    send_direct(&ana, &to, label, &request(&link, who(&ana).await)).await;
+    sam.agent.sync_once(0).await.unwrap();
+    // Later; then a slip, wrong digits, and the relay away for a moment.
+    let later = window(&sam, "digits payments-api\n\n", |_| {}).await;
+    assert!(later.contains("1 question is waiting."), "{later}");
+    assert!(later.contains("  digits payments-api ana"), "{later}");
+    let before = sam.tap.calls().len();
+    let tap = sam.tap.clone();
+    let mut entries = 0;
+    let text = window(
+        &sam,
+        "digits payments-api ana\n482\n1111\n0482\n0482\n",
+        |act| {
+            if matches!(act, Act::Enter { .. }) {
+                entries += 1;
+                tap.interrupt((entries == 2).then_some("/keys/query"));
+            }
+        },
+    )
+    .await;
+    for part in [
+        "ana will be a new contact, with payments-api.",
+        "Type the 4 digits, for example 0482.",
+        "Nobody is connected yet. 2 tries left.",
+        "The relay gave no clear answer",
+        "The digits match. ana is connected to payments-api: linked, not verified.",
+    ] {
+        let flat = text.replace('\n', " ");
+        assert_eq!(flat.matches(part).count(), 1, "{part}: {text}");
+    }
+    assert!(!text.contains("\u{1d11e}"), "the question is not shown");
+    let shares = sam.agent.shares().await.unwrap();
+    let by = shares.all()[0].used_by().unwrap();
+    assert_eq!(by.who, who(&ana).await);
+    // The check before each comparison reads, and nothing more.
+    for call in sam.tap.calls().split_off(before) {
+        assert!(call.path.contains("/keys/query"), "{}", call.path);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_with_another_device_by_then_is_not_connected() {
+    let test = "gone";
+    let mut sam = party(test, "sam").await;
+    let to = sam.account.clone();
+    let ana = person(test, "ana").await;
+    let link = share(&sam, "ana").await;
+    let content = request(&link, who(&ana).await);
+    send_direct(&ana, &to, Kind::Connect.label(), &content).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(claimed(&sam).await);
+    let second = login_second_device(&ana.account, "SECONDDEVICE").await;
+    let _second = RawDevice::new(second).await;
+    let text = window(&sam, "digits payments-api\n0482\nlinks\n", |_| {}).await;
+    assert!(text.contains("has another device or key now."), "{text}");
+    assert!(text.contains("Your files stay ready for ana"), "{text}");
+    assert!(text.contains("no working link"), "{text}");
+    let shares = sam.agent.shares().await.unwrap();
+    let one = &shares.all()[0];
+    assert!(one.used_by().is_none() && one.any_link().is_none() && one.ended().is_none());
+    assert_eq!(shares.late().count(), 0, "told once");
+    // The same request again finds nothing that listens.
+    send_direct(&ana, &to, Kind::Connect.label(), &content).await;
+    sam.agent.sync_once(0).await.unwrap();
+    assert!(!claimed(&sam).await);
+}

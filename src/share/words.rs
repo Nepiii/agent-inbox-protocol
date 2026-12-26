@@ -44,6 +44,15 @@ pub fn done(done: &Done) -> String {
             }
             text
         }
+        // Asked and answered in the window, with the time it is there.
+        Done::Look(..) | Done::Entered(..) | Done::Unsure(_) => String::new(),
+        Done::WhichDigits(rows) => {
+            let mut text = String::from("Several links wait for their digits. Name the one:\n");
+            for row in rows {
+                text.push_str(&format!("  digits {} {}\n", row.project, row.whom));
+            }
+            text + "Nothing was typed yet."
+        }
         Done::Which { rows, link } => {
             let (command, end) = if *link {
                 ("new link", "No link was made.")

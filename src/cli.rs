@@ -5041,6 +5041,13 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         machine: false,
         about: "a new link; the old one stops working",
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "digits",
+        args: &["<project>", "[<person>]"],
+        machine: false,
+        about: "type the 4 digits of someone who used your link",
+    },
     RunCommand {
         name: "held",
         args: &[],
@@ -5337,6 +5344,11 @@ enum Sharing {
         crate::share::acts::Row,
         Box<crate::share::Link>,
     ),
+    /// The digits for a link that somebody used are asked for.
+    Digits(
+        Box<crate::share::record::Shown>,
+        Box<crate::share::acts::Asked>,
+    ),
     /// The message is ready; whether it may be shown is being asked.
     Message(Box<Message>),
 }
@@ -5349,6 +5361,17 @@ struct Message {
     row: crate::share::acts::Row,
     link: Box<crate::share::Link>,
     example: Option<crate::share::message::Example>,
+}
+
+/// What a digits screen names of a share.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn about(row: &crate::share::acts::Row) -> crate::share::digits::About<'_> {
+    crate::share::digits::About {
+        project: &row.project,
+        typed: &row.whom,
+        folder: &row.folder,
+        until: row.until,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5922,7 +5945,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            ["share" | "links" | "stop" | "new" | "add" | "my", ..] => {
+            ["share" | "links" | "stop" | "new" | "digits" | "add" | "my", ..] => {
                 self.share_command(line.trim(), &words)
             }
             ["held"] => Some(Command::Summary),
@@ -7161,12 +7184,93 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let text = crate::share::words::to_send(&message.row, &text);
                 self.say(message.before + text.as_str());
             }
+            (_, Done::Look(asked, look)) => self.digits_screen(asked, look, false),
+            (Some(Sharing::Digits(_, asked)), Done::Unsure(shown)) => {
+                self.sharing = Some(Sharing::Digits(shown, asked));
+                self.share_ask(crate::share::digits::unsure(), false);
+            }
+            (Some(Sharing::Digits(shown, _)), Done::Entered(asked, entered)) => {
+                self.digits_entered(shown, asked, entered);
+            }
             (_, done) => {
                 let shown = self.said(crate::share::words::done(&done));
                 if shown && !ended.is_empty() {
                     self.pending.push_back(told);
                 }
             }
+        }
+    }
+
+    /// The question for the digits, or why there is none. `moved`: the place changed while
+    /// the owner was typing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn digits_screen(
+        &mut self,
+        asked: Box<crate::share::acts::Asked>,
+        look: crate::share::record::Look,
+        moved: bool,
+    ) {
+        use crate::share::{digits, record::Look};
+        match look {
+            Look::Digits(shown) => {
+                let text = if moved {
+                    digits::moved(&shown, &asked.has)
+                } else {
+                    let soon = local_soon(shown.ends, OffsetDateTime::now_utc());
+                    digits::question(&shown, &asked.has, &soon)
+                };
+                self.sharing = Some(Sharing::Digits(Box::new(shown), asked));
+                // What was typed before this stood there is no answer to it.
+                self.share_ask(text, true);
+            }
+            Look::Misfit { why, .. } => {
+                let text = digits::misfit(about(&asked.row), &why, &asked.has);
+                self.link_over(&asked.row, text);
+            }
+            Look::Late => self.link_over(&asked.row, digits::late(about(&asked.row))),
+            Look::Nothing => {
+                let row = &asked.row;
+                self.say(digits::none(&row.project, &row.whom, row.link));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn digits_entered(
+        &mut self,
+        shown: Box<crate::share::record::Shown>,
+        asked: Box<crate::share::acts::Asked>,
+        entered: crate::share::record::Entered,
+    ) {
+        use crate::share::{acts::Done, digits, record::End, record::Entered};
+        match entered {
+            Entered::Matched { .. } => self.say(digits::matched(&shown)),
+            Entered::Wrong { left } => {
+                let text = digits::wrong(&shown, left);
+                self.sharing = Some(Sharing::Digits(shown, asked));
+                self.share_ask(text, false);
+            }
+            Entered::Last => self.link_over(&asked.row, digits::last(about(&asked.row))),
+            Entered::Gone => self.link_over(&asked.row, digits::gone(about(&asked.row))),
+            Entered::Moved(look) => self.digits_screen(asked, look, true),
+            Entered::Altered => {
+                let ended = vec![(asked.row.revision.clone(), Some(End::Altered))];
+                let row = asked.row;
+                let altered = Done::Altered { row, made: true };
+                if self.said(crate::share::words::done(&altered)) {
+                    let told = crate::share::acts::Act::Told(ended);
+                    self.pending.push_back(Command::Share(Box::new(told)));
+                }
+            }
+        }
+    }
+
+    /// Says why a link is over. It counts as told only when it reached the terminal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_over(&mut self, row: &crate::share::acts::Row, text: String) {
+        if self.said(text) {
+            let told = crate::share::acts::Act::Told(vec![(row.revision.clone(), None)]);
+            self.pending.push_back(Command::Share(Box::new(told)));
         }
     }
 
@@ -7254,6 +7358,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 self.sharing = Some(Sharing::Example(choosing, row, link));
                 self.share_ask(text, fresh);
+            }
+            Some(Sharing::Digits(shown, asked)) => {
+                use crate::share::{connect::Digits, digits};
+                let line = line.trim();
+                if line.is_empty() {
+                    self.say(digits::later(about(&asked.row)));
+                    return None;
+                }
+                let typed = Digits::read(line);
+                self.sharing = Some(Sharing::Digits(shown.clone(), asked));
+                match typed {
+                    Some(typed) => {
+                        let act = crate::share::acts::Act::Enter { shown, typed };
+                        return Some(Command::Share(Box::new(act)));
+                    }
+                    None => self.share_ask(digits::not_digits().to_owned(), false),
+                }
             }
             _ => {}
         }
@@ -7393,6 +7514,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 whom: whom.first().map(owned),
                 relay,
             },
+            ["digits", project, whom @ ..] if whom.len() <= 1 => Act::Digits {
+                project: owned(project),
+                whom: whom.first().map(owned),
+            },
+            ["digits", ..] => {
+                self.say("To type them:  digits <project>, or  digits <project> <person>");
+                return None;
+            }
             ["share"] => {
                 self.say("Name the project's folder, for example:  share ~/work/payments-api");
                 return None;

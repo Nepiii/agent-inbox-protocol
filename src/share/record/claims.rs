@@ -86,6 +86,15 @@ pub enum Misfit {
     Has(String),
 }
 
+impl Misfit {
+    /// The contact it names.
+    pub fn name(&self) -> &str {
+        match self {
+            Misfit::Account(n) | Misfit::Device(n) | Misfit::Theirs(n) | Misfit::Has(n) => n,
+        }
+    }
+}
+
 /// What an envelope did. Only a proven one does anything.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Taken {
@@ -145,6 +154,9 @@ pub enum Entered {
     },
     /// The third wrong entry: the link is over.
     Last,
+    /// The account that asked has not the device and keys any more that it asked with: the
+    /// link is over. Nothing was compared.
+    Gone,
     /// Something changed since the screen: nothing was compared and no try used.
     Moved(Look),
     /// The copy was no longer the one the owner said yes to: the share has ended.
@@ -281,6 +293,25 @@ impl Shares {
             ends,
             left: claim.left,
         })
+    }
+
+    /// Who made the attempt that is shown, while it still waits.
+    pub fn claimant(&self, shown: &Shown) -> Option<&Claimant> {
+        let share = self.shares.iter().find(|s| s.id == shown.share)?;
+        match &share.state {
+            State::Claimed { claim, .. } if claim.by.connect == shown.connect => Some(&claim.by),
+            _ => None,
+        }
+    }
+
+    /// The relay shows this claimant's account with another device or key now.
+    pub fn gone(&mut self, shown: &Shown) -> Entered {
+        if self.claimant(shown).is_none() {
+            return Entered::Moved(Look::Nothing);
+        }
+        let at = self.shares.iter().position(|s| s.id == shown.share);
+        self.unlink(at.expect("just found"), Lost::Misfit);
+        Entered::Gone
     }
 
     /// Four digits the owner typed for the claim on the screen, and for no other. What this
