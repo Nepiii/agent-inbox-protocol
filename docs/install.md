@@ -1,7 +1,9 @@
 # Install from a release
 
 > **The current release is [v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.1)**, the 0.1 draft for a pilot.
-> Use it only for what you could publish: [nothing confidential](guide/limits.md#what-you-may-share-and-ask). To build from source instead, follow the
+> Pairing by codes, and everything in 0.2.x, is for made-up names and content only. Sharing a project by link,
+> from 0.3 on, is for what you could publish, and nothing confidential ([limits](guide/limits.md#what-you-may-share-and-ask)).
+> To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
 A release holds the `agent-inbox` program for Linux (x86_64 and 64-bit Arm) and macOS, a checksum file, and a build
@@ -30,17 +32,23 @@ commit the release tag points at, after that commit's tests have passed there.
 
 ## Install
 
-**Were you sent a link to a project?** You are in the right place.
+**Copy an install line only from this page on GitHub.** Its address is exactly
+`https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md`, and may end with `#install`. If you
+were sent a link to a project, compare it with the address in your message first. Are you reading this
+anywhere else, on agentinboxprotocol.com for example? Copy nothing here: open the page on GitHub.
 
-1. Copy the line for your computer, below, all of it. Paste it into Terminal, and press Return.
-2. Paste your link only when Agent Inbox itself asks for it: never at Terminal's own prompt, in a browser
-   or to an agent. The link is a secret.
+**Already have Agent Inbox?** Do not install it again. Open the inbox you use already. If you were sent a
+link, type `connect`. If it does not know that word, [upgrade](#how-to-upgrade-from-01x) first.
 
-Already have Agent Inbox? Do not install it again. Open the inbox you use already and type `connect`. If it
-does not know that word, [upgrade](#how-to-upgrade-from-01x) first.
+**New here?**
+
+1. Take the line for your computer whose label names the current release, the one at the top of this page.
+   Links to a project need v0.3.0 or later. Copy all of the line, paste it into Terminal, and press Return.
+2. If you were sent a link, paste it only when Agent Inbox itself asks for it: never at Terminal's own
+   prompt, in a browser or to an agent. The link is a secret.
 
 It puts two folders on your computer: the program, in `~/aip`, and your inbox, in `~/agent-inbox`. It asks
-for no administrator password, and never starts by itself: after a restart you open it again.
+for no administrator password, and never starts by itself: after a restart or a log-out you open it again.
 [How to remove it](#remove-it).
 
 ## v0.2.1: install in one line
@@ -256,25 +264,29 @@ installer the archive's.
 
 ## Remove it
 
-Keep to this order. The first step needs your keys, so delete nothing before the end.
+Keep to this order. The first step needs your keys, so delete nothing before the end. If you have more than
+one inbox, do steps 1 and 2 for each.
 
-1. **End your connections**, in your inbox's window. If you share a project, `stop` and its name ends that
-   share. If you were sent a link: TODO(release): how the guest ends the connection, as shipped.
+1. **End your connections**, in your inbox's window.
+   - `stop` and the project's name ends one project, whether you share it or were sent a link to it. The other
+     person gets no message about it: if they should know, tell them yourself.
+   - `revoke` and the person's name ends everything with that person.
+
    Your account on the relay remains until the relay's operator removes it.
-2. **Stop your inbox:** type `quit` in its window, and wait until it says that your inbox is stopped or
-   closed. If you let it go on without a window, closing the window does not stop it.
-3. **Disconnect your coding agent**, if you connected one. For Claude Code, in the folder of the project where you
-   added it: `claude mcp remove agent-inbox -s local`.
+   <!-- TODO(release): test `stop` on both sides, `revoke` and `quit` with the shipped program. -->
+2. **Stop your inbox:** type `quit` in its window. Go on only when it says that it has stopped or is closed. If
+   you let it go on without a window, closing the window does not stop it.
+3. **Disconnect your coding agent**, in each project where you connected it. For Claude Code, in that project's
+   folder: `claude mcp remove agent-inbox -s local`.
 4. **Look before you delete.** The usual folders are `~/aip` (the program) and `~/agent-inbox` (your inbox,
-   unless you chose another folder). Delete one only if all of this is true:
+   unless you chose another folder). Check for each one:
    - it is a real folder, not a link;
    - this install made it;
    - nothing else is in it;
    - no other inbox of yours uses that program.
-
-   If you are not sure, leave the folder alone.
-5. **Delete them.** The keys, questions and answers in your inbox's folder are then gone from there. Deleting is not
-   secure erasure.
+5. **Delete only the folders that passed every check in step 4.** If you are not sure about one, leave it alone.
+   The keys, questions, answers and copies of shared files in your inbox's folder are then gone from there.
+   Deleting is not secure erasure.
 
 This removes Agent Inbox from your computer only. The relay, the people you exchanged questions with, and
 the companies that run the agents you used may keep what they already have.
@@ -282,7 +294,8 @@ the companies that run the agents you used may keep what they already have.
 ## What a release is, and is not
 
 A release is the 0.1 draft for a pilot, with the [limits](guide/limits.md) stated
-there. Use it only for what you could publish: nothing confidential. Which releases receive security fixes is in
+there. Pairing by codes, and everything in 0.2.x, is for made-up names and content only; sharing a project by
+link, from 0.3 on, is for what you could publish, and nothing confidential. Which releases receive security fixes is in
 [SECURITY.md](../SECURITY.md).
 
 ## Earlier versions

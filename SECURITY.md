@@ -29,8 +29,12 @@ inbox's folder. If you have v0.1.0 or v0.1.1, read the
 a new 0.1.x release. For reports received before this change took effect, we will still provide any
 promised fix for the latest 0.1.x in a new 0.1.x release.
 
-These releases are a draft for a pilot, for nothing confidential (see the
-[limits](docs/guide/limits.md#what-you-may-share-and-ask)). A fix is made on `main` and released as the next 0.2.x, and as a new
+These releases are a draft for a pilot. Pairing by codes, and everything in 0.2.x, is for made-up
+names and content only. Sharing a project by link, from 0.3 on, is for what you could publish, and nothing
+confidential
+([limits](docs/guide/limits.md#what-you-may-share-and-ask)).
+
+A fix is made on `main` and released as the next 0.2.x, and as a new
 0.1.x too where the paragraph above says so.
 How to check that a release was built by this repository's release workflow from its tag
 is in [Install from a release](docs/install.md).

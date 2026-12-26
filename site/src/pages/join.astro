@@ -39,6 +39,7 @@ a{color:var(--ink);text-underline-offset:.18em}
 .btn:hover{background:#071450}
 .small{font-size:.94rem;color:var(--muted)}
 code{font:.9em var(--mono);background:rgba(23,57,184,.08);padding:.1em .35em;border-radius:3px;overflow-wrap:anywhere}
+.line{white-space:nowrap}
 details{border-bottom:1px solid var(--line)}
 summary{cursor:pointer;padding:14px 0;font-weight:600;color:var(--ink-3)}
 details ul,details ol{margin:0 0 18px;padding-left:1.25em}
@@ -57,25 +58,27 @@ footer{margin-top:34px}
   <ol class="steps">
     <li>
       <h2>1. Install Agent Inbox</h2>
-      <p>Copy the line for your computer from our page on GitHub, and paste it into Terminal.</p>
+      <p>Already have it? Do not install it again. Open the inbox you use already, type <code>connect</code>, and go to step 2. If it does not know that word, <a href={`${INSTALL}#how-to-upgrade-from-01x`} rel="noreferrer">upgrade</a> first.</p>
+      <p>You are about to run a program because of a message. First make sure that it came from somebody you know: ask them, in a way you already use.</p>
+      <p>You need a Mac with Apple silicon (macOS 14 or later) or Linux. There is no version for Windows.</p>
+      <p>The install line is on our page on GitHub. <strong>Before you copy it, compare that page's address with the one in your message.</strong> Then paste the line for your computer into Terminal.</p>
       <a class="btn" href={`${INSTALL}#install`} rel="noreferrer">Get the install line on GitHub</a>
-      <p class="small">Check the address there. It must be exactly <code>{INSTALL}</code>, and may end with <code>#install</code>. If in doubt, use the one in your message instead. You need a Mac with Apple silicon (macOS 14 or later) or Linux. There is no version for Windows.</p>
-      <p class="small">Already have Agent Inbox? Open the inbox you use already, type <code>connect</code>, and go to step 2. If it does not know that word, <a href={`${INSTALL}#how-to-upgrade-from-01x`} rel="noreferrer">upgrade</a> first.</p>
+      <p class="small">The address is exactly <code>{INSTALL}</code>, and may end with <code>#install</code>. If it is not the same as in your message, copy nothing, and ask the person who sent it.</p>
     </li>
     <li>
       <h2>2. Paste your link</h2>
       <p>When Agent Inbox has opened and asks for your link, paste the line that starts with <code>AIP1-LINK-</code>. Paste it only at that question, never at the Terminal's own prompt, in a browser or to an agent: it is a secret.</p>
-      <p>You choose a passphrase and can ask your first question. It can reach the other person's computer before the two of you are connected.</p>
-      <p>Then you see a line with the project's name and 4 digits, like <code>payments-api: 4821</code>. Send it back in the chat where you got the link, and soon: the digits stop working 24 hours after the other person's inbox first shows that you used the link. You are connected when the other person has typed the digits and their inbox confirms it.</p>
+      <p>In a new inbox you choose a passphrase. You can ask your first question right away. <!-- TODO(release): keep the next sentence only if 0.3 sends the first question with the connection; otherwise: "It waits on your computer until you are connected." -->It can reach the other person's computer before the two of you are connected.</p>
+      <p>Then you see a line with the project's name and 4 digits, like <code class="line">payments-api: 4821</code>. Send it back soon, in the chat where you got the link: the digits work for 24 hours after the other person's inbox first shows that you used the link, and never longer than the link. They only catch a mix-up. They do not prove who somebody is.</p>
+      <p>You are connected when your own inbox says so.</p>
       <p>An answer can take a while: the other person reads and approves each one, and their inbox works only while it is running and their computer is awake and online. A question waits up to 7 days.</p>
-      <p class="small">No email address and no phone number.</p>
+      <p class="small">It asks for no email address and no phone number.</p>
     </li>
   </ol>
 
   <details>
     <summary>Is this safe?</summary>
-    <p>You are about to run a program because of a message, so ask yourself whether it really came from somebody you know. Check with them before you install, in a way you already use.</p>
-    <p>Agent Inbox is open source, and a pilot. This page is the same for everybody. It runs no script, sets no cookie and measures nothing. Our web host sees that a page was asked for, as for any website.</p>
+    <p>Agent Inbox is open source, and a pilot. The protocol is a draft, and nobody outside the project has reviewed its security. This page is the same for everybody. It runs no script, sets no cookie and measures nothing. Our web host sees that a page was asked for, as for any website.</p>
   </details>
   <details>
     <summary>What it puts on your computer</summary>
@@ -84,11 +87,11 @@ footer{margin-top:34px}
       <li>Your inbox, in <code>~/agent-inbox</code>: your keys, and your questions and answers.</li>
       <li>If you say yes to it, a connection in your coding agent's settings.</li>
     </ul>
-    <p>It asks for no administrator password. It never starts by itself: after a restart you open it again. You also get an account on the relay named in your link, or use the one you have there. Questions and answers are designed to be encrypted between the two inboxes. The relay sees which accounts exchange messages, when and how much.</p>
+    <p>It asks for no administrator password. It never starts by itself: after a restart or a log-out you open it again. You also get an account on the relay named in your link, or use the one you have there. Questions and answers are designed to be encrypted between the two inboxes. The relay sees which accounts exchange messages, when and how much.</p>
   </details>
   <details>
     <summary>How to remove it</summary>
-    <p>The order matters: first end your connections, while your keys still exist. Then stop your inbox, disconnect your coding agent, and only then delete the folders this install made. The exact steps are <a href={`${INSTALL}#remove-it`} rel="noreferrer">on GitHub</a>.</p>
+    <p>The order matters: first end your connections, while your keys still exist. Then stop your inbox and see that it has stopped, disconnect your coding agent, and only then delete the folders this install made, if you are sure about them. The exact steps are <a href={`${INSTALL}#remove-it`} rel="noreferrer">on GitHub</a>.</p>
     <p>That removes it from your computer. The relay, the person you asked and your agent's provider may keep what they already have.</p>
   </details>
 

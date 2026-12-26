@@ -34,10 +34,16 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
 
 ## What you may share and ask
 
-**If you share a project: share only material you have permission to publish. Nothing confidential yet.**
+Pairing two inboxes by codes, as in [your inbox, step by step](start.md), and everything in 0.2.x, is for
+**made-up names and content only**. The rest of this section is about sharing a project by link, from 0.3 on.
 
-**If you were sent a link: ask only what you could publish. Put nothing confidential in your questions,
-including those your agent sends.**
+If you share a project:
+
+> **Share only material you have permission to publish. Nothing confidential yet.**
+
+If you were sent a link:
+
+> **Ask only what you could publish. Put nothing confidential in your questions, including those your agent sends.**
 
 This holds for names, file paths, examples, prepared answers, questions, and replies you write yourself:
 no confidential, personal, credential or customer material, also not between friends. The link itself is
@@ -51,16 +57,15 @@ Why:
 - An agent you use, and the company that runs its model, may see what it works with: the files it prepares
   answers from, the questions it sends and the answers it gets.
 - No filter and no prompt of ours enforces confidentiality. Leaving out hidden files, and names like those of
-  secrets, is a help and not a guarantee: a secret written inside another file is not noticed. Read the
-  list before you say yes.
-
-Pairing two inboxes by codes, as in [your inbox, step by step](start.md), is still for made-up names and content only.
+  secrets, is a help and not a guarantee: a secret written inside another file is not noticed. Before
+  you say yes, read the list, and read each file you chose.
 
 **When it works.** Once its owner has opened it and lets it keep running, an inbox works while that computer is
-awake and online. After a restart it has to be opened again. A question waits up to 7 days, and every answer
+awake and online. After a restart or a log-out it has to be opened again. A question waits up to 7 days, and every answer
 from a shared project needs its owner's yes.
 
-**The 4 digits** catch a mix-up between two people or two links. They do not prove who somebody is.
+**The 4 digits** catch a mix-up between two people or two links. They do not prove who somebody is. They
+work for 24 hours after the owner's inbox first asks for them, and never longer than the link.
 
 ## Fixed in v0.1.1
 
