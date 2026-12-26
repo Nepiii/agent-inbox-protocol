@@ -1,0 +1,290 @@
+{
+ "about": "Made by scripts/link-vectors.py. Every value is made up.",
+ "link": {
+  "v": 1,
+  "relay": "https://relay.example.org",
+  "owner": "@sam:relay.example.org",
+  "device": "SYNTHETICSAM",
+  "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+  "link": "11111111111111111111111111111111",
+  "secret": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "invite": "",
+  "until": "2030-03-17T17:46:40Z",
+  "project": "payments-api",
+  "from": "sam"
+ },
+ "valid": [
+  {
+   "name": "a request with a first question",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}",
+   "input": "00000011616970312f6c696e6b2f636f6e6e656374010000001968747470733a2f2f72656c61792e6578616d706c652e6f7267000000164073616d3a72656c61792e6578616d706c652e6f72670000000c53594e54484554494353414d0000002b415145424151454241514542415145424151454241514542415145424151454241514542415145424151450000002031313131313131313131313131313131313131313131313131313131313131310000001640616e613a72656c61792e6578616d706c652e6f72670000000c53594e544845544943414e410000002b416749434167494341674943416749434167494341674943416749434167494341674943416749434167490000002032323232323232323232323232323232323232323232323232323232323232320000000000000004303438320000004061653262613435646431376331396262366335333363396165383465393461613339613231313165643663373438623731333038313232346163343864346464"
+  },
+  {
+   "name": "a request without one",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Dvf0X1TBbqs57M2Co9vhzm5qlAJzLAHWP1WyE6p6a6w\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}",
+   "input": "00000011616970312f6c696e6b2f636f6e6e656374010000001968747470733a2f2f72656c61792e6578616d706c652e6f7267000000164073616d3a72656c61792e6578616d706c652e6f72670000000c53594e54484554494353414d0000002b415145424151454241514542415145424151454241514542415145424151454241514542415145424151450000002031313131313131313131313131313131313131313131313131313131313131310000001640616e613a72656c61792e6578616d706c652e6f72670000000c53594e544845544943414e410000002b4167494341674943416749434167494341674943416749434167494341674943416749434167494341674900000020323232323232323232323232323232323232323232323232323232323232323200000000000000043034383200000000"
+  },
+  {
+   "name": "accept",
+   "kind": "accept",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Kugn4gwzdySdRxmMosuDgIVHwIUs5Etlyq97fDJgIm0\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}",
+   "input": "00000010616970312f6c696e6b2f616363657074010000001968747470733a2f2f72656c61792e6578616d706c652e6f7267000000164073616d3a72656c61792e6578616d706c652e6f72670000000c53594e54484554494353414d0000002b415145424151454241514542415145424151454241514542415145424151454241514542415145424151450000002031313131313131313131313131313131313131313131313131313131313131310000001640616e613a72656c61792e6578616d706c652e6f72670000000c53594e544845544943414e410000002b41674943416749434167494341674943416749434167494341674943416749434167494341674943416749000000203232323232323232323232323232323232323232323232323232323232323232000000000000000000000000"
+  },
+  {
+   "name": "refuse",
+   "kind": "refuse",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"wlODkr8GdgNxZ7T-Uf6KBs8UIceJU-A6E0BTjY2i9Uk\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}",
+   "input": "00000010616970312f6c696e6b2f726566757365010000001968747470733a2f2f72656c61792e6578616d706c652e6f7267000000164073616d3a72656c61792e6578616d706c652e6f72670000000c53594e54484554494353414d0000002b415145424151454241514542415145424151454241514542415145424151454241514542415145424151450000002031313131313131313131313131313131313131313131313131313131313131310000001640616e613a72656c61792e6578616d706c652e6f72670000000c53594e544845544943414e410000002b41674943416749434167494341674943416749434167494341674943416749434167494341674943416749000000203232323232323232323232323232323232323232323232323232323232323232000000000000000000000000"
+  },
+  {
+   "name": "room",
+   "kind": "room",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"vf-c8PwBD1kqgU29ai9YY2hJvl2VMavlEXSgImIKOQQ\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"!synthetic:relay.example.org\",\"user\":\"@ana:relay.example.org\",\"v\":1}",
+   "input": "0000000e616970312f6c696e6b2f726f6f6d010000001968747470733a2f2f72656c61792e6578616d706c652e6f7267000000164073616d3a72656c61792e6578616d706c652e6f72670000000c53594e54484554494353414d0000002b415145424151454241514542415145424151454241514542415145424151454241514542415145424151450000002031313131313131313131313131313131313131313131313131313131313131310000001640616e613a72656c61792e6578616d706c652e6f72670000000c53594e544845544943414e410000002b416749434167494341674943416749434167494341674943416749434167494341674943416749434167490000002032323232323232323232323232323232323232323232323232323232323232320000001c2173796e7468657469633a72656c61792e6578616d706c652e6f72670000000000000000"
+  }
+ ],
+ "invalid": [
+  {
+   "name": "changed: relay",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://other.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: owner",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@bo:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: owner_device",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"OTHER\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: owner_key",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: link",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"44444444444444444444444444444444\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: user",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@bo:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: device",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"OTHER\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: key",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: connect",
+   "kind": "connect",
+   "message": "{\"connect\":\"44444444444444444444444444444444\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: digits",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0483\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "changed: question",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"WGtFlKdOV18VjFVCqRSO_YyDNObSqji2KXXGxKdiX3I\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "made for another relay",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"kQdzk5h77VQef3E_Ndix8HiI8OnGFvxEesHFutUcDUI\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://other.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "made for another owner",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"ww9VjqfR3Z3ownVw3M_-V73oQhv9bZhRIt8cZEqhokA\",\"owner\":\"@bo:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "made for another owner_device",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"ov7ABBBiqyIVFfPQeovAucUGkniAXWN04nnv20extI8\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"OTHER\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "made for another owner_key",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"X1PCC7f0t35mBBkZM8WFuoDizWwYeZQDiuqETwFz9Ok\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "made for another link",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"44444444444444444444444444444444\",\"mac\":\"K1Fm5gNVrx-HZ49Vg3Ob_NafTHzigjZXWPuDJNzCpE4\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "a question added",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Dvf0X1TBbqs57M2Co9vhzm5qlAJzLAHWP1WyE6p6a6w\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "another room",
+   "kind": "room",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"vf-c8PwBD1kqgU29ai9YY2hJvl2VMavlEXSgImIKOQQ\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"!other:relay.example.org\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "the accept used as refuse",
+   "kind": "refuse",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Kugn4gwzdySdRxmMosuDgIVHwIUs5Etlyq97fDJgIm0\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "the refuse used as accept",
+   "kind": "accept",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"wlODkr8GdgNxZ7T-Uf6KBs8UIceJU-A6E0BTjY2i9Uk\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "ten fields",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"mjOWyKLQeYG5YVVoHgHvX_IjnWsKbZMQPjbmuWWN7bs\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "two fields in another order",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"5EW4FmFPUPtIE6deeyAN_Fhtk_kCftDhMeeKbkSD9zc\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "version 2 in the proof",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"a3lRCx6koYDM_kRVO4akZwO-T6gwuGvT2vupYJkC3AU\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "another label",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"nZicaD1Qs_0gFOosedSYfUw6NxCW_nNIniAozC7K-mI\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "the end of one field moved",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"5xSWGS0Jqoi8QadCxNJ7sZmA5tU3mbBr7bGgWpkYyHQ\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "an accept with digits",
+   "kind": "accept",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"3aj1yWxf81Wmp-vyCAnfE5V_UK4GoCbAZCZBipabdnM\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "a request with a room",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"GQ40_VliUNI7ZpEsQKonsty1HCwGeo3o-mfyxLlPnZU\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"!s:relay.example.org\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "a room without its ID",
+   "kind": "room",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"o0iZQk219uJJfOsAfJbhmFaXyfQwKiFCPUBcnMwmrLE\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "digits: ''",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"bw2fm2QCMwnOgcMTjSnmS7O8Wp9EqwBZbWu9pbsQx9U\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "digits: '482'",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"5rssrbRh7F0lNgZIlXx3u1n2z2S4wLECwwmB6QMZCx0\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "digits: '04820'",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"04820\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"x5HLbCxKCAOl_bdOECcXRKxFEwmqj6pVA4oLwSQ2eTo\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "digits: '04a2'",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"04a2\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"XRxMzj664EGA-fzNhHt242jN5POB7XKybF0AdStD918\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "digits: '٠٤٨٢'",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"٠٤٨٢\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"X8ThsuuglZglxuUH5O96MKhfCfk5U2GJI5CxTsJL1Dg\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "version 2",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Dvf0X1TBbqs57M2Co9vhzm5qlAJzLAHWP1WyE6p6a6w\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":2}"
+  },
+  {
+   "name": "one member more",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Dvf0X1TBbqs57M2Co9vhzm5qlAJzLAHWP1WyE6p6a6w\",\"more\":1,\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "one member less",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Dvf0X1TBbqs57M2Co9vhzm5qlAJzLAHWP1WyE6p6a6w\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "a member twice",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Dvf0X1TBbqs57M2Co9vhzm5qlAJzLAHWP1WyE6p6a6w\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1,\"digits\":\"0482\"}"
+  },
+  {
+   "name": "question: not canonical",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"2sraHVWLglDN1D9mxttKPNe1VWROQRXBZkrK2d_UL6s\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\": \\\"2030-03-10T17:46:40Z\\\", \\\"id\\\": \\\"33333333333333333333333333333333\\\", \\\"until\\\": \\\"2030-03-17T17:46:40Z\\\", \\\"text\\\": \\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\", \\\"v\\\": 1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: another order",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"1xgdorQfjQ2QE5Nhtd0aj3va8aL7Kv8d0cFVvh1CEUw\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"v\\\":1,\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\"}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: a member twice",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Rs4SA_BaLUuM4W_nK7jN9LmhFies0dA1t3QbXrYnxko\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1,\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: one member more",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"7wcKuYIx66ia9sTxNSU6WG1DnpsYeRlFbFvrz-JfVWY\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"more\\\":1,\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: a day longer",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"9VO_HyUihSUQjZQ8JF93IV8j-OlBeXyJ34klEEv1rI4\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-18T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: parts of a second",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"_aRCSNa9UrYDGiFIlZefSY_RECX2FUrVIBthT8GT1i8\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40.0Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: another type",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"vacxwS3TN6RXi-OVGwr69Z6fWzKOMlZdSdA1b21DLRk\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":\\\"1\\\"}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: a control character",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"2ovW0ai-NERVsq_dHA0OGLGRhqBxyncYgvtAKt9Idyk\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"a\\\\tb\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: no text",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"akNMZWuKqajCtHGOA-kAqDy1HUoqbDXY019Xna0FLuo\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: 2,001 characters",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"Nq1BX6zjFhhzRhQEmyDmwpJA2rBHcIm04qBVo8qTuv4\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"33333333333333333333333333333333\\\",\\\"text\\\":\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  },
+  {
+   "name": "question: an ID in capitals",
+   "kind": "connect",
+   "message": "{\"connect\":\"22222222222222222222222222222222\",\"device\":\"SYNTHETICANA\",\"digits\":\"0482\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"link\":\"11111111111111111111111111111111\",\"mac\":\"KOwh2BSXtIAe8lEV3M2C5Ve0irV3LqXSGWJ4K5LTcG8\",\"owner\":\"@sam:relay.example.org\",\"owner_device\":\"SYNTHETICSAM\",\"owner_key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"question\":\"{\\\"asked_at\\\":\\\"2030-03-10T17:46:40Z\\\",\\\"id\\\":\\\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\\",\\\"text\\\":\\\"Can a refund be \\\\\\\"partial\\\\\\\"?\\\\nAlso for día 2 😀?\\\",\\\"until\\\":\\\"2030-03-17T17:46:40Z\\\",\\\"v\\\":1}\",\"relay\":\"https://relay.example.org\",\"room\":\"\",\"user\":\"@ana:relay.example.org\",\"v\":1}"
+  }
+ ]
+}

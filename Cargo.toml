@@ -46,6 +46,7 @@ matrix-sdk-crypto = { version = "=0.20.1", default-features = false }
 matrix-sdk-common = { version = "=0.20.1", default-features = false }
 matrix-sdk-sqlite = { version = "=0.20.0", default-features = false, features = ["crypto-store", "bundled"] }
 ruma = { version = "0.18", default-features = false, features = ["client-api-c", "events"] }
+hmac = "0.13"
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }

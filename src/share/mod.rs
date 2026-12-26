@@ -3,6 +3,7 @@
 //!
 //! - [`acts`]: what an owner can do with shares, each as one commit.
 //! - [`choose`]: which files are offered, and which names never are.
+//! - [`connect`]: the messages that connect one person through a link, and their proof.
 //! - [`copy`]: the copy, made once from the owner's folder and never written again.
 //! - [`invitations`]: the block of relay invitations its operator gives an owner.
 //! - [`link`]: the line of text that carries a share to one person.
@@ -17,6 +18,7 @@
 
 pub mod acts;
 pub mod choose;
+pub mod connect;
 pub mod copy;
 mod fs;
 pub mod invitations;
