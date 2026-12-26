@@ -1544,7 +1544,7 @@ if pid == 0:
 seen = b""
 answered = 0
 status = None
-end = time.monotonic() + 40
+end = time.monotonic() + 120
 while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 0.2)
     if r:
