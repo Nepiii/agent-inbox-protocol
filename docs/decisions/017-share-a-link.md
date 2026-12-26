@@ -159,6 +159,34 @@ this link", never an exact repeat.
 **Before the link is used, Ana is asked who sent it:** whether it came from Sam, in a chat where she knows that it is Sam. The name in the link proves nothing: whoever made the link typed it. Only `y` goes on; until then
 nothing is used, saved or sent to the relay. That is a question about where the link came from. The one yes for the account, the connection and the first question comes after it.
 
+### A second project for the same person
+
+Decided by the Product Lead on 2026-12-26. Sam can share another project with someone who is already connected by a link.
+
+- **Each share stands alone.** It has its own link, digits, copy, end, room, marks against repeats, 20 questions a day and 40 waiting. A question and its answer belong to the share whose room they came
+  through, and only that share's copy is searched for it. Nothing one share allows is allowed by another.
+- **One contact on the screens.** Sam sees the shares together under one name. Ana sees each project by its own name, and that both are from Sam. She makes no new account.
+- **A link for a contact who is already connected carries no invitation:** its `invite` member is the empty text, and it can only be used from the inbox that holds the first share. Without that inbox it stops before anything is
+  registered; it never falls back to a new account. If a link with an invitation is used from an inbox that has an account on that relay, the invitation is not used, and Sam's inbox does not give it out again.
+- **Who the contact is, is decided by account, device and full key, not by the typed name.** Only a claim that passes "Authentication first" below is looked at for this; any other gets silence and no notice.
+  - **Sam typed a new, unused name, and the claim is from a contact already connected:** all of account, device and key are the same as pinned for exactly one contact. Before Sam types the digits, the screen says under which contact
+    the share will go. It goes there in the commit of the match, where this is checked again. No contact that exists is renamed. If that contact already has a share of that project, or it is not clear which contact is meant, no
+    digits are asked and nothing is put anywhere: Sam is told, and the link ends.
+  - **Sam typed the name of a contact, and account, device or key is another:** no digits are asked, nothing is connected, searched or answered, and there is no going on under another name. The link ends. Sam is told that this inbox did
+    not connect that device or send it a reply, and to check with Ana on a number already known, also when the chat announced a change. A claim like that changes nothing about the shares Ana has. After that check, another
+    account of Ana's gets a new share under a new name. **Changing the device or key of a contact needs a procedure of its own, which this version does not have;** no screen offers ending the contact as the way to do it.
+  - **Ana's inbox** says that a link names the account of a contact only when the relay, account, device and key in it are the pinned ones, and checks that again when it connects. It never says that Sam made the link. The same account with
+    another device or key: the link is not used.
+- **Ana's agent may ask only through the shares for which she turned that on;** a new share starts without.
+- **Ending one share ends only that one.** Ending the contact (`revoke`) ends all of its shares at once and names each; a changed key ends them all, too. When the ended contact is taken off the list (`retire`), its name is
+  free for a new link.
+- **Every record names its share by an ID of its own,** never by project or person: waiting questions, numbers, approvals, every send and its repeats, ends and the agent's permission.
+- **One project, one person, one share.** Sharing the same project with the same contact again is refused, with the lines to end it or make a new link.
+- **A contact paired by codes cannot also be shared with by link in this version**, and nothing is made or used to find that out:
+  - Sam's inbox refuses when the typed name is such a contact, before a copy or a link is made;
+  - Ana's inbox refuses when the account in the link is such a contact of hers, before the link is used and before anything is saved or sent. It speaks for itself only: this inbox has not used the link;
+  - a connect envelope from an account that Sam's inbox knows by codes claims nothing and gets silence; Sam sees a count. It is the case where Sam typed another name and Ana's inbox did not stop.
+
 ### A question
 
 - **One text**, at most 2,000 characters. What Ana approved, what travels, what Sam reads and what the search uses are the same text. There is no second field for search words, and no
@@ -288,6 +316,12 @@ the pull request that depends on it.
 
 - **Hard links:** a chosen file with a second name is named before the yes, also when the name was added while the file was read; choosing again leads back to the choice, with nothing
   shared and the staged copy gone; the count is the open source file's, not the copy's; with a count of 1 no screen says that all is well.
+- **Two shares for one person:** a question through one is never searched, counted, answered or shown under the other, also when both ask the same words or carry the same question ID, and across a restart; a file that only one
+  copy holds is never quoted through the other; the day's number and the 40 used up in one leave the other as it was; the digits of one link do not match for the other, and wrong tries count for their own link only; one
+  stopped, expired or altered: the other goes on; the contact ended or its key changed: both end, in one commit, each named, also when the program stops in the middle; after `retire` the name can be given to a new link, and nothing of the old shares comes with it; no second account, checked at the relay; a link without an invitation and no inbox for it: nothing registered; the same account, device and key under a new typed name: Sam told before the digits, then under its contact;
+  the same with a project that contact already has: no digits asked, nothing put anywhere; another account, another device and another key, each alone, under the typed name of a contact: no digits asked, not connected, the link ended, the first share untouched; the same three in a link for Ana's inbox: not used; a claim that fails authentication: no notice;
+  the pin changed between the screen and the match: not connected; an agent allowed for one share: refused for the other.
+- **A contact paired by codes:** refused on Sam's side before a copy or a link exists, and on Ana's before anything is used, saved or sent; an envelope from such an account all the same: silence, the link still live.
 - **The question before the link is used:** Return, `n` or anything but `y` stops, with nothing used, saved or sent to the relay.
 - **Files:** a folder whose git settings name a program: it is not run; each never-offered name refused, also chosen by name; `ANSWERS.md`
   shown whole before the yes; changed after it was shown: a new yes; a generated folder name already taken: another one, nothing overwritten; a chosen file named `ANSWERS.md`: the step not offered; a copy changed, or replaced by another file or a link: not removed; `ANSWERS.md` as a link, a folder, too large or not UTF-8: refused; other files added, changed or
@@ -477,7 +511,7 @@ JSON object with exactly these members:
   answer is signed by this Ed25519 key;
 - `link`: the link ID (128 random bits);
 - `secret`: the link secret (256 random bits);
-- `invite`: the relay invitation (below);
+- `invite`: the relay invitation (below), or the empty text in a link for a contact who is already connected;
 - `until`: the last moment to connect.
 
 **Parsing refuses**, with one line and nothing used ("This is not a link this inbox can use."):
