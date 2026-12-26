@@ -21,7 +21,7 @@ What it defers stays below as the design for later, and no code of it is built o
 
 Sam shares a project folder with Ana by one private message. Ana's inbox and her coding agent ask it questions. Sam's inbox finds
 passages by plain word search, Sam picks, sees exactly the text that leaves, and says yes. Ana gets the project's own words with
-the file and the lines. No model writes or chooses anything on Sam's side.
+the file and the lines. No model chooses or writes a live answer. (Sam's own agent can have prepared a page beforehand: `ANSWERS.md`, below.)
 
 **The promise** (the project's owner, 2026-12-25): "Your project answers, and you approve each reply. Your agent can help prepare the answers in
 advance." An agent that answers by itself comes later.
@@ -79,12 +79,12 @@ question waits up to 7 days. Every answer needs Sam's yes in the inbox window.
 
 Layer 1's rules hold. This says how they are met, and what they do not catch.
 
-- **Each part of a path is opened by itself**, from the descriptor of the folder above it, with `O_NOFOLLOW`; `fstat` on what was opened decides. No path of more than one part is ever given to the
-  system, so `openat2` would add nothing and is not used, on Linux either.
-- **A file is read from the checked descriptor, never past the limit**, into memory. `fstat` before and after must agree. The bytes that were read are hashed and written; the finished copy is
-  read back from the disk and checked against its manifest before it is offered.
-- **A change is seen by size, modification time and change time.** Where the file system's clock is coarse, a rewrite with as many bytes, in the same tick as the last change, can be missed. The copy is still
-  exactly what the owner is shown and says yes to.
+- **The walk below the chosen folder.** The chosen folder itself is opened once, by its path, with `O_DIRECTORY | O_NOFOLLOW`. Everything below it is opened with `openat` and `O_NOFOLLOW` from the descriptor
+  of the folder that holds it, one checked name at a time; `fstat` on what was opened decides. This is used instead of `openat2`, on Linux too.
+- **Reading is bounded.** A file is read from the checked descriptor, with at most one byte more than there is room for: that byte only shows that the file is too large, and nothing over the limit is
+  stored. `fstat` before and after must agree. The bytes that were read are hashed and written; the finished copy is read back from the disk and checked against its manifest before it is offered.
+- **A change is seen by size, modification time and change time.** Where the file system's clock is coarse, a rewrite with as many bytes, in the same tick as the last change, can be missed. The yes
+  binds the manifest of the staged copy, so what was staged is what is shared. It does not mean that the owner read every byte: only `ANSWERS.md` has to be read whole.
 - **A hard link is copied like any other file.** The link count can say that a file has another name, not where. When the count of the open source file was above 1, before or after it was read, the
   inbox names that file before the yes, says that it does not know where the other names are, and offers to choose again. It looks for no other name. Some file systems report one name
   even where there are more, so silence proves nothing: the docs say so, and no screen gives an all-clear.
@@ -155,6 +155,9 @@ this link", never an exact repeat.
   from it at the next start. Only after the commit does the inbox send the acknowledgment and make the room.
 - **What this does not stop:** whoever uses the link first claims it. If that was not Ana, her digits do not match, Sam ends the link and makes
   another. Someone who can read and write as Ana in that chat passes the check.
+
+**Before the link is used, Ana is asked who sent it:** whether it came from Sam, in a chat where she knows that it is Sam. The name in the link proves nothing: whoever made the link typed it. Only `y` goes on; until then
+nothing is used, saved or sent to the relay. That is a question about where the link came from. The one yes for the account, the connection and the first question comes after it.
 
 ### A question
 
@@ -283,6 +286,9 @@ the pull request that depends on it.
 
 ### Tests before the code merges, added to those below
 
+- **Hard links:** a chosen file with a second name is named before the yes, also when the name was added while the file was read; choosing again leads back to the choice, with nothing
+  shared and the staged copy gone; the count is the open source file's, not the copy's; with a count of 1 no screen says that all is well.
+- **The question before the link is used:** Return, `n` or anything but `y` stops, with nothing used, saved or sent to the relay.
 - **Files:** a folder whose git settings name a program: it is not run; each never-offered name refused, also chosen by name; `ANSWERS.md`
   shown whole before the yes; changed after it was shown: a new yes; a generated folder name already taken: another one, nothing overwritten; a chosen file named `ANSWERS.md`: the step not offered; a copy changed, or replaced by another file or a link: not removed; `ANSWERS.md` as a link, a folder, too large or not UTF-8: refused; other files added, changed or
   removed in the copy: no effect on the share, and none of them deleted; a source line that does
@@ -292,7 +298,7 @@ the pull request that depends on it.
 - **Two ways of "no":** each arrives as itself in Ana's inbox and in her agent's result; a search without hits sends neither.
 - **Digits:** right at the first, second and third try; three wrong: ended, the secret, digits and question gone; a stop between writing a try and
   showing its answer: the try is used; tries kept across restarts; a claim first shown days after it was made: its digits work for 24 hours from then, across a
-  restart, and never past `until`; shown twice: the first time counts; an empty line and letters use none; the try cannot be written: not
+  restart, and never past `until`; shown twice: the first time counts; an empty line puts it off, and the claim is offered again later with the same end and the same tries; letters, three or five digits ask again at once; neither uses a try; the try cannot be written: not
   compared; leading zeros.
 - **Before the match:** no reply of the program and no room action, checked at the relay; no search ran; a second claimant, and the first one again: silence, one
   claim.
