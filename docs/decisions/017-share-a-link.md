@@ -781,7 +781,8 @@ Until it is connected, refused or expired, the requester's inbox re-sends the sa
 growing intervals (the note's proposal: from 1 minute, doubling, at most hourly), and sends
 nothing else. Every repeat is the envelope as it was first made, its question included. The
 re-sending stops at `until`, also after an acknowledgment, because the owner's inbox answers nothing
-about a link from then on; and at the question's own end, because the question is deleted then.
+about a link from then on; at the question's own end, because the question is deleted then; and at
+the end of the requester's own time (next paragraph). Whichever is first counts.
 
 **The requester's own time.** From the first verified accept or announcement on, the requester's
 inbox has 24 hours to finish, written once with that answer. They run also past the link's `until`.

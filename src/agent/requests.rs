@@ -293,15 +293,20 @@ impl<T: Transport> Agent<T> {
         &mut self,
         news: impl Fn(&str) -> bool,
     ) -> Result<(), AgentError> {
-        let attempts = self.attempts().await?;
-        let open: Vec<Attempt> = attempts
-            .all()
-            .iter()
-            .filter(|a| a.open())
-            .cloned()
-            .collect();
-        for asked in open {
-            let id = asked.id();
+        let mut attempts = self.attempts().await?;
+        // Also when another link is being used, and not only after a batch from the relay.
+        if attempts.unfinished(self.clock.after("the requests")) {
+            self.set_attempts(&attempts).await?;
+            self.news_of_ends(&attempts);
+        }
+        let open = attempts.all().iter().filter(|a| a.open());
+        let open: Vec<String> = open.map(|a| a.id().to_owned()).collect();
+        for id in &open {
+            // Read again for each: one that fails may have ended others with the same person.
+            let attempts = self.attempts().await?;
+            let Some(asked) = attempts.get(id).filter(|a| a.open()).cloned() else {
+                continue;
+            };
             let named = asked.room().is_some_and(&news);
             if !named && !self.pauses.due(id, Instant::now()) {
                 continue;
@@ -357,7 +362,7 @@ impl<T: Transport> Agent<T> {
     /// it: the owner's identity is taken on only once the room is there.
     async fn send_connect(&mut self, asked: &Attempt) -> Result<(), AgentError> {
         let now = OffsetDateTime::now_utc();
-        let (Some(request), Some(until)) = (asked.request(now), asked.until()) else {
+        let (Some(request), Some(until)) = (asked.request(now), asked.sends_until()) else {
             return Ok(());
         };
         let pin = pin_of(asked.owner());

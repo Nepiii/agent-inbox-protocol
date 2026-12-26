@@ -256,6 +256,26 @@ fn each_end_takes_the_secret_the_digits_and_the_question_and_is_told_once() {
     assert_eq!(all.hear(Kind::Room, &room, &sam, now()), Heard::Nothing);
 }
 
+/// Three ends, and the first of them counts; at that very moment nothing is sent any more.
+#[test]
+fn a_request_is_sent_only_before_the_first_of_its_ends() {
+    let link = link("sam", Some("synthetic-invite"));
+    let (mut all, id) = begun(&link);
+    let last = |all: &Attempts, at: OffsetDateTime| {
+        let a = all.get(&id).unwrap();
+        assert_eq!(a.sends_until(), Some(at));
+        assert!(a.request(at).is_none());
+        assert!(a.request(at - Duration::nanoseconds(1)).is_some());
+    };
+    let question = all.get(&id).unwrap().question().unwrap().until();
+    last(&all, end().min(question));
+    let by = all.get(&id).unwrap().request(now()).unwrap().by();
+    let accept = Envelope::answer(&link, &by, true).unwrap();
+    all.hear(Kind::Accept, &accept, &device("sam"), now());
+    assert!(now() + FINISH < end().min(question));
+    last(&all, now() + FINISH);
+}
+
 /// A repeat has the question the first sending had, or there is none.
 #[test]
 fn a_request_is_never_sent_again_without_its_question() {
