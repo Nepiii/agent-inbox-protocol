@@ -3778,6 +3778,86 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    /// A share ends while the window is open, and the owner's next word is `share`: the end
+    /// is said and saved first, and the copy made after it is still there at the yes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn an_end_said_at_share_does_not_take_the_new_copy() {
+        use super::{Agent, Claimed};
+        use crate::cli::Terminal;
+        use crate::owner::{Command, Console, Outcome};
+        use crate::share::{acts::Act, choose::Choice, copy, talk::Agreed};
+        use time::{Duration, OffsetDateTime};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("agent-next-{}", std::process::id()));
+        let (folder, inbox) = (root.join("payments-api"), root.join("inbox"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("README.md"), "Synthetic.\n").unwrap();
+        let claimed = Claimed::new(&inbox, true).unwrap();
+        let (user, words) = ("@sam:relay.test", "synthetic words only");
+        let transport = Canned(None, None);
+        let loaded = Agent::load_claimed(claimed, transport, user, "SYNTHETICDEV", words);
+        let agent = loaded.await.unwrap().0;
+        agent.machine.bootstrap_cross_signing(false).await.unwrap();
+        // Two shares from forty days ago: nobody looked since their last day.
+        let then = OffsetDateTime::now_utc() - Duration::days(40);
+        let invites = (0..3).map(|i| format!("synthetic-{i}")).collect();
+        let act = Act::AddGuests {
+            invites,
+            until: then + Duration::days(60),
+        };
+        agent.share(act, then).await.unwrap();
+        let relay = crate::relay::Origin::parse("https://relay.test").unwrap();
+        for whom in ["ana", "bo"] {
+            let staged = copy::stage(&folder, &Choice::ReadmeAndDocs, &inbox).unwrap();
+            let agreed = Agreed {
+                project: "payments-api".into(),
+                folder: folder.to_string_lossy().into_owned(),
+                whom: whom.into(),
+                from: "sam".into(),
+                connected: false,
+                digest: staged.snapshot.digest().to_owned(),
+                revision: staged.revision,
+                until: then + Duration::days(30),
+            };
+            let act = Act::Share {
+                agreed,
+                bound: None,
+                relay: relay.clone(),
+            };
+            agent.share(act, then).await.unwrap();
+        }
+        // The same person again, README and docs by Return, no example.
+        let typed = format!("share {}\n\nana\ny\n\nlinks\n", folder.display());
+        let input = tokio::io::BufReader::new(typed.as_bytes());
+        let mut screen = Vec::new();
+        let mut window = Terminal::new(input, &mut screen).with_sharing(inbox.clone(), relay, user);
+        while let Some(command) = window.next().await {
+            let Command::Share(act) = command else {
+                panic!("another command");
+            };
+            let done = agent.share(*act, OffsetDateTime::now_utc()).await.unwrap();
+            window.answer(Outcome::Share(Box::new(done)));
+        }
+        drop(window);
+        let screen = String::from_utf8(screen).unwrap();
+        for whom in ["ana", "bo"] {
+            let ended = format!("payments-api for {whom} has ended");
+            assert_eq!(screen.matches(&ended).count(), 1, "{screen}");
+        }
+        assert_eq!(screen.matches("AIP1-LINK-").count(), 1, "{screen}");
+        let mut shares = agent.shares().await.unwrap();
+        assert_eq!(shares.untold().count(), 0);
+        assert!(shares.open(&inbox, "payments-api", "ana").is_ok());
+        let link = shares.all().iter().find_map(|s| s.link()).unwrap();
+        assert!(screen.contains(&link.text()));
+        let copies = std::fs::read_dir(inbox.join(copy::SHARES)).unwrap();
+        assert_eq!(copies.count(), 1);
+        drop(agent);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// At opening: a share past its last day ends, its copy goes, a copy no share names goes,
     /// and it is said once. A record that cannot be read is said, and does not stop the inbox.
     #[cfg(any(target_os = "linux", target_os = "macos"))]

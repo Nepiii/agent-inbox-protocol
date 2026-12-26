@@ -7060,13 +7060,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     ended: over,
                 },
             ) => {
-                // Said before anything new: a new share for the same person takes the place
-                // of the ended one.
+                // Said and saved before anything new: a new share for the same person takes
+                // the place of the ended one, and saving removes every copy no share needs,
+                // which one made for this share would be until its yes. Then it begins again.
                 if !over.is_empty() {
-                    if !self.said(crate::share::words::ended_lines(&over).trim_end()) {
-                        return;
+                    if self.said(crate::share::words::ended_lines(&over).trim_end()) {
+                        self.sharing = Some(Sharing::Begin(folder));
+                        self.pending.push_back(told);
+                        self.pending.push_back(Command::Share(Box::new(Act::List)));
                     }
-                    self.pending.push_back(told);
+                    return;
                 }
                 let known = ShareKnown {
                     live,
