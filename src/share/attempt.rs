@@ -94,6 +94,15 @@ pub enum Unfit {
     Changed(String),
 }
 
+/// A request that came to nothing, as the screens name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: String,
+    pub project: String,
+    pub from: String,
+    pub why: Over,
+}
+
 /// What an answer did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
@@ -123,6 +132,19 @@ impl Default for Attempts {
 }
 
 impl Attempt {
+    /// How it ended, if it has.
+    pub fn over(&self) -> Option<Row> {
+        let State::Over { why, .. } = self.state else {
+            return None;
+        };
+        Some(Row {
+            id: self.id().to_owned(),
+            project: self.project.clone(),
+            from: self.from.clone(),
+            why,
+        })
+    }
+
     pub fn id(&self) -> &str {
         &self.by.connect
     }
@@ -358,13 +380,29 @@ impl Attempts {
         true
     }
 
-    /// Ends a request that is not connected.
+    /// Ends a request, connected or not.
     pub fn stop(&mut self, id: &str, why: Over) -> bool {
-        let Some(a) = self.at(id).filter(|a| a.open()) else {
+        let over = |a: &&mut Attempt| matches!(a.state, State::Over { .. });
+        let Some(a) = self.at(id).filter(|a| !over(a)) else {
             return false;
         };
         a.end(why);
         true
+    }
+
+    /// Ends everything with one person. The names of the projects that were connected.
+    pub fn end_with(&mut self, relay: &str, who: &Device, why: Over) -> Vec<String> {
+        let mut ended = Vec::new();
+        for a in &mut self.attempts {
+            if a.relay != relay || a.owner != *who || matches!(a.state, State::Over { .. }) {
+                continue;
+            }
+            if !a.open() {
+                ended.push(a.project.clone());
+            }
+            a.end(why);
+        }
+        ended
     }
 
     /// Ends what waited for an answer past its link's last moment. Only after everything the

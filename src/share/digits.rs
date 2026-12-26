@@ -35,7 +35,7 @@ const WIDE: usize = 80;
 
 /// Breaks each line at its spaces so that it fits the window. A line that begins with two
 /// spaces is a command or a name to copy, and stays whole.
-fn fit(text: &str) -> String {
+pub(super) fn fit(text: &str) -> String {
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
         if line.starts_with("  ") {

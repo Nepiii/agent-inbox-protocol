@@ -9,6 +9,7 @@
 //! - [`digits`]: the screens when somebody has used a link.
 //! - [`setup`]: the steps of making the room for the two.
 //! - [`invitations`]: the block of relay invitations its operator gives an owner.
+//! - [`joining`]: what the window says to the person who used a link.
 //! - [`link`]: the line of text that carries a share to one person.
 //! - [`message`]: the text the owner sends to that person, with an example if they want one.
 //! - [`record`]: what is shared, with whom and until when, and the unused invitations.
@@ -30,6 +31,7 @@ pub mod copy;
 pub mod digits;
 mod fs;
 pub mod invitations;
+pub mod joining;
 pub mod link;
 pub mod message;
 pub mod record;

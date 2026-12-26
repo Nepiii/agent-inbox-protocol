@@ -8730,7 +8730,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn link_news(&mut self, news: crate::share::acts::LinkNews) {
         use crate::share::{
             acts::{Act, LinkNews},
-            digits,
+            digits, joining,
             record::End,
         };
         match news {
@@ -8748,6 +8748,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 name,
                 known,
             } => self.say(format!("* {}", digits::connected(&project, &name, known))),
+            LinkNews::Accepted { project, from } => {
+                self.say(format!("* {}", joining::accepted(&project, &from)));
+            }
+            LinkNews::Joined {
+                project,
+                name,
+                known,
+            } => self.say(format!("* {}", joining::joined(&project, &name, known))),
+            LinkNews::NotConnected(row) => {
+                if self.said(format!("* {}", joining::not_connected(&row))) {
+                    let told = Command::Share(Box::new(Act::Heard(row.id)));
+                    self.pending.push_back(told);
+                }
+            }
             LinkNews::Over(row) => self.link_over(&row, format!("* {}", lost_text(&row))),
             LinkNews::Ended {
                 name,

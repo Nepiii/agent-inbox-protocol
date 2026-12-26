@@ -69,6 +69,8 @@ pub enum Act {
     Enter { shown: Box<Shown>, typed: Digits },
     /// The owner has seen this. See [`Shares::told`].
     Told(Vec<Seen>),
+    /// The owner has seen that a link they used came to nothing: the request's ID.
+    Heard(String),
 }
 
 impl Act {
@@ -124,6 +126,17 @@ pub enum LinkNews {
     },
     /// The link ended, and the share goes on without one.
     Over(Row),
+    /// The other side: this inbox used a link, and its owner's inbox accepted it.
+    Accepted { project: String, from: String },
+    /// This inbox is in the room: it is connected to the project. `known`: its owner was a
+    /// contact before.
+    Joined {
+        project: String,
+        name: String,
+        known: bool,
+    },
+    /// A link this inbox used came to nothing.
+    NotConnected(super::attempt::Row),
     /// All shares with this contact ended.
     Ended {
         name: String,
@@ -396,6 +409,8 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             };
             Done::Entered(asked(shares, row, &look), entered)
         }
+        // Of the other record; the agent has done it.
+        Act::Heard(_) => Done::Told,
         Act::Told(shown) => {
             shares.told(&shown);
             Done::Told

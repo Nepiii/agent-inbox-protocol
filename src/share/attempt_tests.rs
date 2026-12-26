@@ -68,7 +68,7 @@ fn stored(all: &Attempts) -> String {
 #[test]
 fn a_request_is_saved_whole_and_is_the_same_each_time() {
     let link = link("sam", Some("synthetic-invite"));
-    let (mut all, id) = begun(&link);
+    let (all, id) = begun(&link);
     assert!(!stored(&all).contains("synthetic-invite"));
     let first = all.get(&id).unwrap().request(now()).unwrap();
     assert!(first.proves(Kind::Connect, &link));
@@ -158,7 +158,15 @@ fn connected_only_after_the_first_room_named_and_then_the_secret_is_gone() {
     assert_eq!(a.owner(), &sam);
     assert_eq!(a.question().unwrap().text(), "Can a refund be partial?");
     assert!(!stored(&all).contains(link.secret()));
-    assert!(!all.stop(&id, Over::Stopped), "it is no request any more");
+    let mut left = all.clone();
+    assert!(left.stop(&id, Over::Stopped) && !left.stop(&id, Over::Stopped));
+    assert!(left.get(&id).unwrap().question().is_none());
+    let other = left.end_with(RELAY, &sam, Over::Changed);
+    assert!(other.is_empty(), "it was over");
+    assert!(all
+        .end_with(RELAY, &device("eve"), Over::Changed)
+        .is_empty());
+    assert_eq!(all.end_with(RELAY, &sam, Over::Changed), ["payments-api"]);
 }
 
 #[test]
