@@ -55,7 +55,34 @@ pub(super) enum Members {
     Stranger,
 }
 
+/// The time, as the making of a connection reads it: each time after some work, which it names,
+/// because that work may have taken long.
+#[derive(Clone, Default)]
+pub(super) struct Clock {
+    #[cfg(feature = "test-support")]
+    says: Option<Says>,
+}
+
+/// What a test has the clock say after this work.
+#[cfg(feature = "test-support")]
+pub type Says = std::sync::Arc<dyn Fn(&'static str) -> OffsetDateTime + Send + Sync>;
+
+impl Clock {
+    fn after(&self, _work: &'static str) -> OffsetDateTime {
+        #[cfg(feature = "test-support")]
+        if let Some(says) = &self.says {
+            return says(_work);
+        }
+        OffsetDateTime::now_utc()
+    }
+}
+
 impl<T: Transport> Agent<T> {
+    #[cfg(feature = "test-support")]
+    pub fn set_link_clock(&mut self, says: Option<Says>) {
+        self.clock.says = says;
+    }
+
     /// Takes every room that is being made as far as it goes now. `news`: whether this batch
     /// from the relay says something about a room; that room is looked at without a pause,
     /// and a relay that fails then fails the batch, so that nothing said in the room between
@@ -127,8 +154,9 @@ impl<T: Transport> Agent<T> {
             // Every answer of the relay may have taken long: a share that is over by then has
             // nothing more signed, sent or made for it.
             let until = share.until();
-            let on = || OffsetDateTime::now_utc() < until;
-            if !on() {
+            let clock = self.clock.clone();
+            let on = move |work: &'static str| clock.after(work) < until;
+            if !on("a step") {
                 return Ok(true);
             }
             let pin = pin_of(&by.who);
@@ -150,6 +178,10 @@ impl<T: Transport> Agent<T> {
                     if !self.step(id, operation, Step::InFlight { since }).await? {
                         return Ok(true);
                     }
+                    // The mark stays, and forbids a second try; the first was never made.
+                    if !on("the in-flight mark") {
+                        return Ok(true);
+                    }
                     // Whatever comes instead of a room, a refusal too, does not prove that
                     // none was made: from here on it is only looked for.
                     let room = self.make_room(operation).await?;
@@ -164,7 +196,7 @@ impl<T: Transport> Agent<T> {
                     match self.members(&room, &peer).await? {
                         Members::Stranger => return self.end_linked(id).await.map(|()| true),
                         Members::Invited | Members::Joined => {}
-                        Members::Alone if !on() => return Ok(true),
+                        Members::Alone if !on("the room's members") => return Ok(true),
                         Members::Alone => {
                             let path = format!("{CS}/rooms/{}/invite", enc(&room));
                             let body = json!({ "user_id": peer });
@@ -306,6 +338,9 @@ impl<T: Transport> Agent<T> {
             .machine
             .get_missing_sessions([user.as_ref()].into_iter());
         if let Some((txn, request)) = missing.await.map_err(crypto_err)? {
+            if self.clock.after("the missing sessions") >= until {
+                return Ok(false);
+            }
             let body = json!({ "one_time_keys": request.one_time_keys, "timeout": 10_000 });
             let path = format!("{CS}/keys/claim");
             let v = self.transport.call(Method::Post, &path, Some(body)).await?;
@@ -317,7 +352,7 @@ impl<T: Transport> Agent<T> {
         }
         let content: Value = serde_json::from_str(&envelope.json())
             .map_err(|_| AgentError::Protocol("link message"))?;
-        if OffsetDateTime::now_utc() >= until {
+        if self.clock.after("the claim") >= until {
             return Ok(false);
         }
         // Which device it is was settled above; the library is not asked to choose one.
@@ -330,6 +365,10 @@ impl<T: Transport> Agent<T> {
             enc(ruma::TransactionId::new().as_str())
         );
         let body = json!({ "messages": { user.as_str(): { &pin.device_id: sealed } } });
+        // Sealing waits for the store: the time that counts is that of the handing over.
+        if self.clock.after("the sealing") >= until {
+            return Ok(false);
+        }
         self.transport.call(Method::Put, &path, Some(body)).await?;
         Ok(true)
     }
