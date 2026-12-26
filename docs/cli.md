@@ -372,8 +372,8 @@ Inside `run`, type `help`. The commands are:
 | `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` goes on to the contact's name, asked the same way. A name makes the pairing; `/cancel` there stops it, with nothing done. |
 | `share <folder>` | **Coming in 0.3, not in 0.2.x.** Lets one person ask questions about a project's text files (Decision 017; "Sharing a project", below). It copies the files, shows the whole list, and asks; only `y` shares them. Then it prints the message to send, with the link in it. |
 | `connect` | **Coming in 0.3, not in 0.2.x.** Uses a link you were sent (Decision 017; "Using a link", below). It asks for the link, pasted at this terminal and not shown; type `connect` alone. It asks whether the link came from the person it names, then for a first question, then shows all that will be done; until your `y` there, the relay has heard nothing. |
-| `links` | **Coming in 0.3, not in 0.2.x.** Lists what you share, with whom and until when, your unused invitations, and the name people see; and what others share with you, with your 4 digits while they are waited for. It never shows a link. |
-| `stop <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Ends one share at once, on your side, and removes its copy. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. For a project somebody shares with you, it asks first, then ends your connection, or your request to connect; `stop <project> from <person>` always means that one. |
+| `links` | **Coming in 0.3, not in 0.2.x.** Lists what you share, with whom and until when, your unused invitations, and the name people see; and what others share with you, with your 4 digits while they are waited for. Someone you are not connected to yet is marked `not connected yet`. It never shows a link. |
+| `stop <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Ends one share at once, on your side, and removes its copy. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. For a project somebody shares with you, it asks first, then ends your connection, or your request to connect, in this inbox. If a name can mean both, `stop <project> from <person>` is what they share with you, and `stop <project> with <person>` what you share with them. |
 | `new link <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Makes another link for a share and prints the message again. The old link no longer works. For someone who is not connected yet it uses one more invitation, and says how many are left. |
 | `digits <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** When somebody has used your link: asks for the 4 digits that person sent you. Three wrong entries, or 24 hours after it was first asked, end the link; the share stays, and `new link` makes another. The digits catch a mix-up; they do not prove who somebody is. |
 | `add invitations` | **Coming in 0.3, not in 0.2.x.** Takes the block of relay invitations your relay's operator gave you, pasted at this terminal and not shown. Each lets one new person make an account on your relay; a share with someone new uses one. |
@@ -440,19 +440,31 @@ person who uses it. The questions that come through a share are not built yet.
   have by codes.
 - **The names in a link** are typed by whoever made it. Use it only if it came from that person, in
   a chat where you know them.
-- **The first question** goes along with the request, and reaches the other person's computer
-  before the digits are compared: ask only what you could publish.
+- **The first question** goes along with the request, and can reach the other person's computer
+  before the digits are compared: ask only what you could publish. It lasts 7 days, and the screen
+  names its last day. This version can't show its answer, or ask more questions.
+- **The project's name here** is one word. If the owner's name for it isn't, or you have a project of
+  that name with them already, waiting or connected, you are asked for another. The line to send
+  with the 4 digits has the owner's name for it.
 - **The 4 digits** are shown when the relay has your request, and not before. Send them to the
   person in the chat where you got the link. If the relay can't be reached, your inbox keeps the
   request, tries again by itself, and shows the digits then. `links` shows them again.
-- **Connected** means that their inbox made a room for the two of you, and that your inbox is in it,
-  found nobody else there, and saw exactly the account, device and keys the link names. The contact
+- **Connected** means that their inbox made a room for the two of you, and that your inbox saw both
+  of you in it and nobody else, and exactly the account, device and keys the link names. The contact
   is linked, not verified, under a name made from theirs; `rename` changes it.
-- **A link that comes to nothing** (used by somebody else, not accepted in time, given up) leaves
-  your account and your other connections as they were. You need a new link then.
-- **No message says that you ended a connection.** If the other person should know, tell them.
+- **At most 24 hours to finish.** That is how long connecting may take after their inbox accepted, also
+  if the link ends meanwhile. After that the request is over, and you need a new link.
+- **A link that comes to nothing** (another request was accepted first, not accepted in time, given
+  up) leaves your account and your other connections as they were. You need a new link then. If
+  another request was accepted first and it wasn't yours, call the person: someone else may be
+  connected in your place.
+- **Another device or key of theirs** ends everything with that person, what you share with them
+  too: call them on a number you already had.
+- **`stop` ends it in your inbox alone.** What was already sent may still reach the other person, and
+  no message tells them. If they should know, tell them.
 - **Where it is kept.** The request, with the link's secret, the digits and the question, is in the
-  inbox's encrypted store. They are deleted when the request is connected or over.
+  inbox's encrypted store. The link's secret and the digits are deleted when the request is connected
+  or over. The question is deleted at its own last day, or when the request is over.
 
 **Setup with a link** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x.** `setup`
 asks first: `Were you sent a link? Paste it here (it is not shown). No link: press Return.` With

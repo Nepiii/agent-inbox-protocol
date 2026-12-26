@@ -68,7 +68,7 @@ pub(super) struct Clock {
 pub type Says = std::sync::Arc<dyn Fn(&'static str) -> OffsetDateTime + Send + Sync>;
 
 impl Clock {
-    fn after(&self, _work: &'static str) -> OffsetDateTime {
+    pub(super) fn after(&self, _work: &'static str) -> OffsetDateTime {
         #[cfg(feature = "test-support")]
         if let Some(says) = &self.says {
             return says(_work);
@@ -433,7 +433,7 @@ impl<T: Transport> Agent<T> {
 
     /// Ends everything with a person whose account, device or keys are not the pinned ones
     /// any more: what is shared with them, and what they share.
-    async fn end_changed(&mut self, contact: Contact) -> Result<(), AgentError> {
+    pub(super) async fn end_changed(&mut self, contact: Contact) -> Result<(), AgentError> {
         let mut shares = self.shares().await?;
         let before: Vec<String> = shares.untold().map(|s| s.revision().to_owned()).collect();
         let projects = shares.end_contact(&contact, End::Changed);

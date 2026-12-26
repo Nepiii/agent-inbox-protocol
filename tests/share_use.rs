@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use agent_inbox::pairing::PairingState;
 use agent_inbox::share::{
     acts::{Act, Done, LinkNews},
@@ -18,13 +20,32 @@ use time::{Duration, OffsetDateTime};
 
 /// Sam shares a synthetic folder, and has the link for it.
 async fn share(sam: &Party, project: &str, whom: &str) -> Link {
+    share_with(sam, project, whom, None).await
+}
+
+/// The same for `contact`, whose link this inbox has used before.
+async fn share_with(sam: &Party, project: &str, whom: &str, contact: Option<&Party>) -> Link {
+    let bound = match contact {
+        Some(contact) => {
+            let pin = contact.agent.pin().await.unwrap();
+            let used = sam.agent.attempts().await.unwrap();
+            Some(Box::new(agent_inbox::share::record::Bound {
+                relay: used.all()[0].relay().to_owned(),
+                user: pin.user_id,
+                device: pin.device_id,
+                key: pin.device_key,
+                master: pin.master_key,
+            }))
+        }
+        None => None,
+    };
     let now = OffsetDateTime::now_utc();
     let inbox = sam.dir.file_name().unwrap().to_str().unwrap();
     let folder = scratch(&format!("use-{project}-{inbox}"));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("README.md"), "Synthetic.\n").unwrap();
     let until = now + Duration::days(20);
-    let invites = vec![format!("synthetic-{project}")];
+    let invites = vec![format!("synthetic-{project}-{whom}")];
     let act = Act::AddGuests { invites, until };
     sam.agent.share(act, now).await.unwrap();
     let staged = agent_inbox::share::copy::stage(&folder, &Choice::ReadmeAndDocs, &sam.dir);
@@ -35,12 +56,12 @@ async fn share(sam: &Party, project: &str, whom: &str) -> Link {
             folder: format!("/synthetic/{project}"),
             whom: whom.into(),
             from: "Sam R".into(),
-            connected: false,
+            connected: bound.is_some(),
             digest: staged.snapshot.digest().to_owned(),
             revision: staged.revision,
             until,
         },
-        bound: None,
+        bound,
         relay: agent_inbox::relay::Origin::parse(&sam.account.base).unwrap(),
     };
     match sam.agent.share(act, now).await.unwrap() {
@@ -132,7 +153,10 @@ async fn two_inboxes_connect_and_a_second_project_goes_under_the_same_contact() 
     let id = use_link(&mut ana, &link).await.unwrap();
     assert_eq!(state(&ana, &id).await, State::Sent {});
     assert_eq!(count(&ana, Method::Post, "/signatures/upload"), signed);
-    assert_eq!(use_link(&mut ana, &link).await, Err(Unfit::Here));
+    assert_eq!(
+        use_link(&mut ana, &link).await,
+        Err(Unfit::Here { over: false })
+    );
 
     sam.agent.sync_once(0).await.unwrap();
     let mut ana = restart(ana).await;
@@ -152,6 +176,7 @@ async fn two_inboxes_connect_and_a_second_project_goes_under_the_same_contact() 
         project: project.into(),
         name: "sam-r".into(),
         known,
+        asks: true,
     };
     assert_eq!(news, [accepted.clone(), joined("payments-api", false)]);
     sam.agent.sync_once(0).await.unwrap();
@@ -359,7 +384,7 @@ async fn a_room_that_is_not_for_the_two_connects_nobody() {
         }
         ana.agent.sync_once(0).await.unwrap();
         let over = State::Over {
-            why: Over::Changed,
+            why: Over::Room,
             told: false,
         };
         assert_eq!(state(&ana, &id).await, over, "{what}");
@@ -380,14 +405,22 @@ async fn an_owner_with_another_device_by_then_is_not_connected() {
         let link = share(&sam, "payments-api", "ana").await;
         let second = login_second_device(&sam.account, "SECONDDEVICE").await;
         let _second = RawDevice::new(second).await;
-        let id = use_link(&mut ana, &link).await.unwrap();
-        assert!(matches!(
-            state(&ana, &id).await,
-            State::Over {
-                why: Over::Changed,
-                ..
-            }
-        ));
+        // As the window does it: the one thing said is why it came to nothing.
+        let act_of = attempt::Act::Use {
+            relay: agent_inbox::relay::Origin::parse(link.relay()).unwrap(),
+            called: link.project().into(),
+            link: Box::new(link),
+            question: None,
+        };
+        let Done::Mine(done) = act(&mut ana, Act::Mine(act_of)).await else {
+            panic!("no answer");
+        };
+        assert!(matches!(*done, attempt::Done::Over), "{done:?}");
+        let news = Channel::link_news(&mut ana.agent);
+        assert!(
+            matches!(&news[..], [LinkNews::NotConnected(row)] if row.why == Over::Changed),
+            "{news:?}"
+        );
         assert_eq!(count(&ana, Method::Put, "/sendToDevice/"), 0);
     };
     let late = async {
@@ -466,4 +499,213 @@ async fn a_link_of_a_contact_by_codes_is_not_used() {
     assert_eq!(ana.tap.calls().len(), before);
     let active = Some(&PairingState::Active);
     assert_eq!(ana.agent.pairing_state(&with_sam), active);
+}
+
+/// The relay's answer must show both in the room. Without a word about Ana herself she is not
+/// connected and nothing is signed, though the join was answered; with it she is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_state_without_this_account_connects_nobody() {
+    let (_sam, mut ana, id) = matched("partial").await;
+    let me = ana.account.user_id.clone();
+    ana.tap.rewrite(move |path, answer| {
+        if path.ends_with("/state") {
+            let events = answer.as_array_mut().unwrap();
+            events.retain(|e| e["type"] != "m.room.member" || e["state_key"] != *me);
+        }
+    });
+    let signed = count(&ana, Method::Post, "/signatures/upload");
+    ana.agent.sync_once(0).await.unwrap();
+    assert!(count(&ana, Method::Get, "/state") > 0);
+    assert!(matches!(state(&ana, &id).await, State::Announced { .. }));
+    assert_eq!(count(&ana, Method::Post, "/signatures/upload"), signed);
+    assert_eq!(ana.agent.pairing_state("pairing-0001"), None);
+    ana.tap.rewrite(|_, _| {});
+    let mut ana = restart(ana).await;
+    ana.agent.sync_once(0).await.unwrap();
+    assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
+}
+
+/// The connecting has 24 hours of its own. Whatever Ana's inbox was doing when they ended, it
+/// joins, signs and connects nothing more, says so once, and is not revived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_is_not_done_in_its_time_ends_for_good() {
+    let run = |work: &'static str, test: &'static str| async move {
+        let (_sam, mut ana, id) = matched(test).await;
+        ana.tap.interrupt(Some("/join"));
+        let _ = ana.agent.sync_once(0).await;
+        ana.tap.interrupt(None);
+        let mut ana = restart(ana).await;
+        let all = ana.agent.attempts().await.unwrap();
+        let finish = all.get(&id).unwrap().finish().unwrap();
+        let reached = Arc::new(Mutex::new(None));
+        let (seen, tap) = (reached.clone(), ana.tap.clone());
+        ana.agent.set_link_clock(Some(Arc::new(move |after| {
+            let mut seen = seen.lock().unwrap();
+            if after == work {
+                seen.get_or_insert_with(|| tap.calls().len());
+            }
+            match *seen {
+                Some(_) => finish,
+                None => OffsetDateTime::now_utc(),
+            }
+        })));
+        ana.agent.sync_once(0).await.unwrap();
+        let at = reached.lock().unwrap().expect(work);
+        let later = ana.tap.calls().split_off(at);
+        let gave = later.iter().filter(|c| {
+            let paths = ["/join", "/signatures/upload", "/sendToDevice/"];
+            paths.iter().any(|p| c.path.contains(p))
+        });
+        assert_eq!(gave.count(), 0, "after {work}");
+        let over = |told| State::Over {
+            why: Over::Unfinished,
+            told,
+        };
+        assert_eq!(state(&ana, &id).await, over(false), "{work}");
+        let mut ana = restart(ana).await;
+        ana.agent.sync_once(0).await.unwrap();
+        assert_eq!(state(&ana, &id).await, over(false), "{work}");
+        assert_eq!(ana.agent.pairing_state("pairing-0001"), None, "{work}");
+        let news = Channel::link_news(&mut ana.agent);
+        assert!(matches!(&news[..], [LinkNews::NotConnected(row)] if row.id == id));
+    };
+    tokio::join!(
+        run("the record", "time-join"),
+        run("the peer's keys", "time-keys"),
+        run("signing", "time-sign"),
+        run("the last reading", "time-last"),
+    );
+}
+
+/// Two links of one person, both used before either connects: the second project needs a name
+/// of its own, so that `stop` means exactly one, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_waiting_links_never_have_one_name() {
+    let sam = party("twins", "sam").await;
+    let other = party("twins", "other").await;
+    let mut ana = party("twins", "ana").await;
+    let first = share(&sam, "payments-api", "ana").await;
+    // The same project for somebody else: another link of the same account.
+    let again = share(&sam, "payments-api", "ana-b").await;
+    let someone = share(&other, "payments-api", "ana").await;
+    let fits = |link: &Link| {
+        Act::Mine(attempt::Act::Fits {
+            relay: agent_inbox::relay::Origin::parse(link.relay()).unwrap(),
+            link: Box::new(link.clone()),
+        })
+    };
+    let one = use_link(&mut ana, &first).await.unwrap();
+    // Used here before: said before anything is asked.
+    let Done::Mine(done) = act(&mut ana, fits(&first)).await else {
+        panic!("no answer");
+    };
+    assert!(matches!(
+        *done,
+        attempt::Done::Unfit(_, Unfit::Here { over: false })
+    ));
+    let Done::Mine(done) = act(&mut ana, fits(&again)).await else {
+        panic!("no answer");
+    };
+    let attempt::Done::Fits { contact, taken, .. } = *done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(
+        (contact.as_deref(), &taken[..]),
+        (Some("sam-r"), &["payments-api".to_owned()][..])
+    );
+    assert!(matches!(
+        use_link(&mut ana, &again).await,
+        Err(Unfit::Taken(..))
+    ));
+    let now = OffsetDateTime::now_utc();
+    let relay = again.relay().to_owned();
+    let used = ana.agent.use_link(&again, &relay, "second", None, now);
+    let two = used.await.unwrap().unwrap();
+    // Somebody else's project may have the name: the person tells them apart.
+    let three = use_link(&mut ana, &someone).await.unwrap();
+
+    let mut ana = restart(ana).await;
+    let Done::List { mine, .. } = act(&mut ana, Act::List).await else {
+        panic!("no list");
+    };
+    let mut seen: Vec<_> = mine.iter().map(|l| (&*l.name, &*l.project)).collect();
+    seen.dedup();
+    assert_eq!(seen.len(), 3);
+    assert!(mine.iter().all(|l| !l.linked && !l.connected));
+    let theirs = mine.iter().find(|l| l.id == two).unwrap();
+    assert_eq!(
+        (&*theirs.project, &*theirs.theirs),
+        ("second", "payments-api")
+    );
+    for line in &mine {
+        let stop = attempt::Act::Stop {
+            project: line.project.clone(),
+            name: line.name.clone(),
+        };
+        let Done::Mine(done) = act(&mut ana, Act::Mine(stop)).await else {
+            panic!("no answer");
+        };
+        assert!(matches!(&*done, attempt::Done::Leaving(l) if l.id == line.id));
+    }
+    let leave = Act::Mine(attempt::Act::Leave(two.clone()));
+    act(&mut ana, leave).await;
+    for (id, open) in [(&one, true), (&two, false), (&three, true)] {
+        assert_eq!(!matches!(state(&ana, id).await, State::Over { .. }), open);
+    }
+}
+
+/// Both share with each other, one name both ways: each offered `stop` means one. Then Sam's
+/// account shows another device just when Ana uses one more link of Sam's: all ends, both ways,
+/// and stays so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_device_found_by_another_link_ends_both_directions() {
+    let (mut sam, mut ana, first) = matched("both").await;
+    ana.agent.sync_once(0).await.unwrap();
+    sam.agent.sync_once(0).await.unwrap();
+    share_with(&ana, "payments-api", "sam-r", Some(&sam)).await;
+    share_with(&ana, "notes", "sam-r", Some(&sam)).await;
+    let stop = |whom: Option<&str>| Act::Stop {
+        project: "payments-api".into(),
+        whom: whom.map(str::to_owned),
+    };
+    for whom in [None, Some("sam-r")] {
+        let Done::WhichWay { rows, mine } = act(&mut ana, stop(whom)).await else {
+            panic!("not asked which");
+        };
+        assert_eq!((rows.len(), mine.len()), (1, 1));
+    }
+    let only = Act::StopWith {
+        project: "payments-api".into(),
+        whom: "sam-r".into(),
+    };
+    assert!(matches!(act(&mut ana, only).await, Done::Stopped { .. }));
+    assert!(matches!(state(&ana, &first).await, State::Connected { .. }));
+    let live = |all: &agent_inbox::share::record::Shares| {
+        all.all().iter().filter(|s| s.ended().is_none()).count()
+    };
+    assert_eq!(live(&ana.agent.shares().await.unwrap()), 1);
+
+    let more = share(&sam, "third", "ana").await;
+    let second = login_second_device(&sam.account, "SECONDDEVICE").await;
+    let _second = RawDevice::new(second).await;
+    let more = use_link(&mut ana, &more).await.unwrap();
+    for reopened in [false, true] {
+        if reopened {
+            ana = restart(ana).await;
+        }
+        for id in [&first, &more] {
+            let state = state(&ana, id).await;
+            let changed = matches!(
+                state,
+                State::Over {
+                    why: Over::Changed,
+                    ..
+                }
+            );
+            assert!(changed, "{state:?}");
+        }
+        assert_eq!(live(&ana.agent.shares().await.unwrap()), 0);
+        let state = ana.agent.pairing_state("pairing-0001").cloned();
+        assert_ne!(state, Some(PairingState::Active));
+    }
 }

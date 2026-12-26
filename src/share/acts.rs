@@ -44,6 +44,8 @@ pub enum Act {
         project: String,
         whom: Option<String>,
     },
+    /// The same, and only what this inbox shares: never what that person shares with it.
+    StopWith { project: String, whom: String },
     NewLink {
         project: String,
         whom: Option<String>,
@@ -137,6 +139,8 @@ pub enum LinkNews {
         project: String,
         name: String,
         known: bool,
+        /// A question went along.
+        asks: bool,
     },
     /// The relay has the request now, which it did not at once: the digits can be sent.
     Sent(Line),
@@ -321,6 +325,10 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             }
             let made = made.map(Row::of);
             linked(shares, made, false, now)
+        }
+        Act::StopWith { project, whom } => {
+            let whom = Some(whom);
+            self::act(shares, me, Act::Stop { project, whom }, clock)
         }
         Act::Stop { project, whom } => {
             let row = match one(shares, &project, whom.as_deref(), false) {

@@ -1308,7 +1308,11 @@ impl<T: Transport> Agent<T> {
                 .collect();
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Ok(attempts) = agent.attempts().await {
+        if let Ok(mut attempts) = agent.attempts().await {
+            // Also when the relay can't be reached.
+            if attempts.forget(OffsetDateTime::now_utc()) {
+                agent.set_attempts(&attempts).await?;
+            }
             agent.news_of_ends(&attempts);
         }
         Ok(Loaded(agent))
