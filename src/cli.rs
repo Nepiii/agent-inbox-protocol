@@ -13729,6 +13729,7 @@ mod tests {
             key: &key,
             master: &key,
             from: "sam",
+            contacts: &[],
         };
         while let Some(command) = t.next().await {
             let Command::Share(act) = command else {
@@ -13788,21 +13789,35 @@ mod tests {
         assert_eq!(text.matches(&link.text()).count(), 1);
         assert_eq!(link.from(), "Sam R");
         // A new link: another one, in a message without an example. Then the end.
-        let old = link.text();
-        let text = share_session(
-            "again",
-            "new link payments-api\nstop payments-api\n",
-            &mut shares,
-        );
-        let text = text.await;
+        let mut shares = shares_with_guests(2);
+        let typed = typed.replace("links\n", "new link payments-api\nstop payments-api\n");
+        let text = share_session("again", &typed, &mut shares).await;
+        let (first, then) = text
+            .split_once("The old link for ana no longer works.")
+            .unwrap_or_else(|| panic!("{text}"));
+        let link = |text: &str| {
+            let from = text.find("AIP1-LINK-").unwrap();
+            text[from..].lines().next().unwrap().to_owned()
+        };
+        assert_ne!(link(first), link(then));
         assert!(
-            text.contains("AIP1-LINK-") && !text.contains(&old),
+            !then.contains(&link(first)) && !then.contains("cents"),
+            "{then}"
+        );
+        // Without its copy there is nothing to make a link for, and that ends it.
+        let mut gone = shares_with_guests(2);
+        share_session(
+            "gone",
+            &typed.replace("new link payments-api\nstop payments-api\n", ""),
+            &mut gone,
+        )
+        .await;
+        let text = share_session("gone", "new link payments-api\n", &mut gone).await;
+        assert!(
+            text.contains("That share has ended, and no link was made."),
             "{text}"
         );
-        assert!(
-            text.contains("The old link for ana no longer works.") && !text.contains("cents"),
-            "{text}"
-        );
+        assert!(gone.all()[0].ended().is_some() && !text.contains("AIP1-LINK-"));
         assert!(shares.all()[0].ended().is_some());
     }
 

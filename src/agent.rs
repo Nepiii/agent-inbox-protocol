@@ -1013,6 +1013,8 @@ impl<T: Transport> Agent<T> {
             key: &key,
             master: &master,
             from: &from,
+            // None is connected by a link yet.
+            contacts: &[],
         };
         let done = acts::act(&mut shares, &me, act, now);
         if shares != before {

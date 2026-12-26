@@ -6,7 +6,9 @@ use std::path::Path;
 use time::OffsetDateTime;
 
 use super::link::Link;
-use super::record::{same_project, Bound, End, Owner, Refused, Share, Shares, Unused, Yes};
+use super::record::{
+    same_project, Bound, Contact, End, Owner, Refused, Share, Shares, Unused, Yes,
+};
 use super::talk::Agreed;
 use crate::relay::Origin;
 
@@ -20,6 +22,8 @@ pub struct Me<'a> {
     pub master: &'a str,
     /// Used only when the owner never gave a name: the first part of the account's.
     pub from: &'a str,
+    /// The contacts there are now.
+    pub contacts: &'a [Contact],
 }
 
 /// An owner's act. The relay is the one this session is on.
@@ -66,9 +70,20 @@ pub struct Row {
     pub folder: String,
     pub whom: String,
     pub until: OffsetDateTime,
-    /// The link's last day while it is not used.
-    pub link_until: Option<OffsetDateTime>,
+    pub link: LinkState,
     pub ended: Option<End>,
+}
+
+/// How far the link of a share has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not used; its last day.
+    Unused(OffsetDateTime),
+    /// Used, and the digits are still to be typed.
+    Claimed,
+    Connected,
+    /// It is over; the share goes on without one.
+    None,
 }
 
 impl Row {
@@ -78,7 +93,12 @@ impl Row {
             folder: share.folder().to_owned(),
             whom: share.whom().to_owned(),
             until: share.until(),
-            link_until: share.link().and_then(Link::until),
+            link: match share.link().and_then(Link::until) {
+                Some(until) => LinkState::Unused(until),
+                None if share.claimed() => LinkState::Claimed,
+                None if share.used_by().is_some() => LinkState::Connected,
+                None => LinkState::None,
+            },
             ended: share.ended(),
         }
     }
@@ -121,6 +141,10 @@ pub enum Done {
         known: usize,
         unused: Unused,
     },
+    /// No link: the copy was changed, and the share has ended.
+    AlteredCopy(Row),
+    /// No link: the contact it was for has another device or key.
+    OtherDevice(Row),
     /// Taken; links made from now on carry it.
     Name(String),
     Told,
@@ -184,8 +208,16 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             let from = shares.from().unwrap_or(me.from).to_owned();
             let owner = me.on(&relay, &from);
             let made = shares
-                .new_link_for(&owner, &row.project, &row.whom, now)
+                .new_link_for(me.inbox, me.contacts, &owner, &row.project, &row.whom, now)
                 .map(Row::of);
+            if matches!(made, Err(Refused::Altered)) {
+                // Said here, so not once more later.
+                shares.told_of(&row.project, &row.whom);
+                return Done::AlteredCopy(row);
+            }
+            if matches!(made, Err(Refused::Changed)) {
+                return Done::OtherDevice(row);
+            }
             linked(shares, made, true, now)
         }
         Act::AddGuests { invites, until } => {
@@ -257,6 +289,8 @@ fn one(shares: &Shares, project: &str, whom: Option<&str>, link: bool) -> Result
         s.ended().is_none()
             && same_project(s.project(), project)
             && whom.is_none_or(|w| w == s.whom())
+            // Who is connected needs no link, unless that is the one that was named.
+            && !(link && whom.is_none() && s.used_by().is_some())
     });
     match found.len() {
         0 => Err(Box::new(Done::Refused(Refused::NoShare))),

@@ -16,10 +16,17 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
+use super::connect::{Claimant, Device};
 use super::copy;
 use super::link::{Link, Making};
 use super::snapshot::Snapshot;
 use crate::relay::Origin;
+
+mod claims;
+
+pub use claims::{
+    Contact, Entered, How, Look, Lost, Misfit, Place, Shown, Taken, DIGITS_LAST, TRIES,
+};
 
 /// How long a link can be used to connect, unless its invitation ends sooner.
 pub const LINK_DAYS: i64 = 7;
@@ -63,6 +70,16 @@ pub struct Bound {
     pub master: String,
 }
 
+impl Bound {
+    fn device(&self) -> Device {
+        Device {
+            user: self.user.clone(),
+            device: self.device.clone(),
+            key: self.key.clone(),
+        }
+    }
+}
+
 /// Why a share ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -73,19 +90,46 @@ pub enum End {
     Expired,
     /// The copy on the disk was no longer the one the owner said yes to.
     Altered,
+    /// The owner ended the contact.
+    Revoked,
+    /// The contact's pinned device or key was no longer the one that was connected.
+    Changed,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum State {
-    Live { link: Box<Link> },
-    Ended { why: End, told: bool },
+    /// A link nobody has used.
+    Live {
+        link: Box<Link>,
+    },
+    /// Somebody used the link; the owner has not typed the digits.
+    Claimed {
+        link: Box<Link>,
+        claim: Box<claims::Claim>,
+    },
+    /// The digits matched. The link stays, to know the same request again and refuse others.
+    Used {
+        link: Box<Link>,
+        by: Claimant,
+    },
+    /// The share goes on without a link that works, until the owner makes a new one.
+    Unlinked {
+        why: Lost,
+        told: bool,
+    },
+    Ended {
+        why: End,
+        told: bool,
+    },
 }
 
 /// One share: a copy, for one person.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Share {
+    /// Its own for good: 32 lower-case hex digits. Other records name a share by this only.
+    id: String,
     project: String,
     /// The folder the copy was made from: what tells two projects apart. Only on this
     /// computer; the link has the name alone.
@@ -99,10 +143,16 @@ pub struct Share {
     made: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     until: OffsetDateTime,
+    /// How often somebody else tried its link while it was in use.
+    others: u32,
     state: State,
 }
 
 impl Share {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn project(&self) -> &str {
         &self.project
     }
@@ -126,18 +176,54 @@ impl Share {
         self.bound.as_ref()
     }
 
-    /// The link while the share is live. A secret.
+    /// The link while nobody has used it. A secret.
     pub fn link(&self) -> Option<&Link> {
         match &self.state {
             State::Live { link } => Some(link),
-            State::Ended { .. } => None,
+            _ => None,
         }
+    }
+
+    /// The link while its secret is kept: to check what comes by it. A secret.
+    pub fn any_link(&self) -> Option<&Link> {
+        match &self.state {
+            State::Live { link } | State::Claimed { link, .. } | State::Used { link, .. } => {
+                Some(link)
+            }
+            State::Unlinked { .. } | State::Ended { .. } => None,
+        }
+    }
+
+    /// Whether somebody used the link and the digits are still to be typed.
+    pub fn claimed(&self) -> bool {
+        matches!(self.state, State::Claimed { .. })
+    }
+
+    /// Who is connected by this share.
+    pub fn used_by(&self) -> Option<&Claimant> {
+        match &self.state {
+            State::Used { by, .. } => Some(by),
+            _ => None,
+        }
+    }
+
+    /// Why its last link is over, while the share goes on without one.
+    pub fn lost(&self) -> Option<Lost> {
+        match self.state {
+            State::Unlinked { why, .. } => Some(why),
+            _ => None,
+        }
+    }
+
+    /// How often somebody else tried the link while it was in use.
+    pub fn others(&self) -> u32 {
+        self.others
     }
 
     pub fn ended(&self) -> Option<End> {
         match self.state {
-            State::Live { .. } => None,
             State::Ended { why, .. } => Some(why),
+            _ => None,
         }
     }
 
@@ -168,6 +254,10 @@ pub enum Refused {
     OtherCopy,
     #[error("the copy on the disk is not the one that was shown")]
     Altered,
+    #[error("that person is connected to it already")]
+    Connected,
+    #[error("the contact is not the one the share was made for any more")]
+    Changed,
     #[error("more than {MOST}")]
     TooMany,
     #[error("a name or an invitation is not in the expected form")]
@@ -357,6 +447,7 @@ impl Shares {
         let until = whole(now + Duration::days(SHARE_DAYS));
         let link = next.new_link(owner, yes.project, yes.bound.is_some(), until, now)?;
         next.shares.push(Share {
+            id: super::connect::random_id().map_err(Refused::Link)?,
             project: yes.project.to_owned(),
             folder: yes.folder.to_owned(),
             whom: yes.whom.to_owned(),
@@ -365,6 +456,7 @@ impl Shares {
             digest: yes.digest.to_owned(),
             made: whole(now),
             until,
+            others: 0,
             state: State::Live {
                 link: Box::new(link),
             },
@@ -373,10 +465,14 @@ impl Shares {
         Ok(self.shares.last().expect("just added"))
     }
 
-    /// A new link for a live share, in place of the old one, which is dead from then on. Uses
-    /// one invitation, except for a contact who is connected already.
+    /// A new link for a share nobody is connected by yet: for the same person, the same copy
+    /// and the same last day, whatever became of the link before, which is dead from then on.
+    /// Everything the owner's yes was about is checked again. Uses one invitation, except for
+    /// a contact who is connected already. A copy that was changed ends the share.
     pub fn new_link_for(
         &mut self,
+        inbox: &Path,
+        contacts: &[Contact],
         owner: &Owner<'_>,
         project: &str,
         whom: &str,
@@ -386,9 +482,26 @@ impl Shares {
         if self.shares[at].until <= now {
             return Err(Refused::NoShare);
         }
+        let share = &self.shares[at];
+        if share.used_by().is_some() {
+            return Err(Refused::Connected);
+        }
+        if let Some(bound) = &share.bound {
+            let fits = |c: &Contact| {
+                c.how == How::Linked && c.relay == bound.relay && c.who == bound.device()
+            };
+            if !contacts.iter().any(fits) {
+                return Err(Refused::Changed);
+            }
+        }
+        if copy::open(inbox, &share.revision, &share.digest).is_err() {
+            self.end(at, End::Altered);
+            return Err(Refused::Altered);
+        }
         let mut next = self.clone();
         let (reuse, until) = (next.shares[at].bound.is_some(), next.shares[at].until);
         let link = next.new_link(owner, project, reuse, until, now)?;
+        next.shares[at].others = 0;
         next.shares[at].state = State::Live {
             link: Box::new(link),
         };
@@ -464,13 +577,14 @@ impl Shares {
         self.shares[at].state = State::Ended { why, told };
     }
 
-    /// Ends every share whose last day has passed. Says whether any did.
+    /// Ends every share whose last day has passed, and every link and claim that is over.
+    /// Says whether any did.
     pub fn expire(&mut self, now: OffsetDateTime) -> bool {
         let over: Vec<usize> = (0..self.shares.len())
             .filter(|&i| self.shares[i].ended().is_none() && self.shares[i].until <= now)
             .collect();
         over.iter().for_each(|&i| self.end(i, End::Expired));
-        !over.is_empty()
+        self.expire_links(now) || !over.is_empty()
     }
 
     /// The copy of a live share, checked whole against the digest of the yes. One that does
@@ -494,10 +608,27 @@ impl Shares {
             .filter(|s| matches!(s.state, State::Ended { told: false, .. }))
     }
 
+    /// The shares whose digits' time passed without the owner, and who has not been told.
+    pub fn late(&self) -> impl Iterator<Item = &Share> {
+        self.shares
+            .iter()
+            .filter(|s| matches!(s.state, State::Unlinked { told: false, .. }))
+    }
+
+    /// The owner was told how this share ended.
+    pub(super) fn told_of(&mut self, project: &str, whom: &str) {
+        let mut all = self.shares.iter_mut();
+        if let Some(State::Ended { told, .. }) =
+            all.find(|s| s.is(project, whom)).map(|s| &mut s.state)
+        {
+            *told = true;
+        }
+    }
+
     /// The owner was shown every ended share.
     pub fn told(&mut self) {
         for share in &mut self.shares {
-            if let State::Ended { told, .. } = &mut share.state {
+            if let State::Ended { told, .. } | State::Unlinked { told, .. } = &mut share.state {
                 *told = true;
             }
         }
@@ -511,8 +642,9 @@ impl Shares {
             .shares
             .iter()
             .filter(|s| match s.state {
-                State::Live { .. } => true,
                 State::Ended { why, told } => why == End::Altered && !told,
+                // Without a link, too: the owner's yes to these files stands.
+                _ => true,
             })
             .map(|s| s.revision.as_str())
             .collect();

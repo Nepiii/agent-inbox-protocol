@@ -1,6 +1,6 @@
 //! What the window says after an act on shares.
 
-use super::acts::{Done, Row};
+use super::acts::{Done, LinkState, Row};
 use super::message::message;
 use super::record::{End, Refused, Unused, MOST};
 use super::talk::day;
@@ -45,13 +45,15 @@ pub fn done(done: &Done) -> String {
         }
         Done::Stopped { row, still } => {
             let (project, whom) = (&row.project, &row.whom);
-            let mut text = if row.link_until.is_some() {
-                format!("The link for {whom} no longer works. {whom} can't ask {project} with it.")
-            } else {
-                format!(
+            let mut text = match row.link {
+                LinkState::Unused(_) | LinkState::Claimed => format!(
+                    "The link for {whom} no longer works. {whom} can't ask {project} with it."
+                ),
+                LinkState::None => format!("You no longer share {project} with {whom}."),
+                LinkState::Connected => format!(
                     "{whom} can't ask {project} any more. What {whom} already received stays with\n\
                      {whom}."
-                )
+                ),
             };
             if !still.is_empty() {
                 text.push_str(&format!("\nYou still share it with {}.", still.join(", ")));
@@ -102,6 +104,21 @@ pub fn done(done: &Done) -> String {
             "From now on, new links say:  {}\nPeople who are connected already see no change.",
             inert_text(name)
         ),
+        Done::AlteredCopy(row) => format!(
+            "The copy of {} for {} was changed on this computer after your yes.\n\
+             That share has ended, and no link was made.\n\
+             If you didn't change it, find out what did before you share it again:\n  \
+             share {}",
+            row.project,
+            row.whom,
+            inert_text(&row.folder)
+        ),
+        Done::OtherDevice(row) => format!(
+            "{}'s device or key is not the one you connected. No link was made.\n\
+             Call {} on a number you already had. This version can't move a contact to\n\
+             a new device or key.",
+            row.whom, row.whom
+        ),
         Done::Told => String::new(),
         Done::Refused(why) => refused(why),
     }
@@ -118,9 +135,11 @@ pub fn to_send(row: &Row, message: &str) -> String {
 }
 
 fn state(row: &Row) -> String {
-    match row.link_until {
-        Some(until) => format!("link not used yet, until {}", day(until)),
-        None => format!("connected, until {}", day(row.until)),
+    match row.link {
+        LinkState::Unused(until) => format!("link not used yet, until {}", day(until)),
+        LinkState::Claimed => "link used, waiting for the digits".into(),
+        LinkState::Connected => format!("connected, until {}", day(row.until)),
+        LinkState::None => format!("no working link, share ends {}", day(row.until)),
     }
 }
 
@@ -155,6 +174,12 @@ fn list(live: &[Row], ended: &[Row], unused: Unused) -> String {
         text.push_str(&format!("{whom}\n"));
         for row in live.iter().filter(|r| r.whom == whom) {
             text.push_str(&format!("  {}    {}\n", row.project, state(row)));
+            if row.link == LinkState::None {
+                text.push_str(&format!(
+                    "    For a new one:  new link {} {whom}\n",
+                    row.project
+                ));
+            }
         }
     }
     if let Some(row) = live.first() {
@@ -208,6 +233,9 @@ fn refused(why: &Refused) -> String {
         Refused::OtherCopy | Refused::Altered => {
             "The copy changed after its list was shown. Share it again."
         }
+        Refused::Connected => "That person is connected already, and needs no link.",
+        // Said with the names, by the acts it can happen in.
+        Refused::Changed => "The contact's device or key is not the one you connected.",
         Refused::TooMany => return format!("That would be more than {MOST}. Nothing was changed."),
         Refused::Form => "That is not in the form this inbox can use.",
         Refused::Link(_) => "The link could not be made.",
@@ -228,7 +256,11 @@ mod tests {
             folder: "/synthetic".into(),
             whom: whom.into(),
             until: at,
-            link_until: (!used).then_some(at),
+            link: if used {
+                LinkState::Connected
+            } else {
+                LinkState::Unused(at)
+            },
             ended: None,
         }
     }

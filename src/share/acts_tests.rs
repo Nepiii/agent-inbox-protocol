@@ -34,6 +34,7 @@ impl Place {
             key: &"A".repeat(43),
             master: &"I".repeat(43),
             from: "sam",
+            contacts: &[],
         };
         let done = act(shares, &me, a, at);
         shares.tidy(&inbox).unwrap();
