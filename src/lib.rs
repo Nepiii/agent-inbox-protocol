@@ -49,6 +49,7 @@ pub mod endpoint;
 pub mod envelope;
 mod forkguard;
 pub mod guided;
+mod history;
 pub mod inbox;
 pub mod lines;
 /// The seeded mutation generator of the parser tests (#49), shared with tests/.
