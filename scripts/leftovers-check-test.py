@@ -25,21 +25,22 @@ class Leftovers(unittest.TestCase):
             shutil.copy(HERE / "leftovers-check.py", self.root / name / "scripts")
 
     def start(self, checkout, path, helper=False, words=()):
-        """A synthetic program (a copy of sleep), or a Python helper, at this path."""
+        """A synthetic program (a copy of the shell), or a Python helper, at this path. Not a copy
+        of sleep: on some systems that is one program for many commands, which goes by its name."""
         at = self.root / checkout / path
         at.parent.mkdir(parents=True, exist_ok=True)
         if helper:
-            at.write_text("import time\nprint(flush=True)\ntime.sleep(60)\n")
+            at.write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
             words = [sys.executable, "-I", at, *words]
         else:
-            shutil.copy(shutil.which("sleep"), at)
-            words = [at, "60"]
-        started = subprocess.Popen(words, stdout=subprocess.PIPE if helper else None)
-        if helper:
-            started.stdout.readline()
-            self.addCleanup(started.stdout.close)
+            shutil.copy("/bin/sh", at)
+            words = [at, "-c", "echo ready; read -r line; :"]
+        started = subprocess.Popen(words, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        for end in (started.stdin, started.stdout):
+            self.addCleanup(end.close)
         self.addCleanup(started.wait)
         self.addCleanup(started.kill)
+        self.assertEqual(started.stdout.readline(), b"ready\n", "it runs")
         return started
 
     def check(self, wait=0.3):
