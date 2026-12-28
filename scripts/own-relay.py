@@ -5,7 +5,7 @@ Run on a fresh Debian 12 server, as root, from a clone of the project:
 
   sudo python3 -I scripts/own-relay.py install <name> --ssh-from <addr>... --allow-from <addr>...
   sudo python3 -I scripts/own-relay.py open | restrict --allow-from <addr>...
-  sudo python3 -I scripts/own-relay.py invite [--batch N] [--days N] | invites | uninvite <handle>
+  sudo python3 -I scripts/own-relay.py invite [--batch N] [--days N] | invites | uninvite <handle> | uninvite --all
   sudo python3 -I scripts/own-relay.py accounts | disable <account>
   sudo python3 -I scripts/own-relay.py stop | start | rollback | status | teardown
 
@@ -23,6 +23,7 @@ import fcntl
 import grp
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -101,6 +102,7 @@ CONFIRM_POST = tuple(f"/_matrix/client/{v}/{p}" for v in ("r0", "v3") for p in (
 RELAY_CGROUP = "/system.slice/aip-relay.service"  # the relay unit's own control group
 MARK_STOPPED = f"{STATE}/stopped"
 MARK_INCOMPLETE = f"{STATE}/incomplete"
+MARK_CLOSING = f"{STATE}/closing"  # `uninvite --all` began and has not ended CLEAN: no start with registration on
 MANIFEST = f"{STATE}/owned.json"
 ACCESS = f"{STATE}/access.json"
 INVITES = f"{STATE}/invites.json"       # handles, expiry and uses as last seen: never tokens
@@ -899,11 +901,20 @@ def incomplete() -> bool:
     return at(MARK_INCOMPLETE).exists()
 
 
+def closing() -> bool:
+    return os.path.lexists(at(MARK_CLOSING))
+
+
+PENDING = ("cleanup pending: uninvite --all did not end with CLEAN, and whether registration is closed "
+           "is not verified. Run it again")
+
+
 # ---------------------------------------------------------------- status
 
 def status(host: Host, quiet: bool = False, starting: bool = False) -> bool:
-    """Every check, read-only. True if all pass. `starting` (the check of a start) makes one exception:
-    a quarantine that the running guard is shown to hold is no reason to take the relay down again."""
+    """Every check, read-only. True if all pass. `starting` (the check of a start) makes two exceptions:
+    a quarantine that the running guard is shown to hold, and a cleanup that is pending, are no reason to take
+    the relay down again."""
     results: list[tuple[bool, str]] = []
 
     def check(ok: bool, line: str) -> None:
@@ -915,7 +926,7 @@ def status(host: Host, quiet: bool = False, starting: bool = False) -> bool:
         say(f"status: {exc}")
         return False
     check(not incomplete(), "no unfinished change" if not incomplete()
-          else f"an unfinished change: the relay stays down until install or rollback ({MARK_INCOMPLETE})")
+          else f"an unfinished change: nothing is started until install or rollback ({MARK_INCOMPLETE})")
     if stopped():
         check(True, "stopped (by stop): only start brings it back")
     old = before_the_guard()
@@ -964,6 +975,8 @@ def status(host: Host, quiet: bool = False, starting: bool = False) -> bool:
     mode = a["mode"]
     check(True, f"access: {mode}" + (f" ({', '.join(a['allow'])})" if mode == "restricted" else
                                      " (any address can reach the relay over HTTPS)"))
+    if closing():
+        check(starting, PENDING)  # a start goes on, with registration written off: the way back to a cleanup
     if not stopped() and not incomplete():
         reg = backend_registration()
         invites = read_json(INVITES, {"entries": [], "at": None})
@@ -1689,7 +1702,22 @@ def require_guard() -> None:
                    "nothing was changed")
 
 
+def hold_off() -> None:
+    """While `closing` is there, no start with registration on: whatever wrote the file, it is off."""
+    path = f"{ETC}/relay.toml"
+    if closing() and (now := at(path).read_text()) != (off := registration_off(now)):
+        write_file(path, off, 0o640, "root", "aip-relay")
+        manifest = Manifest()
+        manifest.data["committed"][path] = hashlib.sha256(off.encode()).hexdigest()
+        manifest.save()
+
+
+def proven_down(host: Host) -> bool:
+    return all(host.systemctl("is-active", u, check=False).stdout.strip() in ("inactive", "failed") for u in SERVICES)
+
+
 def commit_and_start(host: Host) -> None:
+    hold_off()  # before the mark goes: from then on a reboot starts what the file says
     stop_stray_consoles(host)  # before the commit: nothing may hold the database
     marker(MARK_INCOMPLETE, False)
     if stopped():
@@ -1784,7 +1812,7 @@ def install(host: Host, args) -> None:
         try:
             stage_binaries(stage, arch)
             invites = read_json(INVITES, {"entries": []})
-            registration = any(usable(e) for e in invites["entries"])
+            registration = not closing() and any(usable(e) for e in invites["entries"])
             nft_bin = shutil.which("nft") or "/usr/sbin/nft"
             files = files_for(name, access, registration, ssh_from, nft_bin)
             validate_staged(host, stage, files)
@@ -1881,6 +1909,7 @@ def cmd_rollback(host: Host) -> None:
         for path in restore:
             os.replace(at(path + ".prev"), at(path))
             forget_previous(manifest, path + ".prev")
+        hold_off()  # an older file may have it on; what is validated below is what starts
         for path in manifest.data["committed"]:
             if path in FILE_MODES and at(path).exists():  # the owner a .prev copy may have lost
                 mode, owner, group = FILE_MODES[path]
@@ -1915,8 +1944,9 @@ class AdminOp:
     """One admin operation (Decision 008): lock, mark, stop; private console runs while down;
     then commit and start. Any failure inside leaves the mark, so the relay stays down."""
 
-    def __init__(self, host: Host, precheck=None):
+    def __init__(self, host: Host, precheck=None, begun=None):
         self.host = host
+        self.begun = begun  # once nothing can start any more, before the services are stopped
         self.precheck = precheck  # under the lock, before the first change; its text stops it
 
     def __enter__(self):
@@ -1931,6 +1961,8 @@ class AdminOp:
         try:
             require_guard()
             marker(MARK_INCOMPLETE, True)
+            if self.begun:
+                self.begun()
             stop_services(self.host)
             stop_stray_consoles(self.host)
         except BaseException:
@@ -1959,7 +1991,7 @@ class AdminOp:
 
     def __exit__(self, exc_type, exc, tb):
         if exc_type is not None and incomplete():
-            say("the operation stopped part-way: the relay stays down until install, rollback "
+            say("the operation stopped part-way: nothing is started until install, rollback "
                 "or a successful rerun")
         elif exc_type is not None and not stopped():
             say("the relay was starting again; whether it runs was not seen: check status")
@@ -1967,13 +1999,24 @@ class AdminOp:
         return False
 
 
-def set_registration(on: bool) -> None:
+def registration_off(conf: str) -> str:
+    """The same configuration, of this version or an older one, with registration off."""
+    text, n = re.subn(r"(?m)^(\[global\.registration\]\nenable = )(?:true|false)$", r"\1false", conf)
+    if n != 1:
+        raise Stop(f"{ETC}/relay.toml has no registration setting as install writes it")
+    return text
+
+
+def set_registration(on: bool) -> bool:
+    """Writes the relay's own setting, and returns it: never on while `closing` holds it off."""
+    on = on and not closing()
     a = access_state()
     content = render_relay_toml(a["name"], static_token(), on)
     write_file(f"{ETC}/relay.toml", content, 0o640, "root", "aip-relay")
     manifest = Manifest()
     manifest.data["committed"][f"{ETC}/relay.toml"] = hashlib.sha256(content.encode()).hexdigest()
     manifest.save()
+    return on
 
 
 def record_invites(entries: list[dict]) -> list[dict]:
@@ -1988,6 +2031,8 @@ def invitations_blocked() -> str | None:
     """Why invitations may not be issued, or None. The expected mode comes from root's own
     manifest: once this command has installed the guard, registration is fenced until activated,
     and an installed guard whose state is missing stays closed. No invitation is issued then."""
+    if closing():
+        return f"{PENDING}. Nothing was issued and nothing was changed"
     try:
         manifest = json.loads(at(MANIFEST).read_text())
         if not isinstance(manifest, dict) or not isinstance(manifest.get("committed"), dict):
@@ -2307,8 +2352,7 @@ def cmd_invites(host: Host) -> None:
         if tokens is not None:
             entries = limited(tokens)
             kept = record_invites(entries)
-            on = any(usable(e) for e in entries)
-            set_registration(on)
+            on = set_registration(any(usable(e) for e in entries))
         op.commit()
     if tokens is None:
         raise Stop(NOT_READ)
@@ -2335,8 +2379,7 @@ def cmd_uninvite(host: Host, wanted: str) -> None:
             if left is not None:
                 entries = limited(left)
                 record_invites(entries)
-                on = any(usable(e) for e in entries)
-                set_registration(on)
+                on = set_registration(any(usable(e) for e in entries))
         op.commit()
     if wrong:
         raise wrong
@@ -2346,6 +2389,87 @@ def cmd_uninvite(host: Host, wanted: str) -> None:
     if token in left:
         raise Stop(f"{wanted} was NOT cancelled: the relay still lists it")
     say(f"uninvite: {wanted} revoked; registration {registration_now(on)}")
+
+
+ALL_CLEAN = "uninvite --all: CLEAN. No unused, unexpired invitation is left, and registration is off."
+ALL_FAILED = "uninvite --all: FAILED [{}]. Don't take this relay as closed."
+
+
+def cancel_every_invitation(op: AdminOp) -> str | None:
+    """Cancels each invitation with a use and time left, usable now or only held back by the guard.
+    None if a list from a fresh console shows that nothing else changed and nothing is left; else
+    the code of what is not certain. It never prints: the relay's answers hold the invitations."""
+    static, gone, refused = static_token(), set(), False
+
+    def session(command) -> dict | None:
+        nonlocal refused
+        before = inventory(command("token list"))
+        for e in limited(before or {}):
+            if usable(e):
+                gone.add(e["token"])
+                refused |= "revoked successfully" not in command(f"token revoke {e['token']}")
+        return before
+
+    set_registration(False)  # first: whatever happens from here on, the relay starts with it off
+    before = op.talk(session)
+    after = inventory(op.console(["token list"])[0]) if before is not None else None
+    if before is None or after is None:
+        return "list-not-understood"
+    record_invites(limited(after))
+    if refused or gone & set(after):
+        return "not-cancelled"
+    rest = {t: e for t, e in before.items() if t not in gone}
+    if not set(after) <= set(rest) or not BatchRun.kept(rest, after):
+        return "list-changed"
+    if any((e["max"] is None or e["uses"] < e["max"]) and (e["expires"] is None or usable({**e, "max": e["uses"] + 1}))
+           for t, e in after.items() if t != static):
+        return "other-token"  # not one of this command's invitations: left alone, and it could be used
+    return None
+
+
+def cmd_uninvite_all(host: Host, confirm=None) -> bool:
+    """`uninvite --all`: after the question, one fixed line and nothing else, whatever happens."""
+    name, code = name_of(), "not-confirmed"
+
+    def begin() -> str | None:
+        """Under the lock: the relay is still the one that was named, and can be worked on."""
+        nonlocal code
+        try:
+            if stopped() or name_of() != name or installed_identity()["relay"] != name:
+                return "not the running relay that was named"
+            require_guard()
+        except Exception:  # noqa: BLE001  nothing was changed
+            return "not readable"
+        code = "not-checked"
+        return None
+
+    print(f"This cancels EVERY unused invitation on {name}, whoever it was made for, and turns\n"
+          "registration off. Use it only on a relay set up for a test. Accounts stay. The relay stops meanwhile.", flush=True)
+    try:
+        yes = (sys.stdin.isatty() and sys.stdout.isatty()
+               and (confirm or input)("To go on, type the relay's name: ").strip() == name)
+    except (EOFError, KeyboardInterrupt):
+        yes = False
+    if yes:
+        code = "not-started"
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with AdminOp(host, precheck=begin, begun=lambda: marker(MARK_CLOSING, True)) as op:
+                    found = cancel_every_invitation(op)
+                    op.commit()
+                    off = backend_registration() == "off" and at(f"{ETC}/relay.toml").read_text() == render_relay_toml(
+                        name, static_token(), False)
+                    result = found if off else "registration-not-off"  # the worse of the two is said
+                    if result is None:
+                        marker(MARK_CLOSING, False)
+            code = result  # only here, with everything closed: None is CLEAN
+        except (Exception, KeyboardInterrupt):  # noqa: BLE001  the code says how far it came
+            # A mark is no proof: down is said only when each service is seen to be down.
+            with contextlib.suppress(Exception, KeyboardInterrupt):
+                if code != "not-started" and incomplete() and proven_down(host):
+                    code = "relay-down"
+    say(ALL_FAILED.format(code) if code else ALL_CLEAN)
+    return code is None
 
 
 ACCOUNT_RE = re.compile(r"@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+")
@@ -2377,7 +2501,7 @@ def cmd_disable(host: Host, account: str) -> None:
 
 WHOLE_DIRS = (DATA, FRONT, GUARD, *TEMP_DIRS, ROLLBACKS)  # the only folders removed with everything in them
 
-STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE,
+STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE, MARK_CLOSING,
                f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
 
 
@@ -2816,8 +2940,10 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--days", type=int)
     v.add_argument("--batch", type=int, metavar="N")
     sub.add_parser("invites")
-    u = sub.add_parser("uninvite")
-    u.add_argument("handle")
+    u = sub.add_parser("uninvite", allow_abbrev=False)  # --all in full, or nothing
+    which = u.add_mutually_exclusive_group(required=True)
+    which.add_argument("handle", nargs="?")
+    which.add_argument("--all", action="store_true")
     sub.add_parser("accounts")
     d = sub.add_parser("disable")
     d.add_argument("account")
@@ -2844,6 +2970,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "invites":
             cmd_invites(host)
         elif args.cmd == "uninvite":
+            if args.all:
+                return 0 if cmd_uninvite_all(host) else 1
             cmd_uninvite(host, args.handle)
         elif args.cmd == "accounts":
             cmd_accounts(host)
@@ -2869,7 +2997,7 @@ def main(argv: list[str] | None = None) -> int:
         say(f"stopped: {exc}")
         return 1
     except KeyboardInterrupt:
-        say("interrupted: the relay stays down until install or rollback" if incomplete()
+        say("interrupted, with an unfinished change: nothing is started until install or rollback; see status" if incomplete()
             else "interrupted: no unfinished change is left; check status")
         return 130
     return 0
