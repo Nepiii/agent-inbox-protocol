@@ -301,6 +301,75 @@ class GuardWiring(unittest.TestCase):
         rec = self.record() if inflight == "default" else inflight
         r.at(f"{r.GUARD}/quarantine").write_text(json.dumps({"why": "synthetic", "inflight": rec}) + "\n")
 
+    PROOFS = {"guard_live_identity": lambda h: (True, "synthetic"), "guard_refuses_a_token_elsewhere": lambda: True,
+              "guard_refuses_registration": lambda: True, "before_the_guard": lambda: False, "stopped": lambda: True}
+
+    @staticmethod
+    def waits(seconds):
+        """What happens while a check waits: nothing."""
+
+    def guard_failures(self, starting, **changed):
+        """What `status` says of the guard as a failure, with every other proof as in a working relay."""
+        out = io.StringIO()
+        with mock.patch.multiple(r, **{**self.PROOFS, **changed}), mock.patch.object(r.time, "sleep", self.waits), \
+                contextlib.redirect_stdout(out):
+            r.status(FakeHost(), quiet=True, **({"starting": True} if starting else {}))
+        return [x for x in out.getvalue().splitlines() if "FAIL registration guard" in x]
+
+    def test_a_quarantine_the_guard_is_shown_to_hold_does_not_keep_the_relay_down(self):
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        self.quarantine()
+        before = r.at(f"{r.GUARD}/quarantine").read_bytes()
+        self.assertEqual(self.guard_failures(True), [])
+        self.assertEqual(len(self.guard_failures(False)), 1, "any other look, registration-activate's too, is strict")
+        for name, broken in {"another program, or not running": {"guard_live_identity": lambda h: (False, "x")},
+                             "it passes invitations on": {"guard_refuses_a_token_elsewhere": lambda: False},
+                             "it does not refuse a registration": {"guard_refuses_registration": lambda: False}}.items():
+            self.assertEqual(len(self.guard_failures(True, **broken)), 1, name)
+        for rec in (None, self.record(cgroup="/x.slice/y"), {"invocation": "x"}):
+            self.quarantine(rec)
+            self.assertEqual(len(self.guard_failures(True)), 1, "a record that the guard would not write")
+        self.quarantine()
+        self.assertEqual(r.at(f"{r.GUARD}/quarantine").read_bytes(), before, "looking changes nothing")
+        # Its own record is needed: no file is no evidence, whatever is reported, and an in-flight one is not enough.
+        record, going = r.at(f"{r.GUARD}/quarantine"), r.at(f"{r.GUARD}/inflight")
+        record.unlink()
+        self.assertEqual(r.unsettled_records(), (set(), []))
+        self.assertEqual(len(self.guard_failures(True, guard_state=lambda: "quarantine")), 1)
+        going.write_text(json.dumps(self.record()) + "\n")
+        self.assertEqual(len(self.guard_failures(True, guard_state=lambda: "quarantine")), 1)
+        self.assertEqual(len(self.guard_failures(True)), 1, "still in flight after every try")
+        # A sign-up was cut off by the stop: the guard that starts makes its record a quarantine, a moment later.
+        tries = []
+
+        def guard_starts(seconds):
+            tries.append(seconds)
+            if len(tries) == 2:
+                self.quarantine(json.loads(going.read_text()))
+                going.unlink()
+        with mock.patch.object(self, "waits", guard_starts):
+            self.assertEqual(self.guard_failures(True), [])
+        self.assertEqual((len(tries), r.guard_state()), (2, "quarantine"))
+        going.write_text("{")
+        self.assertEqual(len(self.guard_failures(True)), 1, "a good record beside one that cannot be read")
+        going.unlink()
+        for state in ("not initialized", "unreadable"):
+            self.assertEqual(len(self.guard_failures(True, guard_state=lambda: state)), 1, state)
+
+    def test_only_a_start_makes_the_exception_and_it_still_stops_a_broken_relay(self):
+        for fine in (True, False):
+            asked, down = [], []
+            with mock.patch.multiple(r, status=lambda h, **how: asked.append(how) or fine, backend_registration=lambda: "off",
+                                     stop_stray_consoles=lambda h: None, stop_services=lambda h: down.append(1)):
+                if fine:
+                    r.commit_and_start(FakeHost())
+                else:
+                    with self.assertRaisesRegex(r.Stop, "stopped again"):
+                        r.commit_and_start(FakeHost())
+            self.assertEqual((asked[0], down, r.incomplete()), ({"quiet": True, "starting": True}, [] if fine else [1], not fine))
+        source = Path(r.__file__).read_text()
+        self.assertEqual(source.count("starting=True"), 1, "no other caller")
+
     def test_reopen_needs_the_old_relay_gone(self):
         self.quarantine()
         with self.assertRaisesRegex(r.Stop, "could not prove the relay stopped.*stays closed"):
