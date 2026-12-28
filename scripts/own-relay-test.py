@@ -490,8 +490,8 @@ class GuardWiring(unittest.TestCase):
         self.addCleanup(setattr, r, "say", r.say)
         r.say = lines.append
         self.reopen()
-        self.assertIn("stays fenced", lines[-1])
-        self.assertNotIn("open again", lines[-1])
+        self.assertEqual(lines[-1], "registration-reopen: recovered; the relay was restarted, and registration stays fenced: "
+                         "protected registration is not activated. Check accounts for any made before the stop")
 
     def run_activation(self, proven=(True, []), status=True, refuses=True, answer="activate"):
         with mock.patch.multiple(r, live_identity=lambda h: proven, status=lambda h, quiet=False: status,

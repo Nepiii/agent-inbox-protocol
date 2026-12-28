@@ -2797,7 +2797,7 @@ def cmd_registration_reopen(host: Host) -> None:
                 "to check whether registration is enabled. Check accounts for any made before the stop")
         else:
             say("registration-reopen: recovered; the relay was restarted, and registration stays "
-                "fenced: protected registration is not activated (nothing was replayed)")
+                "fenced: protected registration is not activated. Check accounts for any made before the stop")
 
 
 def teardown(host: Host, confirm=input) -> bool:
