@@ -301,6 +301,75 @@ class GuardWiring(unittest.TestCase):
         rec = self.record() if inflight == "default" else inflight
         r.at(f"{r.GUARD}/quarantine").write_text(json.dumps({"why": "synthetic", "inflight": rec}) + "\n")
 
+    PROOFS = {"guard_live_identity": lambda h: (True, "synthetic"), "guard_refuses_a_token_elsewhere": lambda: True,
+              "guard_refuses_registration": lambda: True, "before_the_guard": lambda: False, "stopped": lambda: True}
+
+    @staticmethod
+    def waits(seconds):
+        """What happens while a check waits: nothing."""
+
+    def guard_failures(self, starting, **changed):
+        """What `status` says of the guard as a failure, with every other proof as in a working relay."""
+        out = io.StringIO()
+        with mock.patch.multiple(r, **{**self.PROOFS, **changed}), mock.patch.object(r.time, "sleep", self.waits), \
+                contextlib.redirect_stdout(out):
+            r.status(FakeHost(), quiet=True, **({"starting": True} if starting else {}))
+        return [x for x in out.getvalue().splitlines() if "FAIL registration guard" in x]
+
+    def test_a_quarantine_the_guard_is_shown_to_hold_does_not_keep_the_relay_down(self):
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        self.quarantine()
+        before = r.at(f"{r.GUARD}/quarantine").read_bytes()
+        self.assertEqual(self.guard_failures(True), [])
+        self.assertEqual(len(self.guard_failures(False)), 1, "any other look, registration-activate's too, is strict")
+        for name, broken in {"another program, or not running": {"guard_live_identity": lambda h: (False, "x")},
+                             "it passes invitations on": {"guard_refuses_a_token_elsewhere": lambda: False},
+                             "it does not refuse a registration": {"guard_refuses_registration": lambda: False}}.items():
+            self.assertEqual(len(self.guard_failures(True, **broken)), 1, name)
+        for rec in (None, self.record(cgroup="/x.slice/y"), {"invocation": "x"}):
+            self.quarantine(rec)
+            self.assertEqual(len(self.guard_failures(True)), 1, "a record that the guard would not write")
+        self.quarantine()
+        self.assertEqual(r.at(f"{r.GUARD}/quarantine").read_bytes(), before, "looking changes nothing")
+        # Its own record is needed: no file is no evidence, whatever is reported, and an in-flight one is not enough.
+        record, going = r.at(f"{r.GUARD}/quarantine"), r.at(f"{r.GUARD}/inflight")
+        record.unlink()
+        self.assertEqual(r.unsettled_records(), (set(), []))
+        self.assertEqual(len(self.guard_failures(True, guard_state=lambda: "quarantine")), 1)
+        going.write_text(json.dumps(self.record()) + "\n")
+        self.assertEqual(len(self.guard_failures(True, guard_state=lambda: "quarantine")), 1)
+        self.assertEqual(len(self.guard_failures(True)), 1, "still in flight after every try")
+        # A sign-up was cut off by the stop: the guard that starts makes its record a quarantine, a moment later.
+        tries = []
+
+        def guard_starts(seconds):
+            tries.append(seconds)
+            if len(tries) == 2:
+                self.quarantine(json.loads(going.read_text()))
+                going.unlink()
+        with mock.patch.object(self, "waits", guard_starts):
+            self.assertEqual(self.guard_failures(True), [])
+        self.assertEqual((len(tries), r.guard_state()), (2, "quarantine"))
+        going.write_text("{")
+        self.assertEqual(len(self.guard_failures(True)), 1, "a good record beside one that cannot be read")
+        going.unlink()
+        for state in ("not initialized", "unreadable"):
+            self.assertEqual(len(self.guard_failures(True, guard_state=lambda: state)), 1, state)
+
+    def test_only_a_start_makes_the_exception_and_it_still_stops_a_broken_relay(self):
+        for fine in (True, False):
+            asked, down = [], []
+            with mock.patch.multiple(r, status=lambda h, **how: asked.append(how) or fine, backend_registration=lambda: "off",
+                                     stop_stray_consoles=lambda h: None, stop_services=lambda h: down.append(1)):
+                if fine:
+                    r.commit_and_start(FakeHost())
+                else:
+                    with self.assertRaisesRegex(r.Stop, "stopped again"):
+                        r.commit_and_start(FakeHost())
+            self.assertEqual((asked[0], down, r.incomplete()), ({"quiet": True, "starting": True}, [] if fine else [1], not fine))
+        source = Path(r.__file__).read_text()
+        self.assertEqual(source.count("starting=True"), 1, "no other caller")
+
     def test_reopen_needs_the_old_relay_gone(self):
         self.quarantine()
         with self.assertRaisesRegex(r.Stop, "could not prove the relay stopped.*stays closed"):
@@ -1861,7 +1930,7 @@ class Faults(unittest.TestCase):
         self.assertTrue(all(len(line) <= 80 for line in lines), "it fits a window of 80 columns")
         self.assertNotIn("synthetic", b.shown + b.kept, "no invitation outside the block; only handles kept")
         self.assertLess(b.shown.index("The relay is running again."), b.shown.index("AIP1-INVITATIONS"))
-        self.assertNotIn("stays down", b.shown)
+        self.assertNotRegex(b.shown, "stays down|nothing is started")
         self.assertEqual((len(b.relay), b.down, b.started, len(json.loads(b.kept)["entries"])), (4, False, True, 4))
         b = self.batch(stopped=True, registration="no answer")
         self.assertIn("AIP1-END", b.shown)
@@ -1879,7 +1948,7 @@ class Faults(unittest.TestCase):
                 self.assertIn(r.NONE_MADE, b.says)
                 self.assert_no_block(b)
                 self.assertEqual((b.conf, b.kept, b.down, b.started), ("as it was", "{}", False, True))
-                self.assertNotIn("stays down", b.shown)
+                self.assertNotRegex(b.shown, "stays down|nothing is started")
 
     def test_a_short_batch_is_cancelled_and_the_relay_runs(self):
         for name, says, console in [
@@ -1896,7 +1965,7 @@ class Faults(unittest.TestCase):
                 self.assert_no_block(b)
                 self.assertEqual(b.relay, self.OLD)
                 self.assertEqual((b.down, b.started), (False, True))
-                self.assertNotIn("stays down", b.shown, "it runs: nothing says it does not")
+                self.assertNotRegex(b.shown, "stays down|nothing is started", "it runs: nothing says it does not")
                 self.assertEqual(b.conf, r.render_relay_toml("relay.example.org", r.static_token(), True),
                                  "registration stays on for the earlier one")
         b = self.batch(old={}, issues={1: self.REFUSED})
@@ -1917,7 +1986,7 @@ class Faults(unittest.TestCase):
                 self.assertIn(r.SEE, b.says)
                 self.assert_no_block(b)
                 self.assertEqual((b.conf, b.kept, b.down, b.started), ("as it was", "{}", False, True))
-                self.assertNotIn("stays down", b.shown)
+                self.assertNotRegex(b.shown, "stays down|nothing is started")
 
     def test_an_interrupted_batch_says_what_to_do_first(self):
         for stop in (r.Stop("the relay's console did not answer"), KeyboardInterrupt()):
@@ -1929,7 +1998,7 @@ class Faults(unittest.TestCase):
                     said = said[said.index(r.MAYBE_MADE):]
                     self.assertLess(said.index(" install relay.example.org "), said.index(" rollback"))
                     self.assertLess(said.index(" rollback"), said.index(r.SEE))
-                    self.assertIn("stays down", b.shown)
+                    self.assertIn("nothing is started until install", b.shown)
                     self.assert_no_block(b)
                     self.assertEqual((b.conf, b.down, b.started), ("as it was", True, False))
         b = self.batch(dies=(1, r.Stop("the relay's console did not answer")))
@@ -1957,7 +2026,7 @@ class Faults(unittest.TestCase):
         self.assertNotIn("interrupted:", b.shown, "said once, with install first")
         b = self.batch(main=True, dies=(1, KeyboardInterrupt()))  # before anything was issued
         self.assertEqual((b.end.code, b.down), (130, True))
-        self.assertIn("interrupted: the relay stays down until", b.shown)
+        self.assertIn("interrupted, with an unfinished change: nothing is started until", b.shown)
         b = self.batch(main=True)
         self.assertEqual(b.end.code, 0)
         self.assertIn("AIP1-END", b.shown)
@@ -2030,7 +2099,7 @@ class Faults(unittest.TestCase):
             code = r.main(command)
         self.assertFalse(r.at(r.MARK_INCOMPLETE).exists())
         self.assertIn(("systemctl", "start", "aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service"), host.calls)
-        for untrue in ("stays down", "was starting again", "earlier", "other"):
+        for untrue in ("stays down", "nothing is started", "was starting again", "earlier", "other"):
             self.assertNotIn(untrue, out.getvalue())
         return code, out.getvalue(), r.at(f"{r.ETC}/relay.toml").read_text() != "as it was", fake
 
@@ -2082,6 +2151,286 @@ class Faults(unittest.TestCase):
         self.assertEqual((code, decided), (1, False))
         self.assertIn("said that it was cancelled, and that could not be checked", out)
         self.assertIn(r.SEE, out)
+
+    LIVE, OVER = "2099-01-03 00:00:00", "2020-01-03 00:00:00"
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    class RunningHost(FakeHost):
+        """The three services run until a stop that works. `stop` is what a stop does instead."""
+
+        def __init__(self, stop=None):
+            super().__init__()
+            self.up, self.stop = True, stop
+
+        def run(self, cmd, check=True, **kw):
+            done = super().run(cmd, check, **kw)
+            if list(cmd[:2]) == ["systemctl", "stop"]:
+                if self.stop:
+                    self.stop()
+                else:
+                    self.up = False
+            elif list(cmd[:2]) == ["systemctl", "start"]:
+                self.up = True
+            elif list(cmd[:2]) == ["systemctl", "is-active"]:
+                done.stdout = "active\n" if self.up else "inactive\n"
+            return done
+
+    def conf(self, on):
+        return r.render_relay_toml("relay.example.org", r.static_token(), on)
+
+    def all_off(self, tokens, typed="relay.example.org", registration=None, status=lambda *a, **k: True, keep=False, stray=lambda h: None,
+                tty=True, args=("--all",), stop=None, **console):
+        """Runs `uninvite --all` through main, with only the console and the services faked."""
+        import shutil
+        if not keep:
+            shutil.rmtree(r.ROOT, ignore_errors=True)
+            r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+            r.write_file(f"{r.ETC}/relay.toml", self.conf(True), 0o640)
+        fake, host = self.FakeConsole(dict(tokens), **console), self.RunningHost(stop)
+        live = registration or (lambda: "off" if r.at(f"{r.ETC}/relay.toml").read_text() == self.conf(False) else "on")
+        out, err = self.Tty(), io.StringIO()
+        with mock.patch.multiple(r, Host=lambda: host, Console=lambda *a: fake, status=status,
+                                 stop_stray_consoles=stray, backend_registration=live), \
+                mock.patch("builtins.input", typed if callable(typed) else lambda question: typed), \
+                mock.patch.object(sys, "stdin", self.Tty() if tty else io.StringIO()), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = r.main(["uninvite", *args])
+        *asked, last = out.getvalue().splitlines()
+        self.assertEqual((len(asked), err.getvalue()), (2, ""), "the question, one line, and nothing else")
+        for t in tokens:
+            self.assertNotIn(t, out.getvalue())
+            self.assertNotIn(r.handle(t), out.getvalue())
+        return SimpleNamespace(code=code, last=last, relay=fake.relay, ran=fake.ran, host=host, held=r.closing(),
+                               off=r.at(f"{r.ETC}/relay.toml").read_text() == self.conf(False), down=r.incomplete(), up=host.up)
+
+    def assert_failed(self, b, code):
+        self.assertEqual((b.code, b.last), (1, f"own-relay: {r.ALL_FAILED.format(code)}"))
+
+    def reinstall(self):
+        """The real `install`, as Decision 008 says after `relay-down`: only what needs a server is faked.
+        Returns the relay's setting at each start of the services."""
+        host, seen = FakeHost(), []
+        run = host.run
+
+        def watched(cmd, check=True, **kw):
+            if list(cmd[:2]) == ["systemctl", "start"]:
+                seen.append(r.at(f"{r.ETC}/relay.toml").read_text() == self.conf(True))
+            return run(cmd, check, **kw)
+        host.run = watched
+
+        def staged(stage, arch):
+            for b in ("tuwunel", "caddy"):
+                (stage / b).write_text("synthetic program")
+        nothing = lambda *a, **k: None  # noqa: E731
+        live = lambda: "on" if r.at(f"{r.ETC}/relay.toml").read_text() == self.conf(True) else "off"  # noqa: E731
+        for path in (r.STATE, r.ETC, f"{r.ETC}/relay.toml", r.ACCESS):  # the first install recorded them
+            r.Manifest().own("paths", path)
+        args = SimpleNamespace(name="relay.example.org", ssh_from=["192.0.2.0/24"], allow_from=[])
+        with mock.patch.multiple(r, check_clone=lambda: "0" * 40, check_system=lambda h: "aarch64", check_conflicts=nothing,
+                                 check_name_resolves=lambda n: ["192.0.2.1"], check_prerequisites=nothing, check_ssh_session=nothing,
+                                 check_identity=nothing, ensure_users=nothing, validate_staged=nothing, firewall_problems=lambda h: [],
+                                 apply_firewall=nothing, stage_binaries=staged, stop_services=nothing, stop_stray_consoles=nothing,
+                                 status=lambda *a, **k: True, backend_registration=live), \
+                contextlib.redirect_stdout(io.StringIO()):
+            r.install(host, args)
+            self.assertFalse(r.incomplete())
+            r.cmd_stop(host)
+            r.cmd_start(host)
+        return seen
+
+    def test_uninvite_all_cancels_what_could_be_used_and_proves_it(self):
+        clean = f"own-relay: {r.ALL_CLEAN}"
+        mixed = {"one": self.LIVE, "two": self.LIVE, "past": self.OVER}
+        for state in ("open", "not activated", "quarantine"):  # those in which the relay starts again
+            with self.subTest(state), mock.patch.multiple(r, guard_state=lambda: state):
+                b = self.all_off(mixed)
+                self.assertEqual((b.code, b.last, b.relay, b.off, b.down, b.held), (0, clean, {"past": self.OVER}, True, False, False))
+                self.assertEqual(b.ran, ["token list", "token revoke one", "token revoke two", "token list"])
+                self.assertFalse([c for c in b.host.calls if "activate" in " ".join(map(str, c))])
+        for tokens in ({}, {"past": self.OVER}):  # nothing to cancel, and a repeat
+            b = self.all_off(tokens)
+            self.assertEqual((b.code, b.last, b.off), (0, clean, True))
+            self.assertEqual(b.ran, ["token list", "token list"])
+        # An invitation that is over may leave the list by itself; the token of the configuration may stand in it.
+        b = self.all_off(mixed, lists={1: lambda t: "Found 0 registration tokens:"})
+        self.assertEqual((b.code, b.last), (0, clean))
+        conf = lambda t: t.replace("Found 0", "Found 1") + f"\n• {r.static_token()} --- Token defined in config file"  # noqa: E731
+        b = self.all_off({}, lists={0: conf, 1: conf})
+        self.assertEqual((b.code, b.last), (0, clean))
+
+    def test_uninvite_all_never_says_clean_when_something_is_not_certain(self):
+        both = {"one": self.LIVE, "two": self.LIVE}
+        short = lambda t: "\n".join(x for x in t.splitlines() if "two" not in x)  # noqa: E731
+        extra = "\n• new --- Token used 0 times. Expires after 1 uses or in 9.99 days (2099-01-03 00:00:00)."
+        endless = "\n• odd --- Token used 0 times. Never expires."
+        for name, code, console in [
+                ("the first list is short", "list-not-understood", {"lists": {0: short}}),
+                ("the first list is no list", "list-not-understood", {"lists": {0: lambda t: "synthetic"}}),
+                ("the second list is short", "list-not-understood", {"lists": {1: lambda t: "Found 2 registration tokens:"}}),
+                ("a cancel that did nothing", "not-cancelled", {"keeps": True}),
+                ("one more than before", "list-changed", {"lists": {1: lambda t: "Found 1 registration tokens:" + extra}}),
+                ("a token of another kind", "other-token", {"lists": {
+                    0: lambda t: t.replace("Found 2", "Found 3") + endless, 1: lambda t: "Found 1 registration tokens:" + endless}})]:
+            with self.subTest(name):
+                b = self.all_off(both, **console)
+                self.assert_failed(b, code)
+                self.assertEqual((b.off, b.down, b.held), (True, False, True), "registration is off and held off, and the relay runs")
+                # Both at once: that registration is not off is the worse, and is what is said.
+                self.assert_failed(self.all_off(both, registration=lambda: "on", **console), "registration-not-off")
+                self.assertNotIn("token revoke odd", b.ran)
+        # One of two cancels is refused, though the token is gone.
+        said = self.FakeConsole.command
+        with mock.patch.object(self.FakeConsole, "command", lambda c, line: "Command failed with error:" if said(c, line)
+                               and line == "token revoke one" else said(c, line)):
+            self.assert_failed(self.all_off(both), "not-cancelled")
+        # The file says off, and the running relay does not; or it can't be asked.
+        self.assert_failed(self.all_off(both, registration=lambda: "on"), "registration-not-off")
+        with mock.patch.object(r.time, "sleep", lambda s: None):
+            self.assert_failed(self.all_off(both, registration=lambda: "no answer: OSError"), "registration-not-off")
+
+    def test_uninvite_all_changes_nothing_without_the_name_or_the_running_relay(self):
+        both, unchanged = {"one": self.LIVE, "two": self.LIVE}, lambda b: (b.ran, b.off, b.relay, b.held)
+
+        def cut(question):
+            raise EOFError
+        for how in ({"typed": ""}, {"typed": "y"}, {"typed": "relay.example.com"}, {"typed": cut}, {"tty": False}):
+            b = self.all_off(both, **how)
+            self.assert_failed(b, "not-confirmed")
+            self.assertEqual((unchanged(b), b.host.calls), (([], False, both, False), []))
+        for mark in (r.MARK_STOPPED, r.MARK_INCOMPLETE):
+            self.all_off({}, typed="")
+            r.marker(mark, True)
+            b = self.all_off(both, keep=True)
+            self.assert_failed(b, "not-started")
+            self.assertEqual(unchanged(b), ([], False, both, False))
+        self.all_off({}, typed="")
+        with r.Lock():
+            self.assert_failed(self.all_off(both, keep=True), "not-started")
+
+        # Another relay stands there by the time the name is typed: in either of the two records.
+        def replaced(path, old, new):
+            def answer(question):
+                r.write_file(path, r.at(path).read_text().replace(old, new), 0o600)
+                return "relay.example.org"
+            return answer
+        for path in (r.ACCESS, f"{r.ETC}/relay.toml"):
+            b = self.all_off(both, typed=replaced(path, "relay.example.org", "other.example.org"))
+            self.assert_failed(b, "not-started")
+            self.assertEqual((b.ran, b.relay, b.held, b.down), ([], both, False, False))
+        for args in (["--al"], ["--a"], [], ["--all", "0" * 8]):
+            with self.subTest(args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                r.main(["uninvite", *args])
+
+    def test_uninvite_all_cut_off_keeps_registration_off_through_install_and_restart(self):
+        both = {"one": self.LIVE, "two": self.LIVE}
+        cached = json.dumps({"at": "x", "entries": [{"handle": "0" * 8, "uses": 0, "max": 1, "expires": self.LIVE}]})
+        console = [(1, KeyboardInterrupt()), (2, KeyboardInterrupt()), (3, r.Stop("the console ended: one")),
+                   (4, OSError("synthetic")), (4, RuntimeError("two"))]
+        for name, how in [*((f"{n} {e!r}", {"dies": (n, e)}) for n, e in console),
+                          ("while the relay is being stopped", {"stray": mock.Mock(side_effect=KeyboardInterrupt)}),
+                          ("the relay does not start as it should", {"status": lambda *a, **k: False})]:
+            with self.subTest(name):
+                self.all_off(both, typed="")
+                r.write_file(r.INVITES, cached, 0o600)
+                b = self.all_off(both, keep=True, **how)
+                self.assert_failed(b, "relay-down")
+                self.assertEqual((b.down, b.held, b.up), (True, True, False))
+                self.assert_failed(self.all_off(b.relay, keep=True), "not-started")
+                r.write_file(r.INVITES, cached, 0o600)  # the worst case: one is still held to be usable
+                self.assertEqual(self.reinstall(), [False, False], "off at the start after install, and after a stop and start")
+                self.assertTrue(r.closing(), "still held")
+                self.assertIn("not verified", r.invitations_blocked())
+                again = self.all_off(b.relay, keep=True)
+                self.assertEqual((again.code, again.relay, again.off, again.held), (0, {}, True, False))
+        # The control: without the mark, the same install turns it on for the one that is held to be usable.
+        self.all_off(both, typed="")
+        r.write_file(r.INVITES, cached, 0o600)
+        self.assertEqual(self.reinstall(), [True, True])
+
+    def test_uninvite_all_cut_off_before_the_relay_is_down_claims_nothing(self):
+        both, real = {"one": self.LIVE, "two": self.LIVE}, r.marker
+        cached = json.dumps({"at": "x", "entries": [{"handle": "0" * 8, "uses": 0, "max": 1, "expires": self.LIVE}]})
+
+        def cut_at(written):
+            def marker(path, present):
+                if path == r.MARK_CLOSING and present:
+                    self.assertTrue(r.incomplete(), "nothing can start the relay by the time this mark is written")
+                    if written:
+                        real(path, present)
+                    raise KeyboardInterrupt
+                real(path, present)
+            return marker
+        for name, held, how in [
+                ("before the second mark", False, {"marker": cut_at(False)}),
+                ("after it, before the stop", True, {"marker": cut_at(True)}),
+                ("in the stop", True, {"stop": mock.Mock(side_effect=KeyboardInterrupt)}),
+                ("a stop that does nothing", True, {"stop": lambda: None})]:
+            with self.subTest(name):
+                self.all_off(both, typed="")
+                r.write_file(r.INVITES, cached, 0o600)
+                with mock.patch.object(r, "marker", how.pop("marker", real)):
+                    b = self.all_off(both, keep=True, **how)
+                self.assert_failed(b, "not-checked")
+                self.assertEqual((b.up, b.off, b.down, b.held, b.ran), (True, False, True, held, []), "it runs on, with registration on")
+                host = self.RunningHost()
+                for start in (r.cmd_start, r.cmd_invites):
+                    with self.assertRaisesRegex(r.Stop, "unfinished change"):
+                        start(host)
+                self.assertEqual(host.calls, [])
+                shown = io.StringIO()
+                with contextlib.redirect_stdout(shown):
+                    self.assertFalse(r.status(host))
+                for claim in ("held off", "stays down", "registration: off"):
+                    self.assertNotIn(claim, shown.getvalue())
+                self.assertIn("aip-relay.service: active (expected inactive)", shown.getvalue())
+                pending = [x for x in shown.getvalue().splitlines() if "not verified" in x]
+                self.assertEqual([("FAIL" in x, "cleanup pending" in x) for x in pending], [(True, True)] if held else [])
+                if held:  # without the second mark nothing was changed and nothing is pending
+                    self.assertEqual(self.reinstall(), [False, False])
+                    self.assertEqual(self.all_off(both, keep=True).code, 0)
+
+    def test_a_pending_cleanup_stops_no_start_but_every_other_look(self):
+        self.all_off({}, typed="")
+        r.marker(r.MARK_CLOSING, True)
+
+        def named(**how):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                r.status(self.RunningHost(), **how)
+            return out.getvalue().count("FAIL cleanup pending")
+        self.assertEqual([named(), named(quiet=True), named(quiet=True, starting=True)], [1, 1, 0])
+
+    def test_no_start_with_registration_on_while_a_cleanup_is_pending(self):
+        for held in (True, False):
+            self.all_off({}, typed="")
+            r.marker(r.MARK_CLOSING, held)
+            host = self.RunningHost()
+            with mock.patch.multiple(r, status=lambda *a, **k: True, backend_registration=lambda: "off", require_guard=lambda: None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r.cmd_start(host)
+            self.assertEqual(r.at(f"{r.ETC}/relay.toml").read_text(), self.conf(not held))
+            self.assertTrue(host.up)
+
+    def test_while_it_is_held_off_nothing_turns_registration_on(self):
+        self.all_off({}, typed="")
+        r.marker(r.MARK_CLOSING, True)
+        self.assertFalse(r.set_registration(True))
+        self.assertEqual(r.at(f"{r.ETC}/relay.toml").read_text(), self.conf(False))
+        for old in (self.conf(True), self.conf(False), "# an older version\n" + self.conf(True)):
+            text = r.registration_off(old)
+            self.assertIn("[global.registration]\nenable = false\n", text)
+            self.assertEqual(text, old.replace("[global.registration]\nenable = true", "[global.registration]\nenable = false"))
+        with self.assertRaises(r.Stop):
+            r.registration_off("enable = true")
+        # `rollback` to an older file that has it on.
+        self.unfinished_change([f"{r.ETC}/relay.toml"])
+        r.write_file(f"{r.ETC}/relay.toml.prev", self.conf(True), 0o640)
+        r.marker(r.MARK_CLOSING, True)
+        self.roll_back()
+        self.assertEqual(r.at(f"{r.ETC}/relay.toml").read_text(), self.conf(False))
 
     def test_every_form_of_token_the_relay_lists_is_understood(self):
         """The pinned relay's own words (Tuwunel 2.1.0), with synthetic tokens."""
@@ -2148,6 +2497,26 @@ class RealRelay(unittest.TestCase):
         new = batch.new
         self.assertEqual(len({e["token"] for e in new}), r.MOST_IN_BATCH)
         self.assertTrue(r.invitation_block("relay.example.org", new).startswith("AIP1-INVITATIONS\n"))
+
+        # `uninvite --all` against the relay itself: the list, 20 cancels, and a fresh console's list.
+        class Op:
+            def talk(self, run):
+                out = []
+                session(lambda command: out.append(run(command)))
+                return out[0]
+
+            def console(self, commands):
+                return self.talk(lambda command: [command(c) for c in commands])
+        self.conf.write_text(r.registration_off(self.conf.read_text()))  # as the command does before it cancels
+        with mock.patch.multiple(r, set_registration=lambda on: self.assertFalse(on), record_invites=lambda e: self.assertEqual(e, []),
+                                 static_token=lambda: "b" * 64):
+            begun = time.time()
+            self.assertIsNone(r.cancel_every_invitation(Op()))
+            print(f"{r.MOST_IN_BATCH} cancelled: the relay is stopped for {time.time() - begun:.0f} s", file=sys.stderr)
+            self.assertIsNone(r.cancel_every_invitation(Op()), "again, with nothing left")
+        self.conf.write_text(self.conf.read_text().replace("enable = false", "enable = true", 1))
+        batch = r.BatchRun(2, 30)
+        session(batch)
 
         # The relay refuses the second one of the next batch: the first is cancelled, for real,
         # and the whole first batch stays.

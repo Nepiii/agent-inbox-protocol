@@ -55,6 +55,7 @@ clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the 
 | `invite [--days <n>]` | One single-use invitation (a registration token), valid 7 days unless said otherwise. |
 | `invite --batch <n> [--days <n>]` | **Coming in 0.3, not in 0.2.x.** 2 to 20 single-use invitations in one block, valid 30 days unless said otherwise, for one person who shares projects (Decision 017): they paste it in their inbox with `add invitations`. It asks before it starts. |
 | `invites`, `uninvite <handle>` | Lists invitations by a short handle (never the token), with their uses and expiry; or revokes one by its handle. |
+| `uninvite --all` | **Coming in 0.3, not in 0.2.x.** Cancels every unused invitation and turns registration off, in one operation, for a relay whose trial or rehearsal is over (below). It asks for the relay's name, typed back. |
 | `registration-activate` | **Coming in 0.3, not in 0.2.x.** Once per server, after `install`: opens guarded registration, so that invitations can be made and used. It refuses, changing nothing, unless the relay, its front (with a valid certificate) and the guard are all shown live to be the installed ones. |
 | `registration-reopen` | **Coming in 0.3, not in 0.2.x.** After a quarantine (`status` names it): restarts the relay, proves the earlier run is gone, and opens registration again. Nothing is replayed: check `accounts`. |
 | `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
@@ -246,11 +247,14 @@ only as what is behind it. The guard is closed:
 
 - before `registration-activate`;
 - in a quarantine. This is the one change that needs no command: the guard closes registration by
-  itself when it cannot tell how one ended, and only `registration-reopen` opens it again;
+  itself when it cannot tell how one ended, and only `registration-reopen` opens it again. While its
+  record is there and the guard is seen to refuse registration, the relay starts again after a stop, and
+  existing accounts go on;
 - when its state is missing or cannot be read.
 
-While it is closed, `invites` still lists what exists and `uninvite` still cancels; neither changes
-the expiry or the number of uses of any other invitation.
+Before activation and in such a quarantine, `invites` still lists what exists and `uninvite` still cancels;
+neither changes the expiry or the number of uses of any other invitation. Both restart the relay. If the
+guard's state is missing or cannot be read, or its record is not one it writes, the relay does not start again.
 
 The relay's own setting changes only when the operator runs a command. With the guard open, `status`
 says which of these holds:
@@ -260,6 +264,40 @@ says which of these holds:
 | No invitation was ever made, or the last open one was revoked by `uninvite` | `false` | `registration: off` |
 | At least one invitation is unused and unexpired | `true` | `registration: on, N invitation(s) unused when last listed` |
 | Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation, but the static token still permits registration until it is turned off: run invites or uninvite` |
+
+**Cancelling all of them** (`uninvite --all`, coming in 0.3, not in 0.2.x). Only for a relay set up for a test,
+where every invitation is yours to cancel: it does not ask whose they are. Accounts stay. It also cancels
+those the guard only holds back, before activation and in a quarantine it is seen to hold. It runs at a
+terminal only. After the question, on a normal return, it prints one line, and
+never an invitation or its handle:
+
+- `CLEAN`: the relay's complete list was read before, and again by a fresh console afterwards; each
+  invitation it cancelled is gone, nothing else changed (one that had expired may have left the list by itself),
+  and none is left that is unused and unexpired; and
+  after the restart both the file and the running relay have registration off.
+- `FAILED [code]`, with exit status 1: do not take the relay as closed.
+
+It first marks the change as unfinished, so that nothing starts the relay any more, a reboot included. Then
+it leaves a second mark, `closing`, and only then stops the relay, turns its setting off and cancels. The second
+mark proves nothing: it says that a cleanup is pending and that it is not verified whether registration is closed.
+`status` shows it as a failure, `invite` refuses, and every later start by this command (`install`, `rollback`,
+`start`, `invites`, `uninvite`) first writes the setting off. Only `CLEAN` removes it.
+
+Cut off between the two marks, it leaves only the unfinished change. Nothing was cancelled then, but the relay
+may still be running with registration on, and the recovery (`install` or `rollback`) may turn it on again. So
+after any recovery run the cleanup again: only `CLEAN` counts.
+
+| Code | What happened, and what to do |
+|---|---|
+| `not-confirmed` | No terminal, or the name was not typed. Nothing was changed. |
+| `not-started` | The relay is stopped by you, is not the one you named any more, has an unfinished change or an older install, or another command is running. Nothing was changed. See `status`. |
+| `list-not-understood`, `not-cancelled`, `list-changed` | Some may be cancelled. Registration was seen to be off. Run it again. |
+| `other-token` | The relay has a token that is no invitation of this command's (without an end, or without a number of uses). It was left alone, and the mark stays. Registration was seen to be off. |
+| `registration-not-off`, `not-checked` | It was not shown that registration is off, nor that the relay is down: it may still be running as before. See `status`. If it names an unfinished change, run `install` again with the addresses you gave at first. Then run this command again. |
+| `relay-down` | It was cut off, or the relay did not start again as it should (so also when the guard's state is missing or cannot be read). Each of its services was seen to be down. Run `install` again with the addresses you gave at first, then this command. If `install` can't bring back a valid state of the guard, stop and ask the people who help you operate the relay: do not remove the guard's files. |
+
+It can be repeated at any time; with nothing to cancel, it checks the same things. On a test relay,
+cancelling 20 took 47 seconds.
 
 In the third state, a used or expired invitation is refused, but registration is still on, so
 the static token would still let someone make an account until registration is turned off.
