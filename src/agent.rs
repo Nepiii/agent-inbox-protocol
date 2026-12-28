@@ -423,6 +423,9 @@ pub struct RelayLine<T> {
     history: Arc<History>,
     own: OwnedUserId,
     wait_ms: Arc<AtomicU32>,
+    /// The next answer of the relay is wanted at once: a room is new, and nothing leaves
+    /// through it before that answer.
+    soon: Arc<AtomicBool>,
     halted: Arc<AtomicBool>,
 }
 
@@ -436,6 +439,7 @@ impl<T> Clone for RelayLine<T> {
             history: self.history.clone(),
             own: self.own.clone(),
             wait_ms: self.wait_ms.clone(),
+            soon: self.soon.clone(),
             halted: self.halted.clone(),
         }
     }
@@ -458,7 +462,7 @@ impl<T: Transport> RelayLine<T> {
         let relay = self.transport.as_ref();
         self.history.check(relay, self.own.as_str()).await?;
         // What waits to be sent waits for this answer.
-        let timeout_ms = if self.history.settled() {
+        let timeout_ms = if self.history.settled() && !self.soon.load(Ordering::Relaxed) {
             timeout_ms
         } else {
             0
@@ -1036,6 +1040,30 @@ pub struct Agent<T: Transport> {
     pauses: links::Pauses,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     clock: links::Clock,
+    /// When it is looked again for what may have been sent, and how long after that.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    look: answers::Look,
+    /// What could not begin at the last pass: the others go first at the next one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    held_up: Vec<answers::Due>,
+    /// What was said to be on its way, and until when that holds.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    on_its_way: Vec<(answers::Due, OffsetDateTime)>,
+    /// Whether the record of this inbox's own questions may have something new to tell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    asked_changed: AtomicBool,
+    /// The questions whose end was told in this window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    told_asked: std::collections::BTreeSet<(String, String, String)>,
+    /// The answers of this inbox of which the last there is to say was said in this window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    told_answers: std::collections::BTreeSet<(String, String)>,
+    /// Whether an answer may have come to nothing since that was looked at.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    shares_changed: AtomicBool,
+    /// The questions whose answer came since the last telling.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    just_came: Vec<String>,
     /// What happened to links since the owner was last told.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     link_news: Vec<crate::share::acts::LinkNews>,
@@ -1051,6 +1079,9 @@ pub struct Agent<T: Transport> {
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
     wait_ms: Arc<AtomicU32>,
+    /// The next answer of the relay is wanted at once: a room is new, and nothing leaves
+    /// through it before that answer.
+    soon: Arc<AtomicBool>,
     refused_outgoing: AtomicUsize,
     /// Set only while [`Loaded::start_on_existing_account`] runs: this new store's first
     /// identity is going onto an account that existed before (Decision 009, 2b), and this
@@ -1102,6 +1133,7 @@ impl<T: Transport> Agent<T> {
             .await
             .map_err(crypto_err)?;
         *lock(&self.next_end) = shares.next_end();
+        self.shares_changed.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1356,6 +1388,22 @@ impl<T: Transport> Agent<T> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             clock: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            look: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            held_up: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            on_its_way: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            asked_changed: AtomicBool::new(true),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            told_asked: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            told_answers: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shares_changed: AtomicBool::new(true),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            just_came: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             link_news: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             owed: Vec::new(),
@@ -1364,6 +1412,7 @@ impl<T: Transport> Agent<T> {
             next_asked: Mutex::default(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
+            soon: Arc::default(),
             refused_outgoing: AtomicUsize::new(0),
             on_existing_account: None,
         };
@@ -2648,6 +2697,7 @@ impl<T: Transport> Agent<T> {
             history: self.history.clone(),
             own: self.user_id.clone(),
             wait_ms: self.wait_ms.clone(),
+            soon: self.soon.clone(),
             halted: self.halted.clone(),
         }
     }
@@ -3500,6 +3550,8 @@ impl<T: Transport> Agent<T> {
         }
 
         self.state.since = Some(next_batch.clone());
+        // Once: what is not known after this answer waits for the relay's next news.
+        self.soon.store(false, Ordering::Relaxed);
         for pairing_id in peers_joined {
             let pairing = self.state.pairings.get_mut(&pairing_id);
             if let Some(covered) = pairing.and_then(|p| p.covered.as_mut()) {
@@ -4233,6 +4285,15 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             // comes of this, and what fails now is gone on with after the next news.
             let _ = self.connect_rooms(|_| false).await;
         }
+        if let Done::Question(crate::share::opened::Done::Taken {
+            share,
+            answer,
+            files,
+        }) = &done
+        {
+            let said = self.send_now(share, answer, *files).await;
+            return said.map(Done::Question).map_err(|e| e.to_string());
+        }
         Ok(done)
     }
 
@@ -4251,7 +4312,8 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn next_end(&self) -> Option<OffsetDateTime> {
         let (shares, asked) = (*lock(&self.next_end), *lock(&self.next_asked));
-        shares.into_iter().chain(asked).min()
+        let soon = self.on_its_way.iter().map(|(_, at)| *at);
+        shares.into_iter().chain(asked).chain(soon).min()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4265,6 +4327,14 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         }
         if due(&self.next_asked) && self.end_asked(now).await.is_err() {
             *lock(&self.next_asked) = later;
+        }
+        let _ = self.tell_waits(now).await;
+        if self.asked_changed.swap(false, Ordering::Relaxed) {
+            // Tried again after the next change.
+            let _ = self.tell_asked().await;
+        }
+        if self.shares_changed.swap(false, Ordering::Relaxed) {
+            let _ = self.tell_withdrawn().await;
         }
     }
 
@@ -4290,6 +4360,13 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             self.join_seen.clear();
         }
         let received = applied.map_err(|e| e.to_string())?;
+        // What waited for this: an answer, a question of this inbox, a refusal. What fails now
+        // is tried after the next news.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let _ = self.send_for_shares().await;
+            self.look_if_due().await;
+        }
         let mut requests = Vec::new();
         for item in received {
             match item.parsed {

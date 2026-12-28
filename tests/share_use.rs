@@ -4,6 +4,8 @@
 #[path = "share_use/answers.rs"]
 mod answers;
 mod common;
+#[path = "share_use/stop_here.rs"]
+mod stop_here;
 
 use std::sync::{Arc, Mutex};
 
@@ -33,9 +35,9 @@ async fn share_with(sam: &Party, project: &str, whom: &str, contact: Option<&Par
     let bound = match contact {
         Some(contact) => {
             let pin = contact.agent.pin().await.unwrap();
-            let used = sam.agent.attempts().await.unwrap();
+            let relay = agent_inbox::relay::Origin::parse(&sam.account.base).unwrap();
             Some(Box::new(agent_inbox::share::record::Bound {
-                relay: used.all()[0].relay().to_owned(),
+                relay: relay.base().to_string(),
                 user: pin.user_id,
                 device: pin.device_id,
                 key: pin.device_key,

@@ -15,7 +15,7 @@ use crate::share::attempt::Over;
 use crate::share::connect::{Device, Envelope, Kind, Question, QUESTION};
 use crate::share::record::{Contact, End, How, Late, Lost, Share, Shares};
 use crate::share::setup::Step;
-use crate::share::waiting::Place;
+use crate::share::waiting::{Place, Took};
 
 /// The creation content's member with the operation's ID.
 const OPERATION: &str = "aip1.operation";
@@ -652,10 +652,12 @@ impl<T: Transport> Agent<T> {
                 changed: false,
             };
             self.add_linked(&contact, linked, room)?;
+            let waits = crate::share::opened::waits(&shares, OffsetDateTime::now_utc());
             self.link_news.push(LinkNews::Connected {
                 project: share.project().to_owned(),
                 name: contact.name,
                 known,
+                waits: waits.into_iter().find(|w| w.key.share == share.id()),
             });
         }
         // Whichever way the project goes: a person whose account, device or keys are others
@@ -800,6 +802,12 @@ impl<T: Transport> Agent<T> {
             return Ok(());
         }
         self.set_shares(&shares).await?;
+        if took == Some(Took::Waiting) {
+            let mut waits = crate::share::opened::waits(&shares, now).into_iter();
+            let id = question.as_ref().map(Question::id);
+            let new = waits.find(|w| w.key.share == share && Some(&*w.key.question) == id);
+            self.link_news.extend(new.map(LinkNews::Asked));
+        }
         self.closing_news(&shares);
         self.mark_seen(pairing_id, authentic.session, authentic.index)
     }
@@ -863,6 +871,7 @@ impl<T: Transport> Agent<T> {
                 covered: None,
             },
         );
+        self.soon.store(true, Ordering::Relaxed);
         self.save()
     }
 }

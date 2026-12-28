@@ -106,7 +106,7 @@ pub fn unfit(link: &Link, why: &Unfit) -> String {
     })
 }
 
-fn yes(line: &str) -> bool {
+pub(super) fn yes(line: &str) -> bool {
     matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES")
 }
 
@@ -140,10 +140,12 @@ impl Using {
                     }
                 };
                 format!(
-                    "You can send one question along now. This version can't show its answer or \
-                     send more. {} can read the question. {made} Your inbox encrypts it before \
+                    "You can ask it up to {} questions a day. {} can read every question. No answer \
+                     comes without {from}'s yes. \
+                     {made} Your inbox encrypts your questions before \
                      sending. The relay still sees which accounts write to each other, when, \
                      and how much.",
+                    super::waiting::A_DAY,
                     capital(&from)
                 )
             }
@@ -219,13 +221,7 @@ impl Using {
                 text if !text_fits(text) => ask(self.too_long(), false),
                 text => {
                     self.step = Step::Words(text.to_owned());
-                    ask(
-                        fit(
-                            "Would the project say it another way? Like \"log in\": sign in, \
-                             auth, session.\nAdd a few words, or press Return to skip:",
-                        ),
-                        false,
-                    )
+                    ask(fit(OTHER_WORDS), false)
                 }
             },
             Step::Words(text) => {
@@ -346,6 +342,11 @@ pub(super) fn capital(name: &str) -> String {
     }
 }
 
+/// Offered after a question, as a plain word search over the files finds its answer.
+pub(super) const OTHER_WORDS: &str =
+    "Would the project say it another way? Like \"log in\": sign in, \
+                                      auth, session.\nAdd a few words, or press Return to skip:";
+
 /// What is asked before the paste.
 pub const ASK: &str = "Paste the link you were sent. It is not shown.\n\
                        Never give a link to an agent.\n\
@@ -386,7 +387,18 @@ pub fn list(mine: &[Line]) -> String {
             last = Some(&line.owner);
         }
         let state = match (&line.digits, line.connected) {
-            (_, true) => "connected".to_owned(),
+            (_, true) => {
+                let waits = match line.open {
+                    0 => String::new(),
+                    1 => format!(", 1 question waits for {name}"),
+                    n => format!(", {n} questions wait for {name}"),
+                };
+                let today = match line.today {
+                    0 => String::new(),
+                    n => format!(", {n} of {} asked today", super::waiting::A_DAY),
+                };
+                format!("connected{waits}{today}")
+            }
             (Some(digits), _) if line.theirs == line.project => {
                 format!("waits for {name}. Your 4 digits: {digits}")
             }
