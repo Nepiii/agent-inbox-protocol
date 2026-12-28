@@ -143,6 +143,8 @@ pub enum LinkNews {
         /// A question went along.
         asks: bool,
     },
+    /// The share takes no new questions: more were sent than it can keep apart.
+    Closed(Row),
     /// The relay has the request now, which it did not at once: the digits can be sent.
     Sent(Line),
     /// A link this inbox used came to nothing.
@@ -296,7 +298,7 @@ fn still_means(contacts: &[Contact], whom: &str, bound: Option<&Bound>) -> bool 
     let Some(bound) = bound else {
         return named.next().is_none();
     };
-    let mut live = named.filter(|c| c.how != How::Ended);
+    let mut live = named.filter(|c| !matches!(c.how, How::Ended { .. }));
     let one = live.next();
     let same = |c: &Contact| c.how == How::Linked && Bound::to(c) == *bound;
     one.is_some_and(same) && live.next().is_none()

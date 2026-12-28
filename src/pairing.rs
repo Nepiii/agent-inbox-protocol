@@ -146,6 +146,10 @@ pub struct Linked {
     /// whom another project can be shared with, also while nothing is shared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
+    /// It was ended because the account, device or keys were others. The owner is offered no
+    /// quick way to use the name again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

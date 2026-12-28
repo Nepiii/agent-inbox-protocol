@@ -21,14 +21,22 @@ const WIDTH: usize = 80;
 pub enum Whom {
     /// Nobody yet.
     New,
-    /// A contact connected by a link.
-    Linked,
+    /// A contact connected by a link. `sharing`: something is shared with them now.
+    Linked { sharing: bool },
     /// A contact paired by comparing codes.
     Coded,
-    /// A contact a link connected, whose connection has ended. The name stays taken.
-    Ended,
+    /// A contact a link connected, whose connection has ended. The name stays taken; it is
+    /// said how to free it if the owner ended it, and not after a changed device or key.
+    Ended { by_owner: bool },
     /// This project is shared with that name already, until then.
     Shared(OffsetDateTime),
+}
+
+/// The command that ends a share. `both`: that person shares a project of this name too, so
+/// that it has to say which way.
+pub fn stop_command(project: &str, whom: &str, both: bool) -> String {
+    let with = if both { "with " } else { "" };
+    format!("stop {project} {with}{whom}")
 }
 
 /// What the questions need to know from the inbox.
@@ -37,6 +45,8 @@ pub trait Known {
     fn other_folder(&self, project: &str) -> Option<String>;
     /// Who the name stands for, for a share of this project.
     fn whom(&self, project: &str, name: &str) -> Whom;
+    /// Whether that person shares a project of this name with the inbox.
+    fn both(&self, project: &str, name: &str) -> bool;
     /// How many new people can still be invited.
     fn invitations(&self) -> usize;
     /// The name others know the owner by: whether the owner gave it, or it is only the
@@ -93,7 +103,9 @@ pub struct Talk {
     until: OffsetDateTime,
     at: At,
     staged: Option<Staged>,
-    whom: Option<(String, bool)>,
+    /// The name, and for a contact whether something is shared with them already.
+    whom: Option<(String, Option<bool>)>,
+    both: bool,
     from: String,
 }
 
@@ -139,6 +151,7 @@ impl Talk {
             at: At::Name(None),
             staged: None,
             whom: None,
+            both: false,
             from: String::new(),
         };
         let own = folder.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -359,7 +372,7 @@ impl Talk {
                     folder: self.folder.to_string_lossy().into_owned(),
                     whom,
                     from: self.from.clone(),
-                    connected,
+                    connected: connected.is_some(),
                     digest: staged.snapshot.digest().to_owned(),
                     revision: staged.revision,
                     until: self.until,
@@ -419,12 +432,16 @@ impl Talk {
                      Nothing was shared."
                 ));
             }
-            Whom::New => false,
-            Whom::Linked => true,
-            Whom::Ended => {
+            Whom::New => None,
+            Whom::Linked { sharing } => Some(sharing),
+            Whom::Ended { by_owner } => {
+                let free = if by_owner {
+                    format!("Type another name, or free it first:  retire {word}\n")
+                } else {
+                    "Type another name.\n".into()
+                };
                 return self.ask_whom(format!(
-                    "The connection you had with {word} has ended, and the name is still taken.\n\
-                     Type another name.\n"
+                    "The connection you had with {word} has ended, and the name is still taken.\n{free}"
                 ));
             }
             Whom::Coded => {
@@ -436,14 +453,16 @@ impl Talk {
             }
             Whom::Shared(until) => {
                 self.forget();
+                let stop = stop_command(&project, word, known.both(&project, word));
                 return over(format!(
                     "You already share {project} with {word}, until {}.\n\
-                     To end it:        stop {project} {word}\n\
+                     To end it:        {stop}\n\
                      For a new link:   new link {project} {word}",
                     day(until)
                 ));
             }
         };
+        self.both = known.both(&project, word);
         self.whom = Some((word.to_owned(), connected));
         let (from, given) = known.from();
         if given {
@@ -465,9 +484,13 @@ impl Talk {
             return Next::Over("Nothing was shared.".into());
         };
         let project = &self.project;
-        let note = if *connected {
+        let note = if let Some(sharing) = *connected {
+            let beside = match sharing {
+                true => " beside what you share now",
+                false => "",
+            };
             format!(
-                "{whom} is already connected. This adds {project} beside what you share now.\n\
+                "{whom} is already connected. This adds {project}{beside}.\n\
                  Each project keeps its own files, its own 20 questions a day and its own end.\n\n"
             )
         } else {
@@ -500,6 +523,7 @@ impl Talk {
         };
         let until = day(self.until);
         let from = &self.from;
+        let stop = stop_command(project, whom, self.both);
         self.at = At::Yes;
         Next::Confirm(format!(
             "{page}\n\
@@ -508,7 +532,7 @@ impl Talk {
              {whom} will see: {project}, shared by {from}\n\
              Who decides\n  you: nothing is sent until you have read it and said yes\n\
              Which version\n  a copy made now. Your later edits are not in it\n\
-             Until when\n  {until}, or any moment before:\n  stop {project} {whom}\n\n\
+             Until when\n  {until}, or any moment before:\n  {stop}\n\n\
              Share only material you have permission to publish. Nothing confidential yet.\n\
              Share it? [y = yes / Return = no] "
         ))

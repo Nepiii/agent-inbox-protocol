@@ -12,15 +12,28 @@ use super::*;
 use crate::pairing::Linked;
 use crate::share::acts::{LinkNews, Row};
 use crate::share::attempt::Over;
-use crate::share::connect::{Device, Envelope, Kind};
-use crate::share::record::{Contact, End, How, Lost, Share, Shares};
+use crate::share::connect::{Device, Envelope, Kind, Question, QUESTION};
+use crate::share::record::{Contact, End, How, Late, Lost, Share, Shares};
 use crate::share::setup::Step;
+use crate::share::waiting::Place;
 
 /// The creation content's member with the operation's ID.
 const OPERATION: &str = "aip1.operation";
 /// The first pause before something is tried again; each next one is twice as long.
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
+
+/// Something to say to a device about a link.
+pub(super) enum Owed {
+    /// The answer to a request that came again, for this share.
+    Again(String),
+    /// The refusal of a request that came too late, if it is still due then.
+    Refusal(Box<Late>),
+}
+
+/// The most of it that is kept while nothing may leave. It is in memory: what is lost with it
+/// is said when the request comes again.
+const MOST_OWED: usize = 100;
 
 /// When each unfinished operation is tried again. In memory: a restart tries at once.
 #[derive(Default)]
@@ -83,6 +96,79 @@ impl<T: Transport> Agent<T> {
         self.clock.says = says;
     }
 
+    /// Whether something may leave for a link: as for contacts, not before what happened while
+    /// this inbox was closed is known.
+    pub(super) fn open_for_links(&self) -> bool {
+        self.history.settled()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold(&self) -> impl Fn() + Send + Sync + 'static {
+        let history = self.history.clone();
+        move || history.hold()
+    }
+
+    /// Puts these bytes where the record of shares is.
+    #[cfg(feature = "test-support")]
+    pub async fn set_shares_bytes(&self, bytes: &[u8]) {
+        let store = self.machine.store();
+        let set = store.set_custom_value(SHARES, bytes.to_vec()).await;
+        set.unwrap();
+    }
+
+    /// Says it now, or once something may leave.
+    pub(super) async fn say(&mut self, owed: Owed) -> Result<(), AgentError> {
+        if self.open_for_links() {
+            match &owed {
+                Owed::Again(share) => self.answer_again(share).await?,
+                Owed::Refusal(late) => self.refuse_link(late).await?,
+            }
+            if self.open_for_links() {
+                return Ok(());
+            }
+        }
+        // Held before, or by the time it could have left.
+        let same = |o: &Owed| match (o, &owed) {
+            (Owed::Again(a), Owed::Again(b)) => a == b,
+            (Owed::Refusal(a), Owed::Refusal(b)) => a == b,
+            _ => false,
+        };
+        if self.owed.len() < MOST_OWED && !self.owed.iter().any(same) {
+            self.owed.push(owed);
+        }
+        Ok(())
+    }
+
+    /// After a hold: what was put off, once.
+    pub(super) async fn links_put_off(&mut self) -> Result<(), AgentError> {
+        for owed in std::mem::take(&mut self.owed) {
+            self.say(owed).await?;
+        }
+        self.connect_rooms(|_| false).await?;
+        self.follow_requests(|_| false).await
+    }
+
+    /// Questions whose time is over are ended, whatever the relay does.
+    pub(super) async fn end_questions(&mut self, now: OffsetDateTime) -> Result<(), AgentError> {
+        let mut shares = self.shares().await?;
+        if shares.end_questions(now) {
+            self.set_shares(&shares).await?;
+        }
+        *lock(&self.next_end) = shares.next_end();
+        Ok(())
+    }
+
+    /// Says of each share once in this window that it takes no new questions.
+    pub(super) fn closing_news(&mut self, shares: &Shares) {
+        for share in shares.closing() {
+            let news = LinkNews::Closed(Row::of(share));
+            let of = |n: &LinkNews| matches!(n, LinkNews::Closed(row) if row.revision == share.revision());
+            if !self.link_news.iter().any(of) {
+                self.link_news.push(news);
+            }
+        }
+    }
+
     /// Takes every room that is being made as far as it goes now. `news`: whether this batch
     /// from the relay says something about a room; that room is looked at without a pause,
     /// and a relay that fails then fails the batch, so that nothing said in the room between
@@ -113,6 +199,8 @@ impl<T: Transport> Agent<T> {
                 continue;
             }
             match self.connect_one(share.id(), &operation).await {
+                // Put off, not tried: it goes on as soon as something may leave.
+                Ok(_) if !self.open_for_links() => self.pauses.forget(&operation),
                 Ok(true) => self.pauses.forget(&operation),
                 Ok(false) => self.pauses.wait(&operation, Instant::now()),
                 Err(
@@ -155,8 +243,19 @@ impl<T: Transport> Agent<T> {
             // nothing more signed, sent or made for it.
             let until = share.until();
             let clock = self.clock.clone();
-            let on = move |work: &'static str| clock.after(work) < until;
-            if !on("a step") {
+            let in_time = |work: &'static str| clock.after(work) < until;
+            if !in_time("a step") {
+                return Ok(true);
+            }
+            // And nothing is while it is not known what happened meanwhile. Reading goes on, so
+            // that what is said in a room right after a join has its pairing.
+            let history = self.history.clone();
+            let on = |work: &'static str| in_time(work) && history.settled();
+            let leaves = matches!(
+                setup.step(),
+                Step::NotSent {} | Step::Created { .. } | Step::Invited { .. }
+            );
+            if leaves && !history.settled() {
                 return Ok(true);
             }
             let pin = pin_of(&by.who);
@@ -178,8 +277,15 @@ impl<T: Transport> Agent<T> {
                     if !self.step(id, operation, Step::InFlight { since }).await? {
                         return Ok(true);
                     }
-                    // The mark stays, and forbids a second try; the first was never made.
                     if !on("the in-flight mark") {
+                        // Over: the mark stays, and nothing was made. Held: it was not asked for,
+                        // which is known only here, so the mark is taken back.
+                        if !history.settled() {
+                            let mut shares = self.shares().await?;
+                            if shares.not_asked(id, operation) {
+                                self.set_shares(&shares).await?;
+                            }
+                        }
                         return Ok(true);
                     }
                     // Whatever comes instead of a room, a refusal too, does not prove that
@@ -318,7 +424,7 @@ impl<T: Transport> Agent<T> {
 
     /// Seals one message for exactly the pinned device and hands it to the relay. `trusted`:
     /// the account's identity was verified here, as it is for whom the digits matched. False,
-    /// and nothing sent, if it is `until` by the time it could be.
+    /// and nothing sent, if it is `until` by the time it could be, or if nothing may leave then.
     pub(super) async fn send_sealed(
         &self,
         pin: &Pin,
@@ -334,11 +440,15 @@ impl<T: Transport> Agent<T> {
         } else {
             self.pinned_device(&user, pin, false).await?
         };
+        let on = |work: &'static str| self.clock.after(work) < until && self.open_for_links();
+        if !self.open_for_links() {
+            return Ok(false);
+        }
         let missing = self
             .machine
             .get_missing_sessions([user.as_ref()].into_iter());
         if let Some((txn, request)) = missing.await.map_err(crypto_err)? {
-            if self.clock.after("the missing sessions") >= until {
+            if !on("the missing sessions") {
                 return Ok(false);
             }
             let body = json!({ "one_time_keys": request.one_time_keys, "timeout": 10_000 });
@@ -352,7 +462,7 @@ impl<T: Transport> Agent<T> {
         }
         let content: Value = serde_json::from_str(&envelope.json())
             .map_err(|_| AgentError::Protocol("link message"))?;
-        if self.clock.after("the claim") >= until {
+        if !on("the claim") {
             return Ok(false);
         }
         // Which device it is was settled above; the library is not asked to choose one.
@@ -366,7 +476,7 @@ impl<T: Transport> Agent<T> {
         );
         let body = json!({ "messages": { user.as_str(): { &pin.device_id: sealed } } });
         // Sealing waits for the store: the time that counts is that of the handing over.
-        if self.clock.after("the sealing") >= until {
+        if !on("the sealing") {
             return Ok(false);
         }
         self.transport.call(Method::Put, &path, Some(body)).await?;
@@ -409,14 +519,14 @@ impl<T: Transport> Agent<T> {
     }
 
     /// Tells one who came too late that the link is used: the fixed refusal, to the device
-    /// that asked.
-    pub(super) async fn refuse_link(
-        &self,
-        refusal: &Envelope,
-        until: OffsetDateTime,
-    ) -> Result<(), AgentError> {
+    /// that asked. The record says whether that still holds: this may have waited.
+    pub(super) async fn refuse_link(&self, late: &Late) -> Result<(), AgentError> {
+        let now = self.clock.after("the refusal");
+        let Some((refusal, until)) = self.shares().await?.refusal(late, now) else {
+            return Ok(());
+        };
         let pin = pin_of(&refusal.by().who);
-        let sent = self.send_sealed(&pin, false, Kind::Refuse, refusal, until);
+        let sent = self.send_sealed(&pin, false, Kind::Refuse, &refusal, until);
         passing(sent.await.map(drop)).map(drop)
     }
 
@@ -441,7 +551,7 @@ impl<T: Transport> Agent<T> {
         let revisions = untold.filter(|r| !before.contains(r)).collect();
         self.set_shares(&shares).await?;
         self.end_links_with(&contact, Over::Changed).await?;
-        self.end_person(&contact)?;
+        self.end_person(&contact, true)?;
         if !projects.is_empty() {
             self.link_news.push(LinkNews::Ended {
                 name: contact.name,
@@ -479,6 +589,7 @@ impl<T: Transport> Agent<T> {
                 relay: contact.relay.clone(),
                 mine: false,
                 ended: false,
+                changed: false,
             };
             self.add_linked(&contact, linked, room)?;
             self.link_news.push(LinkNews::Connected {
@@ -551,7 +662,7 @@ impl<T: Transport> Agent<T> {
             self.set_shares(&shares).await?;
         }
         projects.extend(self.end_links_with(&contact, Over::Stopped).await?);
-        self.end_person(&contact)?;
+        self.end_person(&contact, false)?;
         self.link_news.push(LinkNews::Ended {
             name: contact.name,
             projects,
@@ -562,11 +673,14 @@ impl<T: Transport> Agent<T> {
     }
 
     /// Marks every pairing with this person: the contact itself is over.
-    fn end_person(&mut self, contact: &Contact) -> Result<(), AgentError> {
+    /// `changed`: because of another account, device or key.
+    fn end_person(&mut self, contact: &Contact, changed: bool) -> Result<(), AgentError> {
         let pin = pin_of(&contact.who);
         for pairing in self.state.pairings.values_mut() {
             if let Some(link) = &mut pairing.linked {
-                link.ended |= link.relay == contact.relay && pairing.pin == pin;
+                let theirs = link.relay == contact.relay && pairing.pin == pin;
+                link.ended |= theirs;
+                link.changed |= theirs && changed;
             }
         }
         self.save()
@@ -584,6 +698,79 @@ impl<T: Transport> Agent<T> {
         let mut shares = self.shares().await?;
         shares.rename(&contact, name);
         self.set_shares(&shares).await
+    }
+
+    /// The share whose questions come through this pairing's room: one the owner made.
+    pub(super) fn questions_for(&self, pairing_id: &str) -> Option<String> {
+        let linked = self.state.pairings.get(pairing_id)?.linked.as_ref()?;
+        (!linked.mine).then(|| linked.share.clone())
+    }
+
+    /// Takes in one event of a share's room. The record of shares is written first, with what
+    /// became of the message and what repairs its mark; then the mark. If either fails, the
+    /// error stops this sync: nothing later is taken in, and the position stays.
+    ///
+    /// Within one encryption session a message is taken in only after all with a lower index
+    /// that were given before it; one that the relay gives later than a higher one is dropped,
+    /// as for every pairing (T4).
+    pub(super) async fn keep_question(
+        &mut self,
+        pairing_id: &str,
+        room: &str,
+        share: &str,
+        event: &Value,
+    ) -> Result<(), AgentError> {
+        let Some(authentic) = self.authenticate(pairing_id, room, event, None).await? else {
+            return Ok(());
+        };
+        let plain = &authentic.plain;
+        let object = serde_json_canonicalizer::to_string(&plain["content"]).ok();
+        let question = object
+            .filter(|_| plain["type"] == QUESTION)
+            .and_then(|object| Question::read(&object).ok());
+        let mut shares = self.shares().await?;
+        let place = Place {
+            session: &authentic.session,
+            index: authentic.index,
+        };
+        let now = OffsetDateTime::now_utc();
+        let took = shares.take_question(share, room, question.as_ref(), place, now);
+        // The share is over by now: its pairing ends at the next pass.
+        if took.is_none() {
+            return Ok(());
+        }
+        self.set_shares(&shares).await?;
+        self.closing_news(&shares);
+        self.mark_seen(pairing_id, authentic.session, authentic.index)
+    }
+
+    /// Each replay mark is at least what the record of shares knows of its session.
+    pub(super) fn marks_from_shares(&mut self, shares: &Shares) -> Result<(), AgentError> {
+        let mut repaired = false;
+        for pairing in self.state.pairings.values_mut() {
+            let of = |s: &&Share| {
+                let linked = pairing.linked.as_ref();
+                linked.is_some_and(|l| !l.mine && l.share == s.id())
+            };
+            let Some(share) = shares.all().iter().find(of) else {
+                continue;
+            };
+            for (session, index) in share.waiting().marks() {
+                let mark = pairing.replay_marks.entry(session.clone());
+                let mark = mark.or_insert_with(|| {
+                    repaired = true;
+                    *index
+                });
+                if *mark < *index {
+                    *mark = *index;
+                    repaired = true;
+                }
+            }
+        }
+        if repaired {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Unlike a pairing by codes, a person may have several of these: one room for each share.

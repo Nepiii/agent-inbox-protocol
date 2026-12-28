@@ -303,7 +303,7 @@ fn a_link_that_does_not_fit_this_inbox_is_not_used() {
     let mut rekeyed = linked.clone();
     rekeyed.who.master = "M".repeat(43);
     let coded = contact("sam", device("sam"), How::Coded);
-    let ended = contact("sam", device("sam"), How::Ended);
+    let ended = contact("sam", device("sam"), How::Ended { by_owner: false });
 
     assert_eq!(fit(&new, &[]), Ok(None));
     assert_eq!(

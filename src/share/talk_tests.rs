@@ -75,6 +75,10 @@ impl Known for Inbox {
         assert_eq!(project, "payments-api");
         self.0(name)
     }
+
+    fn both(&self, _: &str, name: &str) -> bool {
+        name.starts_with("both")
+    }
 }
 
 fn nobody() -> Inbox {
@@ -230,7 +234,11 @@ fn a_name_decides_whether_it_goes_on() {
     let p = Place::new("whom");
     let who = Inbox(
         |name| match name {
-            "linked" => Whom::Linked,
+            "linked" | "both" => Whom::Linked { sharing: true },
+            "again" => Whom::Linked { sharing: false },
+            "both-shared" => Whom::Shared(OffsetDateTime::UNIX_EPOCH),
+            "ended" => Whom::Ended { by_owner: true },
+            "moved" => Whom::Ended { by_owner: false },
             "coded" => Whom::Coded,
             "shared" => Whom::Shared(OffsetDateTime::UNIX_EPOCH),
             _ => Whom::New,
@@ -250,8 +258,47 @@ fn a_name_decides_whether_it_goes_on() {
             ..
         })
     ));
+    // What the screen before the yes says of the two, and the line that ends the share.
+    for (name, adds, stop) in [
+        (
+            "linked",
+            "adds payments-api beside what you share now.\n",
+            "stop payments-api linked\n",
+        ),
+        (
+            "again",
+            "again is already connected. This adds payments-api.\n",
+            "stop payments-api again\n",
+        ),
+        (
+            "both",
+            "adds payments-api beside what you share now.\n",
+            "stop payments-api with both\n",
+        ),
+    ] {
+        let (mut talk, _) = p.start();
+        say(&mut talk, &["1"]);
+        let screen = text(talk.answer(name, &who));
+        assert!(screen.contains(adds) && screen.contains(stop), "{screen}");
+        talk.answer("", &who);
+    }
+    // A name that is still taken: free it, but not after a changed device or key.
+    let (mut talk, _) = p.start();
+    say(&mut talk, &["1"]);
+    let taken = text(talk.answer("ended", &who));
+    assert!(
+        taken.contains("Type another name, or free it first:  retire ended\n"),
+        "{taken}"
+    );
+    let taken = text(talk.answer("moved", &who));
+    assert!(taken.contains("still taken.\nType another name.\n") && !taken.contains("retire"));
+    talk.answer("", &who);
     let kept = p.copies();
     for (name, words) in [
+        (
+            "both-shared",
+            "To end it:        stop payments-api with both-shared\n",
+        ),
         ("coded", "No share was created."),
         ("shared", "stop payments-api shared"),
     ] {
@@ -344,9 +391,12 @@ fn a_new_person_needs_an_invitation_and_the_owner_a_name() {
         }
         fn whom(&self, _: &str, name: &str) -> Whom {
             match name {
-                "linked" => Whom::Linked,
+                "linked" => Whom::Linked { sharing: true },
                 _ => Whom::New,
             }
+        }
+        fn both(&self, _: &str, _: &str) -> bool {
+            false
         }
         fn invitations(&self) -> usize {
             self.0

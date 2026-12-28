@@ -49,7 +49,7 @@ pub fn ask(relay: &Origin) -> String {
         "Paste the block of invitations your relay's operator gave you, all of it.\n\
          It is not shown. Each one lets one new person make an account on\n  {}\n\
          Whoever has the block can use it: never give it to an agent.\n\
-         Paste it, then press Return (only Return = stop):",
+         Paste it here (only Return = stop):",
         address(&written(relay))
     )
 }

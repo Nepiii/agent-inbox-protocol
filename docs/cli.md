@@ -382,7 +382,7 @@ Inside `run`, type `help`. The commands are:
 
 **Sharing a project** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x:** none of
 this works in a released version yet. This part makes the share and the link, and connects the
-person who uses it. The questions that come through a share are not built yet.
+person who uses it. Questions that come through a share are kept, and can't be answered yet.
 
 - **What is copied.** `share ~/work/payments-api` offers the README, the changelog and the text
   files under `docs`; or you name the files, one on each line. Hidden files, links to other
@@ -424,9 +424,16 @@ person who uses it. The questions that come through a share are not built yet.
 - **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
   So does a changed device or key of theirs, by itself: call them on a number you already had.
   This version can't move a contact to a new device or key.
-- **No questions yet.** The first question that comes with a request is kept and not shown. Until
-  questions through a share are built, a contact made by a link can ask you nothing else, and you
-  can't ask or answer them: what they send is not read, and nothing is sent to them.
+- **Questions are kept, and not shown yet.** What a contact made by a link asks is kept in your
+  inbox's encrypted store until it can be answered: the first question, which comes with the
+  request, and later ones. Closing the inbox and opening it again keeps them. This version does not
+  show or answer them yet, and sends nobody anything about them. A question ends 7 days after it was
+  asked, or with its share. Its text is deleted then if the inbox is open, or else the next time you
+  open it; that is no secure erasure. At most 20 asked on one day and 40 waiting are kept for each
+  share. One beyond that, and anything that is no such question, is only counted. If somebody sends
+  far more than that, the share takes no new questions until it ends, and your inbox says so once.
+- **If the record of shares can't be read,** the inbox does not open, and says why. The record is left
+  as it was.
 - **Where it is kept.** The record of shares, links and invitations is in the inbox's encrypted
   store. The copies are plain files in the inbox's folder, in `shares`, readable by your user
   only. When a share ends, nobody can ask its copy any more, and the copy is removed. That can wait:
