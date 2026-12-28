@@ -391,7 +391,12 @@ class GuardWiring(unittest.TestCase):
     def test_reopen_clears_only_after_both_proofs(self):
         self.quarantine()
         r.at(f"{r.GUARD}/inflight").write_text(json.dumps(self.record()) + "\n")
-        calls = self.reopen()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            calls = self.reopen()
+        self.assertEqual(said.getvalue().splitlines()[-1], "own-relay: registration-reopen: done. The relay was restarted "
+                         "and the registration guard reopened. Run status to check whether registration is enabled. "
+                         "Check accounts for any made before the stop")
         self.assertEqual(r.guard_state(), "open")
         self.assertIn(("stop", "aip-relay.service"), calls)
         self.assertIn(("start", "aip-relay.service"), calls)
@@ -485,8 +490,8 @@ class GuardWiring(unittest.TestCase):
         self.addCleanup(setattr, r, "say", r.say)
         r.say = lines.append
         self.reopen()
-        self.assertIn("stays fenced", lines[-1])
-        self.assertNotIn("open again", lines[-1])
+        self.assertEqual(lines[-1], "registration-reopen: recovered; the relay was restarted, and registration stays fenced: "
+                         "protected registration is not activated. Check accounts for any made before the stop")
 
     def run_activation(self, proven=(True, []), status=True, refuses=True, answer="activate"):
         with mock.patch.multiple(r, live_identity=lambda h: proven, status=lambda h, quiet=False: status,
