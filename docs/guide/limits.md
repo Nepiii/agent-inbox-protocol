@@ -138,10 +138,22 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
 - **Changes on the relay.** A visible second device, a replaced identity and a third room
   member halt the pairing; a hidden second device cannot speak; substituted keys are
   refused (`visible_extra_device_halts_pairing`, `identity_reset_halts_pairing`,
-  `third_member_halts_pairing`, `hidden_extra_device_cannot_speak`,
+  `third_member_halts_pairing`, `a_third_member_who_left_is_found_behind_any_number_of_messages`,
+  `hidden_extra_device_cannot_speak`,
   `relay_substituting_keys_is_refused`). A hidden device is not detected: nothing from it
   is accepted, and room keys go to exactly the pinned device or nowhere
   (`agent::tests::room_keys_go_to_exactly_the_pinned_device_or_nowhere`, a unit test).
+- **A long absence.** What the relay leaves out of an answer is read before anything is taken
+  in or sent. Tested with 9, 10, 11 and 65 messages waiting, and with 120 while the reading was
+  broken off three times: each arrived, in order and once
+  (`everything_sent_during_a_long_absence_arrives_once`,
+  `a_broken_reading_loses_nothing_and_takes_nothing_in`). While the relay can't give one
+  contact's history, the inbox waits with every contact, and says for whom. At most 5,000
+  events, 300 pages or 32 MiB of one room are read at one time; more suspends that contact.
+  Messages that v0.2.1 or older skipped do not come back. A relay
+  that leaves events out of its own history is not found out. A pairing also stops when either
+  of the two was out of its room, even if both are back
+  (`a_member_who_was_away_in_between_stops_the_pairing`).
 - **Revocation.** A revoked pairing neither sends nor accepts
   (`revoked_pairing_neither_sends_nor_accepts`).
 - **Local store.** The store needs its key, keeps identity and pairing across a restart,

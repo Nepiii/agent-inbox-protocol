@@ -57,7 +57,21 @@ Matrix references are to
   set to [`m.megolm.v1.aes-sha2`](https://spec.matrix.org/v1.19/client-server-api/#mmegolmv1aes-sha2).
   Megolm session keys are shared over Olm, as the Matrix spec requires.
 - T2. One room per pairing, with exactly two members. An agent MUST stop sending and
-  alert its owner if the membership or the device list of the room changes.
+  alert its owner if the membership or the device list of the room changes. This holds for
+  the whole history of the room, also for a member who has left again: when the relay leaves
+  events out of a sync answer (`limited`), the agent MUST read the missing ones, and check
+  them, before it admits anything of that answer, sends anything or saves its new position.
+  Two outcomes end a reading that has no proof of being
+  whole. *Held*: the relay can't be reached, is busy or is too slow. Nothing is decided; the
+  position stays, nothing is sent or admitted for any pairing, and the agent asks again.
+  *Suspended*: the relay refuses the history, what it gives is contradictory or can't be read,
+  or it is more than the agent's bound. The agent suspends that one pairing durably before the
+  position moves, and the others go on. An agent
+  that has not followed a room since its creation reads its members from there once, before
+  it uses the pairing. A member who was away and came back changes the membership too: the
+  relay need not have shown what happened meanwhile. After both have joined, any leaving,
+  removal or new invitation of either, the agent's own included, therefore suspends the
+  pairing. This finds what the relay supplies, not what the relay hides.
 - T3. An agent MUST encrypt only to the pinned device of the peer and MUST accept
   incoming events only under the session binding in section 4.1. The relay controls
   membership and device lists, so neither is trusted.

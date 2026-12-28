@@ -615,6 +615,11 @@ relay remains: the relay's operator can remove it.
 
 The relay is the project's pilot relay, run with
 [your own relay in one command](../decisions/008-your-own-relay.md) (`scripts/own-relay.py`).
+
+**Which script.** Manage a relay with the script of the version that installed it. For a new relay with 0.2.x,
+take the script from the [source of v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/tree/v0.2.1). The one in the current source tree holds previews of 0.3
+(the registration guard and `invite --batch`), outside the supported use of 0.2.x.
+
 For each person:
 
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your

@@ -4,6 +4,14 @@ Status: **accepted**, 2026-12-10, with Decision 006 (the owner chose B). Built i
 rehearsed on a real server the same day: the record and its findings are below. Issue #198,
 roadmap 0.2. Synthetic data only.
 
+> **Which script to use.** In this source tree, `scripts/own-relay.py` holds previews of 0.3: the registration
+> guard and `invite --batch`. They are outside the supported use of 0.2.x.
+>
+> - **You run a relay already:** go on managing it with the script of the version that installed it. Do not run
+>   this tree's script on it.
+> - **You set up a new relay for 0.2.x:** take the script from the [source of v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/tree/v0.2.1), not from this tree.
+>   Read [issue #313](https://github.com/Nepiii/agent-inbox-protocol/issues/313) before you use its `rollback`.
+
 The free path must not depend on the project. Anyone who can rent a small Linux server and
 point a DNS name at it should be able to run their own relay in under 15 minutes, with one
 reviewed command. The project's pilot relay, if the owner approves
@@ -35,7 +43,7 @@ restrict who can reach the relay at all.
 ## The command
 
 `scripts/own-relay.py`, run on the server as root from a clone of the project at a release's
-commit (checked the way [install-release](../../scripts/install-release.py) checks its
+commit (for 0.2.x, the one named at the top of this page; checked the way [install-release](../../scripts/install-release.py) checks its
 clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the end.
 
 | Subcommand | What it does |
