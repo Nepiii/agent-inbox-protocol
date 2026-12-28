@@ -270,14 +270,14 @@ const LOOK_PAGES: usize = 50;
 
 /// Whether the relay has an event of this account in this room that `is` the one looked for.
 /// Reads a bounded part of the room's past and changes nothing. False says nothing: it was not
-/// found there, or the relay gave no clear answer.
+/// found there, or the relay gave no clear answer. `None`: the relay could not be reached.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn has_own<T: Transport>(
     relay: &T,
     own: &str,
     room: &str,
     is: impl Fn(&Value) -> bool,
-) -> bool {
+) -> Option<bool> {
     let look = async {
         let mut from: Option<String> = None;
         let mut spent = Spent::default();
@@ -291,23 +291,30 @@ pub(crate) async fn has_own<T: Transport>(
             if let Some(from) = &from {
                 path.push_str(&format!("&from={}", crate::agent::enc(from)));
             }
-            let answer = relay.call(Method::Get, &path, None).await.ok()?;
-            let (events, end) = page(&answer, room).ok()?;
-            spent.take(&answer, events.len()).ok()?;
+            let answer = match relay.call(Method::Get, &path, None).await {
+                Ok(answer) => answer,
+                Err(TransportError::Unreachable(_)) => return None,
+                Err(_) => return Some(false),
+            };
+            let Ok((events, end)) = page(&answer, room) else {
+                return Some(false);
+            };
+            if spent.take(&answer, events.len()).is_err() {
+                return Some(false);
+            }
             let looked = events.iter().take(left);
             if looked.into_iter().any(|e| e["sender"] == own && is(e)) {
-                return Some(());
+                return Some(true);
             }
             left = left.saturating_sub(events.len());
             if left == 0 || end.is_none() || end == from {
-                return None;
+                return Some(false);
             }
             from = end;
         }
-        None
+        Some(false)
     };
-    let found = tokio::time::timeout(MOST_TIME, look).await;
-    found.ok().flatten().is_some()
+    tokio::time::timeout(MOST_TIME, look).await.ok().flatten()
 }
 
 fn too_slow() -> TransportError {

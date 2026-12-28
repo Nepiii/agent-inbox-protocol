@@ -230,6 +230,16 @@ impl Asking {
         Ok(())
     }
 
+    /// The questions that may still be answered, and how many were asked on this day.
+    pub fn counts(&self, now: OffsetDateTime) -> (usize, usize) {
+        let waits = |a: &&Asked| {
+            a.until().is_some_and(|u| u > now) && (a.open() || a.stands() == Stands::Ready)
+        };
+        let same = |a: &&Asked| link::read_moment(&a.asked).is_some_and(|t| day(t) == day(now));
+        let count = |of: &dyn Fn(&&Asked) -> bool| self.asked.iter().filter(|a| of(a)).count();
+        (count(&waits), count(&same))
+    }
+
     /// Whether another question may be asked now.
     pub fn may_ask(&self, now: OffsetDateTime) -> Result<(), NotAsked> {
         self.may(now, now)
@@ -290,6 +300,12 @@ impl Asking {
             } => Some((a.id.as_str(), how, a.until()?)),
             _ => None,
         })
+    }
+
+    /// When this question was asked, also once its text is gone.
+    pub fn asked_on(&self, question: &str) -> Option<OffsetDateTime> {
+        let asked = self.asked.iter().find(|a| a.id == question)?;
+        link::read_moment(&asked.asked)
     }
 
     /// The answers that came after their question's end and were not shown.

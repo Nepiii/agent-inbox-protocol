@@ -358,7 +358,7 @@ Inside `run`, type `help`. The commands are:
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y = yes / Return = no]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
 | `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; a refusal never says why. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
-| `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.` (with the question's own validity), then, on its own line, `  The answer will appear here.`; while the relay does not answer, the question waits in the open inbox, which can try again by itself while the question is open. After about 10 seconds (later if the inbox is asking you something) it says so once: `* Your inbox cannot yet confirm whether your question to sam was sent.` / `  Keep this inbox open. It can retry while the question is open.` / `  If you ask again, sam may get it twice.` (a reply you approved waits the same way, and gets the first two lines, with `reply`). The answer appears later as `* sam answered your question "…":` with each statement and its source (`source order email, dated 2029-12-01`, the full UTC time when it is not midnight), or as a refusal, which never says why. A question that gets no answer before its time runs out is said once: `* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).` then, on its own line, `  Ask again if you still need it.` (without the question if its text was no longer kept). A question whose pairing goes is not said. |
+| `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.` (with the question's own validity), then, on its own line, `  The answer will appear here.`; while the relay does not answer, the question waits in the open inbox, which can try again by itself while the question is open. After about 10 seconds (later if the inbox is asking you something) it says so once: `* Your inbox cannot yet confirm whether your question to sam was sent.` / `  Keep this inbox open. It can retry while the question is open.` / `  If you ask again, sam may get it twice.` (a reply you approved waits the same way, and gets the first two lines, with `reply`). The answer appears later as `* sam answered your question "…":` with each statement and its source (`source order email, dated 2029-12-01`, the full UTC time when it is not midnight), or as a refusal, which never says why. A question that gets no answer before its time runs out is said once: `* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).` then, on its own line, `  Ask again if you still need it.` (without the question if its text was no longer kept). A question whose pairing goes is not said. **Coming in 0.3, not in 0.2.x:** `ask <project>`, with or without the question, asks a project somebody shares with you ("Using a link", below). It shows the question again; only `y` sends it. If two people share a project of that name, type `ask <project> from <person>`. If a contact has that name or ID too, nothing is asked until you say which: `ask <project> from <person>` for the project, `ask <contact> --project general <question>` for the contact. |
 | `rules`, `contacts`, `peers` | Lists the rules, and your contacts: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. `peers` is the older name of `contacts`: it still works, is not listed by `help`, and is the name on standard input. |
 | `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
 | `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source (at both, Return alone asks again and keeps what was typed; `/cancel` stops with nothing saved), whether you checked the fact against it, then what an answer would send (`This is what an answer would send:`, with `, about the project <name>` before the colon for a project other than `general`), and `Save this fact? [y = yes / Return = no]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once, and says `Saved. A reply that includes this fact waits for your approval.`; while no contact has a rule yet, it adds `Next:  allow ana` (or `allow <contact>` with several contacts). If a contact's replies about that project go out without asking ("Answering without asking" below), it says instead `Saved. A reply that includes this fact waits for your review.` and `It is not among the facts ana gets without asking you: for that, allow it there again.` It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
@@ -373,16 +373,18 @@ Inside `run`, type `help`. The commands are:
 | `share <folder>` | **Coming in 0.3, not in 0.2.x.** Lets one person ask questions about a project's text files (Decision 017; "Sharing a project", below). It copies the files, shows the whole list, and asks; only `y` shares them. Then it prints the message to send, with the link in it. |
 | `connect` | **Coming in 0.3, not in 0.2.x.** Uses a link you were sent (Decision 017; "Using a link", below). It asks for the link, pasted at this terminal and not shown; type `connect` alone. It asks whether the link came from the person it names, then for a first question, then shows all that will be done; until your `y` there, the relay has heard nothing. |
 | `links` | **Coming in 0.3, not in 0.2.x.** Lists what you share, with whom and until when, your unused invitations, and the name people see; and what others share with you, with your 4 digits while they are waited for. Someone you are not connected to yet is marked `not connected yet`. It never shows a link. |
-| `stop <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Ends one share at once, on your side, and removes its copy. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. For a project somebody shares with you, it asks first, then ends your connection, or your request to connect, in this inbox. If a name can mean both, `stop <project> from <person>` is what they share with you, and `stop <project> with <person>` what you share with them. |
+| `stop <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Ends one share at once, on your side, and removes its copy. It works at `inbox>`, while a question is open, and where the digits are asked for: what was asked there is closed, and you are told if it still waits. While you write a line yourself, only the project and person of that question are the command; any other line is your answer, shown before you say yes. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. For a project somebody shares with you, it asks first, then ends your connection, or your request to connect, in this inbox. If a name can mean both, `stop <project> from <person>` is what they share with you, and `stop <project> with <person>` what you share with them. |
 | `new link <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Makes another link for a share and prints the message again. The old link no longer works. For someone who is not connected yet it uses one more invitation, and says how many are left. |
 | `digits <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** When somebody has used your link: asks for the 4 digits that person sent you. Three wrong entries, or 24 hours after it was first asked, end the link; the share stays, and `new link` makes another. The digits catch a mix-up; they do not prove who somebody is. |
+| `questions [all]` | **Coming in 0.3, not in 0.2.x.** Lists the questions to your projects that wait for you, with a number each and how each begins; at most ten, or `all`. |
+| `open <n>` | **Coming in 0.3, not in 0.2.x.** Shows one of those questions, with places in the shared copy that may answer it. You pick what to quote, or write one line yourself, see exactly what would be sent, and only `y` sends it ("Answering a question", below). |
 | `add invitations` | **Coming in 0.3, not in 0.2.x.** Takes the block of relay invitations your relay's operator gave you, pasted at this terminal and not shown. Each lets one new person make an account on your relay; a share with someone new uses one. |
 | `my name <name>` | **Coming in 0.3, not in 0.2.x.** Changes the name people see in links you make from now on. |
 | `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
 
 **Sharing a project** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x:** none of
-this works in a released version yet. This part makes the share and the link, and connects the
-person who uses it. Questions that come through a share are kept, and can't be answered yet.
+this works in a released version yet. You share a copy of some files, one person can ask about it,
+and you answer each question yourself.
 
 - **What is copied.** `share ~/work/payments-api` offers the README, the changelog and the text
   files under `docs`; or you name the files, one on each line. Hidden files, links to other
@@ -424,14 +426,36 @@ person who uses it. Questions that come through a share are kept, and can't be a
 - **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
   So does a changed device or key of theirs, by itself: call them on a number you already had.
   This version can't move a contact to a new device or key.
-- **Questions are kept, and not shown yet.** What a contact made by a link asks is kept in your
-  inbox's encrypted store until it can be answered: the first question, which comes with the
-  request, and later ones. Closing the inbox and opening it again keeps them. This version does not
-  show or answer them yet, and sends nobody anything about them. A question ends 7 days after it was
+- **Questions are kept** in your inbox's encrypted store until you decide: the first one, which comes
+  with the request, and later ones. Closing the inbox and opening it again keeps them. Your inbox
+  says that one came, without its words; `questions` lists them. A question ends 7 days after it was
   asked, or with its share. Its text is deleted then if the inbox is open, or else the next time you
-  open it; that is no secure erasure. At most 20 asked on one day and 40 waiting are kept for each
-  share. One beyond that, and anything that is no such question, is only counted. If somebody sends
-  far more than that, the share takes no new questions until it ends, and your inbox says so once.
+  open it; that is no secure erasure. At most 20 asked on one day (UTC) and 40 waiting are kept for
+  each share. For one beyond that, your inbox can tell the other person's once that it was not taken,
+  if it still knows the question, the question has not ended, and the same checks pass as before an
+  answer; anything that is no such question is only counted. If somebody sends far more than that, the share takes no
+  new questions until it ends, and your inbox says so once.
+- **Answering a question.** `open` shows places in the shared copy that have words in common with the
+  question. They are found by a search on your computer; no AI reads the files or the question. Pick
+  places by number, type other words to search again, write one line yourself, or say that nothing
+  here answers it, or that you send no answer. A quote is sent exactly as it is in the copy, with its
+  file, lines and date; a line of yours is marked as yours. You see all that would be sent first.
+  Return sends nothing, and the question goes on waiting.
+- **After your `y`** the answer is sent once. Before that, your inbox checks again that the copy is
+  the one you shared, that the share and the question haven't ended, and that the connection is with
+  the same person and device. If the relay can't be reached, it tries again while it is open, until
+  the question ends, with the same checks each time. If a check fails, the answer is not sent and is
+  deleted, and you are told. That is also so if the copy can't be read at that moment. If the
+  question or the share ends first, the same happens.
+- **"Sent" means that the relay has it,** and no more: not that it arrived at the other person's inbox,
+  and not that they read it. If the connection breaks just as it is sent, nobody may know whether
+  the relay has it. Your inbox looks for it there and never sends it a second time. If a look that
+  the relay answered after the question's end does not find it, your inbox tells you once that it
+  can't find out, and stops looking. When that is depends on the relay and on when your inbox is
+  open.
+- **If the shared copy was changed** on your computer, the share ends, and nothing is sent from it. If
+  it only can't be read when you open a question or pick a place, nothing is decided and the question
+  goes on waiting.
 - **If the record of shares can't be read,** the inbox does not open, and says why. The record is left
   as it was.
 - **Where it is kept.** The record of shares, links and invitations is in the inbox's encrypted
@@ -455,7 +479,16 @@ person who uses it. Questions that come through a share are kept, and can't be a
   a chat where you know them.
 - **The first question** goes along with the request, and can reach the other person's computer
   before the digits are compared: ask only what you could publish. It lasts 7 days, and the screen
-  names its last day. This version can't show its answer, or ask more questions.
+  names its last day. The answer appears in your inbox.
+- **More questions.** `ask payments-api` asks another one: at most 20 a day (UTC) for each project, and
+  40 open at once. The other person can read every question, and no answer comes without their yes;
+  they may not answer. If the relay can't be reached, your inbox sends the question when it can,
+  while it is open. "The relay has your question" says no more than that. It is sent once. If nobody can say whether it arrived, your inbox tells you so
+  and does not send it again.
+- **Answers** are shown with your question above them: a quote with its file, lines and the day the
+  copy was made, or a line that the person wrote themselves. A question ends after 7 days, and your
+  inbox deletes its text then, or the next time you open it. An answer that comes later is shown
+  once, marked as late.
 - **The project's name here** is one word. If the owner's name for it isn't, or you have a project of
   that name with them already, waiting or connected, you are asked for another. The line to send
   with the 4 digits has the owner's name for it.

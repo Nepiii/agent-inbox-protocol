@@ -17,6 +17,9 @@
 //! - [`snapshot`]: reading that copy, every byte checked against its manifest.
 //! - [`talk`]: the questions before a share, up to the yes.
 //! - [`using`]: the questions to the person who was sent a link, up to the yes.
+//! - [`asked`]: asking a project this inbox is connected to, and what comes of it.
+//! - [`opened`]: a question the owner opened, and what their yes becomes.
+//! - [`reply`]: the owner's answer to one question, up to the yes.
 //! - [`words`]: what the window says after each act.
 //! - [`search`]: plain words over the copy. No model, no network, no other program.
 //!
@@ -28,6 +31,7 @@ pub mod account;
 pub mod acts;
 pub mod answer;
 pub mod arrivals;
+pub mod asked;
 pub mod asking;
 pub mod attempt;
 pub mod choose;
@@ -40,7 +44,9 @@ pub mod invitations;
 pub mod joining;
 pub mod link;
 pub mod message;
+pub mod opened;
 pub mod record;
+pub mod reply;
 pub mod search;
 pub mod setup;
 pub mod snapshot;
@@ -54,3 +60,6 @@ pub use copy::{LeftOut, StageError, Staged};
 pub use link::{Link, NotALink};
 pub use search::{Index, Passage};
 pub use snapshot::{Snapshot, SnapshotError};
+
+#[cfg(test)]
+mod screens_tests;

@@ -22,15 +22,14 @@ pub fn joined(project: &str, name: &str, known: bool, asks: bool) -> String {
     } else {
         format!(" {name} is a new contact.")
     };
-    // The last sentence goes when questions through a share are built.
-    let yet = if asks {
-        "show answers or ask more questions"
+    let next = if asks {
+        format!("If {name} answers your question, it appears here. To ask something else:")
     } else {
-        "ask questions"
+        "To ask it something:".to_owned()
     };
     fit(&format!(
-        "You are connected to {project}: linked, not verified.{beside}\nThis version can't {yet} \
-         through a link yet."
+        "You are connected to {project}: linked, not verified.{beside}\n{next}\n  ask \
+         {project}"
     ))
 }
 

@@ -759,6 +759,15 @@ impl Shares {
         of.any(|(_, waiting)| waiting.confirm(answer))
     }
 
+    /// The owner was told that nobody will find out about this answer, also of a share that is
+    /// over or replaced.
+    pub fn answer_given_up(&mut self, share: &str, answer: &str) -> bool {
+        let here = self.shares.iter_mut().map(|s| (&s.id, &mut s.waiting));
+        let past = self.past.iter_mut().map(|p| (&p.id, &mut p.waiting));
+        let mut of = here.chain(past).filter(|(id, _)| *id == share);
+        of.any(|(_, waiting)| waiting.give_up(answer))
+    }
+
     fn end(&mut self, at: usize, why: End) {
         // Who stopped it knows; the other ends are told to the owner once.
         let told = why == End::Stopped;

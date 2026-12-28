@@ -49,6 +49,7 @@ pub fn done(done: &Done) -> String {
                      {whom}."
                 ),
             };
+            text.push_str(&cut_short(row));
             if !still.is_empty() {
                 text.push_str(&format!("\nYou still share it with {}.", still.join(", ")));
             }
@@ -133,7 +134,7 @@ pub fn done(done: &Done) -> String {
             inert_text(folder)
         ),
         // Asked and said in the window.
-        Done::Mine(_) => String::new(),
+        Done::Mine(_) | Done::Question(_) => String::new(),
         Done::WhichWay { rows, mine } => super::using::which(rows, mine),
         Done::Ready | Done::Told => String::new(),
         Done::Refused(why) => refused(why),
@@ -164,6 +165,42 @@ pub fn to_send(row: &Row, message: &str) -> String {
     )
 }
 
+/// A `stop` typed at another question that fits no share. `of`: a share there is. `searches`: a
+/// line is searched for at that question.
+pub fn fits_no_share(
+    project: &str,
+    whom: Option<&str>,
+    of: (&str, &str),
+    searches: bool,
+) -> String {
+    let with = whom.map_or(String::new(), |w| format!(" with {}", inert_text(w)));
+    let mut text = super::digits::fit(&format!(
+        "Nothing was stopped: you share no {}{with}.\nTo see what you share:  links\nTo stop \
+         one, type for example:\n  stop {} {}",
+        inert_text(project),
+        of.0,
+        of.1
+    ));
+    if searches {
+        text.push_str("\nTo search for the word \"stop\", put another word first:  server stop");
+    }
+    text
+}
+
+/// What ended with a share without a word of the owner. Starts a line, if there is anything.
+pub(super) fn cut_short(row: &Row) -> String {
+    let whom = &row.whom;
+    match row.cut {
+        0 => String::new(),
+        1 => format!(
+            "\n1 question that waited has ended with it. {whom} isn't told: tell them yourself."
+        ),
+        n => format!(
+            "\n{n} questions that waited have ended with it. {whom} isn't told: tell them yourself."
+        ),
+    }
+}
+
 fn state(row: &Row) -> String {
     match row.link {
         LinkState::Unused(until) => format!("link not used yet, until {}", day(until)),
@@ -173,7 +210,14 @@ fn state(row: &Row) -> String {
         ),
         LinkState::Claimed(None) => "someone used the link; the digits are not typed yet".into(),
         LinkState::Connecting => format!("connecting, waits for {}'s inbox", row.whom),
-        LinkState::Connected => format!("connected, until {}", day(row.until)),
+        LinkState::Connected => {
+            let waits = match row.waiting {
+                0 => String::new(),
+                1 => ", 1 question waits".to_owned(),
+                n => format!(", {n} questions wait"),
+            };
+            format!("connected, until {}{waits}", day(row.until))
+        }
         LinkState::None => format!("no working link, share ends {}", day(row.until)),
     }
 }
@@ -376,6 +420,8 @@ mod tests {
             ended: None,
             lost: None,
             link_id: None,
+            waiting: 0,
+            cut: 0,
         }
     }
 
@@ -433,6 +479,8 @@ mod tests {
             asks: false,
             question_until: None,
             until: None,
+            open: 0,
+            today: 0,
         };
         for (mine, stop) in [
             (vec![], "stop payments-api ana\n"),

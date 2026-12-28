@@ -118,6 +118,10 @@ pub struct Decided {
     payload: String,
     bound: Bound,
     delivery: Delivery,
+    /// The owner was told the last there is to say: that it was not sent, or that this stays
+    /// unknown. It is not looked for any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    given_up: bool,
 }
 
 /// An answer that may leave once everything about it is checked again.
@@ -147,6 +151,7 @@ impl Decided {
                 question,
                 answer: answer.object(),
             },
+            given_up: false,
         })
     }
 
@@ -207,7 +212,7 @@ impl Decided {
     /// What finds the message, while nobody knows whether it left.
     pub fn looked_for(&self) -> Option<&Handing> {
         match &self.delivery {
-            Delivery::Unknown { handing, .. } => Some(handing),
+            Delivery::Unknown { handing, .. } if !self.given_up => Some(handing),
             _ => None,
         }
     }
@@ -243,6 +248,18 @@ impl Decided {
             handing: handing.clone(),
         };
         true
+    }
+
+    /// It was not sent, and the owner does not know.
+    pub fn untold(&self) -> bool {
+        self.became() == Became::Withdrawn && !self.given_up
+    }
+
+    /// The owner was told that it was not sent, or that this stays unknown.
+    pub(super) fn give_up(&mut self) -> bool {
+        let may = self.looked_for().is_some() || self.untold();
+        self.given_up |= may;
+        may
     }
 
     /// It has not left and never will.

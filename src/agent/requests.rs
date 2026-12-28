@@ -11,6 +11,8 @@ use super::links::Members;
 use super::*;
 use crate::pairing::Linked;
 use crate::share::acts::{self, LinkNews};
+use crate::share::asked::{self, Tells};
+use crate::share::asking::Stands;
 use crate::share::attempt::{self, Attempt, Attempts, Heard, Line, Over, State as Asked, Unfit};
 use crate::share::connect::{Device, Envelope, Kind, Question};
 use crate::share::record::{same_project, Contact, How};
@@ -49,6 +51,7 @@ impl<T: Transport> Agent<T> {
             .await
             .map_err(crypto_err)?;
         *lock(&self.next_asked) = attempts.next_end();
+        self.asked_changed.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -197,7 +200,175 @@ impl<T: Transport> Agent<T> {
                 self.leave_link(&id).await?;
                 Ok(Done::Left(line))
             }
+            Act::Ask(act) => self.ask_project(act, now).await.map(Done::Ask),
         }
+    }
+
+    async fn ask_project(
+        &mut self,
+        act: asked::Act,
+        now: OffsetDateTime,
+    ) -> Result<asked::Done, AgentError> {
+        use asked::{Act, Done, Means};
+        match act {
+            Act::Begin {
+                word,
+                contact,
+                rest,
+            } => {
+                let mut lines = self.lines().await?;
+                lines.retain(|l| same_project(&l.project, &word));
+                let (mut lines, text) = match asked::means(contact.as_ref(), lines, &rest) {
+                    Means::Project(lines, text) => (lines, text),
+                    Means::Both(lines) => return Ok(Done::Both(lines)),
+                    Means::Nothing => return Ok(Done::Unknown(word)),
+                    Means::Person => {
+                        let id = contact.map(|c| c.pairing_id);
+                        return Ok(id.map_or(Done::Unknown(word), |id| Done::Person(id, rest)));
+                    }
+                };
+                if lines.len() > 1 {
+                    return Ok(Done::Which(lines));
+                }
+                let Some(line) = lines.pop() else {
+                    return Ok(Done::Unknown(word));
+                };
+                if !line.connected {
+                    return Ok(Done::Waits(line));
+                }
+                let attempts = self.attempts().await?;
+                let may = attempts.get(&line.id).map(|a| a.asking().may_ask(now));
+                Ok(match may {
+                    Some(Err(why)) => Done::Not {
+                        line,
+                        why,
+                        typed: !text.is_empty(),
+                    },
+                    _ => Done::Ask(line, text),
+                })
+            }
+            Act::Send { id, question } => {
+                let Some(line) = self.asked_line(&id).await? else {
+                    return Ok(Done::Gone);
+                };
+                let mut attempts = self.attempts().await?;
+                let Some(asking) = attempts.asking_of(&id) else {
+                    return Ok(Done::Waits(line));
+                };
+                if let Err(why) = asking.ask(&question, now) {
+                    let typed = true;
+                    return Ok(Done::Not { line, why, typed });
+                }
+                self.set_attempts(&attempts).await?;
+                let pass = self.send_for_shares().await;
+                // Said as the result of the yes, and not once more.
+                let this =
+                    |n: &LinkNews| matches!(n, LinkNews::Tells(t) if t.question == question.id());
+                self.link_news.retain(|n| !this(n));
+                let mut tells = self.tells_of(&id, question.id()).await?;
+                if let Some(tells) = &mut tells {
+                    tells.unreached = super::answers::is_unreached(&pass);
+                    tells.sending = tells.what == Stands::Ready && !tells.unreached;
+                    if tells.sending {
+                        self.tell_soon(super::answers::Due::Question {
+                            request: tells.id.clone(),
+                            id: tells.question.clone(),
+                        });
+                    }
+                }
+                Ok(tells.map_or(Done::Gone, |t| Done::Sent(Box::new(t))))
+            }
+            Act::Shown { id, question, what } => {
+                let mut attempts = self.attempts().await?;
+                if attempts.shown(&id, &question, what) {
+                    self.set_attempts(&attempts).await?;
+                }
+                Ok(Done::Told)
+            }
+        }
+    }
+
+    /// How this question stands, while something of it is here.
+    pub(super) async fn tells_of(
+        &self,
+        id: &str,
+        question: &str,
+    ) -> Result<Option<Tells>, AgentError> {
+        let all = self.all_tells().await?;
+        let of = |t: &Tells| t.id == id && t.question == question;
+        Ok(all.into_iter().find(of))
+    }
+
+    /// Every question of this inbox that has something to be said of.
+    async fn all_tells(&self) -> Result<Vec<Tells>, AgentError> {
+        let lines = self.lines().await?;
+        let mut all = Vec::new();
+        for asked in self.attempts().await?.all() {
+            let line = lines.iter().find(|l| l.id == asked.id());
+            let asking = asked.asking();
+            let base = |question: &str, what: Stands| Tells {
+                id: asked.id().to_owned(),
+                question: question.to_owned(),
+                what,
+                project: asked.project().to_owned(),
+                name: line.map_or_else(|| crate::cli::inert_text(asked.from()), |l| l.name.clone()),
+                text: None,
+                asked: None,
+                until: None,
+                says: None,
+                why: self.halted_for(asked.id(), true),
+                unreached: false,
+                sending: false,
+                now: self.just_came.iter().any(|id| id == question),
+            };
+            for (what, question) in asking.questions() {
+                all.push(Tells {
+                    text: Some(question.text().to_owned()),
+                    asked: Some(question.asked_at()),
+                    until: Some(question.until()),
+                    says: asking.answer(question.id()).map(|a| a.says().clone()),
+                    ..base(question.id(), what)
+                });
+            }
+            all.extend(asking.late().map(|answer| Tells {
+                says: Some(answer.says().clone()),
+                ..base(answer.question(), Stands::Late)
+            }));
+            // What ended with its connection is said with that.
+            if line.is_some_and(|l| l.connected) {
+                all.extend(asking.untold().map(|(id, how, until)| Tells {
+                    until: Some(until),
+                    asked: asking.asked_on(id),
+                    ..base(id, Stands::Over(how))
+                }));
+            }
+        }
+        Ok(all)
+    }
+
+    /// Tells the person each thing that came to an end, once in this window; it is forgotten
+    /// once it was shown. An answer that comes after a question's end was told is another thing.
+    pub(super) async fn tell_asked(&mut self) -> Result<(), AgentError> {
+        for tells in self.all_tells().await? {
+            let last = matches!(
+                tells.what,
+                Stands::Answered
+                    | Stands::Late
+                    | Stands::NotTaken
+                    | Stands::Withdrawn
+                    | Stands::Over(_)
+            );
+            let outcome = (
+                tells.id.clone(),
+                tells.question.clone(),
+                format!("{:?}", tells.what),
+            );
+            if last && self.told_asked.insert(outcome) {
+                self.link_news.push(LinkNews::Tells(Box::new(tells)));
+            }
+        }
+        self.just_came.clear();
+        Ok(())
     }
 
     /// What this link's owner is called here, as a contact or as who is waited for, and the

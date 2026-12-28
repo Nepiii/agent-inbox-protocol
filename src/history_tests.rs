@@ -679,7 +679,11 @@ async fn the_look_for_a_sent_message_ends_after_500_events() {
             });
             let id = format!("$n{at}");
             let is = |e: &Value| e["event_id"] == *id;
-            assert_eq!(has_own(&relay, OWN, ROOM, is).await, found, "{a_page} {at}");
+            assert_eq!(
+                has_own(&relay, OWN, ROOM, is).await,
+                Some(found),
+                "{a_page} {at}"
+            );
             assert!(relay.asked.lock().unwrap().len() <= 500usize.div_ceil(a_page));
         }
     }

@@ -522,8 +522,24 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
         project: project.into(),
         name: "ana".into(),
         known,
+        waits: None,
     };
-    assert_eq!(news[1..], [connected("payments-api", false)]);
+    // The question that went along is named with it.
+    let asked = |news: &LinkNews, of: &str| {
+        let LinkNews::Connected { waits, .. } = news else {
+            panic!("{news:?}")
+        };
+        let waits = waits.as_ref().unwrap();
+        assert_eq!((&*waits.project, &*waits.whom), (of, "ana"));
+        let mut news = news.clone();
+        if let LinkNews::Connected { waits, .. } = &mut news {
+            *waits = None;
+        }
+        news
+    };
+    assert_eq!(news.len(), 2);
+    let first_news = asked(&news[1], "payments-api");
+    assert_eq!(first_news, connected("payments-api", false));
 
     let other = share_named(&sam, "design-notes", "ana-m").await;
     let content = request(&other, who(&ana).await);
@@ -547,10 +563,10 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
     let second = join(&ana, &other, &got).await;
     look(&mut sam).await;
     assert_ne!(first, second);
-    assert_eq!(
-        Channel::link_news(&mut sam.agent),
-        [connected("design-notes", true)]
-    );
+    let news = Channel::link_news(&mut sam.agent);
+    assert_eq!(news.len(), 1);
+    let second_news = asked(&news[0], "design-notes");
+    assert_eq!(second_news, connected("design-notes", true));
     assert_eq!(sam.agent.pairing_room("pairing-0001"), Some(&*first));
     assert_eq!(sam.agent.pairing_room("pairing-0002"), Some(&*second));
 
@@ -567,6 +583,15 @@ async fn two_projects_are_one_contact_with_two_rooms_and_end_with_it() {
         assert_eq!(share.waiting().questions().filter(same).count(), 1);
         assert_eq!(share.waiting().unresolved(), 2);
     }
+    // Each is announced once, for its own project.
+    let news = Channel::link_news(&mut sam.agent);
+    let asked = news.iter().map(|n| match n {
+        LinkNews::Asked(waits) if waits.key.question == question.id() => &*waits.project,
+        _ => panic!("{n:?}"),
+    });
+    let mut asked: Vec<_> = asked.collect();
+    asked.sort();
+    assert_eq!(asked, ["design-notes", "payments-api"]);
 
     let both = vec!["payments-api".to_owned(), "design-notes".to_owned()];
     assert_eq!(Channel::peers(&sam.agent)[0].projects, Some(both));
@@ -640,7 +665,8 @@ async fn a_linked_room_carries_no_ordinary_question_and_no_ordinary_answer() {
             .is_err());
         assert_eq!(count(&sam, Method::Put, "/send/"), sent);
         let list = window(&sam, "links\ndigits payments-api\n", |_| {}).await;
-        assert!(!list.contains("\u{1d11e}") && !list.contains("question"));
+        // That one waits is said, and none of its words.
+        assert!(!list.contains("\u{1d11e}"), "{list}");
         sam = restart(sam).await;
     }
 }
