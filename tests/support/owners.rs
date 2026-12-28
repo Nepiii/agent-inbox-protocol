@@ -10,7 +10,7 @@ use std::{
 
 use crate::common::{
     example,
-    process::{wait_exit, Running},
+    process::{wait_exit, Ours, Running},
 };
 
 pub(crate) const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
@@ -68,12 +68,14 @@ impl Owner {
         args: &[&str],
         input: &str,
     ) -> (String, String) {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = Ours(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         // A command may end, or stop reading, before it has read all of this: the write
         // then fails with a broken pipe, which is not a failure of the test. Any other
         // write error is.
