@@ -96,6 +96,21 @@ for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {
 }
 const sitemap = fs.existsSync(path.join(dist, 'sitemap-0.xml')) ? fs.readFileSync(path.join(dist, 'sitemap-0.xml'), 'utf8') : '';
 if (/\/404\//.test(sitemap)) errors.push('sitemap lists the 404 page');
+// The page a shared link's message leads to, until 0.3 is released: no script, no input, nothing
+// loaded but the site's icon, left out of search, one link (home), and no install step.
+const joinPage = path.join(dist, 'join', 'index.html');
+if (!fs.existsSync(joinPage)) errors.push('the page /join/ is missing');
+else {
+  const src = fs.readFileSync(joinPage, 'utf8');
+  if (/<(script|form|input|textarea|button|iframe|img|object|embed|video|audio)\b|\son[a-z]+=|javascript:|@import|url\(/i.test(src)) fail(joinPage, 'has a script, an input or something it loads');
+  const links = [...src.matchAll(/<link\b[^>]*>/g)].map(m => m[0]).sort().join('\n');
+  if (links !== `<link rel="canonical" href="${origin}/join/">\n<link rel="icon" href="/favicon.svg" type="image/svg+xml">`) fail(joinPage, `loads or names something else: ${links}`);
+  if (!src.includes('<meta name="robots" content="noindex">')) fail(joinPage, 'is not marked noindex');
+  if (sitemap.includes('/join')) errors.push('sitemap lists /join/');
+  if ([...src.matchAll(/<a\b[^>]*>/g)].map(m => m[0]).join() !== '<a href="/">') fail(joinPage, 'needs one link, to the home page');
+  if (/curl|install-v|\.txt|https?:\/\/github/i.test(src)) fail(joinPage, 'gives an install step');
+  if (!src.includes('The current public release, v0.2.2, cannot use them.')) fail(joinPage, 'does not say that the released version cannot use a link');
+}
 for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blog/']) {
   if (!sitemap.includes(`${origin}${page}<`)) errors.push(`sitemap is missing ${page}`);
 }

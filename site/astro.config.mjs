@@ -37,7 +37,8 @@ export default defineConfig({
   image: { service: passthroughImageService() },
   integrations: [
     sitemap({
-      filter: page => !new URL(page).pathname.startsWith('/404'),
+      // /join/ is for a person who was sent a link: it asks search engines to leave it out.
+      filter: page => !['/404', '/join'].some(p => new URL(page).pathname.startsWith(p)),
     }),
   ],
 });
