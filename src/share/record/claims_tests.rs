@@ -650,6 +650,47 @@ fn a_copy_that_was_changed_connects_nobody() {
     assert_eq!(done, Entered::Moved(Look::Nothing));
 }
 
+/// The copy can't be read at that moment: nothing is decided by it, and later all goes on.
+#[test]
+fn a_copy_that_can_not_be_read_now_connects_nobody_and_ends_nothing() {
+    use crate::share::fs::tests::while_failing;
+    let p = Disk::new("claim-unread");
+    let mut shares = one(&p);
+    let (revision, link) = {
+        let share = &shares.all()[0];
+        (
+            share.revision().to_owned(),
+            share.link().unwrap().id().to_owned(),
+        )
+    };
+    let left = shares.guests_left(now()).0;
+    let relay = origin();
+    let before = shares.clone();
+    while_failing(libc::EMFILE, || {
+        let r = shares.open(&p.inbox(), "payments-api", "ana");
+        assert!(matches!(r, Err(Refused::Unread)));
+        let r = shares.ready(&p.inbox(), &revision, &link, false, now());
+        assert!(matches!(r, Err(Refused::Unread)));
+        let me = owner(&relay);
+        let r = shares.new_link_for(&p.inbox(), &[], &me, "payments-api", "ana", now());
+        assert!(matches!(r, Err(Refused::Unread)));
+    });
+    assert!(shares == before && shares.guests_left(now()).0 == left);
+    let r = shares.ready(&p.inbox(), &revision, &link, false, now());
+    assert!(r.is_ok());
+
+    claim(&mut shares, 0, &by("ana", "DEV1", 'a'), &[]);
+    let screen = shown(&mut shares, 0, &[], now());
+    let before = shares.clone();
+    let done = while_failing(libc::EIO, || {
+        shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now)
+    });
+    assert_eq!(done, Entered::Unread);
+    assert!(shares == before, "no try, and the claim waits");
+    let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
+    assert!(matches!(done, Entered::Matched { .. }));
+}
+
 /// A share whose digits matched, with a question that came along.
 fn matched(name: &str) -> (Disk, Shares) {
     let p = Disk::new(name);
@@ -986,6 +1027,77 @@ fn questions_wait_with_their_share_and_end_with_it() {
         assert_eq!(took, None, "{how}");
     }
     drop(p);
+}
+
+/// Shared again under the same name, at once or by a link for another name that turned out to be
+/// the same person: what may have been sent through the old share is known under its own ID, for
+/// as long as its question, and the new share has nothing of it.
+#[test]
+fn what_became_of_an_answer_outlives_a_new_share_of_that_name() {
+    use super::super::super::answer::Says;
+    use super::super::super::decided::{Became, Bound, Handing};
+    let (p, mut shares) = matched("reshared");
+    let old = shares.all()[0].clone();
+    let question = old.waiting().questions().next().unwrap();
+    let who = old.used_by().unwrap().who.clone();
+    let bound = Bound {
+        to: who.clone(),
+        room: "!synthetic:relay.example".into(),
+        revision: old.revision().into(),
+        copy: "0".repeat(64),
+    };
+    let text = "Partly, by hand.".into();
+    let waiting = shares.waiting_of(old.id()).unwrap();
+    let decided = waiting.decide(question.id(), Says::Line { text }, bound, now());
+    let answer = decided.unwrap();
+    let handing = Handing {
+        transaction: "synthetic".into(),
+        event: "1".repeat(64),
+    };
+    assert!(waiting.hand(&answer, handing, now()));
+    shares.stop("payments-api", "ana").unwrap();
+
+    let same_name = {
+        let mut shares = shares.clone();
+        share(&mut shares, &p, &p.staged(), "ana").unwrap();
+        shares
+    };
+    let alias = {
+        let mut shares = shares;
+        share(&mut shares, &p, &p.staged(), "annie").unwrap();
+        assert_eq!(shares.all().len(), 2);
+        let contacts = [contact("ana", "ana", How::Linked)];
+        let again = by("ana", "DEV1", 'c');
+        let e = request(&shares, 1, &again, false);
+        assert_eq!(shares.take(&e, &who, &contacts, now()), Taken::Claimed);
+        let screen = shown(&mut shares, 1, &contacts, now());
+        let done = shares.enter(&p.inbox(), &screen, &digits("0482"), &contacts, &now);
+        assert!(matches!(done, Entered::Matched { .. }), "{done:?}");
+        shares
+    };
+    for shares in [same_name, alias] {
+        let mut shares = restarted(&shares);
+        let new = shares.all()[0].clone();
+        assert!(shares.all().len() == 1 && new.whom() == "ana" && new.id() != old.id());
+        assert!(!new.waiting().knows_any());
+        let became = |shares: &Shares| {
+            let mut all = shares.questions();
+            let (_, project, whom, waiting) = all.find(|(id, ..)| *id == old.id())?;
+            assert_eq!((project, whom), ("payments-api", "ana"));
+            let became = waiting.decided().next()?.0.became();
+            Some(became)
+        };
+        assert_eq!(became(&shares), Some(Became::Unknown));
+        assert!(!stored(&shares).contains("refund") && !stored(&shares).contains("Partly"));
+        let before = shares.clone();
+        assert!(!shares.found(new.id(), &answer) && shares == before);
+        assert!(shares.found(old.id(), &answer) && !shares.found(old.id(), &answer));
+        assert_eq!(became(&restarted(&shares)), Some(Became::Confirmed));
+        let last = question.until() + Duration::days(30);
+        shares.end_questions(last - Duration::nanoseconds(1));
+        assert!(became(&shares).is_some());
+        assert!(shares.end_questions(last) && became(&shares).is_none());
+    }
 }
 
 /// Its own time ends a question, and not the share.

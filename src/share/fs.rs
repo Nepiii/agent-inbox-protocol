@@ -45,6 +45,10 @@ fn open_with(
     flags: libc::c_int,
     mode: libc::c_uint,
 ) -> io::Result<OwnedFd> {
+    #[cfg(test)]
+    if let Some(e) = tests::failing() {
+        return Err(e);
+    }
     let c = c_name(name)?;
     // SAFETY: `c` is NUL-terminated and `dir` is open while borrowed.
     let raw = unsafe {
@@ -109,6 +113,18 @@ pub(super) fn file_type(fd: &impl AsFd) -> io::Result<libc::mode_t> {
 
 /// What is at `name` in `dir`, without following a link or opening it.
 pub(super) fn type_at(dir: &impl AsFd, name: &OsStr) -> io::Result<libc::mode_t> {
+    Ok(stat_at(dir, name)?.st_mode & libc::S_IFMT)
+}
+
+/// Whether this belongs to this user, nobody else may do anything with it, and its owner may
+/// do what is in `need`.
+pub(super) fn only_ours(st: &libc::stat, need: libc::mode_t) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    st.st_uid == me && st.st_mode & 0o077 == 0 && st.st_mode & need == need
+}
+
+pub(super) fn stat_at(dir: &impl AsFd, name: &OsStr) -> io::Result<libc::stat> {
     let c = c_name(name)?;
     // SAFETY: an all-zero `stat` is a valid value to be overwritten by fstatat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -124,7 +140,7 @@ pub(super) fn type_at(dir: &impl AsFd, name: &OsStr) -> io::Result<libc::mode_t>
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(st.st_mode & libc::S_IFMT)
+    Ok(st)
 }
 
 fn clear_errno() {
@@ -180,4 +196,33 @@ pub(super) fn names_in(dir: &impl AsFd, most: usize) -> io::Result<Vec<OsString>
     result?;
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{cell::Cell, io};
+
+    thread_local! {
+        static FAILING: Cell<Option<i32>> = const { Cell::new(None) };
+        static NEXT: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// While `f` runs, opening anything by its name fails with this error on this thread.
+    pub(crate) fn while_failing<R>(errno: i32, f: impl FnOnce() -> R) -> R {
+        FAILING.set(Some(errno));
+        let r = f();
+        FAILING.set(None);
+        r
+    }
+
+    /// Only the next opening fails.
+    pub(crate) fn fail_next(errno: i32) {
+        NEXT.set(Some(errno));
+    }
+
+    pub(super) fn failing() -> Option<io::Error> {
+        NEXT.take()
+            .or(FAILING.get())
+            .map(io::Error::from_raw_os_error)
+    }
 }

@@ -177,6 +177,8 @@ pub enum Entered {
     Moved(Look),
     /// The copy was no longer the one the owner said yes to: the share has ended.
     Altered,
+    /// The copy could not be read now. Nobody is connected, no try was used, the claim waits.
+    Unread,
 }
 
 impl Contact {
@@ -430,9 +432,10 @@ impl Shares {
             self.unlink(at, Lost::Tries);
             return Entered::Last;
         }
-        if copy::open(inbox, &share.revision, &share.digest).is_err() {
-            self.end(at, End::Altered);
-            return Entered::Altered;
+        match self.verified(inbox, at) {
+            Ok(_) => {}
+            Err(Refused::Unread) => return Entered::Unread,
+            Err(_) => return Entered::Altered,
         }
         let now = clock();
         let look = self.look(&shown.share, contacts, now);
@@ -462,8 +465,7 @@ impl Shares {
         share.whom.clone_from(&shown.place.name);
         // An ended share of that project and person gives its place to this one.
         let (id, project) = (share.id.clone(), share.project.clone());
-        self.shares
-            .retain(|s| s.id == id || s.ended().is_none() || !s.is(&project, &shown.place.name));
+        self.replace(&project, &shown.place.name, Some(&id));
         Entered::Matched {
             by,
             place: shown.place.clone(),

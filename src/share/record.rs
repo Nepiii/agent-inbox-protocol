@@ -321,6 +321,9 @@ pub enum Refused {
     OtherCopy,
     #[error("the copy on the disk is not the one that was shown")]
     Altered,
+    /// Nothing ended for it.
+    #[error("the copy on the disk could not be read now")]
+    Unread,
     #[error("that person is connected to it already")]
     Connected,
     #[error("the contact is not the one the share was made for any more")]
@@ -380,6 +383,20 @@ pub struct Shares {
     /// block is added once more, and not kept themselves.
     given: Vec<Given>,
     shares: Vec<Share>,
+    /// What became of the questions of ended shares whose name another share has now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    past: Vec<Past>,
+}
+
+/// An ended share that gave its place to another of the same name: no text, and nothing that
+/// share could use. It is known by its own ID until its last question is forgotten.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Past {
+    id: String,
+    project: String,
+    whom: String,
+    waiting: Waiting,
 }
 
 impl Default for Shares {
@@ -390,6 +407,7 @@ impl Default for Shares {
             guests: Vec::new(),
             given: Vec::new(),
             shares: Vec::new(),
+            past: Vec::new(),
         }
     }
 }
@@ -518,11 +536,14 @@ impl Shares {
         if self.live(yes.project, yes.whom).is_some() {
             return Err(Refused::Already);
         }
-        copy::open(inbox, yes.revision, yes.digest).map_err(|_| Refused::Altered)?;
+        copy::open(inbox, yes.revision, yes.digest).map_err(|e| match e.unread() {
+            true => Refused::Unread,
+            false => Refused::Altered,
+        })?;
         let mut next = self.clone();
         next.from = Some(owner.from.to_owned());
         // An ended share of the same name gives its place to the new one.
-        next.shares.retain(|s| !s.is(yes.project, yes.whom));
+        next.replace(yes.project, yes.whom, None);
         if next.shares.len() >= MOST {
             return Err(Refused::TooMany);
         }
@@ -550,7 +571,8 @@ impl Shares {
     /// A new link for a share nobody is connected by yet: for the same person, the same copy
     /// and the same last day, whatever became of the link before, which is dead from then on.
     /// Everything the owner's yes was about is checked again. Uses one invitation, except for
-    /// a contact who is connected already. A copy that was changed ends the share.
+    /// a contact who is connected already. A copy that was changed ends the share; one that
+    /// can't be read now makes no link, and nothing ends.
     pub fn new_link_for(
         &mut self,
         inbox: &Path,
@@ -576,10 +598,7 @@ impl Shares {
                 return Err(Refused::Changed);
             }
         }
-        if copy::open(inbox, &share.revision, &share.digest).is_err() {
-            self.end(at, End::Altered);
-            return Err(Refused::Altered);
-        }
+        self.verified(inbox, at)?;
         let mut next = self.clone();
         let (reuse, until) = (next.shares[at].bound.is_some(), next.shares[at].until);
         let link = next.new_link(owner, project, reuse, until, now)?;
@@ -650,10 +669,11 @@ impl Shares {
             Some(_) => return Err(Refused::Over),
             None => {}
         }
-        if changed || copy::open(inbox, revision, &self.shares[at].digest).is_err() {
+        if changed {
             self.end(at, End::Altered);
             return Err(Refused::Altered);
         }
+        self.verified(inbox, at)?;
         let last = self.shares[at].link().filter(|l| l.id() == link);
         let lasts = |t: OffsetDateTime| t > now;
         if last.and_then(Link::until).is_some_and(lasts) && lasts(self.shares[at].until) {
@@ -684,6 +704,52 @@ impl Shares {
         Ok(())
     }
 
+    /// Takes the ended shares of this name away, but for `new`. What became of their questions
+    /// stays, under their own IDs.
+    fn replace(&mut self, project: &str, whom: &str, new: Option<&str>) {
+        let goes = |s: &Share| {
+            s.ended().is_some() && s.is(project, whom) && new.is_none_or(|new| s.id != new)
+        };
+        for share in self.shares.iter().filter(|s| goes(s)) {
+            if share.waiting.knows_any() {
+                self.past.push(Past {
+                    id: share.id.clone(),
+                    project: share.project.clone(),
+                    whom: share.whom.clone(),
+                    waiting: share.waiting.clone(),
+                });
+            }
+        }
+        self.shares.retain(|s| !goes(s));
+    }
+
+    /// Forgets what is over in replaced shares. Whether anything was.
+    fn tidy_past(&mut self, now: OffsetDateTime) -> bool {
+        let mut changed = false;
+        for past in &mut self.past {
+            changed |= past.waiting.tidy(now);
+        }
+        self.past.retain(|p| p.waiting.knows_any());
+        changed
+    }
+
+    /// The questions of each share that is or was here, by its ID, with its project and person.
+    pub fn questions(&self) -> impl Iterator<Item = (&str, &str, &str, &Waiting)> {
+        let now = self.shares.iter();
+        let now = now.map(|s| (&*s.id, &*s.project, &*s.whom, &s.waiting));
+        let past = self.past.iter();
+        now.chain(past.map(|p| (&*p.id, &*p.project, &*p.whom, &p.waiting)))
+    }
+
+    /// What may have been sent was found at the relay. `share`: the very one it was sent for,
+    /// also when it is over or replaced.
+    pub fn found(&mut self, share: &str, answer: &str) -> bool {
+        let here = self.shares.iter_mut().map(|s| (&s.id, &mut s.waiting));
+        let past = self.past.iter_mut().map(|p| (&p.id, &mut p.waiting));
+        let mut of = here.chain(past).filter(|(id, _)| *id == share);
+        of.any(|(_, waiting)| waiting.confirm(answer))
+    }
+
     fn end(&mut self, at: usize, why: End) {
         // Who stopped it knows; the other ends are told to the owner once.
         let told = why == End::Stopped;
@@ -702,7 +768,25 @@ impl Shares {
         for share in &mut self.shares {
             tidied |= share.waiting.tidy(now);
         }
+        tidied |= self.tidy_past(now);
         self.expire_links(now) || !over.is_empty() || tidied
+    }
+
+    /// What was asked through one share, to decide about it: `None` if nobody is connected to it
+    /// or it has ended.
+    pub fn waiting_of(&mut self, share: &str) -> Option<&mut Waiting> {
+        let live = |s: &&mut Share| s.id == share && s.used_by().is_some();
+        self.shares.iter_mut().find(live).map(|s| &mut s.waiting)
+    }
+
+    /// At an opening, before the relay is asked: an answer that was being handed over when the
+    /// inbox stopped may have left. Whether there was one.
+    pub fn reopened(&mut self) -> bool {
+        let mut changed = false;
+        for share in &mut self.shares {
+            changed |= share.waiting.reopened();
+        }
+        changed
     }
 
     /// Ends what somebody connected asked and whose time is over: single questions, and those of
@@ -716,6 +800,7 @@ impl Shares {
             }
             self.shares[at].waiting.tidy(now);
         }
+        self.tidy_past(now);
         *self != before
     }
 
@@ -764,12 +849,18 @@ impl Shares {
     }
 
     /// The copy of a live share, checked whole against the digest of the yes. One that does
-    /// not match ends the share here; the caller commits that and tells the owner.
+    /// not match ends the share here; the caller commits that and tells the owner. One that can't
+    /// be read now ends nothing.
     pub fn open(&mut self, inbox: &Path, project: &str, whom: &str) -> Result<Snapshot, Refused> {
         let at = self.live(project, whom).ok_or(Refused::NoShare)?;
+        self.verified(inbox, at)
+    }
+
+    fn verified(&mut self, inbox: &Path, at: usize) -> Result<Snapshot, Refused> {
         let share = &self.shares[at];
         match copy::open(inbox, &share.revision, &share.digest) {
             Ok(snapshot) => Ok(snapshot),
+            Err(e) if e.unread() => Err(Refused::Unread),
             Err(_) => {
                 self.end(at, End::Altered);
                 Err(Refused::Altered)

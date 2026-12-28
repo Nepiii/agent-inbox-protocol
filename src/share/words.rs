@@ -108,6 +108,19 @@ pub fn done(done: &Done) -> String {
             inert_text(name)
         ),
         Done::Altered { row, made } => altered(row, *made),
+        Done::Unread { row, made, guest } => {
+            let what = if *made {
+                "The message with its link is not shown. The share stays."
+            } else {
+                "No link was made. The share stays."
+            };
+            let again = if *guest {
+                "To try again (this uses one more invitation):"
+            } else {
+                "To try again:"
+            };
+            unread(row, what, again, "new link")
+        }
         Done::OtherDevice(row) => format!(
             "{}'s device or key is not the one you connected. No link was made.\n\
              Call {} on a number you already had. This version can't move a contact to\n\
@@ -168,7 +181,7 @@ fn state(row: &Row) -> String {
 /// A copy was changed. `made`: its link was made already.
 fn altered(row: &Row, made: bool) -> String {
     format!(
-        "The copy of {} for {} was changed on this computer after your yes.\n\
+        "The copy of {} for {} has changed.\n\
          That share has ended, and {}.\n\
          If you didn't change it, find out what did before you share it again:\n  \
          share {}",
@@ -181,6 +194,23 @@ fn altered(row: &Row, made: bool) -> String {
         },
         inert_text(&row.folder)
     )
+}
+
+/// The copy can't be read now, and nothing shows why. What did not happen for it, and the
+/// command that tries again.
+fn unread(row: &Row, what: &str, again: &str, command: &str) -> String {
+    let (project, whom) = (&row.project, &row.whom);
+    super::digits::fit(&format!(
+        "The copy of {project} for {whom} can't be verified now. {what}\n\
+         {again}\n  {command} {project} {whom}"
+    ))
+}
+
+/// The same after the digits, which are asked for until `ends`.
+pub fn unread_digits(row: &Row, ends: OffsetDateTime, now: OffsetDateTime) -> String {
+    let ends = crate::cli::local_soon(ends, now);
+    let what = format!("Nobody was connected, and this used no try. The digits work until {ends}.");
+    unread(row, &what, "To try again:", "digits")
 }
 
 /// The shares that ended without the owner, each on lines of its own.
@@ -302,6 +332,7 @@ fn refused(why: &Refused) -> String {
         Refused::OtherCopy | Refused::Altered => {
             "The copy changed after its list was shown. Share it again."
         }
+        Refused::Unread => "The copy can't be verified now. Share it again.",
         Refused::Connected => "That person is connected already, and needs no link.",
         // Said with the names, by the acts it can happen in.
         Refused::Changed => "The contact's device or key is not the one you connected.",
@@ -421,6 +452,38 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_can_not_be_read_says_what_did_not_happen() {
+        let row = row("ana", false);
+        let at = row.until;
+        let digits = unread_digits(&row, at, at - time::Duration::hours(1));
+        assert!(
+            digits.contains("this used no try. The digits work until"),
+            "{digits}"
+        );
+        assert!(
+            digits.ends_with("To try again:\n  digits payments-api ana"),
+            "{digits}"
+        );
+        for (guest, again) in [
+            (false, "To try again:"),
+            (true, "To try again (this uses one more invitation):"),
+        ] {
+            let row = row.clone();
+            let text = done(&Done::Unread {
+                row,
+                made: false,
+                guest,
+            });
+            assert!(text.contains("No link was made."), "{text}");
+            let end = format!("\n{again}\n  new link payments-api ana");
+            assert!(text.ends_with(&end), "{text}");
+            for text in [&text, &digits] {
+                assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn a_share_that_takes_nothing_new_says_what_to_do() {
         let text = closed(&row("ana", true));
         assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
@@ -460,7 +523,7 @@ mod tests {
             (list(vec![], vec![], 0), "You share nothing now."),
             (
                 list(live.clone(), vec![over], 3),
-                "The copy of payments-api for cy was changed",
+                "The copy of payments-api for cy has changed",
             ),
             (
                 list(live.clone(), vec![], 3),

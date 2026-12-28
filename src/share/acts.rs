@@ -248,6 +248,13 @@ pub enum Done {
         row: Row,
         made: bool,
     },
+    /// The copy could not be read now, so there is no link, or with `made` no message to show
+    /// for the link there is. Nothing ended. `guest`: a new link takes an invitation.
+    Unread {
+        row: Row,
+        made: bool,
+        guest: bool,
+    },
     /// The end on the screen had passed by the yes: nothing was shared.
     Passed {
         folder: String,
@@ -271,6 +278,16 @@ pub enum Done {
 pub struct Asked {
     pub row: Row,
     pub has: Vec<String>,
+}
+
+/// Whether another link for this share takes an invitation: not for a contact who is connected.
+fn takes_invitation(shares: &Shares, row: &Row) -> bool {
+    let this = |s: &&Share| s.revision() == row.revision;
+    shares
+        .all()
+        .iter()
+        .find(this)
+        .is_some_and(|s| s.bound().is_none())
 }
 
 /// The projects this contact is connected to by a link.
@@ -384,6 +401,14 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             if matches!(made, Err(Refused::Altered)) {
                 return Done::Altered { row, made: false };
             }
+            if matches!(made, Err(Refused::Unread)) {
+                let guest = takes_invitation(shares, &row);
+                return Done::Unread {
+                    row,
+                    made: false,
+                    guest,
+                };
+            }
             if matches!(made, Err(Refused::Changed)) {
                 return Done::OtherDevice(row);
             }
@@ -418,6 +443,14 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             ) {
                 (Ok(()), _) => Done::Ready,
                 (Err(Refused::Altered), Some(row)) => Done::Altered { row, made: true },
+                (Err(Refused::Unread), Some(row)) => {
+                    let guest = takes_invitation(shares, &row);
+                    Done::Unread {
+                        row,
+                        made: true,
+                        guest,
+                    }
+                }
                 (Err(why), _) => Done::Refused(why),
             }
         }

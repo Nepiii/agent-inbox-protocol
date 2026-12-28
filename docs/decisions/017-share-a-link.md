@@ -88,6 +88,9 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
 - **A hard link is copied like any other file.** The link count can say that a file has another name, not where. When the count of the open source file was above 1, before or after it was read, the
   inbox names that file before the yes, says that it does not know where the other names are, and offers to choose again. It looks for no other name. Some file systems report one name
   even where there are more, so silence proves nothing: the docs say so, and no screen gives an all-clear.
+- **A copy that changed, and one that can't be read now, are two things.** It has changed if its manifest or a file has another digest, size or kind, if one is missing, or if anything in it belongs to another
+  user, is open to others or no longer readable by its mode: the share ends. An error that shows none of that (too many open files, an error of the disk, access refused while the modes are as the inbox set
+  them) proves nothing: no link is made, nothing is shown or sent, nobody is connected, no try is used, and the share stays as it is.
 - **The device test** runs the same check on a device of the system's own (`/dev/null`): it is opened to see what it is, not read, and listed as left out.
 
 ### The message and the welcome page
@@ -231,7 +234,16 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
   that holds whatever is claimed. Ana's inbox keeps both numbers too and does not send what would pass them. One that arrives beyond
   them is dropped with one fixed refusal, and Sam sees a count.
 - **A question that ended before Sam saw it is shown to Sam as a count**, and never its text. Ana's inbox says from its own clock that it ended.
-- **Ana's inbox keeps her own question**, sealed, until its answer has been shown to her there or it has ended.
+- **Ana's inbox keeps her own question**, sealed, until its answer has been shown to her there or it has ended. At its end its text goes, at that moment while the inbox is open, whatever the relay does, and at
+  the next start before the relay is asked; also when it was approved and never left. Her question is saved before it is sent and handed over at most once, as an answer is; one that may have been sent is
+  looked for, and an answer to it is taken.
+- **What is known of it does not become less by the end,** nor by a stop or a restart: not sent, taken back, not taken by Sam's inbox, sent, or may have been sent. That stays for 30 days after the end, without a text.
+- **An answer that arrives after the end** is taken once, if that question was handed over, the share still stands and the 30 days are not over. It is shown once, as one that came late: the inbox does not know
+  when it was sent, and says nothing about it. It opens nothing again, and nothing is sent for it.
+- **An answer that is here when the share is stopped** can still be shown to Ana, for that very share, and to no agent. Its texts go when it was shown, and at the latest 30 days after its question's end.
+  No other answer is taken after the stop.
+- **Her own limits:** 20 for each day (UTC) by the question's own time, as Sam's inbox counts, also if the yes came after midnight; and 40 open. One that may have been sent is open until its end.
+- **If her record of these can't be read at a start,** her inbox does not open, as with the record of shares.
 - **No receipt when Sam's inbox takes a question in.** Ana's side knows: with the relay; answered; nothing shared answers it; no answer; ended. After the end it says "No answer
   arrived before" and the time: not that nobody answered, and not that the question never arrived.
 
@@ -253,6 +265,11 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
 - **Two ways of "no"**, each a fixed message that Ana's agent can tell from the other, and each with Sam's yes: *nothing in what was shared answers this*, and *no answer*,
   without a reason. The first is Sam's judgement: the program never sends or suggests it because a search found nothing.
 - "Rechecked at release" (layer 4) holds as written.
+- **The answer is one fixed object,** `aip1/answer`: canonical JSON (RFC 8785) with exactly `id` (its own, 32 lower-case hex digits), `question` (the question's ID), `says` and `v` (the number 1), at most 40,000 bytes.
+  `says` has a `kind` and only that kind's members: `quote` with `copied` (when the copy was made, UTC, whole seconds) and `passages` (each `path`, `first`, `last` and `text`, with as many lines in the text as
+  the two numbers say); `line` with `text`; `nothing-shared` and `no-answer` with nothing. Another member, a second kind, a size over a limit or other bytes than the canonical ones: the receiver takes none of it.
+- **A question beyond the 20 or the 40** gets `aip1/not-taken` with exactly `question` and `v`: no reason. Once for each ID that is kept as over a limit, under the same checks as an answer. None for a question
+  that is malformed, ended, repeated or not kept.
 
 ### Waiting questions are kept
 
@@ -275,7 +292,7 @@ replay mark is written first, and in another file than the encrypted store. For 
   messages of a session in the order in which they were sent. A relay that gives a later one first makes the inbox drop the earlier one, which counts as a message that never arrived: Ana's
   screen then says that no answer arrived before the end. A failed write never causes that, as nothing after it is taken in.
 - **If the record can't be read at a start,** the inbox does not open: neither the marks nor the ends can be made good then. It says so, asks the relay nothing and leaves the record as it was.
-- **Test records from before this path** are not taken over if they hold a used link with its first question: that form is not read any more, so such an inbox does not open with this version, and the record
+- **Test records from before this path** are not taken over if they hold a used link: its record has a member for the first question, also when none came, and that form is not read any more, so such an inbox does not open with this version, and the record
   is left as it was. Tests start with new inboxes. No released version has shares.
 - **When a share can keep no more IDs** (2,000), the first question without a place closes it for new ones until its end, also when old IDs are forgotten later: it could not be told from a repeat then. What
   waits already stays. The owner is told once.
@@ -292,16 +309,16 @@ does not, her screen says not connected yet, and then that the link has ended. B
 
 | Record | States |
 |---|---|
-| decision | waiting; decided (the kind, the exact payload and its digest, the recipient's account and device, a send ID); ended without a decision |
+| decision | waiting; decided (the kind, the exact payload and its digest, the copy's ID and digest, the recipient's account and device, the room, a send ID); ended without a decision |
 | delivery, once decided | ready (never handed over); handed (written and flushed before the send call); confirmed (the relay's success for this send ID); unknown (handed, no confirmation); withdrawn (proven never handed, and no longer allowed) |
 
 - **After a crash or a restart, every `handed` record without a confirmation becomes `unknown` first**, before anything is sent.
 - **A yes is not lost by a restart.** This replaces two rules of the "sent" record below, which were made for sending without asking: there, a restart withdraws what was prepared, and a retry needs that
   mode to be on. Here a record that is `ready` stays ready after a restart, and no mode is involved.
-- **Before every send, first or repeated, "Rechecked at release" is run in full**, for this payload and this recipient. If it fails, `ready` becomes `withdrawn`; `unknown` stays unknown and is not sent again.
-- **Unknown: look first.** The inbox looks for its own message with that send ID. Found: `confirmed`. Not found: it may be sent again only with the same payload, recipient, device, send ID and
-  transaction ID, at most until the question's end and never later than 24 hours after the decision, and only on a relay where a repeat was shown to make no second message, across a restart of
-  the program too. Elsewhere it stays `unknown`.
+- **Before every send, "Rechecked at release" is run in full**, for this payload and this recipient. If it fails, `ready` becomes `withdrawn`; `unknown` stays unknown and is not sent again.
+- **Unknown: look only.** In the first 0.3 nothing is sent a second time: neither a relay's word on its own version nor a receiver that drops repeats proves that one message is at the relay. The inbox reads a bounded part of the
+  room's past and looks for its own message: in the room it was for, from its own account, with exactly the encrypted content whose digest was written down before the hand-over. Found: `confirmed`, which means that
+  the relay has it, and no more. Not found, or no clear answer: it stays `unknown`. Sending again needs evidence of its own and another review.
 - **Unknown is never shown as sent or as not sent**, also after `stop` or the end: "may have been sent".
 - **What is deleted, and when:**
 
@@ -309,9 +326,13 @@ does not, her screen says not connected yet, and then that the link has ended. B
 |---|---|---|
 | ended without a decision, or the link stopped before one | at that moment | that one ended, and when |
 | confirmed; withdrawn | at that moment | kind, file and lines, time, what became of it |
-| unknown | the question at its end; the payload when it is confirmed or can no longer be sent again | the same, as "may have been sent" |
+| unknown | the answer when it is handed over, as it is never sent again; the question at its end | the same, as "may have been sent", with what finds the message |
 
-- **Everything unresolved counts against the 40:** waiting, ready, handed, and unknown while it can still be sent again.
+- **Everything unresolved counts against the 40:** waiting, ready and handed. Unknown does not: it is never sent again.
+- **The payload's digest stays when its text goes**, with the copy's ID and digest. A saved answer with another digest is never sent.
+- **This record belongs to the share it was made in.** If that share ended and the project is shared with the same person again, also by a link for another name, what became of the old answers stays under the old
+  share's own ID for its 30 days, and the new share has nothing of it.
+- **A refusal that was not said** before its question or its share ended is never said.
 - What ended while the inbox was closed is deleted and counted at the next start, before the relay is asked anything.
 
 ### With the window closed
@@ -388,8 +409,10 @@ the pull request that depends on it.
 - **The match:** stopped before and after the transaction: never a contact without its question, never the question twice.
 - **Taking in:** with the real encryption library, several messages in one sync answer, stopped before the first save and after every step, and each write made to fail: every question kept once and counted once, its mark repaired
   from the record; none skipped by a higher index; a repeat of an answered, ended or deleted question brings nothing back. For an envelope: repeated by Ana and then kept once; Ana not back before the end: pending, then ended.
-- **Every kind of answer, both "no" included:** stopped before and after `handed`, during and after the send; the repeat is the same bytes and the same transaction; the relay holds one message; a relay not shown to do
-  that: no repeat; `unknown` through `stop`, the end and a restart; each text gone when the table says.
+- **Every kind of answer, both "no" included:** stopped before and after `handed`, during and after the send: the relay holds one message at most, and none is offered a second time; one that may have been sent
+  is looked for, and found or not found; `unknown` through `stop`, the end, a restart and a new share of the same name; each text gone when the table says.
+- **Ana's questions:** each outcome through the end, a stop and a restart, without a text; the end while the relay gives no answer; a late answer once, and none for what never left; a question shown before midnight and
+  approved after it; the same question twice.
 - **Kept questions:** the window closed, the program killed and the computer restarted with a question waiting, approved, and handed over: none lost, none
   sent twice, none sent without its yes; the store cannot be written: the relay still has it.
 - **Time:** three days of 20 questions arriving at once: all taken up to 40 waiting; a day in the future, a day 8 days back; an end passed while closed:

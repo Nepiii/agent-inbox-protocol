@@ -7715,13 +7715,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.share_next(next);
             }
             (Some(Sharing::Commit { revision, digest }), Done::Link { row, link, .. }) => {
-                let opened = self.share_from.as_ref().and_then(|(inbox, _)| {
-                    crate::share::copy::open(inbox, &revision, &digest).ok()
-                });
-                let Some(snapshot) = opened else {
-                    let next = self.may_show(Message::of(row, link), true);
-                    self.pending.push_back(next);
-                    return;
+                let opened = self
+                    .share_from
+                    .as_ref()
+                    .map(|(inbox, _)| crate::share::copy::open(inbox, &revision, &digest));
+                let snapshot = match opened {
+                    Some(Ok(snapshot)) => snapshot,
+                    // If it can't be read now, that is found again, or there is no example.
+                    other => {
+                        let changed = !matches!(other, Some(Err(e)) if e.unread());
+                        let next = self.may_show(Message::of(row, link), changed);
+                        self.pending.push_back(next);
+                        return;
+                    }
                 };
                 self.say(format!(
                     "Your yes is saved. The link for {} is ready.",
@@ -7862,6 +7868,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Entered::Last => self.link_over(&asked.row, digits::last(about(&asked.row))),
             Entered::Gone => self.link_over(&asked.row, digits::gone(about(&asked.row))),
             Entered::Moved(look) => self.digits_screen(asked, look, true),
+            Entered::Unread => {
+                let now = OffsetDateTime::now_utc();
+                let text = crate::share::words::unread_digits(&asked.row, shown.ends, now);
+                self.say(text);
+            }
             Entered::Altered => {
                 let ended = vec![crate::share::record::Seen::End(
                     asked.row.revision.clone(),
@@ -14966,7 +14977,7 @@ mod tests {
                 }
             });
             let text = text.await;
-            let warning = "was changed on this computer after your yes.";
+            let warning = "for ana has changed.";
             assert_eq!(text.matches(warning).count(), 1, "{text}");
             assert_eq!(text.matches("has ended").count(), 1, "{text}");
             assert_eq!(text.matches("AIP1-LINK-").count(), usize::from(!made));
@@ -14975,6 +14986,48 @@ mod tests {
             assert_eq!(shares.untold().count(), 0);
             // The new link that was refused used no invitation.
             assert_eq!(shares.guests_left(OffsetDateTime::now_utc()).0, 1);
+        }
+    }
+
+    /// The copy can't be read at that moment: no link and no message is shown, nothing ends, and
+    /// the same command works later.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_copy_that_can_not_be_read_now_ends_no_share() {
+        use crate::share::{acts::Act, fs::tests::fail_next};
+        for (name, typed, made) in [
+            (
+                "unread-late",
+                "share FOLDER\n1\nana\nsam\ny\n\nnew link payments-api\n",
+                true,
+            ),
+            (
+                "unread-new",
+                "share FOLDER\n1\nana\nsam\ny\n\nnew link payments-api\nnew link payments-api\n",
+                false,
+            ),
+        ] {
+            let mut shares = shares_with_guests(2);
+            let mut once = false;
+            let text = share_session_with(name, typed, &mut shares, |act, _, _| {
+                let now = match act {
+                    Act::Ready { .. } => made,
+                    Act::NewLink { .. } => !made,
+                    _ => false,
+                };
+                if now && !std::mem::replace(&mut once, true) {
+                    fail_next(libc::EMFILE);
+                }
+            });
+            let text = text.await;
+            let said = "The copy of payments-api for ana can't be verified now.";
+            assert_eq!(text.matches(said).count(), 1, "{text}");
+            assert!(text.contains("  new link payments-api ana"), "{text}");
+            assert!(!text.contains("has ended") && !text.contains("has changed"));
+            let links = if made { 1 } else { 2 };
+            assert_eq!(text.matches("AIP1-LINK-").count(), links, "{text}");
+            assert_eq!(shares.all()[0].ended(), None);
+            assert_eq!(shares.guests_left(OffsetDateTime::now_utc()).0, 0);
         }
     }
 

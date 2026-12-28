@@ -392,6 +392,182 @@ async fn a_request_and_the_way_in_wait_until_something_may_leave() {
     assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
 }
 
+/// Both inboxes stop right after they wrote that something is being handed over: Sam's answer,
+/// and a second question of Ana's. Opened again, neither knows, and neither may be sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_being_handed_over_at_a_stop_may_have_been_sent() {
+    use agent_inbox::share::{
+        answer::Says,
+        asking::Stands,
+        decided::{Became, Bound, Handing},
+    };
+    let (mut sam, mut ana, id) = matched("handed").await;
+    look(&mut ana).await;
+    look(&mut sam).await;
+    let now = OffsetDateTime::now_utc();
+    let handing = || Handing {
+        transaction: "synthetic".into(),
+        event: "0".repeat(64),
+    };
+
+    let mut shares = sam.agent.shares().await.unwrap();
+    let share = shares.all()[0].clone();
+    let question = share.waiting().questions().next().unwrap();
+    let bound = Bound {
+        to: share.used_by().unwrap().who.clone(),
+        room: "!synthetic:relay.test".into(),
+        revision: share.revision().into(),
+        copy: "0".repeat(64),
+    };
+    let waiting = shares.waiting_of(share.id()).unwrap();
+    let answer = waiting.decide(question.id(), Says::NoAnswer {}, bound, now);
+    assert!(waiting.hand(&answer.unwrap(), handing(), now));
+    let bytes = serde_json::to_vec(&shares).unwrap();
+    sam.agent.set_shares_bytes(&bytes).await;
+
+    let mut attempts = ana.agent.attempts().await.unwrap();
+    let asking = attempts.asking_of(&id).unwrap();
+    let second = Question::ask("Synthetic second?", now).unwrap();
+    asking.ask(&second, now).unwrap();
+    assert!(asking.hand(second.id(), handing(), now));
+    ana.agent.set_attempts_bytes(&attempts.bytes()).await;
+
+    let (sam, ana) = tokio::join!(restart(sam), restart(ana));
+    let mut shares = sam.agent.shares().await.unwrap();
+    let waiting = shares.waiting_of(share.id()).unwrap();
+    assert_eq!(
+        waiting.decided().next().unwrap().0.became(),
+        Became::Unknown
+    );
+    assert_eq!(waiting.ready(now).count(), 0);
+    let attempts = ana.agent.attempts().await.unwrap();
+    let asked = attempts.get(&id).unwrap().asking().questions();
+    let stands: Vec<_> = asked.map(|(stands, _)| stands).collect();
+    assert_eq!(stands, [Stands::Sent, Stands::Unknown]);
+}
+
+/// The end of a question here, with a relay that gives no answer: while the inbox is open, and at
+/// an opening. Its text goes; that it may have been sent stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_ends_here_whatever_the_relay_does() {
+    use agent_inbox::{
+        owner::Channel,
+        share::asking::{How, Stands},
+    };
+    let (mut sam, mut ana, id) = matched("ends-here").await;
+    look(&mut ana).await;
+    look(&mut sam).await;
+    let attempts = ana.agent.attempts().await.unwrap();
+    let asking = attempts.get(&id).unwrap().asking();
+    let (stands, first) = asking.questions().next().unwrap();
+    assert_eq!(stands, Stands::Sent);
+    let calls = ana.tap.calls().len();
+    let end = first.until();
+    assert_eq!(ana.agent.next_end(), Some(end));
+    ana.agent.end_due(end - Duration::nanoseconds(1)).await;
+    let kept = ana.agent.attempts().await.unwrap();
+    assert!(kept == attempts);
+    ana.agent.end_due(end).await;
+    let kept = ana.agent.attempts().await.unwrap();
+    let asking = kept.get(&id).unwrap().asking();
+    assert_eq!(asking.questions().count(), 0);
+    assert_eq!(asking.untold().next(), Some((first.id(), How::Sent, end)));
+    assert!(ana.agent.next_end().is_none() && ana.tap.calls().len() == calls);
+
+    // One that was asked eight days ago, found at an opening.
+    let old = OffsetDateTime::now_utc() - Duration::days(8);
+    let mut attempts = attempts;
+    let second = Question::ask("Synthetic second?", old).unwrap();
+    let asking = attempts.asking_of(&id).unwrap();
+    asking.ask(&second, old).unwrap();
+    ana.agent.set_attempts_bytes(&attempts.bytes()).await;
+    let ana = restart(ana).await;
+    let kept = ana.agent.attempts().await.unwrap();
+    let ended = kept.get(&id).unwrap().asking().untold().next();
+    assert_eq!(ended, Some((second.id(), How::NotSent, second.until())));
+    assert!(!String::from_utf8(kept.bytes())
+        .unwrap()
+        .contains("Synthetic second"));
+}
+
+/// Both records of one inbox are due and one can't be read: the other is done at once, and this
+/// one a minute later, whatever is saved of the other in between, and with no relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_record_is_tidied_at_its_own_time() {
+    use agent_inbox::share::record::Shares;
+    let (mut sam, mut ana, id) = matched("two-ends").await;
+    look(&mut ana).await;
+    look(&mut sam).await;
+    let asked = ana.agent.attempts().await.unwrap();
+    let end = asked.get(&id).unwrap().asking().first_until().unwrap();
+    let minute = end + Duration::minutes(1);
+    let before = minute - Duration::nanoseconds(1);
+    let has = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap().contains("refund");
+    // The same inbox shares something too, with a question that ends at the same moment.
+    let shares = sam.agent.shares().await.unwrap();
+    ana.agent.set_shares(&shares).await.unwrap();
+    assert!(has(asked.bytes()) && has(shares.bytes()));
+
+    ana.agent.set_attempts_bytes(b"{}").await;
+    ana.agent.end_due(end).await;
+    assert!(!has(ana.agent.shares().await.unwrap().bytes()));
+    ana.agent.set_shares(&Shares::default()).await.unwrap();
+    assert_eq!(ana.agent.next_end(), Some(minute));
+    ana.agent.set_attempts_bytes(&asked.bytes()).await;
+    ana.agent.end_due(before).await;
+    assert!(has(ana.agent.attempts().await.unwrap().bytes()));
+    ana.agent.end_due(minute).await;
+    assert!(!has(ana.agent.attempts().await.unwrap().bytes()));
+    assert_eq!(ana.agent.next_end(), None);
+
+    // The other way round.
+    ana.agent.set_attempts_bytes(&asked.bytes()).await;
+    ana.agent.set_shares(&shares).await.unwrap();
+    let mut ana = restart(ana).await;
+    let calls = ana.tap.calls().len();
+    ana.agent.set_shares_bytes(b"{}").await;
+    ana.agent.end_due(end).await;
+    assert!(!has(ana.agent.attempts().await.unwrap().bytes()));
+    ana.agent.set_shares_bytes(&shares.bytes()).await;
+    let leave = Act::Mine(attempt::Act::Leave(id.clone()));
+    assert!(matches!(act(&mut ana, leave).await, Done::Mine(_)));
+    assert_eq!(ana.agent.next_end(), Some(minute));
+    ana.agent.end_due(before).await;
+    assert!(has(ana.agent.shares().await.unwrap().bytes()));
+    ana.agent.end_due(minute).await;
+    assert!(!has(ana.agent.shares().await.unwrap().bytes()));
+    assert_eq!(ana.tap.calls().len(), calls);
+}
+
+/// The record of requests says what may have been sent. If it can't be read, the inbox does not
+/// open, asks the relay nothing, and leaves it as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbox_whose_requests_can_not_be_read_does_not_open() {
+    let ana = party("requests", "ana").await;
+    let bytes = br#"{"v":2,"attempts":[]}"#;
+    ana.agent.set_attempts_bytes(bytes).await;
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = ana;
+    drop(agent);
+    let asked = tap.calls().len();
+    for _ in 0..2 {
+        let (user, device) = (&account.user_id, &account.device_id);
+        let words = passphrase();
+        let opened = agent_inbox::Agent::open(tap.clone(), user, device, &dir, &words, None);
+        let Err(why) = opened.await else {
+            panic!("opened")
+        };
+        let why = why.to_string();
+        let end = "The inbox did not open. The record of those links was left as it was.";
+        assert!(why.contains("links you used") && why.contains(end), "{why}");
+    }
+    assert_eq!(tap.calls().len(), asked, "the relay was asked");
+}
+
 /// Whatever fails on the way into the room, also with a restart: she says connected only at
 /// its end, once, with one pairing, and Sam then too.
 #[tokio::test(flavor = "multi_thread")]
