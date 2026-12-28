@@ -20,5 +20,3 @@ def end_with(parent, end=lambda: os._exit(1)):
     # Off before Python shuts down: with its handler gone, the signal would end the helper.
     atexit.register(signal.setitimer, signal.ITIMER_REAL, 0)
     look()
-
-
