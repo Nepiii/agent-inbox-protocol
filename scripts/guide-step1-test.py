@@ -66,7 +66,15 @@ LABELS = {"Mac": "on a Mac with Apple silicon", "Linux": "on Linux (x86_64 or 64
 def versions():
     """Each version's section of the install page, by its tag."""
     parts = re.split(r"(?m)^## ", INSTALL)[1:]
-    return {m.group(1): part for part in parts if (m := re.match(r"(v\d+\.\d+\.\d+): install in one line\n", part))}
+    return {m.group(1): part for part in parts if (m := re.match(r"(v\d+\.\d+\.\d+): install in one line\n", part))
+            and f"Do not install {m.group(1)}." not in part}
+
+
+def retired():
+    """The sections kept for their address only: nothing in them can be run."""
+    parts = re.split(r"(?m)^## ", INSTALL)[1:]
+    return {m.group(1): part for part in parts if (m := re.match(r"(v\d+\.\d+\.\d+): install in one line\n", part))
+            and f"Do not install {m.group(1)}." in part}
 
 
 def served(tag):
@@ -145,6 +153,11 @@ class Step1(unittest.TestCase):
     def test_each_version_has_the_composers_lines_for_the_installer_served(self):
         self.assertIn(CURRENT, versions())
         files, lined = {f.name for f in (ROOT / "site/public").glob("install-*")}, {f"install-{tag}.txt" for tag in versions()}
+        self.assertNotIn(CURRENT, retired())
+        for tag, part in retired().items():
+            self.assertNotRegex(part, r"```|curl|[0-9a-f]{64}", tag)
+            self.assertIn("(#how-to-upgrade-from-01x)", part)
+            self.assertFalse(served(tag).exists(), tag)
         self.assertEqual(lined - files, set(), "an install line whose installer is not served")
         # A release's installer is served and checked first, and gets its lines after that
         # (docs/release-procedure.md): one may wait for them, newer than the current release.
@@ -203,9 +216,12 @@ class Step1(unittest.TestCase):
         def code(text, start, end):
             part = text[text.index(start):]
             return re.findall(r"(?ms)^   ```\n(.*?)^   ```$", part[:part.index(end)])
-        own = code(INSTALL, "## How to upgrade from 0.1.x", "There is nothing to convert.")
-        self.assertEqual(own, code(notes, "**How to upgrade**", "There is nothing to convert."))
+        own = code(INSTALL, "## How to upgrade from 0.1.x", "## 1. Download")
+        self.assertEqual(own, code(notes, "**How to upgrade**", "**What we checked**"))
         self.assertTrue(own)
+        said = notes[notes.index("**How to upgrade**"):notes.index("**What we checked**")].split("\n", 1)[1].strip()
+        self.assertIn("**After opening your inbox**", said)
+        self.assertEqual(INSTALL.count(said), 1, "the upgrade steps are not the notes', word for word")
 
     def test_the_stops_named_are_printed_and_the_serious_ones_stay_private(self):
         program = (ROOT / "src/selfinstall.rs").read_text()
