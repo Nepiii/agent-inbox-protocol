@@ -19,7 +19,7 @@ use std::{
 
 use common::{
     example,
-    process::{wait_exit, DevRelay, Running},
+    process::{spawn, wait_exit, without_terminal, DevRelay, Ours, Running},
     scratch,
 };
 
@@ -597,7 +597,7 @@ sys.stdout.write(seen.decode("utf-8", "replace"))
 sys.stdout.write("\nEXIT %s\n" % (os.waitstatus_to_exitcode(status) if status is not None else "none"))
 "#;
     let listing = Command::new("python3")
-        .args(["-I", "-c", at_terminal])
+        .args(["-I", "-c", &common::process::driver(at_terminal)])
         .arg(program())
         .arg("--dir")
         .arg(&alice.dir)
@@ -1344,13 +1344,12 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
 
     // The warning, read as it comes: with --json one object, without it the line.
     for json in [true, false] {
-        let mut child = alice
-            .command(&args(json))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = Ours(spawn(
+            without_terminal(&alice.command(&args(json)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        ));
         let out = collect(child.stdout.take().unwrap());
         let err = collect(child.stderr.take().unwrap());
         wait_line(&err, "warning", |l| l.contains(WARNING));
@@ -1379,13 +1378,12 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
     // comes; a write that panicked would end the program with an error.
     for (case, full) in [("full", true), ("closed", false)] {
         let (stderr, keep) = stderr_pipe(full);
-        let mut child = alice
-            .command(&args(false))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap();
+        let mut child = Ours(spawn(
+            without_terminal(&alice.command(&args(false)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr)),
+        ));
         let _out = collect(child.stdout.take().unwrap());
         owner_loop_answers(&socket);
         stop(&mut child, &format!("run with standard error {case}"));
@@ -1573,7 +1571,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
     let mut args = vec![
         "-I".to_owned(),
         "-c".to_owned(),
-        helper.to_owned(),
+        common::process::driver(helper),
         env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
         command.to_owned(),
     ];
@@ -2556,7 +2554,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
         .args([
             "-I",
             "-c",
-            helper,
+            &common::process::driver(helper),
             env!("CARGO_BIN_EXE_agent-inbox"),
             wait_for,
             answer,
@@ -2773,6 +2771,121 @@ fn block_and_code(r: &Running, from: usize, header: &str) -> (Vec<String>, Strin
 /// once, between its marks.
 fn paste(r: &mut Running, lines: &[String]) {
     r.type_raw(&format!("\x1b[200~{}\n\x1b[201~", lines.join("\n")));
+}
+
+/// Decision 017: two people with inboxes of their own connect through a link, in two real
+/// windows, from `share` to `stop`. The link that was pasted is never on that screen.
+#[test]
+fn two_open_sessions_connect_through_a_link() {
+    let root = scratch("cli-session-connect");
+    let relay = DevRelay::start(&format!("t-{}-connect", std::process::id()));
+    let sam = Owner::new(&root, "sam");
+    let ana = Owner::new(&root, "ana");
+    sam.once(&["init", "--relay", &relay.url, "--user", "sam"], "");
+    ana.once(&["init", "--relay", &relay.url, "--user", "ana"], "");
+    let folder = root.join("payments-api");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "Amounts are in cents.\n").unwrap();
+    let json = format!(
+        r#"{{"v":1,"relay":"{}","until":"2099-01-01T00:00:00Z","invites":["synthetic-one"]}}"#,
+        relay.url
+    );
+    let block = [
+        "AIP1-INVITATIONS".to_owned(),
+        encode_base64url(json.as_bytes()),
+        "AIP1-END".to_owned(),
+    ];
+
+    let mut s = sam.run();
+    let mut sat = s.wait_for(0, "Your inbox is open in this window.").1;
+    s.type_line("add invitations");
+    sat = s.wait_for(sat, "(only Return = stop):").1;
+    paste(&mut s, &block);
+    sat = s.wait_for(sat, "Saved in your inbox.").1;
+    for (typed, says) in [
+        (&*format!("share {}", folder.display()), "[Return = 1]"),
+        ("", "Who is it for?"),
+        ("ana", "What name do people know you by?"),
+        ("Sam", "Share it?"),
+        ("y", "Add an example to your message?"),
+        ("", "If they paste the line anywhere else"),
+    ] {
+        s.type_line(typed);
+        sat = s.wait_for(sat, says).1;
+    }
+    let screen = s.text();
+    let start = screen.find("Paste this to ana, privately:").unwrap();
+    let message = screen[start..].lines().map(str::to_owned);
+    let message: Vec<String> = message.collect();
+    let mut link = message.iter().flat_map(|l| l.split_whitespace());
+    let link = link.find(|w| w.starts_with("AIP1-LINK-")).unwrap();
+
+    let mut a = ana.run();
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
+    // Typed or cut, it is not used and not repeated by the program.
+    a.type_line("connect");
+    at = a.wait_for(at, "(only Return = stop):").1;
+    paste(&mut a, &[link[..link.len() - 4].to_owned()]);
+    at = a
+        .wait_for(at, "This is not a whole link. Nothing was used.")
+        .1;
+    // Return at the first question stops; the link can be pasted again.
+    for answer in ["", "y"] {
+        a.type_line("connect");
+        at = a.wait_for(at, "(only Return = stop):").1;
+        // As it was sent, with the message around it.
+        paste(&mut a, &message);
+        at = a.wait_for(at, "Go on? [y = yes / Return = stop]").1;
+        a.type_line(answer);
+        if answer.is_empty() {
+            at = a.wait_for(at, "Stopped. This inbox hasn't used the link").1;
+        }
+    }
+    at = a.wait_for(at, "or Return to skip:").1;
+    a.type_line("Are amounts in cents?");
+    at = a.wait_for(at, "or press Return to skip:").1;
+    a.type_line("");
+    at = a.wait_for(at, "Do it? [y = yes / Return = no]").1;
+    a.type_line("y");
+    let from = a.wait_for(at, "Send this to Sam").1;
+    at = a.wait_for(from, "Not connected yet").1;
+    let text = a.text();
+    let shown = text
+        .lines()
+        .skip(from)
+        .find(|l| l.contains("payments-api: "));
+    let digits = shown.unwrap().trim().rsplit(' ').next().unwrap().to_owned();
+    assert_eq!(digits.len(), 4, "{text}");
+
+    sat = s.wait_for(sat, "used the link").1;
+    s.type_line("digits payments-api");
+    sat = s.wait_for(sat, "(Return = later)").1;
+    s.type_line(&digits);
+    sat = s.wait_for(sat, "The digits match.").1;
+    at = a.wait_for(at, "You are connected to payments-api").1;
+    s.wait_for(sat, "linked, not verified");
+    a.type_line("links");
+    at = a.wait_for(at, "From sam (@sam:").1;
+    at = a.wait_for(at, "payments-api    connected").1;
+    // An ordinary question to such a contact goes nowhere.
+    a.type_line("ask sam Are amounts in cents?");
+    at = a.wait_for(at, "Nothing was asked.").1;
+    a.type_line("stop payments-api");
+    at = a.wait_for(at, "[y = yes / Return = keep]").1;
+    a.type_line("y");
+    at = a
+        .wait_for(at, "You are no longer connected to payments-api.")
+        .1;
+    a.type_line("quit");
+    a.wait_for(at, "Your inbox is closed.");
+    let screen = a.text();
+    assert!(!screen.contains("AIP1-LINK-"), "the link is on the screen");
+    assert!(!screen.contains("synthetic-one"));
+    let state = std::fs::read_to_string(ana.dir.join("state.json")).unwrap();
+    assert!(!state.contains(link) && !state.contains("cents"));
+    s.type_line("quit");
+    s.wait_for(sat, "Your inbox is closed.");
+    relay.stop();
 }
 
 /// Decision 017, layer 1: invitations are pasted, a folder is shared up to the message, and

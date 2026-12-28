@@ -129,16 +129,19 @@ pub struct Covered {
     pub peer_joined: bool,
 }
 
-/// Which share a pairing by a link belongs to.
+/// Which share a pairing by a link belongs to, and on which side of it this inbox is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Linked {
-    /// The share's own ID.
+    /// The share's own ID. If this inbox used the link: the request's.
     pub share: String,
     /// What the owner called the project.
     pub project: String,
     /// The relay the link named: the pin holds for an account there.
     pub relay: String,
+    /// This inbox used the other one's link: it may ask, and shares nothing by it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
     /// The contact was ended, and not only this share. Until then the person stays a contact,
     /// whom another project can be shared with, also while nothing is shared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

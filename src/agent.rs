@@ -8,6 +8,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod links;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod requests;
 
 use std::{
     collections::BTreeMap,
@@ -1062,6 +1064,12 @@ impl<T: Transport> Agent<T> {
     ) -> Result<crate::share::acts::Done, AgentError> {
         use crate::share::acts;
         let begun = OffsetDateTime::now_utc();
+        if let acts::Act::Heard(id) = &act {
+            let mut attempts = self.attempts().await?;
+            if attempts.told(id) {
+                self.set_attempts(&attempts).await?;
+            }
+        }
         let before = self.shares().await?;
         let mut shares = before.clone();
         let device = self.machine.device_id().to_string();
@@ -1110,6 +1118,10 @@ impl<T: Transport> Agent<T> {
         };
         if shares != before {
             self.set_shares(&shares).await?;
+        }
+        let mut done = done;
+        if let acts::Done::List { mine, .. } = &mut done {
+            *mine = self.lines().await?;
         }
         // If it does not work now, the next act or the next start tries again. Until then the
         // share stays ended: nothing can be asked of such a copy, and nobody is told that it
@@ -1291,6 +1303,14 @@ impl<T: Transport> Agent<T> {
                     opening: true,
                 })
                 .collect();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(mut attempts) = agent.attempts().await {
+            // Also when the relay can't be reached.
+            if attempts.forget(OffsetDateTime::now_utc()) {
+                agent.set_attempts(&attempts).await?;
+            }
+            agent.news_of_ends(&attempts);
         }
         Ok(Loaded(agent))
     }
@@ -2131,7 +2151,9 @@ impl<T: Transport> Agent<T> {
     fn shared_with(&self, with: &Pairing) -> Option<Vec<String>> {
         with.linked.as_ref()?;
         let same = self.same_person(&with.id);
-        let live = |p: &&Pairing| same.contains(&p.id) && p.state == PairingState::Active;
+        let gives = |p: &Pairing| p.linked.as_ref().is_some_and(|l| !l.mine);
+        let live =
+            |p: &&Pairing| same.contains(&p.id) && p.state == PairingState::Active && gives(p);
         let all = self.state.pairings.values().filter(live);
         let project = |p: &Pairing| p.linked.as_ref().map(|l| l.project.clone());
         Some(all.filter_map(project).collect())
@@ -2998,6 +3020,7 @@ impl<T: Transport> Agent<T> {
         if events.is_empty() || !self.shares().await?.listening(OffsetDateTime::now_utc()) {
             return Ok(());
         }
+        let awaited = self.awaited().await?;
         let mut met: BTreeMap<OwnedUserId, bool> = BTreeMap::new();
         let mut kept = Vec::new();
         for event in events.drain(..) {
@@ -3007,7 +3030,10 @@ impl<T: Transport> Agent<T> {
                 kept.push(event);
                 continue;
             };
-            if sender == self.user_id || self.is_contact(&sender) {
+            if sender == self.user_id
+                || self.is_contact(&sender)
+                || awaited.iter().any(|a| a == sender.as_str())
+            {
                 kept.push(event);
                 continue;
             }
@@ -3099,7 +3125,8 @@ impl<T: Transport> Agent<T> {
             let user = &encryption_info.sender;
             // Each request counts once, before anything is done about it: a stranger's was
             // counted when it came in, and only while strangers are looked at.
-            let admitted = if self.is_contact(user) {
+            let awaited = self.awaited().await?;
+            let admitted = if self.is_contact(user) || awaited.contains(&who.user) {
                 let now = std::time::Instant::now();
                 self.arrivals.admit(user.as_str(), now)
             } else {
@@ -3218,6 +3245,8 @@ impl<T: Transport> Agent<T> {
         self.process_outgoing().await?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.take_connects(&direct).await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.take_answers(&direct).await?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = direct;
 
@@ -3251,6 +3280,15 @@ impl<T: Transport> Agent<T> {
                 .is_some_and(|j| j.get(room).is_some())
         })
         .await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.late_requests().await?;
+            self.follow_requests(|room| {
+                v.pointer("/rooms/join")
+                    .is_some_and(|j| j.get(room).is_some())
+            })
+            .await?;
+        }
 
         let mut received = Vec::new();
         // Rooms that belong to no pairing are ignored entirely (P6).
@@ -3957,7 +3995,22 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         act: crate::share::acts::Act,
         now: OffsetDateTime,
     ) -> Result<crate::share::acts::Done, String> {
-        use crate::share::{acts::Done, record::Entered};
+        use crate::share::acts::{Act, Done};
+        use crate::share::record::Entered;
+        let act = match act {
+            Act::Mine(act) => {
+                let done = self.mine(act, now).await.map_err(|e| e.to_string())?;
+                return Ok(Done::Mine(Box::new(done)));
+            }
+            Act::Stop { project, whom } => {
+                let means = self.stop_means(&project, whom.as_deref()).await;
+                if let Some(done) = means.map_err(|e| e.to_string())? {
+                    return Ok(done);
+                }
+                Act::Stop { project, whom }
+            }
+            act => act,
+        };
         let done = Agent::share(self, act, now)
             .await
             .map_err(|e| e.to_string())?;

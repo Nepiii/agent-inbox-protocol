@@ -200,6 +200,14 @@ impl Link {
         Some(self.invite.as_str()).filter(|i| !i.is_empty())
     }
 
+    /// The link as it is kept once its invitation was used, or was not needed.
+    pub(super) fn without_invite(&self) -> Link {
+        Link {
+            invite: String::new(),
+            ..self.clone()
+        }
+    }
+
     /// The last moment to connect.
     pub fn until(&self) -> Option<OffsetDateTime> {
         read_moment(&self.until)
@@ -244,7 +252,7 @@ fn authority(origin: &Origin) -> String {
     }
 }
 
-pub(super) fn written(origin: &Origin) -> String {
+pub(crate) fn written(origin: &Origin) -> String {
     let scheme = if origin.https { "https" } else { "http" };
     format!("{scheme}://{}", authority(origin))
 }

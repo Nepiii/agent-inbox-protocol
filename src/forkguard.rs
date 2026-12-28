@@ -181,3 +181,27 @@ mod imp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No child starts while a second handle of a lock is open, though the first is closed:
+    /// it would take a copy along, and the lock with it.
+    #[test]
+    fn a_second_handle_keeps_children_from_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let me = std::env::current_exe().unwrap();
+        let first = LockFile::open(|| File::open(&me)).unwrap();
+        let second = first.try_clone().unwrap();
+        drop(first);
+        let started = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| spawning(|| started.store(true, Ordering::SeqCst)));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!started.load(Ordering::SeqCst), "a child was let through");
+            drop(second);
+        });
+        assert!(started.load(Ordering::SeqCst));
+    }
+}

@@ -774,12 +774,40 @@ effect. Its MAC would then carry that room's ID, in the encoding above.
 | owner, per share | connecting (room setup at create, invite, announce or ready) | connected (ready done); ended (with the link) |
 | owner, per share | connected | ended (with the link) |
 | requester, per attempt | envelope sent | acknowledged (a verified accept); refused (a verified refusal); expired (`until` passed with no answer) |
-| requester, per attempt | acknowledged | connected (a verified announcement, the room joined, the owner's device seen); ended (the grant ends) |
+| requester, per attempt | acknowledged | connected (a verified announcement, both seen in the room, the owner's device and keys seen); ended (24 hours after the first verified answer, a room that fails its checks, changed keys, or `stop`) |
+| requester, per attempt | connected | ended (`stop`, changed keys, the contact ended) |
 
 Until it is connected, refused or expired, the requester's inbox re-sends the same envelope at
 growing intervals (the note's proposal: from 1 minute, doubling, at most hourly), and sends
-nothing else. After an acknowledgment, `until` no longer stops the re-sending; the grant's end
-does.
+nothing else. Every repeat is the envelope as it was first made, its question included. The
+re-sending stops at `until`, also after an acknowledgment, because the owner's inbox answers nothing
+about a link from then on; at the question's own end, because the question is deleted then; and at
+the end of the requester's own time (next paragraph). Whichever is first counts.
+
+**The requester's own time.** From the first verified accept or announcement on, the requester's
+inbox has 24 hours to finish, written once with that answer. They run also past the link's `until`.
+Within them it joins, signs and connects; the time is read again just before each. Once they have
+passed, the attempt has ended for good: nothing is joined, signed or shown as connected any more, the
+person is told, and a new link is needed. (The requester's inbox does not know when the share ends, so
+that is no limit here. The owner's inbox may show the person as connected; its owner can end that.)
+
+**The question's own time.** The requester's inbox keeps its question until its answer was shown, its
+own end, or the end of the attempt, whichever is first, connected or not. It is deleted at its end
+also when the inbox is opened later without its relay.
+
+**One name for one project.** With one owner no two projects have the same name here, those that are
+only waited for included. It is asked for before the yes and checked again when the attempt is saved.
+
+**The requester's own end.** `stop` ends an attempt or a connection in the requester's inbox alone.
+Nothing is sent and the room is not left, so the screen says that no message goes to the owner. The
+attempt's secret, digits and question are deleted with it.
+
+**No signature before the room.** Sending the request takes on nothing about the owner. The owner's
+identity is signed only when the requester's inbox has found in one reading of the room's state that
+both it and the owner have joined, that the owner made the room, encryption, and nobody else. A
+reading that does not show both proves nothing, and is made again. A room that fails is its own
+reason, not a changed device. If the account, device or keys are not the pinned ones, and were those
+of a contact, everything with that contact ends, in both directions.
 
 **Tests before the connect code merges:**
 - **a create that commits late:** the create's response is lost, a joined-room read right after

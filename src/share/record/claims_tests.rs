@@ -195,6 +195,7 @@ fn three_wrong_entries_end_the_link_and_not_the_share() {
         shares = restarted(&shares);
         assert_eq!(shown(&mut shares, 0, &[], now()).left, left);
     }
+    assert!(stored(&shares).contains("\"0482\""), "kept until then");
     let done = shares.enter(&p.inbox(), &screen, &digits("1482"), &[], &now);
     assert_eq!(done, Entered::Last);
     // Too late now, also with the right ones, and after a restart.
@@ -203,8 +204,14 @@ fn three_wrong_entries_end_the_link_and_not_the_share() {
     assert_eq!(done, Entered::Moved(Look::Nothing));
     let silence = Taken::Silence { changed: false };
     assert_eq!(shares.take(&e, &ana.who, &[], now()), silence);
+    // Without the three random names, in which any four digits can come up by chance.
+    let mut kept = stored(&shares);
+    for random in [id.as_str(), e.link_id(), shares.all()[0].revision()] {
+        assert!(kept.contains(random), "{random}");
+        kept = kept.replace(random, "");
+    }
     for gone in [secret.as_str(), "0482", "refund", "DEV1"] {
-        assert!(!stored(&shares).contains(gone), "{gone}");
+        assert!(!kept.contains(gone), "{gone}");
     }
     assert_eq!(shares.all()[0].lost(), Some(Lost::Tries));
 

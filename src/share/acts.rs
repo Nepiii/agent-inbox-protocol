@@ -5,6 +5,7 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 
+use super::attempt::Line;
 use super::connect::Digits;
 use super::link::Link;
 use super::record::{
@@ -43,6 +44,8 @@ pub enum Act {
         project: String,
         whom: Option<String>,
     },
+    /// The same, and only what this inbox shares: never what that person shares with it.
+    StopWith { project: String, whom: String },
     NewLink {
         project: String,
         whom: Option<String>,
@@ -69,6 +72,10 @@ pub enum Act {
     Enter { shown: Box<Shown>, typed: Digits },
     /// The owner has seen this. See [`Shares::told`].
     Told(Vec<Seen>),
+    /// The owner has seen that a link they used came to nothing: the request's ID.
+    Heard(String),
+    /// About a link this inbox was sent.
+    Mine(super::attempt::Act),
 }
 
 impl Act {
@@ -124,6 +131,21 @@ pub enum LinkNews {
     },
     /// The link ended, and the share goes on without one.
     Over(Row),
+    /// The other side: this inbox used a link, and its owner's inbox accepted it.
+    Accepted { project: String, from: String },
+    /// This inbox is in the room: it is connected to the project. `known`: its owner was a
+    /// contact before.
+    Joined {
+        project: String,
+        name: String,
+        known: bool,
+        /// A question went along.
+        asks: bool,
+    },
+    /// The relay has the request now, which it did not at once: the digits can be sent.
+    Sent(Line),
+    /// A link this inbox used came to nothing.
+    NotConnected(super::attempt::Row),
     /// All shares with this contact ended.
     Ended {
         name: String,
@@ -174,6 +196,8 @@ pub enum Done {
         unused: Unused,
         /// The name the owner gave with an earlier share.
         from: Option<String>,
+        /// What others share with this inbox; the agent adds it, from the other record.
+        mine: Vec<Line>,
     },
     /// A share or a new link, with the link. A secret.
     Link {
@@ -226,6 +250,13 @@ pub enum Done {
     /// Taken; links made from now on carry it.
     Name(String),
     Told,
+    /// About a link this inbox was sent.
+    Mine(Box<super::attempt::Done>),
+    /// Shared by this inbox and with it: which one is meant? Nothing changed.
+    WhichWay {
+        rows: Vec<Row>,
+        mine: Vec<Line>,
+    },
     /// Nothing changed.
     Refused(Refused),
 }
@@ -265,6 +296,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             ended: shares.untold().map(Row::of).collect(),
             unused: shares.guests_left(now),
             from: shares.from().map(str::to_owned),
+            mine: Vec::new(),
         },
         Act::Share {
             agreed,
@@ -293,6 +325,10 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             }
             let made = made.map(Row::of);
             linked(shares, made, false, now)
+        }
+        Act::StopWith { project, whom } => {
+            let whom = Some(whom);
+            self::act(shares, me, Act::Stop { project, whom }, clock)
         }
         Act::Stop { project, whom } => {
             let row = match one(shares, &project, whom.as_deref(), false) {
@@ -396,6 +432,8 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             };
             Done::Entered(asked(shares, row, &look), entered)
         }
+        // Of the other record; the agent has done it.
+        Act::Heard(_) | Act::Mine(_) => Done::Told,
         Act::Told(shown) => {
             shares.told(&shown);
             Done::Told

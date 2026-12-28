@@ -11,6 +11,7 @@ use std::time::Instant;
 use super::*;
 use crate::pairing::Linked;
 use crate::share::acts::{LinkNews, Row};
+use crate::share::attempt::Over;
 use crate::share::connect::{Device, Envelope, Kind};
 use crate::share::record::{Contact, End, How, Lost, Share, Shares};
 use crate::share::setup::Step;
@@ -26,23 +27,27 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
 pub(super) struct Pauses(BTreeMap<String, (Instant, Duration)>);
 
 impl Pauses {
-    fn due(&self, operation: &str, now: Instant) -> bool {
+    pub(super) fn due(&self, operation: &str, now: Instant) -> bool {
         self.0.get(operation).is_none_or(|(at, _)| *at <= now)
     }
 
     fn wait(&mut self, operation: &str, now: Instant) {
+        self.wait_from(operation, now, FIRST_PAUSE);
+    }
+
+    pub(super) fn wait_from(&mut self, operation: &str, now: Instant, first: Duration) {
         let last = self.0.get(operation).map(|(_, pause)| *pause);
-        let pause = last.map_or(FIRST_PAUSE, |p| (p * 2).min(LONGEST_PAUSE));
+        let pause = last.map_or(first, |p| (p * 2).min(LONGEST_PAUSE));
         self.0.insert(operation.to_owned(), (now + pause, pause));
     }
 
-    fn forget(&mut self, operation: &str) {
+    pub(super) fn forget(&mut self, operation: &str) {
         self.0.remove(operation);
     }
 }
 
 /// What one look at the room's members said.
-enum Members {
+pub(super) enum Members {
     Alone,
     Invited,
     Joined,
@@ -63,7 +68,7 @@ pub(super) struct Clock {
 pub type Says = std::sync::Arc<dyn Fn(&'static str) -> OffsetDateTime + Send + Sync>;
 
 impl Clock {
-    fn after(&self, _work: &'static str) -> OffsetDateTime {
+    pub(super) fn after(&self, _work: &'static str) -> OffsetDateTime {
         #[cfg(feature = "test-support")]
         if let Some(says) = &self.says {
             return says(_work);
@@ -280,7 +285,7 @@ impl<T: Transport> Agent<T> {
         Ok(None)
     }
 
-    async fn room_state(&self, room: &str) -> Result<Vec<Value>, AgentError> {
+    pub(super) async fn room_state(&self, room: &str) -> Result<Vec<Value>, AgentError> {
         let path = format!("{CS}/rooms/{}/state", enc(room));
         match self.transport.call(Method::Get, &path, None).await? {
             Value::Array(events) => Ok(events),
@@ -289,8 +294,12 @@ impl<T: Transport> Agent<T> {
     }
 
     async fn members(&self, room: &str, peer: &UserId) -> Result<Members, AgentError> {
+        Ok(self.members_in(&self.room_state(room).await?, peer))
+    }
+
+    pub(super) fn members_in(&self, state: &[Value], peer: &UserId) -> Members {
         let mut found = Members::Alone;
-        for event in self.room_state(room).await? {
+        for event in state {
             if event["type"] != "m.room.member" {
                 continue;
             }
@@ -300,17 +309,17 @@ impl<T: Transport> Agent<T> {
                 Some("join" | "invite" | "knock") if who == self.user_id.as_str() => {}
                 Some("join") if who == peer.as_str() => found = Members::Joined,
                 Some("invite") if who == peer.as_str() => found = Members::Invited,
-                Some("join" | "invite" | "knock") => return Ok(Members::Stranger),
+                Some("join" | "invite" | "knock") => return Members::Stranger,
                 _ => {}
             }
         }
-        Ok(found)
+        found
     }
 
     /// Seals one message for exactly the pinned device and hands it to the relay. `trusted`:
     /// the account's identity was verified here, as it is for whom the digits matched. False,
     /// and nothing sent, if it is `until` by the time it could be.
-    async fn send_sealed(
+    pub(super) async fn send_sealed(
         &self,
         pin: &Pin,
         trusted: bool,
@@ -414,23 +423,32 @@ impl<T: Transport> Agent<T> {
     /// The account, device or keys of a share's person are not the ones that were connected,
     /// or somebody else is in the room: every share with that person ends.
     async fn end_linked(&mut self, id: &str) -> Result<(), AgentError> {
-        let mut shares = self.shares().await?;
+        let shares = self.shares().await?;
         let contact = shares.all().iter().find(|s| s.id() == id).and_then(linked);
-        if let Some(contact) = contact {
-            let before: Vec<String> = shares.untold().map(|s| s.revision().to_owned()).collect();
-            let projects = shares.end_contact(&contact, End::Changed);
-            let untold = shares.untold().map(|s| s.revision().to_owned());
-            let revisions = untold.filter(|r| !before.contains(r)).collect();
-            self.set_shares(&shares).await?;
-            if !projects.is_empty() {
-                self.end_person(&contact)?;
-                self.link_news.push(LinkNews::Ended {
-                    name: contact.name,
-                    projects,
-                    why: End::Changed,
-                    revisions,
-                });
-            }
+        match contact {
+            Some(contact) => self.end_changed(contact).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Ends everything with a person whose account, device or keys are not the pinned ones
+    /// any more: what is shared with them, and what they share.
+    pub(super) async fn end_changed(&mut self, contact: Contact) -> Result<(), AgentError> {
+        let mut shares = self.shares().await?;
+        let before: Vec<String> = shares.untold().map(|s| s.revision().to_owned()).collect();
+        let projects = shares.end_contact(&contact, End::Changed);
+        let untold = shares.untold().map(|s| s.revision().to_owned());
+        let revisions = untold.filter(|r| !before.contains(r)).collect();
+        self.set_shares(&shares).await?;
+        self.end_links_with(&contact, Over::Changed).await?;
+        self.end_person(&contact)?;
+        if !projects.is_empty() {
+            self.link_news.push(LinkNews::Ended {
+                name: contact.name,
+                projects,
+                why: End::Changed,
+                revisions,
+            });
         }
         Ok(())
     }
@@ -442,7 +460,10 @@ impl<T: Transport> Agent<T> {
         let shares = self.shares().await?;
         let now = OffsetDateTime::now_utc();
         for (share, room) in ready(&shares, now) {
-            let has = |p: &Pairing| p.linked.as_ref().is_some_and(|l| l.share == share.id());
+            let has = |p: &Pairing| {
+                let link = p.linked.as_ref();
+                link.is_some_and(|l| !l.mine && l.share == share.id())
+            };
             if self.state.pairings.values().any(has) {
                 continue;
             }
@@ -452,18 +473,34 @@ impl<T: Transport> Agent<T> {
             let known = self.state.pairings.values().any(|p| {
                 p.linked.as_ref().is_some_and(|l| !l.ended) && p.pin.user_id == contact.who.user
             });
-            self.add_linked(&contact, share, room)?;
+            let linked = Linked {
+                share: share.id().to_owned(),
+                project: share.project().to_owned(),
+                relay: contact.relay.clone(),
+                mine: false,
+                ended: false,
+            };
+            self.add_linked(&contact, linked, room)?;
             self.link_news.push(LinkNews::Connected {
                 project: share.project().to_owned(),
                 name: contact.name,
                 known,
             });
         }
-        let halted: Vec<String> = self.linked_where(|p| {
-            matches!(p.state, PairingState::Suspended(_)).then(|| p.linked.as_ref().unwrap())
-        });
+        // Whichever way the project goes: a person whose account, device or keys are others
+        // now is one no more.
+        let halted = |p: &&Pairing| {
+            p.linked.as_ref().is_some_and(|l| !l.ended)
+                && matches!(p.state, PairingState::Suspended(_))
+        };
+        let halted: Vec<String> = {
+            let all = self.state.pairings.values().filter(halted);
+            all.map(|p| p.id.clone()).collect()
+        };
         for id in halted {
-            self.end_linked(&id).await?;
+            if let Some(contact) = self.linked_contact(&id) {
+                self.end_changed(contact).await?;
+            }
         }
         let shares = self.shares().await?;
         let live = |id: &str| ready(&shares, now).any(|(s, _)| s.id() == id);
@@ -472,7 +509,11 @@ impl<T: Transport> Agent<T> {
             .pairings
             .values()
             .filter(|p| p.state != PairingState::Revoked)
-            .filter(|p| p.linked.as_ref().is_some_and(|l| !live(&l.share)))
+            .filter(|p| {
+                p.linked
+                    .as_ref()
+                    .is_some_and(|l| !l.mine && !live(&l.share))
+            })
             .map(|p| p.id.clone())
             .collect();
         for id in over {
@@ -505,10 +546,11 @@ impl<T: Transport> Agent<T> {
         };
         let mut shares = self.shares().await?;
         let before = shares.clone();
-        let projects = shares.end_contact(&contact, End::Revoked);
+        let mut projects = shares.end_contact(&contact, End::Revoked);
         if shares != before {
             self.set_shares(&shares).await?;
         }
+        projects.extend(self.end_links_with(&contact, Over::Stopped).await?);
         self.end_person(&contact)?;
         self.link_news.push(LinkNews::Ended {
             name: contact.name,
@@ -544,16 +586,13 @@ impl<T: Transport> Agent<T> {
         self.set_shares(&shares).await
     }
 
-    fn linked_where<'a>(
-        &'a self,
-        which: impl Fn(&'a Pairing) -> Option<&'a Linked>,
-    ) -> Vec<String> {
-        let linked = self.state.pairings.values().filter(|p| p.linked.is_some());
-        linked.filter_map(which).map(|l| l.share.clone()).collect()
-    }
-
     /// Unlike a pairing by codes, a person may have several of these: one room for each share.
-    fn add_linked(&mut self, who: &Contact, share: &Share, room: &str) -> Result<(), AgentError> {
+    pub(super) fn add_linked(
+        &mut self,
+        who: &Contact,
+        linked: Linked,
+        room: &str,
+    ) -> Result<(), AgentError> {
         self.state.counter += 1;
         let id = format!("pairing-{:04}", self.state.counter);
         self.state.pairings.insert(
@@ -569,12 +608,7 @@ impl<T: Transport> Agent<T> {
                 name: Some(who.name.clone()),
                 awaiting_peer: false,
                 paired_on: Some(today()),
-                linked: Some(Linked {
-                    share: share.id().to_owned(),
-                    project: share.project().to_owned(),
-                    relay: who.relay.clone(),
-                    ended: false,
-                }),
+                linked: Some(linked),
                 // Its room is read from its creation before it is used (T2).
                 covered: None,
             },
