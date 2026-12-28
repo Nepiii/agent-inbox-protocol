@@ -3,7 +3,8 @@
 Looks at the processes of this user for the built programs under this checkout's target folder
 (a test program, agent-inbox) and for the tests' helpers (tests/support/). Whatever it finds
 after a short wait it lists, and it exits 1. It ends nothing itself: a program you started by
-hand from target/ is listed as well, and is yours to stop.
+hand from target/ is listed as well, and is yours to stop. The list has process IDs and one of
+two fixed words, never a command line or a path: logs of these checks can be public.
 
 A program that goes on after its test keeps asking the port its relay had, which by then may be
 another program's.
@@ -36,7 +37,7 @@ def left(target):
     for pid, parent, command in running():
         # A program by its path; a helper as the script that Python was given.
         if command.startswith(programs) or helpers in command.split(" -c ", 1)[0] and "ython" in command.split(None, 1)[0]:
-            found.append((pid, parent, command))
+            found.append((pid, parent, "program" if command.startswith(programs) else "test helper"))
     return found
 
 
@@ -48,8 +49,8 @@ def main():
         time.sleep(0.5)
     if found:
         print("leftovers: these were started from this checkout and still run:", file=sys.stderr)
-        for pid, parent, command in found:
-            print(f"  {pid} (started by {parent}): {command[:200]}", file=sys.stderr)
+        for pid, parent, kind in found:
+            print(f"  {pid} (started by {parent}): {kind}", file=sys.stderr)
         sys.exit(1)
     print("leftovers: none")
 
