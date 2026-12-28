@@ -319,6 +319,13 @@ does not, her screen says not connected yet, and then that the link has ended. B
 - **Unknown: look only.** In the first 0.3 nothing is sent a second time: neither a relay's word on its own version nor a receiver that drops repeats proves that one message is at the relay. The inbox reads a bounded part of the
   room's past and looks for its own message: in the room it was for, from its own account, with exactly the encrypted content whose digest was written down before the hand-over. Found: `confirmed`, which means that
   the relay has it, and no more. Not found, or no clear answer: it stays `unknown`. Sending again needs evidence of its own and another review.
+- **One turn for one message.** The checks, the encryption, `handed`, the call and what became of it are one turn of the inbox, and no second task holds a message: a stop comes before that turn or after it. The checks run before the relay
+  is asked for anything, again before the encryption, and once more on the very bytes before `handed`. Each looks at the time again after what it waited for, so that nothing leaves from the moment the
+  share or the question ends. Who is in the room is asked of the relay before any work on its keys: with anybody else in it, or after one of the two left, the connection is suspended; without a clear answer that both are in it, the message waits. That is what the relay says at that moment, and it can change afterwards. After `handed` was written the time and any hold are looked at
+  a last time: if it may not leave by then, it is not sent, and stays `unknown`. A refusal passes the same checks, and is never said if one fails. What only can't begin yet (the relay can't be reached, or it is not known what happened in the room) leaves the record `ready`. A copy that
+  can't be read at that moment is a failed check: the answer is withdrawn and the share stays. One that changed ends the share.
+- **The look is bounded:** at most the newest 500 events of that room, in at most one minute.
+- **The size:** an answer of 40,000 bytes, the most there can be, was 53,761 bytes encrypted at the relay of the tests, whose limit for one event is 65,536.
 - **Unknown is never shown as sent or as not sent**, also after `stop` or the end: "may have been sent".
 - **What is deleted, and when:**
 

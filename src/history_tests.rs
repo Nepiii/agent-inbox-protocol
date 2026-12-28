@@ -662,3 +662,25 @@ async fn a_history_without_its_start_or_with_an_unreadable_member_is_not_whole()
     });
     assert!(matches!(checked(&empty).await, Verdict::NotWhole(_)));
 }
+
+/// Among the newest 500 events a message is found, and beyond them it is not, though the relay
+/// puts more on a page than it was asked for.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn the_look_for_a_sent_message_ends_after_500_events() {
+    for a_page in [50, 70] {
+        for (at, found) in [(0, true), (499, true), (500, false)] {
+            let relay = Relay::bent(room(1), move |nth, _, answer| {
+                let events = nth * a_page..(nth + 1) * a_page;
+                let event = |n| json!({ "event_id": format!("$n{n}"), "type": "m.room.encrypted", "sender": OWN, "room_id": ROOM, "content": {} });
+                let events: Vec<Value> = events.map(event).collect();
+                *answer = json!({ "chunk": events, "end": format!("p{nth}") });
+                None
+            });
+            let id = format!("$n{at}");
+            let is = |e: &Value| e["event_id"] == *id;
+            assert_eq!(has_own(&relay, OWN, ROOM, is).await, found, "{a_page} {at}");
+            assert!(relay.asked.lock().unwrap().len() <= 500usize.div_ceil(a_page));
+        }
+    }
+}

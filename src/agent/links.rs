@@ -68,6 +68,48 @@ pub(super) enum Members {
     Stranger,
 }
 
+/// Who is in the room of a share, right before something is sent into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Together {
+    Both,
+    /// One of the two left or was removed.
+    Left,
+    Third,
+    /// The relay did not say it clearly: nothing is known.
+    Unclear,
+}
+
+fn together_in(state: &[Value], own: &str, peer: &str) -> Together {
+    let mut said: BTreeMap<&str, &str> = BTreeMap::new();
+    for event in state.iter().filter(|e| e["type"] == "m.room.member") {
+        let who = event["state_key"].as_str();
+        let membership = event["content"]["membership"].as_str();
+        let (Some(who), Some(membership)) = (who, membership) else {
+            return Together::Unclear;
+        };
+        if !matches!(membership, "join" | "invite" | "knock" | "leave" | "ban")
+            || said.insert(who, membership).is_some()
+        {
+            return Together::Unclear;
+        }
+    }
+    let here = |m: &str| matches!(m, "join" | "invite" | "knock");
+    if said
+        .iter()
+        .any(|(who, m)| *who != own && *who != peer && here(m))
+    {
+        return Together::Third;
+    }
+    let both = [said.get(own), said.get(peer)];
+    if both.iter().any(|m| matches!(m, Some(&("leave" | "ban")))) {
+        Together::Left
+    } else if both == [Some(&"join"); 2] {
+        Together::Both
+    } else {
+        Together::Unclear
+    }
+}
+
 /// The time, as the making of a connection reads it: each time after some work, which it names,
 /// because that work may have taken long.
 #[derive(Clone, Default)]
@@ -414,6 +456,13 @@ impl<T: Transport> Agent<T> {
         Ok(self.members_in(&self.room_state(room).await?, peer))
     }
 
+    /// Whether exactly these two are in a share's room, by what the relay says of it now. Only a
+    /// clear answer about both counts, and not what is left out or said twice.
+    pub(super) async fn together(&self, room: &str, peer: &UserId) -> Result<Together, AgentError> {
+        let state = self.room_state(room).await?;
+        Ok(together_in(&state, self.user_id.as_str(), peer.as_str()))
+    }
+
     pub(super) fn members_in(&self, state: &[Value], peer: &UserId) -> Members {
         let mut found = Members::Alone;
         for event in state {
@@ -757,23 +806,26 @@ impl<T: Transport> Agent<T> {
 
     /// Each replay mark is at least what the record of shares knows of its session.
     pub(super) fn marks_from_shares(&mut self, shares: &Shares) -> Result<(), AgentError> {
+        self.repair_marks(|linked| {
+            let of = |s: &&Share| !linked.mine && linked.share == s.id();
+            shares.all().iter().find(of).map(|s| s.waiting().marks())
+        })
+    }
+
+    /// Raises the replay marks of each linked pairing to those its record has.
+    pub(super) fn repair_marks<'a>(
+        &mut self,
+        known: impl Fn(&Linked) -> Option<&'a BTreeMap<String, u32>>,
+    ) -> Result<(), AgentError> {
         let mut repaired = false;
         for pairing in self.state.pairings.values_mut() {
-            let of = |s: &&Share| {
-                let linked = pairing.linked.as_ref();
-                linked.is_some_and(|l| !l.mine && l.share == s.id())
-            };
-            let Some(share) = shares.all().iter().find(of) else {
+            let Some(marks) = pairing.linked.as_ref().and_then(&known) else {
                 continue;
             };
-            for (session, index) in share.waiting().marks() {
-                let mark = pairing.replay_marks.entry(session.clone());
-                let mark = mark.or_insert_with(|| {
-                    repaired = true;
-                    *index
-                });
-                if *mark < *index {
-                    *mark = *index;
+            for (session, index) in marks {
+                let mark = pairing.replay_marks.get(session);
+                if mark.is_none_or(|mark| mark < index) {
+                    pairing.replay_marks.insert(session.clone(), *index);
                     repaired = true;
                 }
             }

@@ -1,6 +1,8 @@
 //! Decision 017, "Connecting", on a real relay with the program's own inbox on both sides.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "share_use/answers.rs"]
+mod answers;
 mod common;
 
 use std::sync::{Arc, Mutex};
@@ -46,7 +48,14 @@ async fn share_with(sam: &Party, project: &str, whom: &str, contact: Option<&Par
     let inbox = sam.dir.file_name().unwrap().to_str().unwrap();
     let folder = scratch(&format!("use-{project}-{inbox}"));
     std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(folder.join("docs")).unwrap();
     std::fs::write(folder.join("README.md"), "Synthetic.\n").unwrap();
+    // Characters that take the most room in a message.
+    let wide = format!("{}\n", "\u{1}".repeat(100)).repeat(70);
+    std::fs::write(folder.join("docs/wide.md"), wide).unwrap();
+    // Line n has n bytes: with it an answer can be given any size.
+    let steps: String = (0..900).map(|n| format!("{}\n", "a".repeat(n))).collect();
+    std::fs::write(folder.join("docs/steps.md"), steps).unwrap();
     let until = now + Duration::days(20);
     let invites = vec![format!("synthetic-{project}-{whom}")];
     let act = Act::AddGuests { invites, until };
@@ -406,6 +415,7 @@ async fn what_was_being_handed_over_at_a_stop_may_have_been_sent() {
     look(&mut sam).await;
     let now = OffsetDateTime::now_utc();
     let handing = || Handing {
+        room: "!synthetic:relay.example.org".into(),
         transaction: "synthetic".into(),
         event: "0".repeat(64),
     };

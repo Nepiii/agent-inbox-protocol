@@ -7,6 +7,8 @@
 //! signatures or ciphertext internals.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod answers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod links;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod requests;
@@ -46,7 +48,8 @@ use ruma::{
     events::AnyToDeviceEvent,
     serde::Raw,
     to_device::DeviceIdOrAllDevices,
-    DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
+    DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
+    UInt, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1405,6 +1408,7 @@ impl<T: Transport> Agent<T> {
                     "The record of those links",
                 )
             })?;
+            agent.marks_from_attempts(&attempts)?;
             let unsure = attempts.reopened();
             // Also when the relay can't be reached.
             if attempts.forget(OffsetDateTime::now_utc()) || unsure {
@@ -2701,22 +2705,62 @@ impl<T: Transport> Agent<T> {
                 return Err(AgentError::Protocol("too many undelivered events").into());
             }
         }
+        // Nothing ordinary leaves through a share either: every ordinary send comes through here.
+        if self.is_linked(pairing_id) {
+            return Err(AgentError::PairingNotActive.into());
+        }
+        let (room, batch) = self.keyed(pairing_id).await?;
+
+        // The deadline is checked here, after the relay round-trips above and immediately
+        // before encryption, on this agent's clock.
+        if not_after.is_some_and(|deadline| OffsetDateTime::now_utc() >= deadline) {
+            return Err(NotQueued::Expired);
+        }
+        self.not_held()?;
+        // ---- The hand-over. From here on nothing is retried and nothing waits for the
+        // relay.
+        let Some(bytes) = content() else {
+            // Refused at the take. The room key prepared above stays unused and is
+            // discarded by the next commit (`key_share_open`).
+            return Err(NotQueued::Declined);
+        };
+        let ciphertext = self
+            .sealed(pairing_id, &room, batch, EVENT_TYPE, bytes)
+            .await?;
+        let entry = Outgoing {
+            pairing_id: pairing_id.to_owned(),
+            room_id: room.to_string(),
+            txn_id: txn_id.clone(),
+            content: ciphertext,
+            keep_until: not_after.unwrap_or_else(|| OffsetDateTime::now_utc() + UNDELIVERED_GRACE),
+        };
+        // Commit point: the ciphertext is in memory at once and then in the encrypted
+        // store; the state file follows.
+        let stored = match self.outgoing.push(entry).await {
+            Ok(()) => self.save().map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        Ok(match stored {
+            Ok(()) => Queued::Stored(txn_id),
+            Err(e) => Queued::Uncertain(e),
+        })
+    }
+
+    /// Checks the pairing and its binding, and gives the room's key to exactly the pinned
+    /// device. Everything that needs the relay before a message can be encrypted.
+    async fn keyed(&mut self, pairing_id: &str) -> Result<(OwnedRoomId, KeyBatch), AgentError> {
         let pairing = self
             .state
             .pairings
             .get(pairing_id)
             .ok_or(AgentError::PairingNotActive)?;
         let (PairingState::Active, Some(room)) = (&pairing.state, &pairing.room_id) else {
-            return Err(AgentError::PairingNotActive.into());
+            return Err(AgentError::PairingNotActive);
         };
-        // Nothing ordinary leaves through a share either: every send comes through here.
-        if pairing.linked.is_some() {
-            return Err(AgentError::PairingNotActive.into());
-        }
         let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
         // Not even a room key leaves before it is known who was in the room meanwhile.
         if !pairing.is_covered() {
-            return Err(AgentError::HistoryOpen.into());
+            return Err(AgentError::HistoryOpen);
         }
         self.not_held()?;
         let pin = pairing.pin.clone();
@@ -2724,7 +2768,24 @@ impl<T: Transport> Agent<T> {
 
         // T2, P5: re-check the binding before every send; halt on any change.
         if let Err(e) = self.bind(&pin, false).await {
-            return self.halt(pairing_id, e).map_err(NotQueued::from);
+            return self.halt(pairing_id, e);
+        }
+        // Who is in a share's room is asked before any work on its keys: this inbox may not have
+        // heard yet what changed there. It is what the relay says at that moment, and no more.
+        // Without a clear answer about both it waits.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.is_linked(pairing_id) {
+            let wrong = match self.together(room.as_str(), &user).await? {
+                links::Together::Both => None,
+                links::Together::Left => Some(history::LEFT),
+                links::Together::Third => Some(history::THIRD),
+                links::Together::Unclear => return Err(AgentError::HistoryOpen),
+            };
+            if let Some(why) = wrong {
+                self.suspend(pairing_id, why)?;
+                return Err(AgentError::PairingNotActive);
+            }
+            self.not_held()?;
         }
 
         // An earlier attempt may have stopped between offering a room key and using it
@@ -2791,40 +2852,36 @@ impl<T: Transport> Agent<T> {
                 .discard_room_key(&room)
                 .await
                 .map_err(crypto_err)?;
-            return self
-                .halt(
-                    pairing_id,
-                    AgentError::BindingFailed(BindFailure::RecipientMismatch),
-                )
-                .map_err(NotQueued::from);
+            return self.halt(
+                pairing_id,
+                AgentError::BindingFailed(BindFailure::RecipientMismatch),
+            );
         }
         for request in key_requests {
             self.not_held()?;
             self.send_to_device(&request).await?;
         }
 
-        // The deadline is checked here, after the relay round-trips above and immediately
-        // before encryption, on this agent's clock.
-        if not_after.is_some_and(|deadline| OffsetDateTime::now_utc() >= deadline) {
-            return Err(NotQueued::Expired);
-        }
-        self.not_held()?;
-        // ---- The hand-over. From here on nothing is retried and nothing waits for the
-        // relay. The given bytes become the event content as they are; they are not
-        // parsed and serialised again on the way into the encryption library.
-        //
-        // The plaintext exists only inside this block: it is dropped when the library
-        // returns the ciphertext, before anything else is awaited.
+        Ok((room, batch))
+    }
+
+    /// Encrypts these bytes for the room whose key was just given out, and gives the encrypted
+    /// content. Asks the relay nothing. The bytes become the event content as they are; they are
+    /// not parsed and serialised again on the way into the encryption library, and are dropped
+    /// when it returns the ciphertext.
+    async fn sealed(
+        &mut self,
+        pairing_id: &str,
+        room: &RoomId,
+        batch: KeyBatch,
+        event_type: &str,
+        bytes: String,
+    ) -> Result<String, AgentError> {
         let encrypted = {
-            let Some(bytes) = content() else {
-                // Refused at the take. The room key prepared above stays unused and is
-                // discarded by the next commit (`key_share_open`).
-                return Err(NotQueued::Declined);
-            };
             let plaintext = serde_json::value::RawValue::from_string(bytes).map_err(crypto_err)?;
             let plaintext = Raw::<Value>::from_json(plaintext).cast_unchecked();
             self.machine
-                .encrypt_room_event_raw(&room, EVENT_TYPE, &plaintext)
+                .encrypt_room_event_raw(room, event_type, &plaintext)
                 .await
                 .map_err(crypto_err)?
         };
@@ -2844,15 +2901,13 @@ impl<T: Transport> Agent<T> {
             .and_then(|p| p.shared_session.clone());
         if !sharing_allowed(batch, previously_shared.as_deref(), &session_id) {
             self.machine
-                .discard_room_key(&room)
+                .discard_room_key(room)
                 .await
                 .map_err(crypto_err)?;
-            return self
-                .halt(
-                    pairing_id,
-                    AgentError::BindingFailed(BindFailure::RecipientMismatch),
-                )
-                .map_err(NotQueued::from);
+            return self.halt(
+                pairing_id,
+                AgentError::BindingFailed(BindFailure::RecipientMismatch),
+            );
         }
         if let Some(p) = self.state.pairings.get_mut(pairing_id) {
             if batch == KeyBatch::ExactlyPinned {
@@ -2860,23 +2915,7 @@ impl<T: Transport> Agent<T> {
             }
             p.key_share_open = false;
         }
-        let entry = Outgoing {
-            pairing_id: pairing_id.to_owned(),
-            room_id: room.to_string(),
-            txn_id: txn_id.clone(),
-            content: ciphertext,
-            keep_until: not_after.unwrap_or_else(|| OffsetDateTime::now_utc() + UNDELIVERED_GRACE),
-        };
-        // Commit point: the ciphertext is in memory at once and then in the encrypted
-        // store; the state file follows.
-        let stored = match self.outgoing.push(entry).await {
-            Ok(()) => self.save().map_err(|e| e.to_string()),
-            Err(e) => Err(e),
-        };
-        Ok(match stored {
-            Ok(()) => Queued::Stored(txn_id),
-            Err(e) => Queued::Uncertain(e),
-        })
+        Ok(ciphertext)
     }
 
     /// Halts a pairing after a binding failure and passes the error on.
@@ -3419,6 +3458,14 @@ impl<T: Transport> Agent<T> {
             if let Some(share) = self.questions_for(pairing_id) {
                 for event in timeline.and_then(Value::as_array).into_iter().flatten() {
                     self.keep_question(pairing_id, room_id, &share, event)
+                        .await?;
+                }
+                continue;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(request) = self.answers_for(pairing_id) {
+                for event in timeline.and_then(Value::as_array).into_iter().flatten() {
+                    self.keep_answer(pairing_id, room_id, &request, event)
                         .await?;
                 }
                 continue;

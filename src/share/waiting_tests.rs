@@ -211,6 +211,7 @@ fn line() -> Says {
 
 fn handing() -> Handing {
     Handing {
+        room: "!synthetic:relay.example.org".into(),
         transaction: "synthetic-transaction".into(),
         event: "1".repeat(64),
     }
@@ -291,7 +292,7 @@ fn what_was_handed_over_is_never_ready_again() {
     let mut kept = again(&kept);
     assert_eq!((kept.unresolved(), became(&kept)), (0, Became::Unknown));
     let (decided, asked) = kept.decided().next().unwrap();
-    assert_eq!(decided.looked_for(), Some((&*bound().room, &handing())));
+    assert_eq!(decided.looked_for(), Some(&handing()));
     assert_eq!(asked.unwrap().text(), question.text());
     sure(kept.clone());
     // Its question's text goes at its end; that it may have left stays.
