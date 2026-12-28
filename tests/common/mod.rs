@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use agent_inbox::share::record::How;
 use agent_inbox::{
     transport::{Method, Transport, TransportError},
     Agent, HttpTransport, PairingState,
@@ -1187,4 +1189,32 @@ pub async fn send_direct(from: &RawDevice, to: &Account, kind: &str, content: &V
     );
     let body = json!({ "messages": { them.as_str(): { device_id: sealed } } });
     from.tap.call(Method::Put, &path, Some(body)).await.unwrap();
+}
+
+/// One round with the relay, as the running inbox does it: an answer that has to wait until
+/// the history of a room is read is asked for once more. Any other failure is one.
+pub async fn look(of: &mut Party) -> Vec<agent_inbox::agent::Received> {
+    match of.agent.sync_once(0).await {
+        Err(agent_inbox::agent::AgentError::HistoryOpen) => of.agent.sync_once(0).await.unwrap(),
+        looked => looked.unwrap(),
+    }
+}
+
+/// How the inbox knows whom this name stands for, as `share` reads it.
+pub async fn known(of: &Party, name: &str) -> Option<How> {
+    use agent_inbox::share::acts::{Act, Done};
+    let now = time::OffsetDateTime::now_utc();
+    let Done::List { contacts, .. } = of.agent.share(Act::List, now).await.unwrap() else {
+        panic!("no list");
+    };
+    contacts.iter().find(|c| c.name == name).map(|c| c.how)
+}
+
+/// How many requests since `from` handed something over or changed something: all but reading,
+/// this account's own keys, and the sync.
+pub fn leaving(of: &Party, from: usize) -> usize {
+    let calls = of.tap.calls().split_off(from);
+    let own = ["/keys/query", "/keys/upload", "/login"];
+    let leaves = |c: &&Call| c.method != Method::Get && !own.iter().any(|o| c.path.contains(o));
+    calls.iter().filter(leaves).count()
 }

@@ -3,7 +3,8 @@
 use time::OffsetDateTime;
 
 use super::acts::{Done, LinkState, Row};
-use super::record::{End, Refused, Unused, MOST};
+use super::attempt::Line;
+use super::record::{same_project, End, Refused, Unused, MOST};
 use super::talk::day;
 use crate::cli::inert_text;
 
@@ -25,7 +26,7 @@ pub fn done(done: &Done) -> String {
                 text.push_str(theirs.trim_start());
                 text.push('\n');
             }
-            text.push_str(&list(live, *unused, mine.is_empty()));
+            text.push_str(&list(live, *unused, mine));
             if let Some(name) = from {
                 text.push_str(&format!(
                     "\nPeople you share with see:  {}",
@@ -208,8 +209,23 @@ pub fn ended_lines(ended: &[Row]) -> String {
     text
 }
 
-/// What this inbox shares. `alone`: nobody shares anything with it.
-fn list(live: &[Row], unused: Unused, alone: bool) -> String {
+/// A share takes no new questions: more were sent than can be kept apart from repeats. The
+/// other side gets no refusal for one that has no place in the record.
+pub fn closed(row: &Row) -> String {
+    let (project, whom) = (&row.project, &row.whom);
+    super::digits::fit(&format!(
+        "{project} takes no new questions from {whom} any more: more came than this inbox can \
+         keep track of.\nQuestions that already wait stay until they end.\n\
+         {whom} isn't told about this: tell them yourself.\n\
+         To take new ones, end this share, then share again. That also ends the questions \
+         that wait.\n  stop {project} with {whom}\n  \
+         share {}",
+        inert_text(&row.folder)
+    ))
+}
+
+/// What this inbox shares. `mine`: what others share with it.
+fn list(live: &[Row], unused: Unused, mine: &[Line]) -> String {
     let mut text = String::new();
     if live.is_empty() {
         text.push_str("You share nothing now. To share a project:  share <folder>\n");
@@ -230,12 +246,13 @@ fn list(live: &[Row], unused: Unused, alone: bool) -> String {
         }
     }
     if let Some(row) = live.first() {
-        text.push_str(&format!(
-            "\nTo end one:  stop {} {}\n",
-            row.project, row.whom
-        ));
+        let both = mine
+            .iter()
+            .any(|l| l.name == row.whom && same_project(&l.project, &row.project));
+        let stop = super::talk::stop_command(&row.project, &row.whom, both);
+        text.push_str(&format!("\nTo end one:  {stop}\n"));
     }
-    if !live.is_empty() || unused.0 > 0 || alone {
+    if !live.is_empty() || unused.0 > 0 || mine.is_empty() {
         text.push_str(&unused_line(unused));
     }
     text.trim_end().to_owned()
@@ -338,7 +355,7 @@ mod tests {
                 link,
                 ..row("ana", true)
             };
-            list(&[row], (0, None, true), true)
+            list(&[row], (0, None, true), &[])
         };
         let soon = OffsetDateTime::now_utc() + time::Duration::hours(1);
         for (link, state, next) in [
@@ -367,6 +384,48 @@ mod tests {
         let text = with(LinkState::Connecting);
         assert!(text.contains("  payments-api    connecting, waits for ana's inbox\n"));
         assert!(!text.contains("connected"), "{text}");
+    }
+
+    /// The same name both ways: the line offered says which one it ends.
+    #[test]
+    fn the_line_that_ends_a_share_means_one() {
+        let theirs = |name: &str, project: &str| Line {
+            id: "synthetic".into(),
+            project: project.into(),
+            theirs: project.into(),
+            from: name.into(),
+            name: name.into(),
+            owner: format!("@{name}:relay.example"),
+            digits: None,
+            connected: true,
+            linked: true,
+            asks: false,
+            question_until: None,
+            until: None,
+        };
+        for (mine, stop) in [
+            (vec![], "stop payments-api ana\n"),
+            (vec![theirs("ana", "notes")], "stop payments-api ana\n"),
+            (
+                vec![theirs("bo", "payments-api")],
+                "stop payments-api ana\n",
+            ),
+            (
+                vec![theirs("ana", "Payments-API")],
+                "stop payments-api with ana\n",
+            ),
+        ] {
+            let text = list(&[row("ana", true)], (0, None, true), &mine);
+            assert!(text.contains(&format!("To end one:  {stop}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_share_that_takes_nothing_new_says_what_to_do() {
+        let text = closed(&row("ana", true));
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        assert!(text.contains("ana isn't told about this: tell them yourself.\n"));
+        assert!(text.ends_with("\n  stop payments-api with ana\n  share /synthetic"));
     }
 
     #[test]

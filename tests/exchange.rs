@@ -5156,18 +5156,41 @@ async fn a_running_inbox_says_what_it_waits_for_and_still_expires_and_stops() {
     tap.hang(None);
     tap.interrupt(Some("/messages?"));
     let tries = tap.cut_off.lock().unwrap().len();
-    let mut console = Waiting::default();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut console = Waiting {
+        stop: Some(stopped),
+        ..Default::default()
+    };
+    // Each of the fourteen gets an event back. How long that takes depends on the computer, so
+    // the inbox runs until the fourteenth is here.
+    let over = std::sync::atomic::AtomicBool::new(false);
     let back = async {
         tokio::time::sleep(Duration::from_secs(8)).await;
         assert!(tap.cut_off.lock().unwrap().len() >= tries + 2);
         tap.interrupt(None);
+        let mut answers = 0;
+        let all = async {
+            while answers < 14 {
+                answers += alice.agent.sync_once(300).await.unwrap().len();
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(90), all).await;
+        let over = over.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!over, "the loop ended by itself");
+        stop.send(()).unwrap();
+        in_time.is_ok().then_some(answers)
     };
-    let running =
-        tokio::time::timeout(Duration::from_secs(16), owner.run(&mut console, real_sleep));
-    let (ended, ()) = tokio::join!(running, back);
-    assert!(ended.is_err(), "the loop goes on by itself");
+    let running = async {
+        let ended = owner.run(&mut console, real_sleep).await;
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        ended
+    };
+    // 8 seconds, at most 90 for the events, and time to stop in.
+    let both = async { tokio::join!(running, back) };
+    let (_, answers) = tokio::time::timeout(Duration::from_secs(120), both)
+        .await
+        .expect("the loop did not stop when told to");
+    assert_eq!(answers, Some(14), "events that came back within 90 seconds");
     assert_eq!(console.told, [format!("waits for {pb}"), "goes on".into()]);
-    // Each of the fourteen was refused by the rules, and each refusal has left.
-    let answers = alice.agent.sync_once(300).await.unwrap();
-    assert_eq!(answers.len(), 14);
+    assert_eq!(alice.agent.sync_once(300).await.unwrap().len(), 0);
 }
