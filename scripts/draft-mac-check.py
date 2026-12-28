@@ -16,9 +16,16 @@ build job said of them. It checks, in this order, and stops at the first thing t
 What this shows: this program starts on a hosted Mac, which it names. It does not show the public
 installer, a download with a browser, every Mac, or setup.
 
+The archive is read once: the bytes whose SHA-256 was compared are the bytes that are unpacked.
+
+With `--tag` it only checks that the tag has a form this check knows, vX.Y.Z or vX.Y.Z-rc.N, and
+is Cargo.toml's version. The workflow's plan job runs that before anything is built for a tag.
+
 Usage: python3 -I scripts/draft-mac-check.py <folder with the two files> <tag> <build SHA-256> <Cargo.toml>
+       python3 -I scripts/draft-mac-check.py --tag <tag> <Cargo.toml>
 """
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -81,7 +88,7 @@ def version_for(tag, cargo):
     """Cargo.toml's version, which must be the tag's; a candidate (-rc.N) has the final one's."""
     match = TAG.fullmatch(tag)
     if not match:
-        raise Wrong("the tag is not a version tag")
+        raise Wrong("the tag is not vX.Y.Z or vX.Y.Z-rc.N")
     package = re.search(r"^\[package\]\n((?:(?!\[).*\n)*)", cargo, re.M)
     versions = re.findall(r'^version = "([^"]*)"$', package[1], re.M) if package else []
     if versions != [match[1]]:
@@ -90,10 +97,10 @@ def version_for(tag, cargo):
 
 
 def unpack(archive, into):
-    """Writes the two files, and only them, into a new private folder."""
+    """Writes the archive's two files, and only them, into a new private folder. `archive`: its bytes."""
     held = []
     try:
-        with tarfile.open(archive, "r:") as tar:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
             for member in tar:
                 if len(held) == len(MEMBERS):
                     raise Wrong("the archive holds more than two entries")
@@ -167,8 +174,8 @@ def check(folder, tag, built, cargo, machine, start=run):
     if not DIGEST.fullmatch(built):
         raise Wrong("the build job's SHA-256 is not one")
     name = f"agent-inbox-{tag}-macos-arm64.tar"
-    archive = folder / name
-    actual = hashlib.sha256(read(archive, name)).hexdigest()
+    archive = read(folder / name, name)
+    actual = hashlib.sha256(archive).hexdigest()
     if actual != built:
         raise Wrong(f"{name} from the draft is not what its build job made")
     if listed(read(folder / "SHA256SUMS", "SHA256SUMS"), name) != actual:
@@ -187,6 +194,12 @@ def check(folder, tag, built, cargo, machine, start=run):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--tag":
+        try:
+            version_for(sys.argv[2], read(pathlib.Path(sys.argv[3]), "Cargo.toml").decode("utf-8"))
+        except Wrong as why:
+            sys.exit(f"{why}; refusing")
+        return
     if len(sys.argv) != 5:
         sys.exit(__doc__.rsplit("\n\n", 1)[1])
     try:

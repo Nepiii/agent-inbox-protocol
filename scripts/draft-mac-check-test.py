@@ -1,5 +1,6 @@
 """Tests of the check of a draft's Mac program (docs/release-procedure.md, step 7):
 
+- the plan job's check of a tag, in a small repository of its own;
 - the release job's read-back, taken from .github/workflows/release.yml itself, and its refusal
   to make a second draft, against a stand-in for `gh` that serves synthetic records;
 - scripts/draft-mac-check.py, with synthetic archives, as if on a Mac;
@@ -224,6 +225,58 @@ class ReadBack(unittest.TestCase):
         self.assertEqual(re.search(r"^      - name: (.*)$", job, re.M)[1], guard)
 
 
+class ThePlan(unittest.TestCase):
+    """The plan job's own step, in a small repository with the check in it."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.at = pathlib.Path(folder.name)
+        (self.at / "scripts").mkdir()
+        (self.at / "docs/releases").mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/draft-mac-check.py", self.at / "scripts")
+        (self.at / "Cargo.toml").write_text(CARGO)
+        # Notes for every tag of these tests: a refusal is never for missing notes.
+        self.tags = ("v1.2.3", "v1.2.3-rc.4", "v1.2.4", "v1.2.4-rc.1", "v1.2.3-beta", "v1.2.3-rc", "v1.2.3-rc.1.2", "v1.2", "v1.2.3.4")
+        for tag in self.tags:
+            (self.at / f"docs/releases/{tag}.md").write_text("Synthetic notes.\n")
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "synthetic")
+        self.commit = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.commit)
+        for tag in self.tags:
+            self.git("tag", "-a", tag, "-m", "synthetic")
+
+    def git(self, *words):
+        return subprocess.run(["git", "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", *words], cwd=self.at,
+                              check=True, capture_output=True, text=True, env=self.env()).stdout.strip()
+
+    def env(self):
+        return {"PATH": "/usr/bin:/bin", "HOME": str(self.at), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def plan(self, tag):
+        out = self.at / ".git/output"
+        out.write_text("")
+        done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("Plan")], cwd=self.at, capture_output=True, text=True, timeout=60,
+                              env={**self.env(), "EVENT": "push", "REF_TYPE": "tag", "REF_NAME": tag, "COMMIT": self.commit, "GITHUB_OUTPUT": str(out)})
+        return done, out.read_text()
+
+    def test_a_tag_the_drafts_check_would_refuse_is_refused_before_anything_is_built(self):
+        for tag in self.tags:
+            done, out = self.plan(tag)
+            if tag in ("v1.2.3", "v1.2.3-rc.4"):
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(out, f"commit={self.commit}\ntag={tag}\nrelease=true\n")
+                self.assertEqual(mac.version_for(tag, CARGO), "1.2.3")
+                continue
+            self.assertNotEqual(done.returncode, 0, tag)
+            self.assertIn("refusing", done.stderr)
+            self.assertEqual(out, "")
+            with self.assertRaises(mac.Wrong):
+                mac.version_for(tag, CARGO)
+
+
 class OnTheMac(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -274,7 +327,7 @@ class OnTheMac(unittest.TestCase):
         self.refused("version '1.2.2'", ran=2)
         self.refused("Cargo.toml's version", tag="v1.2.4")
         self.refused("Cargo.toml's version", cargo=CARGO.replace("[package]", "[other]"))
-        self.refused("not a version tag", tag="v1.2.3-beta")
+        self.refused("the tag is not", tag="v1.2.3-beta")
 
     def test_another_program_or_no_strict_json(self):
         good = json.dumps(self.said)
@@ -282,6 +335,30 @@ class OnTheMac(unittest.TestCase):
             self.refused("not strict JSON|not one object", ran=2, help_json=said.encode() or b" ")
         self.said["platform"] = "linux"
         self.refused("platform 'linux'", ran=2)
+
+    def test_a_file_replaced_after_it_was_hashed_changes_nothing(self):
+        other = archive([("THIRD-PARTY-NOTICES", 0o644, b"other\n"), ("agent-inbox", 0o755, PROGRAM + b"other")])
+        path, started, listed = self.at / MAC, [], mac.listed
+
+        def start(program, words, home):
+            started.append(program.read_bytes())
+            return json.dumps(self.said).encode() if "--json" in words else b"agent-inbox"
+
+        def in_place():
+            path.write_bytes(other)
+
+        def by_name():
+            (self.at / "other").write_bytes(other)
+            os.replace(self.at / "other", path)
+        self.addCleanup(setattr, mac, "listed", listed)
+        for replace in (in_place, by_name):
+            path.write_bytes(archive())
+            (self.at / "SHA256SUMS").write_text(f"{sha(archive())}  {MAC}\n")
+            # The sums are looked at after the archive was hashed and before it is unpacked.
+            mac.listed = lambda *words: (replace(), listed(*words))[1]
+            mac.check(self.at, TAG, sha(archive()), CARGO, A_MAC, start)
+            self.assertEqual(path.read_bytes(), other)
+        self.assertEqual(started, [PROGRAM] * 4)
 
     def test_a_missing_file(self):
         self.check()

@@ -91,7 +91,8 @@ jobs:
           tag=""
           if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
             tag="$REF_NAME"
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a version tag: $tag" >&2; exit 1; }
+            # Its form and Cargo.toml's version, by the rule the draft's check has too.
+            python3 -I scripts/draft-mac-check.py --tag "$tag" Cargo.toml || exit 1
             [ "$(git cat-file -t "refs/tags/$tag")" = tag ] || { echo "$tag is not an annotated tag" >&2; exit 1; }
             [ "$(git rev-parse "refs/tags/$tag^{commit}")" = "$COMMIT" ] || { echo "$tag does not point at $COMMIT" >&2; exit 1; }
             git merge-base --is-ancestor "$COMMIT" origin/main || { echo "$COMMIT is not on main" >&2; exit 1; }
@@ -403,7 +404,9 @@ jobs:
       draft: ${{ steps.back.outputs.draft }}
       asset: ${{ steps.back.outputs.asset }}
     steps:
-      # Once only: running this job again after a draft was made must neither attest nor draft.
+      # Stops this job if a release or a draft for the tag can be seen. A run that attested and
+      # stopped before its draft leaves none, so this does not show that nothing was attested:
+      # once this job has run, nobody runs it again (docs/release-procedure.md, step 7).
       - name: No release or draft for this tag yet
         env:
           GH_TOKEN: ${{ github.token }}
@@ -545,7 +548,7 @@ jobs:
               out.write(f"draft={ids[0]}\nasset={assets[MAC][0]}\n")
           READBACK
 
-      - name: Hand the bytes read back to the Mac (kept 7 days)
+      - name: Hand the bytes read back to the Mac (public, kept 7 days)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draft-read-back

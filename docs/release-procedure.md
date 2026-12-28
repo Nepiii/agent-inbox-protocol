@@ -68,11 +68,12 @@ The live refusal test (part 1) must pass before the first tag is pushed.
 | Run | Trigger | Builds and checks | Uploads, attests, releases |
 |---|---|---|---|
 | Dry run | A pull request or a push to `main` that changes the workflow, the release build scripts or the release notes; or a manual run (workflow_dispatch) | Yes | No: the log says each was skipped |
-| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix`, by the owner (part 1) | Yes | A **draft** release only |
+| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-rc.N`, by the owner (part 1) | Yes | A **draft** release only |
 
 In both, from the same exact commit:
 
-- `plan` checks the commit. For a tag, it also checks that the tag is annotated, points at a
+- `plan` checks the commit. For a tag, it also checks that the tag is `vX.Y.Z` or `vX.Y.Z-rc.N`
+  with `X.Y.Z` the version in the commit's `Cargo.toml`, is annotated, points at a
   commit on `main`, and has finished release notes in `docs/releases/<tag>.md` (no
   `TODO(release)` left).
 - `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
@@ -100,8 +101,11 @@ In both, from the same exact commit:
 - Each build job prints its tar's SHA-256.
 
 Only for a tag, the `release` job then runs. It is the only job with write permissions:
-`contents` for the draft, and `id-token` and `attestations` for the provenance. If there is a
-release or a draft for the tag already, it stops at once: it never attests or drafts twice. It:
+`contents` for the draft, and `id-token` and `attestations` for the provenance. It first lists
+the releases and stops if one, or a draft, has this tag. That is all it checks: if an earlier
+run attested and stopped before its draft, there is no draft to find, and running it again would
+attest a second time. So **this job is never run again once it has run**, whatever its result
+(step 7). It:
 
 1. checks each tar against the SHA-256 its build job printed;
 2. names the tars with the tag and writes `SHA256SUMS`;
@@ -117,6 +121,9 @@ version in the tagged commit's `Cargo.toml`. It can only read: only a job that m
 a draft, so the release job hands it the bytes. It shows that the program starts on the hosted
 macOS that its log names. It does not show the public installer, a download with a browser,
 every Mac, or setup.
+
+The bytes read back are kept for 7 days as a file of the workflow run. This repository is
+public, so that file counts as public from that moment, even while the release is a draft.
 
 A draft is visible only to the repository's writers until it is published by hand.
 
@@ -178,7 +185,8 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    git push origin v0.1.0
    ```
 
-6. **The release workflow runs for the tag.** If `plan` refuses (the tag is not annotated,
+6. **The release workflow runs for the tag.** If `plan` refuses (the tag has another
+   form or is not `Cargo.toml`'s version, it is not annotated,
    the commit is not on `main`, the notes are missing or unfinished, or the commit has no
    successful dry run of its own from a push to `main`: part 2 of "Before release is
    enabled"), nothing is built and nothing is released. The tag is already public: see "If something fails".
@@ -201,7 +209,22 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    `draft-on-mac` must have passed as well. Until it has agreed once with the owner's own check
    on a Mac, on a real tag, the owner's check is still needed too. If the job got no machine from GitHub,
    a person may re-run that job alone; nothing else is run again, and the automatic retry leaves
-   it. If it failed for any other reason, the draft is not published.
+   it. If it failed for any other reason, the draft is not published. If it gets no machine at
+   all, only the lead's explicit approval and the owner's check stand in for it, for that one
+   release; that is not proof that the job works.
+
+   A re-run of `draft-on-mac` tests the bytes that the release job read back earlier. It does not
+   look at the draft again.
+
+   The release job itself is never run again once it has run. If it stopped before its end,
+   for example after attesting and before the draft, or with a draft but no read-back, hold the
+   release: compare by hand what exists (the attestations, the draft, its files) with the build
+   jobs' SHA-256 values, and decide with review-security. Do not use "Re-run failed jobs" then.
+
+   **Immediately before publishing**, read the draft afresh, whatever was checked before: its
+   release ID, that it is still a draft, its tag and the tag's commit, the five files with their
+   asset IDs, their SHA-256 values against `SHA256SUMS` and against the build jobs' logs, and
+   the attestations. review-security does this independently. Any difference holds the release.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
 
