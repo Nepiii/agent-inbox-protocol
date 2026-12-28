@@ -5,7 +5,8 @@
 //! that descriptor with `openat(.., O_NOFOLLOW | O_CLOEXEC)`, never by a path again. Each
 //! file must be a regular file (checked with `fstat` on the opened descriptor), have the
 //! manifest's size, and hash to the manifest's SHA-256; the manifest must hash to the digest
-//! the owner's yes named. Any mismatch fails the load.
+//! the owner's yes named. Any mismatch fails the load. A failure that proves no mismatch (too
+//! many open files, an error of the disk) is told apart: [`SnapshotError::unread`].
 //!
 //! The folder's descriptor stays open, not the files' (a revision may hold more files than a
 //! program may have open): [`Snapshot::verified_span`], used for what leaves, reaches the file
@@ -23,7 +24,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::fs::{file_type, open_at, open_folder};
+use super::fs::{file_type, only_ours, open_at, open_folder, stat, stat_at};
 
 /// The manifest format this code reads.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -85,6 +86,65 @@ pub enum SnapshotError {
         path: String,
         why: &'static str,
     },
+    /// It could not be read now. That says nothing about what it holds.
+    #[error("the revision could not be read: {0}")]
+    Unread(io::Error),
+}
+
+impl SnapshotError {
+    /// Whether this leaves open what the revision holds. Everything else proves that it is not
+    /// the admitted one.
+    pub fn unread(&self) -> bool {
+        matches!(self, SnapshotError::Unread(_))
+    }
+}
+
+/// Why a name in a revision was not opened.
+pub(super) enum Flaw {
+    /// What is there, or that nothing is, is not what the inbox made.
+    Other(&'static str),
+    /// Nothing is known of it.
+    Unread(io::Error),
+}
+
+/// An error that says what is there: nothing, a link, or another kind of thing.
+pub(super) fn proves(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidInput
+        || matches!(
+            e.raw_os_error(),
+            Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR | libc::ENXIO | libc::EOPNOTSUPP)
+        )
+}
+
+/// `name` in `dir`, for reading. In a copy the inbox made (`made`) it must still be only this
+/// user's, with the permissions in `need`. Being refused alone proves no change of them.
+pub(super) fn open_made(
+    dir: &OwnedFd,
+    name: &str,
+    flags: libc::c_int,
+    made: bool,
+    need: libc::mode_t,
+    other: &'static str,
+) -> Result<OwnedFd, Flaw> {
+    const MODE: Flaw = Flaw::Other("has other permissions than the inbox gave it");
+    let fd = match open_at(dir, name.as_ref(), flags) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Flaw::Other("is a symbolic link"));
+        }
+        Err(e) if proves(&e) => return Err(Flaw::Other(other)),
+        Err(e) if made && e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(match stat_at(dir, name.as_ref()) {
+                Ok(st) if !only_ours(&st, need) => MODE,
+                _ => Flaw::Unread(e),
+            });
+        }
+        Err(e) => return Err(Flaw::Unread(e)),
+    };
+    if made && !only_ours(&stat(&fd).map_err(Flaw::Unread)?, need) {
+        return Err(MODE);
+    }
+    Ok(fd)
 }
 
 /// One entry as [`Snapshot::list`] gives it: what the inbox's own record says.
@@ -105,6 +165,8 @@ pub enum SpanError {
     OutOfRange,
     /// The file's bytes, read again, no longer match the manifest.
     Changed,
+    /// The file could not be read now. That says nothing about what it holds.
+    Unread,
 }
 
 struct Entry {
@@ -121,6 +183,8 @@ struct Entry {
 pub struct Snapshot {
     digest: String,
     root: OwnedFd,
+    /// The inbox made the folder: nobody else may have access to anything in it.
+    made: bool,
     entries: Vec<Entry>,
 }
 
@@ -142,14 +206,15 @@ impl Snapshot {
         admitted_digest: &str,
     ) -> Result<Snapshot, SnapshotError> {
         let root = open_folder(revision).map_err(SnapshotError::Folder)?;
-        Snapshot::load_from(root, manifest, admitted_digest)
+        Snapshot::load_from(root, manifest, admitted_digest, false)
     }
 
-    /// The same from the revision folder's open descriptor.
+    /// The same from the revision folder's open descriptor. `made`: the inbox made it.
     pub(super) fn load_from(
         root: OwnedFd,
         manifest: &[u8],
         admitted_digest: &str,
+        made: bool,
     ) -> Result<Snapshot, SnapshotError> {
         if manifest.len() > MAX_MANIFEST_BYTES {
             return Err(SnapshotError::Manifest("too large".into()));
@@ -205,8 +270,11 @@ impl Snapshot {
                 why,
             };
             let sha256 = unhex(&e.sha256).expect("checked above");
-            let file = open_beneath(&root, &e.path).map_err(bad)?;
-            let bytes = read_whole(&file, e.size).map_err(|_| bad("could not be read"))?;
+            let file = open_beneath(&root, &e.path, made).map_err(|flaw| match flaw {
+                Flaw::Other(why) => bad(why),
+                Flaw::Unread(e) => SnapshotError::Unread(e),
+            })?;
+            let bytes = read_whole(&file, e.size).map_err(SnapshotError::Unread)?;
             if bytes.len() as u64 != e.size {
                 return Err(bad("does not have the manifest's size"));
             }
@@ -231,6 +299,7 @@ impl Snapshot {
         Ok(Snapshot {
             digest,
             root,
+            made,
             entries,
         })
     }
@@ -300,8 +369,11 @@ impl Snapshot {
             return Err(SpanError::OutOfRange);
         }
         let e = &self.entries[entry as usize];
-        let file = open_beneath(&self.root, &e.path).map_err(|_| SpanError::Changed)?;
-        let bytes = read_whole(&file, e.size).map_err(|_| SpanError::Changed)?;
+        let file = open_beneath(&self.root, &e.path, self.made).map_err(|flaw| match flaw {
+            Flaw::Other(_) => SpanError::Changed,
+            Flaw::Unread(_) => SpanError::Unread,
+        })?;
+        let bytes = read_whole(&file, e.size).map_err(|_| SpanError::Unread)?;
         if bytes.len() as u64 != e.size || <[u8; 32]>::from(Sha256::digest(&bytes)) != e.sha256 {
             return Err(SpanError::Changed);
         }
@@ -384,31 +456,30 @@ fn read_whole(file: &File, size: u64) -> io::Result<Vec<u8>> {
 
 /// The regular file at the relative `path` beneath `root`: each folder is opened from its
 /// parent's descriptor, nothing is followed, and every opened descriptor is checked.
-fn open_beneath(root: &OwnedFd, path: &str) -> Result<File, &'static str> {
+fn open_beneath(root: &OwnedFd, path: &str, made: bool) -> Result<File, Flaw> {
+    const FOLDER: &str = "is not beneath a plain folder of the revision";
     let mut parts: Vec<&str> = path.split('/').collect();
     let name = parts.pop().expect("a valid path has a component");
     let mut held: Option<OwnedFd> = None;
     for part in parts {
-        let dir = {
-            let at: &OwnedFd = held.as_ref().unwrap_or(root);
-            open_at(at, part.as_ref(), libc::O_DIRECTORY)
-                .map_err(|_| "is not beneath a plain folder of the revision")?
-        };
-        if file_type(&dir).map_err(|_| "could not be checked")? != libc::S_IFDIR {
-            return Err("is not beneath a plain folder of the revision");
+        let at: &OwnedFd = held.as_ref().unwrap_or(root);
+        let dir = open_made(at, part, libc::O_DIRECTORY, made, 0o500, FOLDER)?;
+        if file_type(&dir).map_err(Flaw::Unread)? != libc::S_IFDIR {
+            return Err(Flaw::Other(FOLDER));
         }
         held = Some(dir);
     }
     let at: &OwnedFd = held.as_ref().unwrap_or(root);
-    let fd = open_at(at, name.as_ref(), libc::O_NONBLOCK).map_err(|e| {
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            "is a symbolic link"
-        } else {
-            "could not be opened"
-        }
-    })?;
-    if file_type(&fd).map_err(|_| "could not be checked")? != libc::S_IFREG {
-        return Err("is not a regular file");
+    let fd = open_made(
+        at,
+        name,
+        libc::O_NONBLOCK,
+        made,
+        0o400,
+        "is not there as a file",
+    )?;
+    if file_type(&fd).map_err(Flaw::Unread)? != libc::S_IFREG {
+        return Err(Flaw::Other("is not a regular file"));
     }
     // The descriptor was opened non-blocking so that opening a pipe could not hang; a
     // regular file reads the same either way.

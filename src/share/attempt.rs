@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
+use super::asking::{Asking, Stands};
 use super::connect::{random_id, Claimant, Device, Digits, Envelope, Kind, Question};
 use super::link::Link;
 use super::record::{Contact, How};
@@ -84,6 +85,9 @@ pub struct Attempt {
     #[serde(with = "time::serde::rfc3339::option")]
     finish: Option<OffsetDateTime>,
     state: State,
+    /// What was asked since the two are connected, the first question among them.
+    #[serde(default, skip_serializing_if = "Asking::is_empty")]
+    asking: Asking,
 }
 
 impl std::fmt::Debug for Attempt {
@@ -251,7 +255,7 @@ impl Attempt {
             connected: matches!(self.state, State::Connected { .. }),
             linked,
             asks: self.asks,
-            question_until: self.question().map(|q| q.until()),
+            question_until: self.first_until(),
             until: self.until(),
         }
     }
@@ -297,6 +301,18 @@ impl Attempt {
         Digits::read(self.digits.as_ref().filter(|_| sent)?)
     }
 
+    /// When the first question ends, while it is kept.
+    fn first_until(&self) -> Option<OffsetDateTime> {
+        let waits = self.question().map(|q| q.until());
+        waits.or_else(|| self.asking.first_until())
+    }
+
+    /// This inbox's questions to that project, once the two are connected.
+    pub fn asking(&self) -> &Asking {
+        &self.asking
+    }
+
+    /// The first question, while the two are not connected.
     pub fn question(&self) -> Option<Question> {
         Question::read(self.question.as_deref()?).ok()
     }
@@ -349,6 +365,7 @@ impl Attempt {
     fn end(&mut self, why: Over) {
         // The secret, the digits and the question go with it.
         (self.link, self.digits, self.question) = (None, None, None);
+        self.asking.end();
         // Who stopped it has read it in the answer.
         let told = why == Over::Stopped;
         self.state = State::Over { why, told };
@@ -470,6 +487,7 @@ impl Attempts {
             asks: question.is_some(),
             finish: None,
             state: State::Saved {},
+            asking: Asking::default(),
         });
         Ok(Ok(self.attempts.last().expect("just added")))
     }
@@ -540,6 +558,11 @@ impl Attempts {
         };
         a.state = State::Connected { room: room.clone() };
         (a.link, a.digits) = (None, None);
+        // The owner's inbox accepted the request, and the question was in it.
+        if let Some(first) = a.question() {
+            a.asking.first(&first);
+        }
+        a.question = None;
         true
     }
 
@@ -568,14 +591,35 @@ impl Attempts {
         ended
     }
 
-    /// Deletes each question whose own time is over, whatever became of its request.
+    /// Deletes each question whose own time is over, whatever became of its request and whatever
+    /// the relay does.
     pub fn forget(&mut self, now: OffsetDateTime) -> bool {
         let mut any = false;
         for a in &mut self.attempts {
             let ended = a.question().is_none_or(|q| q.until() <= now);
             any |= ended && a.question.take().is_some();
+            any |= a.asking.tidy(now);
         }
         any
+    }
+
+    /// When [`Attempts::forget`] has a text to delete next.
+    pub fn next_end(&self) -> Option<OffsetDateTime> {
+        let of = |a: &Attempt| {
+            let first = a.question().map(|q| q.until());
+            first.into_iter().chain(a.asking.next_end()).min()
+        };
+        self.attempts.iter().filter_map(of).min()
+    }
+
+    /// The person was shown how one of their questions ended up, also after the connection.
+    pub fn shown(&mut self, id: &str, question: &str, what: Stands) -> bool {
+        self.at(id).is_some_and(|a| a.asking.shown(question, what))
+    }
+
+    /// What may have been sent was found at the relay, also after the connection.
+    pub fn found(&mut self, id: &str, question: &str) -> bool {
+        self.at(id).is_some_and(|a| a.asking.confirm(question))
     }
 
     /// Ends what waited for an answer past its link's last moment, and what was accepted and
@@ -605,6 +649,22 @@ impl Attempts {
                 a.end(Over::Unfinished);
                 any = true;
             }
+        }
+        any
+    }
+
+    /// The questions of one connection, to change them: `None` if it is not connected.
+    pub fn asking_of(&mut self, id: &str) -> Option<&mut Asking> {
+        let connected = |a: &&mut Attempt| matches!(a.state, State::Connected { .. });
+        self.at(id).filter(connected).map(|a| &mut a.asking)
+    }
+
+    /// At an opening, before the relay is asked: a question that was being handed over when the
+    /// inbox stopped may have left. Whether there was one.
+    pub fn reopened(&mut self) -> bool {
+        let mut any = false;
+        for a in &mut self.attempts {
+            any |= a.asking.reopened();
         }
         any
     }

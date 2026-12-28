@@ -261,7 +261,7 @@ pub fn random_id() -> io::Result<String> {
     Ok(crate::relay::hex(&random))
 }
 
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     text.len() == 32
         && text
             .bytes()

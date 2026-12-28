@@ -5,7 +5,7 @@
 
 use super::link::Link;
 use super::search::{Index, Passage};
-use super::snapshot::Snapshot;
+use super::snapshot::{Snapshot, SpanError};
 use super::talk::day;
 use crate::cli::inert_text;
 
@@ -123,7 +123,7 @@ impl Choosing {
             let example = match self.example(question, &passage) {
                 Ok(Some(example)) => example,
                 Ok(None) => continue,
-                Err(Changed) => return Next::Changed,
+                Err(why) => return why.next(),
             };
             kept.push(passage);
             text.push_str(&format!("  {}  {}\n", kept.len(), example.place()));
@@ -146,13 +146,14 @@ impl Choosing {
 
     /// The passage's own lines, checked against the manifest again as they are read: from the
     /// first with text, up to the bounds. None if not one line fits.
-    fn example(&self, question: &str, passage: &Passage) -> Result<Option<Example>, Changed> {
+    fn example(&self, question: &str, passage: &Passage) -> Result<Option<Example>, NoPassage> {
         let read = self
             .snapshot
             .verified_span(passage.entry, passage.first, passage.last);
         match (read, self.snapshot.path(passage.entry)) {
             (Ok(bytes), Some(path)) => Ok(cut(question, passage, path, bytes)),
-            _ => Err(Changed),
+            (Err(SpanError::Unread), _) => Err(NoPassage::Unread),
+            _ => Err(NoPassage::Changed),
         }
     }
 
@@ -160,7 +161,7 @@ impl Choosing {
         let example = match self.example(&question, passage) {
             Ok(Some(example)) => example,
             Ok(None) => return Next::Ask("No line of that fits. [Return = skip] ".into()),
-            Err(Changed) => return Next::Changed,
+            Err(why) => return why.next(),
         };
         let quote: String = example
             .lines
@@ -181,8 +182,26 @@ impl Choosing {
     }
 }
 
-/// The copy was no longer the one the owner said yes to.
-struct Changed;
+/// Why there is no passage to show.
+enum NoPassage {
+    /// The copy was no longer the one the owner said yes to.
+    Changed,
+    /// It could not be read now.
+    Unread,
+}
+
+impl NoPassage {
+    fn next(self) -> Next {
+        match self {
+            NoPassage::Changed => Next::Changed,
+            NoPassage::Unread => Next::Ask(
+                "The copy can't be verified now, so no example was added.\n\
+                 [words = search again / Return = skip] "
+                    .into(),
+            ),
+        }
+    }
+}
 
 /// The lines of a passage that an example may show.
 fn cut(question: &str, passage: &Passage, path: &str, bytes: Vec<u8>) -> Option<Example> {

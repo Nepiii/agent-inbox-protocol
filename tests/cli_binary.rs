@@ -1006,7 +1006,8 @@ fn run_json_needs_a_pipe_and_non_interactive_never_reads_the_terminal() {
     let mut b = Running::start_on_terminal(bob.command(&["--json", "run"]));
     let status = wait_exit(&mut b.child, "bob's run --json on a terminal");
     assert_eq!(status.code(), Some(1), "{}", b.text());
-    assert!(b.text().contains("from a pipe or a file"), "{}", b.text());
+    // Its last lines may be read from the terminal only after it has exited.
+    b.wait_for(0, "from a pipe or a file");
 
     let mut b = Running::start_on_terminal(bob.command(&["--non-interactive", "run"]));
     let bt = b.wait_for(0, "Your inbox is open in this window.").1;

@@ -158,6 +158,17 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
+    /// The same for the questions this inbox asked. The two records have each their own deadline,
+    /// and one that can't be read or written now holds up nothing of the other.
+    pub(super) async fn end_asked(&mut self, now: OffsetDateTime) -> Result<(), AgentError> {
+        let mut attempts = self.attempts().await?;
+        if attempts.forget(now) {
+            self.set_attempts(&attempts).await?;
+        }
+        *lock(&self.next_asked) = attempts.next_end();
+        Ok(())
+    }
+
     /// Says of each share once in this window that it takes no new questions.
     pub(super) fn closing_news(&mut self, shares: &Shares) {
         for share in shares.closing() {

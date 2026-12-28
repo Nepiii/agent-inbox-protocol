@@ -1042,6 +1042,8 @@ pub struct Agent<T: Transport> {
     /// When something in the record of shares ends next, as it was last written.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     next_end: Mutex<Option<OffsetDateTime>>,
+    /// The same for this inbox's own questions.
+    next_asked: Mutex<Option<OffsetDateTime>>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1356,6 +1358,7 @@ impl<T: Transport> Agent<T> {
             owed: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             next_end: Mutex::default(),
+            next_asked: Mutex::default(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1373,16 +1376,11 @@ impl<T: Transport> Agent<T> {
             // can't be read, neither is sure, so the inbox does not open, and the record stays.
             let shares = agent.shares().await;
             let mut shares = shares.map_err(|e| {
-                let why = match e {
-                    AgentError::State(why) => why,
-                    e => format!("the record of what is shared cannot be read: {e}"),
-                };
-                AgentError::State(format!(
-                    "{why}. The inbox did not open. The record of shares was left as it was."
-                ))
+                not_opened(e, "the record of what is shared", "The record of shares")
             })?;
             agent.marks_from_shares(&shares)?;
-            if shares.end_questions(OffsetDateTime::now_utc()) {
+            let unsure = shares.reopened();
+            if shares.end_questions(OffsetDateTime::now_utc()) || unsure {
                 agent.set_shares(&shares).await?;
             }
             agent.next_end = Mutex::new(shares.next_end());
@@ -1397,11 +1395,22 @@ impl<T: Transport> Agent<T> {
             agent.closing_news(&shares);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Ok(mut attempts) = agent.attempts().await {
+        {
+            // The same holds for this one: what may have been sent must be known as that.
+            let attempts = agent.attempts().await;
+            let mut attempts = attempts.map_err(|e| {
+                not_opened(
+                    e,
+                    "the record of links you used",
+                    "The record of those links",
+                )
+            })?;
+            let unsure = attempts.reopened();
             // Also when the relay can't be reached.
-            if attempts.forget(OffsetDateTime::now_utc()) {
+            if attempts.forget(OffsetDateTime::now_utc()) || unsure {
                 agent.set_attempts(&attempts).await?;
             }
+            agent.next_asked = Mutex::new(attempts.next_end());
             agent.news_of_ends(&attempts);
         }
         Ok(Loaded(agent))
@@ -4194,17 +4203,21 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn next_end(&self) -> Option<OffsetDateTime> {
-        *lock(&self.next_end)
+        let (shares, asked) = (*lock(&self.next_end), *lock(&self.next_asked));
+        shares.into_iter().chain(asked).min()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn end_due(&mut self, now: OffsetDateTime) {
-        if crate::owner::Channel::next_end(self).is_some_and(|t| t <= now) {
-            let done = self.end_questions(now).await;
-            if done.is_err() {
-                // The store did not take it. Later again, and not at once and for ever.
-                *lock(&self.next_end) = Some(now + time::Duration::minutes(1));
-            }
+        let due = |end: &Mutex<Option<OffsetDateTime>>| lock(end).is_some_and(|t| t <= now);
+        // The store did not give or take a record: that one later again, and not at once and for
+        // ever.
+        let later = Some(now + time::Duration::minutes(1));
+        if due(&self.next_end) && self.end_questions(now).await.is_err() {
+            *lock(&self.next_end) = later;
+        }
+        if due(&self.next_asked) && self.end_asked(now).await.is_err() {
+            *lock(&self.next_asked) = later;
         }
     }
 
@@ -4557,6 +4570,18 @@ pub(crate) fn enc(s: &str) -> String {
         }
     }
     out
+}
+
+/// A record that decides what may be sent can't be read at an opening.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn not_opened(e: AgentError, what: &str, record: &str) -> AgentError {
+    let why = match e {
+        AgentError::State(why) => why,
+        e => format!("{what} cannot be read: {e}"),
+    };
+    AgentError::State(format!(
+        "{why}. The inbox did not open. {record} was left as it was."
+    ))
 }
 
 fn crypto_err(e: impl std::fmt::Display) -> AgentError {
@@ -4987,7 +5012,7 @@ mod tests {
         let said = told(&agent).await;
         bits(&kept, 0o700);
         assert!(
-            said.contains("The copy of payments-api for ana was changed"),
+            said.contains("The copy of payments-api for ana has changed"),
             "{said}"
         );
         assert!(
