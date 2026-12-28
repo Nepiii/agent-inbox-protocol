@@ -273,7 +273,7 @@ def live_fingerprint(host: "Host") -> str | None:
     tables = host.run(["nft", "list", "tables"], check=False)
     if tables.returncode != 0:
         raise Stop("the live firewall could not be read")
-    if f"table inet {NFT_TABLE}" not in tables.stdout:
+    if f"table inet {NFT_TABLE}" not in tables.stdout.splitlines():
         return None
     listed = host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False)
     if listed.returncode != 0:
@@ -698,8 +698,8 @@ class Manifest:
     """Everything the command made, recorded before it is made (Decision 008, Ownership)."""
 
     def __init__(self):
-        self.data = read_json(MANIFEST, {"paths": [], "users": [], "units": [], "nft": False,
-                                         "packages": [], "committed": {}})
+        self.data = {"paths": [], "users": [], "units": [], "nft": False, "packages": [], "committed": {},
+                     **read_json(MANIFEST, {})}  # an entry that is missing is one not recorded
 
     def save(self):
         write_file(MANIFEST, json.dumps(self.data, indent=1, sort_keys=True) + "\n", 0o600)
@@ -1205,7 +1205,7 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
     for other in ("ufw", "firewalld"):
         if host.systemctl("is-active", other, check=False).stdout.strip() == "active":
             problems.append(f"{other} is active: one firewall manager at a time")
-    problems += firewall_problems(host)
+    problems += firewall_problems(host) + foreign_table(host, manifest)
     listening = host.run(["ss", "-Htln"], check=False).stdout
     for port in (80, 443):
         if re.search(rf"[:\]]{port}\s", listening) and not manifest.owns("units", "aip-relay-front.service"):
@@ -1226,6 +1226,56 @@ def check_prerequisites() -> None:
                    + " ".join(sorted(set(missing))))
 
 
+def waiting_record() -> dict | None:
+    """The record of a firewall change that still waits: None if there is no such file. Anything else than a
+    whole record as apply_firewall writes it stops the command, before it acts on any part of the record."""
+    path = at(f"{STATE}/firewall-pending")
+    if not os.path.lexists(path):
+        return None
+    try:
+        p = json.loads(path.read_text())
+        nonce = p["nonce"]
+        prints = [p["new"]] + ([] if p["previous"] is None else [p["previous"]])
+        whole = (re.fullmatch(r"[0-9a-f]{16}", nonce) and p["unit"] == f"aip-relay-fw-rollback-{nonce}"
+                 and p["rollback_file"] in [f"{d}/firewall-rollback-{nonce}.nft" for d in (ROLLBACKS, STATE)]
+                 and all(re.fullmatch(r"[0-9a-f]{16}", f) for f in prints) and isinstance(p["session"], str)
+                 and isinstance(p["allowed"], list) and p["allowed"] and all(isinstance(a, str) and ipaddress.ip_network(a) for a in p["allowed"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        whole = False
+    if not whole:
+        raise Stop(f"the record of an earlier firewall change is damaged ({STATE}/firewall-pending): "
+                   "it is kept, and the firewall was not changed")
+    return p
+
+
+def loaded_by_waiting_change(host: Host) -> bool:
+    """A waiting change whose new or previous rules are the ones in force."""
+    try:
+        p = waiting_record()
+        return bool(p) and live_fingerprint(host) in [f for f in (p["new"], p["previous"]) if f]
+    except Stop:
+        return False
+
+
+def owns_firewall(host: Host, manifest: Manifest) -> bool:
+    """The table is this command's: recorded before it is loaded; or, by a version that did not record it,
+    known from its firewall unit, or from a waiting change whose rules are the ones in force."""
+    return bool(manifest.owns("nft", True) or manifest.owns("units", "aip-relay-firewall.service")
+                or loaded_by_waiting_change(host))
+
+
+def foreign_table(host: Host, manifest: Manifest) -> list[str]:
+    """A table with this command's name that it has no record of making is somebody else's."""
+    if owns_firewall(host, manifest):
+        return []
+    tables = host.run(["nft", "list", "tables"], check=False)
+    if tables.returncode != 0:
+        return ["the live nftables tables could not be read: refused"]
+    if f"table inet {NFT_TABLE}" in tables.stdout.splitlines():
+        return [f"an nftables table inet {NFT_TABLE} is loaded, and this command has no record of making it"]
+    return []
+
+
 def firewall_problems(host: Host) -> list[str]:
     """The live firewall, read authoritatively. Anything unreadable, malformed or not this
     command's is a problem: a tool that cannot look is never taken as 'nothing there'."""
@@ -1241,7 +1291,7 @@ def firewall_problems(host: Host) -> list[str]:
         return ["the live nftables rule set was not readable JSON: refused"]
     for item in items:
         chain = item.get("chain") if isinstance(item, dict) else None
-        if chain and chain.get("hook") and chain.get("table") != NFT_TABLE:
+        if chain and chain.get("hook") and (chain.get("family"), chain.get("table")) != ("inet", NFT_TABLE):
             problems.append(f"another firewall chain is attached to the network ({chain.get('family')} "
                             f"{chain.get('table')} {chain.get('name')}, hook {chain.get('hook')}, "
                             f"policy {chain.get('policy', '?')}): this command does not change it")
@@ -1475,7 +1525,7 @@ def reconcile_pending_firewall(host: Host) -> None:
     """A change left unconfirmed by an earlier, interrupted run: fence its rollback, load the
     previous rules it kept, show them in force, and only then forget it. A matching live table
     never counts as confirmed."""
-    pending = read_json(f"{STATE}/firewall-pending", None)
+    pending = waiting_record()
     if not pending:
         return
     if not fence_rollback(host, pending["unit"]):
@@ -1816,9 +1866,10 @@ def install(host: Host, args) -> None:
             nft_bin = shutil.which("nft") or "/usr/sbin/nft"
             files = files_for(name, access, registration, ssh_from, nft_bin)
             validate_staged(host, stage, files)
-            problems = firewall_problems(host)  # read again, just before the live change
+            problems = firewall_problems(host) + foreign_table(host, manifest)  # read again, just before the live change
             if problems:
                 raise Stop("refused before the firewall change, nothing applied:\n  " + "\n  ".join(problems))
+            manifest.own("nft", True)  # before it is loaded: an install cut off after that is torn down with it
             apply_firewall(host, files, stage)
             activate(host, manifest, files, stage, binaries=True, access=access)
         finally:
@@ -2819,7 +2870,7 @@ def unlisted(manifest: Manifest) -> list[str]:
     """What is in this command's folders and is not recorded as its own. Never removed: a name
     that looks like one of ours is no proof."""
     known = {*manifest.data["paths"], *STATE_FILES}
-    pending = read_json(f"{STATE}/firewall-pending", None) or {}
+    pending = waiting_record() or {}
     known.add(pending.get("rollback_file"))
     return [f"{folder}/{item.name}" for folder in (STATE, LIB, ETC) if at(folder).is_dir()
             for item in sorted(at(folder).iterdir()) if f"{folder}/{item.name}" not in known]
@@ -2827,15 +2878,15 @@ def unlisted(manifest: Manifest) -> list[str]:
 
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     removed, failed = [], []
+    pending = waiting_record()  # stops here, before anything is, if it is damaged
     stop_services(host)  # raises before anything is destroyed: manifest and firewall untouched
     stop_stray_consoles(host)
-    pending = read_json(f"{STATE}/firewall-pending", None)
     if pending and not fence_rollback(host, pending["unit"]):
         raise Stop("a firewall rollback from an interrupted install could not be fenced: nothing "
                    f"was removed; its records are kept ({STATE}/firewall-pending)")
     for unit in manifest.data["units"]:
         host.systemctl("disable", unit, check=False)
-    if manifest.data["nft"] or manifest.owns("units", "aip-relay-firewall.service"):
+    if owns_firewall(host, manifest):
         host.systemctl("stop", "aip-relay-firewall.service", check=False)
         host.run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
         try:
@@ -2844,6 +2895,9 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
             gone = False
         (removed if gone else failed).append(f"nftables table inet {NFT_TABLE}"
                                              + ("" if gone else " (not shown absent)"))
+    else:
+        for problem in foreign_table(host, manifest):
+            say(f"teardown: left as it is: {problem}")
     host.systemctl("stop", "systemd-journald@aip-relay.service", check=False)
     journal = at("/var/log/journal")
     for d in sorted(journal.glob("*.aip-relay")) if journal.exists() else []:
