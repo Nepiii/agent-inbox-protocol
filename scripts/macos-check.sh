@@ -45,6 +45,7 @@ echo "== the release installer, with synthetic releases, on macOS's own tools"
 python3 -I scripts/install-release-test.py
 # However this ends, no program or helper of the tests may still run.
 inst=""
+# shellcheck disable=SC2329  # run by the trap
 finish() {
   local code=$?
   [ -z "$inst" ] || rm -rf "$inst"
