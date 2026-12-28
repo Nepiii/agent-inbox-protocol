@@ -119,6 +119,7 @@ status=0
 log="$(mktemp)"
 # However this ends, no program or helper of the tests may still run (it would go on asking its
 # relay's port, which another program may have by then).
+# shellcheck disable=SC2329  # run by the trap
 finish() {
   local code=$?
   rm -f "$log" "$log.release"
