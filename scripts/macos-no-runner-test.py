@@ -62,6 +62,7 @@ def lost(name, **changes):
 MAC = "macos (owner program for Apple silicon, built and tested)"
 RELEASE_MAC = "macos arm64 (tests, release build, checks, tar)"
 RELEASE_JOB = "release (checksums, provenance attestation, draft release)"
+DRAFT_MAC = "draft check on hosted macOS (the draft's Mac program starts)"
 
 
 def release_jobs(macos=None, release=None):
@@ -70,7 +71,7 @@ def release_jobs(macos=None, release=None):
             job("linux x86_64 static musl (tests, release build, checks, tar)"),
             job("linux aarch64 (tests, release build, checks, tar)"),
             {**lost(RELEASE_MAC), **(macos or {})}, {**job(RELEASE_JOB, "skipped"), **(release or {})},
-            job("dry run (nothing uploaded, attested or released)", "skipped")]
+            job("dry run (nothing uploaded, attested or released)", "skipped"), job(DRAFT_MAC, "skipped")]
 
 
 def record(file, **changes):
@@ -346,6 +347,7 @@ class Release(Cases):
                 "the release job ran": ({"jobs": release_jobs(release=real)}, "the release job was not skipped"),
                 "the release job was cancelled": ({"jobs": release_jobs(release={"conclusion": "cancelled"})}, "the release job was not skipped"),
                 "the release job waits": ({"jobs": release_jobs(release={"status": "queued"})}, "the release job was not skipped"),
+                "the draft check's Mac, after the draft was made": ({"jobs": release_jobs(macos=job(RELEASE_MAC), release=real)[:-1] + [lost(DRAFT_MAC)]}, "the release job was not skipped"),
                 "two release jobs": ({"jobs": release_jobs() + [job(RELEASE_JOB, "skipped")]}, "the release job was not skipped"),
                 "no release job": ({"jobs": [j for j in release_jobs() if j["name"] != RELEASE_JOB]}, "the release job was not skipped"),
                 "it ran in an earlier attempt": ({"attempts": two, "earlier": {1: release_jobs(release=real)}}, "not skipped in attempt 1"),
@@ -572,6 +574,7 @@ class Files(unittest.TestCase):
         self.assertIn("\n    workflows: [release]\n", WAITING)
         self.assertEqual(release.count("\n    name: macos arm64 ("), 1)
         self.assertEqual(release.count("\n    name: release ("), 1)
+        self.assertEqual(release.count("\n    name: " + DRAFT_MAC + "\n"), 1)
         self.assertEqual(macos.count("\n    name: macos ("), 1)
 
 

@@ -17,6 +17,11 @@ name: release
 #
 # Only the release job can write: contents (the draft release), id-token and attestations
 # (the provenance attestation). Every other job reads only. Actions are pinned by commit.
+#
+# After the draft is made, the release job reads its files back, and a last job starts the
+# draft's Mac program on a fresh hosted Mac (draft-on-mac). If that job gets no machine, a
+# person may re-run it alone. The automatic retry (macos-no-runner.yml) leaves a run whose
+# release job has run to a person, and the release job refuses to make a second draft.
 
 on:
   push:
@@ -86,7 +91,8 @@ jobs:
           tag=""
           if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
             tag="$REF_NAME"
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a version tag: $tag" >&2; exit 1; }
+            # Its form and Cargo.toml's version, by the rule the draft's check has too.
+            python3 -I scripts/draft-mac-check.py --tag "$tag" Cargo.toml || exit 1
             [ "$(git cat-file -t "refs/tags/$tag")" = tag ] || { echo "$tag is not an annotated tag" >&2; exit 1; }
             [ "$(git rev-parse "refs/tags/$tag^{commit}")" = "$COMMIT" ] || { echo "$tag does not point at $COMMIT" >&2; exit 1; }
             git merge-base --is-ancestor "$COMMIT" origin/main || { echo "$COMMIT is not on main" >&2; exit 1; }
@@ -394,7 +400,24 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      draft: ${{ steps.back.outputs.draft }}
+      asset: ${{ steps.back.outputs.asset }}
     steps:
+      # Stops this job if a release or a draft for the tag can be seen. A run that attested and
+      # stopped before its draft leaves none, so this does not show that nothing was attested:
+      # once this job has run, nobody runs it again (docs/release-procedure.md, step 7).
+      - name: No release or draft for this tag yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          before="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | .tag_name')" \
+            || { echo "the releases could not be read; nothing is attested or drafted" >&2; exit 1; }
+          ! grep -qxF -- "$TAG" <<< "$before" || { echo "there is a release or a draft for $TAG already; no other is made" >&2; exit 1; }
+
       - name: Check out the release notes only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -442,11 +465,136 @@ jobs:
           subject-path: dist/agent-inbox-*.tar
 
       - name: Draft release (not public until published by hand)
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          gh release create "$TAG" --draft --verify-tag --title "agent-inbox $TAG" \
-            --notes-file "docs/releases/$TAG.md" dist/agent-inbox-*.tar dist/SHA256SUMS
+          set -euo pipefail
+          url="$(gh release create "$TAG" --draft --verify-tag --title "agent-inbox $TAG" \
+            --notes-file "docs/releases/$TAG.md" dist/agent-inbox-*.tar dist/SHA256SUMS)"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "draft release $TAG created; it stays a draft until it is published by hand"
+
+      # Only a job that may write can see a draft, so this one reads the Mac archive and
+      # SHA256SUMS back, each by its asset ID, and hands exactly those bytes on. It reads only,
+      # and never runs the program. Tested by scripts/draft-mac-check-test.py, which takes the
+      # script from this file.
+      - name: Read the draft back
+        id: back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          MACOS: ${{ needs.macos.outputs.tar_sha256 }}
+          DRAFT_URL: ${{ steps.draft.outputs.url }}
+        run: |
+          python3 -I - <<'READBACK'
+          import hashlib, json, os, pathlib, subprocess, sys
+
+          REPO, TAG, COMMIT = (os.environ[k] for k in ("REPO", "TAG", "COMMIT"))
+          MAC = f"agent-inbox-{TAG}-macos-arm64.tar"
+          NAMES = sorted([f"agent-inbox-{TAG}-{p}.tar" for p in ("linux-x86_64", "linux-x86_64-musl", "linux-aarch64", "macos-arm64")]
+                         + ["SHA256SUMS"])
+
+          def need(true, what):
+              if not true:
+                  sys.exit(f"the draft, read back: {what}. Do not publish it.")
+
+          def get(path, *more):
+              done = subprocess.run(["gh", "api", *more, f"repos/{REPO}/{path}"], stdout=subprocess.PIPE)
+              need(done.returncode == 0, f"{path.split('?')[0]} could not be read")
+              return done.stdout
+
+          def draft(record):
+              need(record.get("draft") is True and record.get("published_at") is None, "it is not a draft")
+              need(record.get("tag_name") == TAG, "it is for another tag")
+              need(record.get("html_url") == os.environ["DRAFT_URL"], "it is not the one this job made")
+              assets = record.get("assets")
+              need(isinstance(assets, list) and sorted(str(a.get("name")) for a in assets) == NAMES, "its files are not the five expected")
+              need(all(a.get("state") == "uploaded" and type(a.get("id")) is int for a in assets), "a file is not fully uploaded")
+              need(len({a["id"] for a in assets}) == len(assets), "two files have one ID")
+              return {a["name"]: (a["id"], a.get("size"), a.get("updated_at")) for a in assets}
+
+          # The one release for this tag. The ID is GitHub's; everything after goes by it.
+          pages = json.loads(get("releases?per_page=100", "--paginate", "--slurp"))
+          ids = [r.get("id") for page in pages for r in page if r.get("tag_name") == TAG]
+          need(len(ids) == 1 and type(ids[0]) is int, f"there are {len(ids)} releases for the tag, not one")
+          assets = draft(json.loads(get(f"releases/{ids[0]}")))
+
+          ref = json.loads(get(f"git/ref/tags/{TAG}"))
+          need(ref.get("ref") == f"refs/tags/{TAG}" and ref["object"]["type"] == "tag", "the tag is not an annotated tag")
+          target = json.loads(get(f"git/tags/{ref['object']['sha']}"))["object"]
+          need(target == {**target, "type": "commit", "sha": COMMIT}, "the tag is not on the built commit")
+
+          back = pathlib.Path("back")
+          back.mkdir()
+          for name in (MAC, "SHA256SUMS"):
+              number, size, _ = assets[name]
+              data = get(f"releases/assets/{number}", "-H", "Accept: application/octet-stream")
+              need(len(data) == size, f"{name} has another size")
+              (back / name).write_bytes(data)
+          digest = hashlib.sha256((back / MAC).read_bytes()).hexdigest()
+          need(digest == os.environ["MACOS"], "the Mac archive is not what its build job made")
+          sums = (back / "SHA256SUMS").read_bytes()
+          need(sums == pathlib.Path("dist/SHA256SUMS").read_bytes(), "SHA256SUMS is not the file this job wrote")
+          need(sums.decode().split("\n").count(f"{digest}  {MAC}") == 1, "SHA256SUMS does not have the Mac archive once")
+          need(draft(json.loads(get(f"releases/{ids[0]}"))) == assets, "it changed while it was read")
+
+          print(f"draft {ids[0]} for {TAG} at {COMMIT}: {MAC}, asset {assets[MAC][0]}, sha256 {digest}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"draft={ids[0]}\nasset={assets[MAC][0]}\n")
+          READBACK
+
+      - name: Hand the bytes read back to the Mac (public, kept 7 days)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: draft-read-back
+          path: |
+            back/agent-inbox-${{ needs.plan.outputs.tag }}-macos-arm64.tar
+            back/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  # The draft's Mac program, started on a fresh hosted Mac (scripts/draft-mac-check.py). This
+  # job reads the public repository and this run's files, and nothing else: no release rights,
+  # no secrets. Its name must not begin like the macos job's, which the retry looks for.
+  draft-on-mac:
+    name: draft check on hosted macOS (the draft's Mac program starts)
+    needs: [plan, macos, release]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the check and Cargo.toml only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: |
+            /scripts/draft-mac-check.py
+            /Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Download the bytes read back from the draft
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: draft-read-back
+          path: back
+
+      - name: Check them, and start the program
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          MACOS: ${{ needs.macos.outputs.tar_sha256 }}
+          DRAFT: ${{ needs.release.outputs.draft }}
+          ASSET: ${{ needs.release.outputs.asset }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "checkout is not $COMMIT" >&2; exit 1; }
+          echo "run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT; draft $DRAFT, asset $ASSET; $TAG at $COMMIT"
+          python3 -I scripts/draft-mac-check.py back "$TAG" "$MACOS" Cargo.toml
