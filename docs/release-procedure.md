@@ -100,12 +100,23 @@ In both, from the same exact commit:
 - Each build job prints its tar's SHA-256.
 
 Only for a tag, the `release` job then runs. It is the only job with write permissions:
-`contents` for the draft, and `id-token` and `attestations` for the provenance. It:
+`contents` for the draft, and `id-token` and `attestations` for the provenance. If there is a
+release or a draft for the tag already, it stops at once: it never attests or drafts twice. It:
 
 1. checks each tar against the SHA-256 its build job printed;
 2. names the tars with the tag and writes `SHA256SUMS`;
 3. makes a build provenance attestation for the four tars;
-4. creates the draft release with the notes.
+4. creates the draft release with the notes;
+5. reads the macOS tar and `SHA256SUMS` back from the draft, each by its asset ID, and
+   compares them with what the build job printed and with the file it wrote.
+
+Then `draft-on-mac` (`scripts/draft-mac-check.py`) starts the draft's macOS program on a fresh
+hosted Mac. It gets the bytes that were read back, hashes them again before unpacking, and
+checks the two files, the architecture, `--help`, and that `--help --json` names macOS and the
+version in the tagged commit's `Cargo.toml`. It can only read: only a job that may write can see
+a draft, so the release job hands it the bytes. It shows that the program starts on the hosted
+macOS that its log names. It does not show the public installer, a download with a browser,
+every Mac, or setup.
 
 A draft is visible only to the repository's writers until it is published by hand.
 
@@ -186,6 +197,11 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    be the SHA-256 of the candidate commit's `Cargo.lock`. On a matching machine, run
    `agent-inbox --help`. review-security makes
    the final verification of the candidate here.
+
+   `draft-on-mac` must have passed as well. Until it has agreed once with the owner's own check
+   on a Mac, on a real tag, the owner's check is still needed too. If the job got no machine from GitHub,
+   a person may re-run that job alone; nothing else is run again, and the automatic retry leaves
+   it. If it failed for any other reason, the draft is not published.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
 
