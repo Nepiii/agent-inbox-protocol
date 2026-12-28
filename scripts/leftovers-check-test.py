@@ -24,13 +24,13 @@ class Leftovers(unittest.TestCase):
             (self.root / name / "scripts").mkdir(parents=True)
             shutil.copy(HERE / "leftovers-check.py", self.root / name / "scripts")
 
-    def start(self, checkout, path, helper=False):
+    def start(self, checkout, path, helper=False, words=()):
         """A synthetic program (a copy of sleep), or a Python helper, at this path."""
         at = self.root / checkout / path
         at.parent.mkdir(parents=True, exist_ok=True)
         if helper:
             at.write_text("import time\nprint(flush=True)\ntime.sleep(60)\n")
-            words = [sys.executable, "-I", at]
+            words = [sys.executable, "-I", at, *words]
         else:
             shutil.copy(shutil.which("sleep"), at)
             words = [at, "60"]
@@ -69,6 +69,14 @@ class Leftovers(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(f"  {started.pid} (started by ", said)
             self.assertIsNone(started.poll())
+
+    def test_the_output_has_no_command_line_and_no_path(self):
+        started = self.start("checkout", "tests/support/pty_bridge.py", True, ["synthetic-sentinel"])
+        ran = subprocess.run([sys.executable, "-I", self.root / "checkout/scripts/leftovers-check.py", "target"],
+                             env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        self.assertEqual((ran.returncode, ran.stdout), (1, ""))
+        self.assertRegex(ran.stderr, r"\Aleftovers: these were started from this checkout and still run:\n"
+                                     rf"  {started.pid} \(started by \d+\): test helper\n\Z")
 
     def test_a_program_whose_file_is_gone(self):
         started = self.start("checkout", "target/debug/agent-inbox")
