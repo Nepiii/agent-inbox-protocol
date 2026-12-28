@@ -597,7 +597,7 @@ fn a_copy_altered_on_the_disk_does_not_open() {
 /// What proves another copy, and what proves nothing: only the first may end a share.
 #[test]
 fn a_copy_that_can_not_be_read_now_is_not_a_changed_one() {
-    use super::super::fs::tests::while_failing;
+    use super::super::fs::faults::while_failing;
     use super::super::snapshot::SpanError;
     let p = Place::new("unread");
     p.put("README.md", "one\n");

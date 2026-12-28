@@ -305,6 +305,23 @@ impl Waiting {
         self.known.iter().filter(owed).map(|k| k.id.as_str())
     }
 
+    /// A check of that refusal failed: it is never said.
+    pub fn retire(&mut self, question: &str) -> bool {
+        let mut any = false;
+        for known in self.known.iter_mut().filter(|k| k.id == question) {
+            if let Fate::Over(refusal @ Refusal::Owed) = &mut known.fate {
+                *refusal = Refusal::Never;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// The end of a question that is known here.
+    pub fn until(&self, question: &str) -> Option<OffsetDateTime> {
+        self.known.iter().find(|k| k.id == question)?.until()
+    }
+
     /// Written before that refusal is handed over: it is not said again.
     pub fn refuse(&mut self, question: &str, now: OffsetDateTime) -> bool {
         let owed = self.refusals(now).any(|id| id == question);

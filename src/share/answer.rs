@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 
 use super::connect::{is_id, random_id, NotAMessage};
 use super::link;
-use super::snapshot::valid_path;
+use super::snapshot::{valid_path, Snapshot, SpanError};
 
 /// The type of the message.
 pub const ANSWER: &str = "aip1/answer";
@@ -36,7 +36,36 @@ pub struct Quote {
     pub text: String,
 }
 
+/// Why no passage could be taken from the copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoQuote {
+    /// There are no such lines, or they are not text.
+    Lines,
+    /// The copy is not what it was.
+    Changed,
+    /// It can't be read now.
+    Unread,
+}
+
 impl Quote {
+    /// These lines, read again from the copy's file, which is checked whole.
+    pub fn from(copy: &Snapshot, path: &str, first: u32, last: u32) -> Result<Quote, NoQuote> {
+        let mut entries = 0..u32::try_from(copy.len()).unwrap_or(u32::MAX);
+        let entry = entries.find(|e| copy.path(*e) == Some(path));
+        let span = copy.verified_span(entry.ok_or(NoQuote::Lines)?, first, last);
+        let bytes = span.map_err(|e| match e {
+            SpanError::OutOfRange => NoQuote::Lines,
+            SpanError::Changed => NoQuote::Changed,
+            SpanError::Unread => NoQuote::Unread,
+        })?;
+        Ok(Quote {
+            first,
+            last,
+            path: path.to_owned(),
+            text: String::from_utf8(bytes).map_err(|_| NoQuote::Lines)?,
+        })
+    }
+
     fn fits(&self) -> bool {
         let lines = self.text.split_inclusive('\n').count();
         valid_path(&self.path)

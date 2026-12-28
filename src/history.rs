@@ -260,6 +260,56 @@ pub(crate) async fn check_one<T: Transport>(
     }
 }
 
+/// The most events of a room's past, newest first, among which a message of this account is
+/// looked for, however many the relay puts on a page.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const LOOK_EVENTS: usize = 500;
+/// The most pages for that: a relay may give smaller ones than it was asked for.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const LOOK_PAGES: usize = 50;
+
+/// Whether the relay has an event of this account in this room that `is` the one looked for.
+/// Reads a bounded part of the room's past and changes nothing. False says nothing: it was not
+/// found there, or the relay gave no clear answer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn has_own<T: Transport>(
+    relay: &T,
+    own: &str,
+    room: &str,
+    is: impl Fn(&Value) -> bool,
+) -> bool {
+    let look = async {
+        let mut from: Option<String> = None;
+        let mut spent = Spent::default();
+        let mut left = LOOK_EVENTS;
+        for _ in 0..LOOK_PAGES {
+            let mut path = format!(
+                "{}/rooms/{}/messages?dir=b&limit={PAGE}",
+                crate::agent::CS,
+                crate::agent::enc(room)
+            );
+            if let Some(from) = &from {
+                path.push_str(&format!("&from={}", crate::agent::enc(from)));
+            }
+            let answer = relay.call(Method::Get, &path, None).await.ok()?;
+            let (events, end) = page(&answer, room).ok()?;
+            spent.take(&answer, events.len()).ok()?;
+            let looked = events.iter().take(left);
+            if looked.into_iter().any(|e| e["sender"] == own && is(e)) {
+                return Some(());
+            }
+            left = left.saturating_sub(events.len());
+            if left == 0 || end.is_none() || end == from {
+                return None;
+            }
+            from = end;
+        }
+        None
+    };
+    let found = tokio::time::timeout(MOST_TIME, look).await;
+    found.ok().flatten().is_some()
+}
+
 fn too_slow() -> TransportError {
     TransportError::Unreachable("the history of a room took too long to read".into())
 }

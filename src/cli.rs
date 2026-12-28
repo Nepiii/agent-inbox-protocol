@@ -14994,7 +14994,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_copy_that_can_not_be_read_now_ends_no_share() {
-        use crate::share::{acts::Act, fs::tests::fail_next};
+        use crate::share::{acts::Act, fs::faults::fail_next};
         for (name, typed, made) in [
             (
                 "unread-late",

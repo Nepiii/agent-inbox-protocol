@@ -69,6 +69,8 @@ impl Sort {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Handing {
+    /// The room it was for.
+    pub room: String,
     pub transaction: String,
     /// The SHA-256 of the encrypted event's content, as it is sent.
     pub event: String,
@@ -202,10 +204,10 @@ impl Decided {
         })
     }
 
-    /// The room and what finds the message, while nobody knows whether it left.
-    pub fn looked_for(&self) -> Option<(&str, &Handing)> {
+    /// What finds the message, while nobody knows whether it left.
+    pub fn looked_for(&self) -> Option<&Handing> {
         match &self.delivery {
-            Delivery::Unknown { handing, .. } => Some((&self.bound.room, handing)),
+            Delivery::Unknown { handing, .. } => Some(handing),
             _ => None,
         }
     }

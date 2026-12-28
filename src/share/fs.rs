@@ -45,8 +45,8 @@ fn open_with(
     flags: libc::c_int,
     mode: libc::c_uint,
 ) -> io::Result<OwnedFd> {
-    #[cfg(test)]
-    if let Some(e) = tests::failing() {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(e) = faults::failing() {
         return Err(e);
     }
     let c = c_name(name)?;
@@ -198,8 +198,8 @@ pub(super) fn names_in(dir: &impl AsFd, most: usize) -> io::Result<Vec<OsString>
     Ok(names)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod faults {
     use std::{cell::Cell, io};
 
     thread_local! {
@@ -208,6 +208,7 @@ pub(crate) mod tests {
     }
 
     /// While `f` runs, opening anything by its name fails with this error on this thread.
+    #[cfg(test)]
     pub(crate) fn while_failing<R>(errno: i32, f: impl FnOnce() -> R) -> R {
         FAILING.set(Some(errno));
         let r = f();
@@ -215,7 +216,14 @@ pub(crate) mod tests {
         r
     }
 
+    /// The same until it is set to `None`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_failing(errno: Option<i32>) {
+        FAILING.set(errno);
+    }
+
     /// Only the next opening fails.
+    #[cfg(test)]
     pub(crate) fn fail_next(errno: i32) {
         NEXT.set(Some(errno));
     }

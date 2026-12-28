@@ -210,6 +210,15 @@ impl Share {
     }
 
     /// The contact its link is for; `None` is somebody new.
+    pub fn copy_digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// When the copy was made.
+    pub fn made(&self) -> OffsetDateTime {
+        self.made
+    }
+
     pub fn bound(&self) -> Option<&Bound> {
         self.bound.as_ref()
     }
@@ -853,6 +862,21 @@ impl Shares {
     /// be read now ends nothing.
     pub fn open(&mut self, inbox: &Path, project: &str, whom: &str) -> Result<Snapshot, Refused> {
         let at = self.live(project, whom).ok_or(Refused::NoShare)?;
+        self.verified(inbox, at)
+    }
+
+    /// Its copy was found changed: the share ends, as when [`Shares::open`] finds it.
+    pub fn altered(&mut self, share: &str) {
+        let of = |s: &Share| s.id == share && s.ended().is_none();
+        if let Some(at) = self.shares.iter().position(of) {
+            self.end(at, End::Altered);
+        }
+    }
+
+    /// [`Shares::open`] by the share's own ID.
+    pub fn copy_of(&mut self, inbox: &Path, share: &str) -> Result<Snapshot, Refused> {
+        let of = |s: &Share| s.id == share && s.ended().is_none();
+        let at = self.shares.iter().position(of).ok_or(Refused::NoShare)?;
         self.verified(inbox, at)
     }
 
