@@ -2775,6 +2775,163 @@ fn paste(r: &mut Running, lines: &[String]) {
     r.type_raw(&format!("\x1b[200~{}\n\x1b[201~", lines.join("\n")));
 }
 
+/// Decision 017, layer 1: invitations are pasted, a folder is shared up to the message, and
+/// all of it is there when the inbox is opened again: the real program, on a terminal, with
+/// a relay. The pasted secret is never on the screen.
+#[test]
+fn a_project_is_shared_in_an_open_session() {
+    let root = scratch("cli-session-share");
+    let relay = DevRelay::start(&format!("t-{}-share", std::process::id()));
+    let sam = Owner::new(&root, "sam");
+    sam.once(&["init", "--relay", &relay.url, "--user", "sam"], "");
+    let folder = root.join("payments-api");
+    std::fs::create_dir_all(folder.join("docs")).unwrap();
+    std::fs::write(folder.join("docs/refunds.md"), "Amounts are in cents.\n").unwrap();
+    let block = |relay: &str, invites: &str| -> Vec<String> {
+        let json = format!(
+            r#"{{"v":1,"relay":"{relay}","until":"2099-01-01T00:00:00Z","invites":[{invites}]}}"#
+        );
+        let body = encode_base64url(json.as_bytes());
+        let mut lines = vec!["AIP1-INVITATIONS".to_owned()];
+        lines.extend(
+            body.as_bytes()
+                .chunks(64)
+                .map(|l| String::from_utf8_lossy(l).into_owned()),
+        );
+        lines.push("AIP1-END".into());
+        lines
+    };
+    let good = block(&relay.url, r#""synthetic-one","synthetic-two""#);
+
+    // Interrupted while it waits for the block, or in the middle of it: the inbox closes,
+    // the terminal is put back, and nothing was added.
+    for part in ["", "\x1b[200~AIP1-INVITATIONS\neyJ2"] {
+        let mut r = sam.run();
+        let at = r.wait_for(0, "Your inbox is open in this window.").1;
+        r.type_line("add invitations");
+        r.wait_for(at, "(only Return = stop):");
+        r.type_raw(part);
+        // SAFETY: signals the child this test started, which has not been waited for.
+        unsafe { libc::kill(r.child.id() as i32, libc::SIGINT) };
+        assert!(wait_exit(&mut r.child, "sam's run").success());
+        assert!(!r.text().contains("invitations added"));
+    }
+
+    let mut r = sam.run();
+    let mut at = r.wait_for(0, "Your inbox is open in this window.").1;
+    // A command that comes with the paste is part of a wrong block, and is not run.
+    r.type_line("add invitations");
+    at = r.wait_for(at, "(only Return = stop):").1;
+    let with_command = format!("\x1b[200~{}\n\x1b[201~links\n", good.join("\n"));
+    r.type_raw(&with_command);
+    at = r.wait_for(at, "This is not a whole block").1;
+    // The largest block there is, each invitation of the longest form; all of it is new.
+    let longest: Vec<String> = (0..98).map(|i| format!("\"{i:0>64}\"")).collect();
+    let largest = block(&relay.url, &longest.join(","));
+    // Return alone stops; another relay's block and a cut one add nothing.
+    for (pasted, says) in [
+        (None, "Nothing was added."),
+        (
+            Some(block("https://relay.example.org", r#""synthetic-one""#)),
+            "These invitations are for another relay.",
+        ),
+        (
+            Some(good[..good.len() - 1].to_vec()),
+            "This is not a whole block",
+        ),
+        (
+            Some(good.clone()),
+            "2 invitations added. Saved in your inbox.",
+        ),
+        (Some(good.clone()), "Nothing new was added."),
+        (Some(largest), "98 invitations added. Saved in your inbox."),
+    ] {
+        r.type_line("add invitations");
+        at = r.wait_for(at, "(only Return = stop):").1;
+        match pasted {
+            Some(lines) => paste(&mut r, &lines),
+            None => r.type_raw("\n"),
+        }
+        at = r.wait_for(at, says).1;
+    }
+    r.type_line(&format!("share {}", folder.display()));
+    at = r.wait_for(at, "[Return = 1]").1;
+    r.type_line("");
+    at = r.wait_for(at, "Who is it for?").1;
+    r.type_line("ana");
+    at = r.wait_for(at, "What name do people know you by?").1;
+    r.type_line("Sam R");
+    at = r.wait_for(at, "Share it?").1;
+    r.type_line("y");
+    at = r.wait_for(at, "Add an example to your message?").1;
+    r.type_line("");
+    at = r.wait_for(at, "If they paste the line anywhere else").1;
+    let link = |text: &str| -> Vec<String> {
+        let words = text
+            .split_whitespace()
+            .filter(|w| w.starts_with("AIP1-LINK-"));
+        words.map(str::to_owned).collect()
+    };
+    let first = link(&r.text());
+    assert_eq!(first.len(), 1);
+    r.type_line("quit");
+    r.wait_for(at, "Your inbox is closed.");
+    let screen = r.text();
+    assert!(
+        !screen.contains("You share nothing now."),
+        "a pasted command was run"
+    );
+    // Not echoed: neither the block nor what is in it.
+    for secret in [
+        good[1].as_str(),
+        "synthetic-one",
+        "AIP1-INVITATIONS",
+        "00000000",
+    ] {
+        assert!(!screen.contains(secret), "{secret} is on the screen");
+    }
+    drop(r);
+    let state = std::fs::read_to_string(sam.dir.join("state.json")).unwrap();
+    assert!(!state.contains("synthetic-one") && !state.contains(&first[0]));
+
+    // Opened again: it is all there, and a new link is another one.
+    let mut r = sam.run();
+    let mut at = r.wait_for(0, "Your inbox is open in this window.").1;
+    r.type_line("links");
+    at = r.wait_for(at, "payments-api    link not used yet").1;
+    at = r.wait_for(at, "99 unused invitations in this inbox.").1;
+    at = r.wait_for(at, "People you share with see:  Sam R").1;
+    r.type_line("new link payments-api");
+    at = r.wait_for(at, "The old link for ana no longer works.").1;
+    at = r.wait_for(at, "This used one more invitation. 98 left.").1;
+    at = r.wait_for(at, "If they paste the line anywhere else").1;
+    let second = link(&r.text());
+    assert!(second.len() == 1 && second != first);
+    let copies = || std::fs::read_dir(sam.dir.join("shares")).unwrap().count();
+    assert_eq!(copies(), 1);
+    r.type_line("stop payments-api");
+    at = r.wait_for(at, "The link for ana no longer works.").1;
+    assert_eq!(copies(), 0);
+    r.type_line("links");
+    at = r.wait_for(at, "You share nothing now.").1;
+    r.type_line("quit");
+    r.wait_for(at, "Your inbox is closed.");
+    relay.stop();
+}
+
+/// base64url without padding, as the operator's tool writes it.
+fn encode_base64url(bytes: &[u8]) -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for three in bytes.chunks(3) {
+        let n = three.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - three.len()));
+        for i in 0..=three.len() {
+            text.push(LETTERS[(n >> (18 - 6 * i)) as usize & 63] as char);
+        }
+    }
+    text
+}
+
 /// Decision 015, 1: two inboxes pair inside their open sessions, by pasted blocks, each
 /// code compared and confirmed, with no command run beside them; a line pasted with the
 /// block answers nothing; then a question is asked and answered in the same sessions.

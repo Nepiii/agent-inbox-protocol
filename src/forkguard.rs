@@ -92,9 +92,22 @@ pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
     }
 }
 
+/// How long this thread has waited in [`spawning`] for lock files to be closed, in all. A
+/// test that measures time takes it out: the program itself never waits there.
+#[cfg(test)]
+pub(crate) fn waited() -> std::time::Duration {
+    imp::WAITED.get()
+}
+
 #[cfg(test)]
 mod imp {
+    use std::cell::Cell;
     use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        pub(super) static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
 
     /// How many lock files are open, and whether a child is being started.
     struct State {
@@ -144,10 +157,12 @@ mod imp {
     pub(super) struct Writing(());
 
     pub(super) fn writing() -> Writing {
+        let from = Instant::now();
         let mut state = state();
         while state.starting || state.open > 0 {
             state = wait(state);
         }
+        WAITED.set(WAITED.get() + from.elapsed());
         state.starting = true;
         Writing(())
     }

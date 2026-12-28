@@ -34,15 +34,7 @@ fn header(kind: Kind) -> &'static str {
 /// The block for `bytes` (an invite's or acceptance's significant bytes), ending with a
 /// line break.
 pub fn encode(kind: Kind, bytes: &[u8]) -> String {
-    let mut body = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..=chunk.len() {
-            body.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
-        }
-    }
+    let body = encode_base64url(bytes);
     let mut text = format!("{}\n", header(kind));
     for line in body.as_bytes().chunks(64) {
         text.push_str(std::str::from_utf8(line).unwrap_or_default());
@@ -60,6 +52,23 @@ pub fn is_end(line: &str) -> bool {
 
 /// The bytes of the one block of kind `kind` that `text` is. `Err` says why it is not one.
 pub fn decode(kind: Kind, text: &[u8]) -> Result<Vec<u8>, String> {
+    let bytes = decode_frame(header(kind), MAX_PAIRING_FILE, text);
+    bytes.map_err(|why| {
+        let other = match kind {
+            Kind::Invite => Kind::Acceptance,
+            Kind::Acceptance => Kind::Invite,
+        };
+        let opening = text.trim_ascii_start();
+        if opening.starts_with(header(other).as_bytes()) {
+            format!("it is an {}, not an {}", other.word(), kind.word())
+        } else {
+            why
+        }
+    })
+}
+
+/// The bytes of the one block that opens with `header`, at most `most` of them.
+pub(crate) fn decode_frame(header: &str, most: usize, text: &[u8]) -> Result<Vec<u8>, String> {
     if text.len() > MAX_TEXT {
         return Err(format!("it is longer than {MAX_TEXT} bytes"));
     }
@@ -77,16 +86,8 @@ pub fn decode(kind: Kind, text: &[u8]) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "it is empty".to_owned())?;
     let last = lines.iter().rposition(|l| !l.is_empty()).unwrap_or(first);
     let opening = lines[first];
-    if opening != header(kind) {
-        let other = match kind {
-            Kind::Invite => Kind::Acceptance,
-            Kind::Acceptance => Kind::Invite,
-        };
-        return Err(if opening == header(other) {
-            format!("it is an {}, not an {}", other.word(), kind.word())
-        } else {
-            format!("it does not start with the line {}", header(kind))
-        });
+    if opening != header {
+        return Err(format!("it does not start with the line {header}"));
     }
     if last == first || lines[last] != END {
         return Err(format!("it does not end with the line {END}"));
@@ -106,17 +107,31 @@ pub fn decode(kind: Kind, text: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     let bytes = decode_base64url(&body).ok_or_else(|| "its encoding is not valid".to_owned())?;
-    if bytes.is_empty() || bytes.len() > MAX_PAIRING_FILE {
+    if bytes.is_empty() || bytes.len() > most {
         return Err(format!(
-            "what it holds is empty or longer than {MAX_PAIRING_FILE} bytes"
+            "what it holds is empty or longer than {most} bytes"
         ));
     }
     Ok(bytes)
 }
 
+/// base64url without padding.
+pub(crate) fn encode_base64url(bytes: &[u8]) -> String {
+    let mut body = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..=chunk.len() {
+            body.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+        }
+    }
+    body
+}
+
 /// Strict base64url without padding: every character in the alphabet, no length that no
 /// encoding gives, and unused bits zero, so that one text has one meaning.
-fn decode_base64url(text: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64url(text: &[u8]) -> Option<Vec<u8>> {
     if text.len() % 4 == 1 {
         return None;
     }
