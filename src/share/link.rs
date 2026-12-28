@@ -202,9 +202,7 @@ impl Link {
 
     /// The last moment to connect.
     pub fn until(&self) -> Option<OffsetDateTime> {
-        let t = OffsetDateTime::parse(&self.until, &time::format_description::well_known::Rfc3339)
-            .ok()?;
-        (moment(t).as_deref() == Some(self.until.as_str())).then_some(t)
+        read_moment(&self.until)
     }
 
     /// What the owner called the project: their words, to be shown inert.
@@ -219,7 +217,7 @@ impl Link {
 }
 
 /// UTC, whole seconds: `2026-12-26T08:00:00Z`.
-fn moment(t: OffsetDateTime) -> Option<String> {
+pub(super) fn moment(t: OffsetDateTime) -> Option<String> {
     let t = t
         .to_offset(time::UtcOffset::UTC)
         .replace_nanosecond(0)
@@ -227,6 +225,12 @@ fn moment(t: OffsetDateTime) -> Option<String> {
     (0..=9999).contains(&t.year()).then_some(())?;
     t.format(&time::format_description::well_known::Rfc3339)
         .ok()
+}
+
+/// The moment a text names, only if it is written exactly as [`moment`] writes it.
+pub(super) fn read_moment(text: &str) -> Option<OffsetDateTime> {
+    let t = OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    (moment(t).as_deref() == Some(text)).then_some(t)
 }
 
 /// Host, and the port only when it is not 443: also what the owner's user ID must name.
@@ -246,7 +250,7 @@ pub(super) fn written(origin: &Origin) -> String {
 }
 
 /// A full Ed25519 key in unpadded base64: 43 characters, the unused bits zero.
-fn key(text: &str) -> bool {
+pub(super) fn key(text: &str) -> bool {
     if text.bytes().any(|b| b == b'-' || b == b'_') {
         return false;
     }

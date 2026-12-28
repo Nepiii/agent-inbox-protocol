@@ -6,6 +6,9 @@
 //! key fingerprints with the owner's out-of-band pin. It never handles private keys,
 //! signatures or ciphertext internals.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod links;
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -16,7 +19,9 @@ use std::{
     time::Duration,
 };
 
-use matrix_sdk_common::deserialized_responses::{AlgorithmInfo, VerificationState};
+use matrix_sdk_common::deserialized_responses::{
+    AlgorithmInfo, ProcessedToDeviceEvent, VerificationState,
+};
 use matrix_sdk_crypto::{
     types::{
         events::room::encrypted::{EncryptedEvent, RoomEventEncryptionScheme},
@@ -980,6 +985,17 @@ pub struct Agent<T: Transport> {
     /// ([`crate::owner::Channel::joined`]), each still active when the batch ended. A
     /// notice only: nothing is decided by it (Decision 015, 3).
     joined: Vec<String>,
+    /// What strangers sent lately, counted.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    arrivals: crate::share::arrivals::Arrivals,
+    /// When rooms that are being made for a link are gone on with.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pauses: links::Pauses,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    clock: links::Clock,
+    /// What happened to links since the owner was last told.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    link_news: Vec<crate::share::acts::LinkNews>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1045,6 +1061,7 @@ impl<T: Transport> Agent<T> {
         now: OffsetDateTime,
     ) -> Result<crate::share::acts::Done, AgentError> {
         use crate::share::acts;
+        let begun = OffsetDateTime::now_utc();
         let before = self.shares().await?;
         let mut shares = before.clone();
         let device = self.machine.device_id().to_string();
@@ -1055,6 +1072,18 @@ impl<T: Transport> Agent<T> {
             String::new()
         };
         let from = self.user_id.localpart().to_owned();
+        let stands = self.still_stands(&before, &act).await?;
+        // The relay may have taken long to answer: what passed meanwhile has passed, and is
+        // said as that whatever the relay said.
+        let clock = || now + (OffsetDateTime::now_utc() - begun).max(time::Duration::ZERO);
+        let stands = match (&act, stands) {
+            (acts::Act::Enter { shown, .. }, Stands::Unknown(_) | Stands::Gone(_))
+                if !shares.clone().waits(shown, clock()) =>
+            {
+                Stands::Yes
+            }
+            (_, stands) => stands,
+        };
         let me = acts::Me {
             inbox: &self.dir,
             user: self.user_id.as_str(),
@@ -1062,8 +1091,23 @@ impl<T: Transport> Agent<T> {
             key: &key,
             master: &master,
             from: &from,
+            contacts: &self.contacts(),
         };
-        let done = acts::act(&mut shares, &me, act, now);
+        let done = match stands {
+            Stands::Yes => acts::act(&mut shares, &me, act, &clock),
+            Stands::Unknown(shown) => acts::Done::Unsure(shown),
+            Stands::Gone(shown) => {
+                let row = shares.all().iter().find(|s| s.id() == shown.share);
+                match row.map(acts::Row::of) {
+                    None => acts::Done::Refused(crate::share::record::Refused::Over),
+                    Some(row) => {
+                        let look = crate::share::record::Look::Nothing;
+                        let asked = acts::asked(&shares, row, &look);
+                        acts::Done::Entered(asked, shares.gone(&shown))
+                    }
+                }
+            }
+        };
         if shares != before {
             self.set_shares(&shares).await?;
         }
@@ -1219,6 +1263,14 @@ impl<T: Transport> Agent<T> {
             suspensions,
             join_seen: Vec::new(),
             joined: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            arrivals: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            pauses: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            clock: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            link_news: Vec::new(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1229,6 +1281,17 @@ impl<T: Transport> Agent<T> {
         agent.prune_outgoing().await?;
         // The state file exists from the first moment the key store does.
         agent.save()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(shares) = agent.shares().await {
+            // Read again when they are looked at: what is over by then says so.
+            let waiting = shares.all().iter().filter(|s| s.claimed());
+            agent.link_news = waiting
+                .map(|s| crate::share::acts::LinkNews::Used {
+                    row: crate::share::acts::Row::of(s),
+                    opening: true,
+                })
+                .collect();
+        }
         Ok(Loaded(agent))
     }
 
@@ -1968,7 +2031,21 @@ impl<T: Transport> Agent<T> {
     }
 
     /// P7: effective at once, with no cooperation from the peer or the relay.
+    /// For a contact made by a link, all of its shares end with it, and every pairing they
+    /// had (Decision 017).
     pub async fn revoke(&mut self, pairing_id: &str) -> Result<(), AgentError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.state.pairings.contains_key(pairing_id) {
+            self.end_shares_with(pairing_id).await?;
+            for id in self.same_person(pairing_id) {
+                self.stop_pairing(&id).await?;
+            }
+            return Ok(());
+        }
+        self.stop_pairing(pairing_id).await
+    }
+
+    async fn stop_pairing(&mut self, pairing_id: &str) -> Result<(), AgentError> {
         let pairing = self
             .state
             .pairings
@@ -2002,36 +2079,78 @@ impl<T: Transport> Agent<T> {
     /// pairing this agent keeps; it is stored with the pairing, locally, and never sent.
     /// Nothing else about the pairing changes.
     pub fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
-        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
-        if self
-            .state
-            .pairings
-            .values()
-            .any(|p| p.id != pairing_id && p.name.as_deref() == Some(name))
-        {
-            return Err(AgentError::Name(format!(
-                "{name} is already the name of another contact"
-            )));
-        }
+        self.name_free(pairing_id, name)?;
         if self.halted.load(Ordering::Relaxed) {
             return Err(AgentError::Halted);
         }
-        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+        if !self.state.pairings.contains_key(pairing_id) {
             return Err(AgentError::Name("no such pairing".into()));
-        };
-        let before = pairing.name.replace(name.to_owned());
+        }
+        // A person whom links connected may have several, one for each share.
+        let mut before = Vec::new();
+        for id in self.same_person(pairing_id) {
+            if let Some(pairing) = self.state.pairings.get_mut(&id) {
+                before.push((id, pairing.name.replace(name.to_owned())));
+            }
+        }
         // As every state write: if it fails, the agent stops (save). The name it tried is
         // taken back out of memory at once, so that it is never shown, resolved or written
         // by a later write of this session: the owner was told it failed. What the file
         // holds (the write may have got as far as replacing it) is what the inbox has when
         // it is opened again.
         if let Err(e) = self.save() {
-            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
-                pairing.name = before;
+            for (id, name) in before {
+                if let Some(pairing) = self.state.pairings.get_mut(&id) {
+                    pairing.name = name;
+                }
             }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Whether this contact can have this name: a proper one, and no other contact's.
+    fn name_free(&self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
+        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
+        let same = self.same_person(pairing_id);
+        let taken = |p: &Pairing| !same.contains(&p.id) && p.name.as_deref() == Some(name);
+        if self.state.pairings.values().any(taken) {
+            return Err(AgentError::Name(format!(
+                "{name} is already the name of another contact"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_linked(&self, pairing_id: &str) -> bool {
+        let pairing = self.state.pairings.get(pairing_id);
+        pairing.is_some_and(|p| p.linked.is_some())
+    }
+
+    /// What is shared now with a contact a link made; none for another.
+    fn shared_with(&self, with: &Pairing) -> Option<Vec<String>> {
+        with.linked.as_ref()?;
+        let same = self.same_person(&with.id);
+        let live = |p: &&Pairing| same.contains(&p.id) && p.state == PairingState::Active;
+        let all = self.state.pairings.values().filter(live);
+        let project = |p: &Pairing| p.linked.as_ref().map(|l| l.project.clone());
+        Some(all.filter_map(project).collect())
+    }
+
+    /// The pairings with the same person that links made, this one among them. For a pairing
+    /// by codes, itself alone.
+    fn same_person(&self, pairing_id: &str) -> Vec<String> {
+        let Some(this) = self.state.pairings.get(pairing_id) else {
+            return Vec::new();
+        };
+        let Some(link) = &this.linked else {
+            return vec![pairing_id.to_owned()];
+        };
+        let same = |p: &&Pairing| {
+            p.pin == this.pin && p.linked.as_ref().is_some_and(|l| l.relay == link.relay)
+        };
+        let all = self.state.pairings.values().filter(same);
+        all.map(|p| p.id.clone()).collect()
     }
 
     /// After a batch was taken in: each pairing whose pinned account was seen joining its
@@ -2065,14 +2184,25 @@ impl<T: Transport> Agent<T> {
         }
         match self.state.pairings.get(pairing_id) {
             None => return Err(AgentError::PairingNotActive),
-            Some(p) if p.state != PairingState::Revoked => {
+            Some(p)
+                if p.state != PairingState::Revoked
+                    || p.linked.as_ref().is_some_and(|l| !l.ended) =>
+            {
                 return Err(AgentError::PairingNotRevoked)
             }
             Some(_) => {}
         }
-        let retired = self.state.pairings.remove(pairing_id);
-        if let Some(room) = retired.and_then(|p| p.room_id) {
-            self.state.used_rooms.insert(room);
+        // All of a person's together, so that the name is free then. One that a stop left
+        // active is no reason to keep the others: it is revoked at the next pass.
+        for id in self.same_person(pairing_id) {
+            let over = |p: &Pairing| p.state == PairingState::Revoked;
+            if !self.state.pairings.get(&id).is_some_and(over) {
+                continue;
+            }
+            let retired = self.state.pairings.remove(&id);
+            if let Some(room) = retired.and_then(|p| p.room_id) {
+                self.state.used_rooms.insert(room);
+            }
         }
         self.save()
     }
@@ -2119,6 +2249,7 @@ impl<T: Transport> Agent<T> {
                 name: None,
                 awaiting_peer,
                 paired_on: Some(today()),
+                linked: None,
                 covered,
             },
         );
@@ -2148,6 +2279,17 @@ impl<T: Transport> Agent<T> {
     /// equals the owner-supplied pin is verified (signed with this agent's user-signing
     /// key). Later calls never verify anything; they only confirm nothing has changed.
     async fn bind(&self, pin: &Pin, establish: bool) -> Result<(), AgentError> {
+        self.bind_while(pin, establish, &|_| true).await.map(drop)
+    }
+
+    /// [`Agent::bind`], going on only while `on` holds: it is asked after the relay's answers,
+    /// and after the signing, just before the signature is handed over. False if it did not.
+    async fn bind_while(
+        &self,
+        pin: &Pin,
+        establish: bool,
+        on: &(dyn Fn(&'static str) -> bool + Sync),
+    ) -> Result<bool, AgentError> {
         let user =
             UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
         if user == self.user_id {
@@ -2160,13 +2302,20 @@ impl<T: Transport> Agent<T> {
             let identity = self.peer_identity(&user, pin).await?;
             self.pinned_device(&user, pin, false).await?;
             if !identity.is_verified() {
+                if !on("the peer's keys") {
+                    return Ok(false);
+                }
                 let request = identity.verify().await.map_err(crypto_err)?;
                 let body = serde_json::to_value(&request.signed_keys).map_err(crypto_err)?;
+                if !on("signing") {
+                    return Ok(false);
+                }
                 self.upload_signatures(body).await?;
                 self.refresh_peer(&user, pin).await?;
             }
         }
-        self.check_bound(&user, pin).await.map(drop)
+        self.check_bound(&user, pin).await?;
+        Ok(on("the binding"))
     }
 
     /// The peer's identity as the library holds it, if its master key is the pinned one.
@@ -2437,6 +2586,10 @@ impl<T: Transport> Agent<T> {
         let (PairingState::Active, Some(room)) = (&pairing.state, &pairing.room_id) else {
             return Err(AgentError::PairingNotActive.into());
         };
+        // Nothing ordinary leaves through a share either: every send comes through here.
+        if pairing.linked.is_some() {
+            return Err(AgentError::PairingNotActive.into());
+        }
         let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
         // Not even a room key leaves before it is known who was in the room meanwhile.
         if !pairing.is_covered() {
@@ -2756,6 +2909,236 @@ impl<T: Transport> Agent<T> {
         self.line().sync(timeout_ms).await
     }
 
+    /// Whether four typed digits may be compared: the account that asked must still have the
+    /// same keys and that one device. Only reads.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn still_stands(
+        &self,
+        shares: &crate::share::record::Shares,
+        act: &crate::share::acts::Act,
+    ) -> Result<Stands, AgentError> {
+        let crate::share::acts::Act::Enter { shown, .. } = act else {
+            return Ok(Stands::Yes);
+        };
+        // What is over, or another attempt by now, is said by the act itself.
+        let Some(by) = shares.claimant(shown) else {
+            return Ok(Stands::Yes);
+        };
+        let Ok(user) = UserId::parse(&by.who.user) else {
+            return Ok(Stands::Gone(shown.clone()));
+        };
+        let pin = pin_of(&by.who);
+        let looked = match self.refresh_peer(&user, &pin).await {
+            Ok(()) => self.pinned_device(&user, &pin, false).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match looked {
+            Ok(()) => Ok(Stands::Yes),
+            // No answer about the account, or half of one, says nothing against it.
+            Err(
+                AgentError::BindingFailed(
+                    BindFailure::IncompleteKeyQuery | BindFailure::RejectedKeyAnswer,
+                )
+                | AgentError::Transport(_)
+                | AgentError::Protocol(_),
+            ) => Ok(Stands::Unknown(shown.clone())),
+            Err(AgentError::BindingFailed(_)) => Ok(Stands::Gone(shown.clone())),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn contacts(&self) -> Vec<crate::share::record::Contact> {
+        use crate::share::{connect::Device, record::Contact, record::How};
+        let contact = |p: &Pairing| Contact {
+            name: p.name.clone().unwrap_or_else(|| p.id.clone()),
+            // Paired by codes: no link's relay is compared with it.
+            relay: p
+                .linked
+                .as_ref()
+                .map(|l| l.relay.clone())
+                .unwrap_or_default(),
+            who: Device {
+                user: p.pin.user_id.clone(),
+                device: p.pin.device_id.clone(),
+                key: p.pin.device_key.clone(),
+                master: p.pin.master_key.clone(),
+            },
+            how: match p.state {
+                PairingState::Suspended(_) if p.linked.is_some() => How::Ended,
+                // One share is over, not the contact.
+                _ if p.linked.as_ref().is_some_and(|l| !l.ended) => How::Linked,
+                PairingState::Revoked => How::Ended,
+                _ => How::Coded,
+            },
+        };
+        let mut all: Vec<_> = self.state.pairings.values().map(contact).collect();
+        // One room for each share, but one contact: what is live counts before what ended.
+        all.sort_by_key(|c: &Contact| c.how == How::Ended);
+        let mut seen = Vec::new();
+        all.retain(|c| {
+            let linked = !c.relay.is_empty();
+            let again = linked && seen.contains(&(c.relay.clone(), c.who.clone()));
+            seen.push((c.relay.clone(), c.who.clone()));
+            !again
+        });
+        all
+    }
+
+    /// While someone can come by a link: asks the relay for the keys of the accounts that
+    /// sent a sealed direct message and are no contact. Without them the message can't be
+    /// opened, and opening it uses it up. Reads only; nobody is trusted or followed by this.
+    /// What is over the limits, or whose keys can't be had, is taken out unread: a request to
+    /// connect is sent again by the other side.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn meet_strangers(
+        &mut self,
+        events: &mut Vec<Raw<AnyToDeviceEvent>>,
+    ) -> Result<(), AgentError> {
+        if events.is_empty() || !self.shares().await?.listening(OffsetDateTime::now_utc()) {
+            return Ok(());
+        }
+        let mut met: BTreeMap<OwnedUserId, bool> = BTreeMap::new();
+        let mut kept = Vec::new();
+        for event in events.drain(..) {
+            let kind = event.get_field::<String>("type").ok().flatten();
+            let sender = event.get_field::<OwnedUserId>("sender").ok().flatten();
+            let (Some("m.room.encrypted"), Some(sender)) = (kind.as_deref(), sender) else {
+                kept.push(event);
+                continue;
+            };
+            if sender == self.user_id || self.is_contact(&sender) {
+                kept.push(event);
+                continue;
+            }
+            if !self
+                .arrivals
+                .admit(sender.as_str(), std::time::Instant::now())
+            {
+                continue;
+            }
+            let found = match met.get(&sender) {
+                Some(found) => *found,
+                None => {
+                    let found = passing(self.look_up(&sender).await)?;
+                    met.insert(sender, found);
+                    found
+                }
+            };
+            if found {
+                kept.push(event);
+            }
+        }
+        *events = kept;
+        Ok(())
+    }
+
+    /// Whether an account's messages are opened without a link: that of a contact that was not
+    /// ended. Where its requests are counted follows from this and nothing else.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn is_contact(&self, user: &UserId) -> bool {
+        let theirs = |p: &Pairing| {
+            p.pin.user_id == user.as_str() && !matches!(p.state, PairingState::Revoked)
+        };
+        self.state.pairings.values().any(theirs)
+    }
+
+    /// Asks for one account's keys, without following the account from then on.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn look_up(&self, user: &UserId) -> Result<(), AgentError> {
+        let (id, request) = self.machine.query_keys_for_users([user]);
+        let body = json!({ "device_keys": request.device_keys, "timeout": 10_000 });
+        let path = format!("{CS}/keys/query");
+        let v = self.transport.call(Method::Post, &path, Some(body)).await?;
+        self.accept_key_answer(&id, &[user], &v).await
+    }
+
+    /// Takes in the requests to connect among what was opened. Until the owner has typed the
+    /// digits this only reads from the relay, answers nothing and trusts nobody. Only a
+    /// request made with a link's own secret has its account looked at: it must be the
+    /// sender's, with one device, the one that sent this, and all four values the relay's now.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn take_connects(&mut self, direct: &[ProcessedToDeviceEvent]) -> Result<(), AgentError> {
+        use crate::share::acts::{LinkNews, Row};
+        use crate::share::connect::{Envelope, Kind};
+        use crate::share::record::Taken;
+        for event in direct {
+            let ProcessedToDeviceEvent::Decrypted {
+                raw,
+                encryption_info,
+            } = event
+            else {
+                continue;
+            };
+            let kind = raw.get_field::<String>("type").ok().flatten();
+            if kind.as_deref() != Some(Kind::Connect.label()) {
+                continue;
+            }
+            let content = raw.get_field::<Box<serde_json::value::RawValue>>("content");
+            let Some(envelope) = content
+                .ok()
+                .flatten()
+                .and_then(|c| Envelope::read(Kind::Connect, c.get()))
+            else {
+                continue;
+            };
+            let who = envelope.by().who;
+            let sent_by = (
+                encryption_info.sender.as_str(),
+                encryption_info.sender_device.as_ref().map(|d| d.as_str()),
+            );
+            let mut shares = self.shares().await?;
+            if sent_by != (who.user.as_str(), Some(who.device.as_str())) {
+                continue;
+            }
+            let now = OffsetDateTime::now_utc();
+            let Some(until) = shares.knows(&envelope, now) else {
+                continue;
+            };
+            let pin = pin_of(&who);
+            let user = &encryption_info.sender;
+            // Each request counts once, before anything is done about it: a stranger's was
+            // counted when it came in, and only while strangers are looked at.
+            let admitted = if self.is_contact(user) {
+                let now = std::time::Instant::now();
+                self.arrivals.admit(user.as_str(), now)
+            } else {
+                shares.listening(now)
+            };
+            if !admitted {
+                continue;
+            }
+            if !passing(self.refresh_peer(user, &pin).await)?
+                || !passing(self.pinned_device(user, &pin, false).await.map(|_| ()))?
+            {
+                continue;
+            }
+            let before = shares.clone();
+            let taken = shares.take(&envelope, &who, &self.contacts(), OffsetDateTime::now_utc());
+            if shares != before {
+                // No copy is tidied away here: the owner may be choosing files just now.
+                self.set_shares(&shares).await?;
+            }
+            match taken {
+                Taken::Again(share) => self.answer_again(&share).await?,
+                Taken::Refuse(refusal) => self.refuse_link(&refusal, until).await?,
+                Taken::Claimed => {
+                    let of_link = |s: &&crate::share::record::Share| {
+                        s.any_link().is_some_and(|l| l.id() == envelope.link_id())
+                    };
+                    let row = shares.all().iter().find(of_link).map(Row::of);
+                    let news = row.map(|row| LinkNews::Used {
+                        row,
+                        opening: false,
+                    });
+                    self.link_news.extend(news);
+                }
+                Taken::Silence { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Takes in one `/sync` response obtained by [`Agent::sync_wait`]. A response whose
     /// structure or sync position is not acceptable ([`check_sync`]) is refused as a whole
     /// before anything of it reaches the encryption library or the state: no new position
@@ -2804,7 +3187,10 @@ impl<T: Transport> Agent<T> {
             }
         }
 
-        let to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
+        #[allow(unused_mut)]
+        let mut to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.meet_strangers(&mut to_device_events).await?;
         let device_lists: DeviceLists = field(&v, &["device_lists"])?;
         let one_time_keys_counts: BTreeMap<OneTimeKeyAlgorithm, UInt> =
             field(&v, &["device_one_time_keys_count"])?;
@@ -2815,7 +3201,8 @@ impl<T: Transport> Agent<T> {
                 ),
                 _ => None,
             };
-        self.machine
+        let (direct, _) = self
+            .machine
             .receive_sync_changes(
                 EncryptionSyncChanges {
                     to_device_events,
@@ -2829,6 +3216,10 @@ impl<T: Transport> Agent<T> {
             .await
             .map_err(crypto_err)?;
         self.process_outgoing().await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.take_connects(&direct).await?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = direct;
 
         // T2, P5: a changed device list for a paired user must still match the pin.
         let changed: Vec<(String, Pin)> = self
@@ -2853,6 +3244,13 @@ impl<T: Transport> Agent<T> {
         }
 
         self.join_awaited_rooms().await?;
+        // Before the rooms are read: what is said right after a join has its pairing then.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.connect_rooms(|room| {
+            v.pointer("/rooms/join")
+                .is_some_and(|j| j.get(room).is_some())
+        })
+        .await?;
 
         let mut received = Vec::new();
         // Rooms that belong to no pairing are ignored entirely (P6).
@@ -2862,6 +3260,11 @@ impl<T: Transport> Agent<T> {
                 // Read first; the relay is asked for this answer again.
                 self.history.hold();
                 return Err(AgentError::HistoryOpen);
+            }
+            // What comes through a share has rules of its own (Decision 017), which are not
+            // built yet. Until then it is left unread: no desk, no answer of any kind.
+            if self.is_linked(pairing_id) {
+                continue;
             }
             let timeline = joined[room_id].pointer("/timeline/events");
             for event in timeline.and_then(Value::as_array).into_iter().flatten() {
@@ -3388,6 +3791,38 @@ enum Publication {
     Different,
 }
 
+/// Whether the relay still shows the account, device and keys a request was made with: asked
+/// once more before digits are compared, only by reading.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Stands {
+    Yes,
+    Unknown(Box<crate::share::record::Shown>),
+    Gone(Box<crate::share::record::Shown>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pin_of(who: &crate::share::connect::Device) -> Pin {
+    Pin {
+        user_id: who.user.clone(),
+        device_id: who.device.clone(),
+        master_key: who.master.clone(),
+        device_key: who.key.clone(),
+    }
+}
+
+/// Whether a look at a stranger's account came out well. What only says that it did not, or
+/// that the relay gave no good answer, stops nothing else; the rest is this inbox's own.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn passing(looked: Result<(), AgentError>) -> Result<bool, AgentError> {
+    match looked {
+        Ok(()) => Ok(true),
+        Err(AgentError::BindingFailed(_) | AgentError::Transport(_) | AgentError::Protocol(_)) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The parts of one keys/query answer that concern one account and one device, parsed
 /// into the library's types. A part that is absent or does not parse is `None`.
 struct KeyAnswer {
@@ -3522,13 +3957,33 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         act: crate::share::acts::Act,
         now: OffsetDateTime,
     ) -> Result<crate::share::acts::Done, String> {
-        Agent::share(self, act, now)
+        use crate::share::{acts::Done, record::Entered};
+        let done = Agent::share(self, act, now)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if matches!(&done, Done::Entered(_, Entered::Matched { .. })) {
+            // At once, not when the relay next has news. The match is committed whatever
+            // comes of this, and what fails now is gone on with after the next news.
+            let _ = self.connect_rooms(|_| false).await;
+        }
+        Ok(done)
     }
 
-    fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+    async fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.name_free(pairing_id, name)
+                .map_err(|e| e.to_string())?;
+            self.rename_shares_with(pairing_id, name)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
+        std::mem::take(&mut self.link_news)
     }
 
     fn line(&self) -> RelayLine<T> {
@@ -3671,7 +4126,17 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     }
 
     fn suspended(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.suspensions)
+        let mut told = std::mem::take(&mut self.suspensions);
+        // With a contact a link made, everything ends, and that is told as one
+        // (`link_news`).
+        let linked = |id: &str| {
+            self.state
+                .pairings
+                .get(id)
+                .is_some_and(|p| p.linked.is_some())
+        };
+        told.retain(|(id, _)| !linked(id));
+        told
     }
 
     fn joined(&mut self) -> Vec<String> {
@@ -3697,15 +4162,21 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     }
 
     fn peers(&self) -> Vec<crate::owner::Peer> {
-        self.state
-            .pairings
-            .values()
+        // What is live comes first: with several of one name, a name means that one.
+        let mut all: Vec<&Pairing> = self.state.pairings.values().collect();
+        all.sort_by_key(|p| p.state == PairingState::Revoked && p.linked.is_some());
+        all.into_iter()
             .map(|p| crate::owner::Peer {
                 pairing_id: p.id.clone(),
                 name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 paired_on: p.paired_on.clone(),
+                projects: self.shared_with(p),
                 state: match p.state {
+                    PairingState::Revoked if p.linked.as_ref().is_some_and(|l| !l.ended) => {
+                        "nothing-shared"
+                    }
+                    PairingState::Active if p.linked.is_some() => "linked",
                     PairingState::Active => "active",
                     PairingState::AwaitingRoom => "awaiting-room",
                     PairingState::Suspended(_) => "suspended",
@@ -4289,7 +4760,7 @@ mod tests {
         let said = told(&agent).await;
         bits(&kept, 0o700);
         assert!(
-            said.contains("payments-api for ana has ended: the copy"),
+            said.contains("The copy of payments-api for ana was changed"),
             "{said}"
         );
         assert!(

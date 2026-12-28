@@ -4,10 +4,10 @@ use super::super::choose::Choice;
 use super::super::copy::{stage, Staged, SHARES};
 use super::*;
 
-struct Place(PathBuf);
+pub(super) struct Place(PathBuf);
 
 impl Place {
-    fn new(name: &str) -> Place {
+    pub(super) fn new(name: &str) -> Place {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
             .join(format!("record-{name}-{}", std::process::id()));
@@ -19,11 +19,11 @@ impl Place {
         place
     }
 
-    fn inbox(&self) -> PathBuf {
+    pub(super) fn inbox(&self) -> PathBuf {
         self.0.join("inbox")
     }
 
-    fn staged(&self) -> Staged {
+    pub(super) fn staged(&self) -> Staged {
         stage(
             &self.0.join("project"),
             &Choice::ReadmeAndDocs,
@@ -32,13 +32,13 @@ impl Place {
         .unwrap()
     }
 
-    fn copies(&self) -> usize {
+    pub(super) fn copies(&self) -> usize {
         std::fs::read_dir(self.inbox().join(SHARES))
             .unwrap()
             .count()
     }
 
-    fn alter(&self, revision: &str) {
+    pub(super) fn alter(&self, revision: &str) {
         use std::os::unix::fs::PermissionsExt;
         let file = self
             .inbox()
@@ -57,22 +57,22 @@ impl Drop for Place {
     }
 }
 
-fn now() -> OffsetDateTime {
+pub(super) fn now() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap()
 }
 
-fn days(n: i64) -> OffsetDateTime {
+pub(super) fn days(n: i64) -> OffsetDateTime {
     now() + Duration::days(n)
 }
 
-fn origin() -> Origin {
+pub(super) fn origin() -> Origin {
     Origin::parse("https://relay.example.org").unwrap()
 }
 
-const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const MASTER: &str = "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
+pub(super) const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(super) const MASTER: &str = "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
 
-fn owner(relay: &Origin) -> Owner<'_> {
+pub(super) fn owner(relay: &Origin) -> Owner<'_> {
     Owner {
         relay,
         user: "@sam:relay.example.org",
@@ -84,7 +84,7 @@ fn owner(relay: &Origin) -> Owner<'_> {
     }
 }
 
-fn yes<'a>(staged: &'a Staged, whom: &'a str) -> Yes<'a> {
+pub(super) fn yes<'a>(staged: &'a Staged, whom: &'a str) -> Yes<'a> {
     Yes {
         project: "payments-api",
         folder: "/synthetic/payments-api",
@@ -96,7 +96,7 @@ fn yes<'a>(staged: &'a Staged, whom: &'a str) -> Yes<'a> {
     }
 }
 
-fn with_guests(n: usize) -> Shares {
+pub(super) fn with_guests(n: usize) -> Shares {
     let names: Vec<String> = (0..n).map(|i| format!("synthetic-{i}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut shares = Shares::default();
@@ -104,7 +104,12 @@ fn with_guests(n: usize) -> Shares {
     shares
 }
 
-fn share(shares: &mut Shares, p: &Place, staged: &Staged, whom: &str) -> Result<(), Refused> {
+pub(super) fn share(
+    shares: &mut Shares,
+    p: &Place,
+    staged: &Staged,
+    whom: &str,
+) -> Result<(), Refused> {
     let relay = origin();
     let digest = staged.snapshot.digest();
     let done = shares.share(
@@ -307,7 +312,14 @@ fn a_new_link_replaces_the_old_one() {
     assert_eq!(over.guests_left(now()), (2, Some(days(30)), false));
     // Three days before the share's end, the link cannot outlive it.
     let new = shares
-        .new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", days(27))
+        .new_link_for(
+            &p.inbox(),
+            &[],
+            &owner(&relay),
+            "payments-api",
+            "ana",
+            days(27),
+        )
         .unwrap();
     let new = new.link().unwrap().clone();
     assert_eq!(new.until(), Some(days(30)));
@@ -315,10 +327,17 @@ fn a_new_link_replaces_the_old_one() {
     assert_eq!(shares.all().len(), 1);
     let text = String::from_utf8(shares.bytes()).unwrap();
     assert!(!text.contains(old.secret()) && !text.contains(old.invite().unwrap()));
-    let r = shares.new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", days(27));
+    let r = shares.new_link_for(
+        &p.inbox(),
+        &[],
+        &owner(&relay),
+        "payments-api",
+        "ana",
+        days(27),
+    );
     assert!(matches!(r, Err(Refused::NoInvitation)));
     assert_eq!(shares.all()[0].link(), Some(&new));
-    let r = shares.new_link_for(&p.inbox(), &owner(&relay), "payments-api", "bo", now());
+    let r = shares.new_link_for(&p.inbox(), &[], &owner(&relay), "payments-api", "bo", now());
     assert!(matches!(r, Err(Refused::NoShare)));
 }
 
@@ -351,7 +370,12 @@ fn an_ended_share_keeps_neither_its_secret_nor_its_copy() {
     let r = shares.open(&p.inbox(), "payments-api", "altered");
     assert!(matches!(r, Err(Refused::NoShare)));
 
-    assert!(!shares.expire(days(30) - Duration::seconds(1)));
+    // Its unused link is over before, and with it nothing else.
+    assert!(shares.expire(days(30) - Duration::seconds(1)));
+    let over = |s: &&Share| s.whom() == "over" && s.ended().is_none();
+    let over = shares.all().iter().find(over).unwrap();
+    assert_eq!(over.lost(), Some(Lost::Unused));
+    assert_eq!(shares.untold().count(), 1);
     assert!(shares.expire(days(30)) && !shares.expire(days(30)));
     let untold: Vec<_> = shares.untold().map(|s| (s.whom(), s.ended())).collect();
     assert_eq!(
@@ -366,7 +390,8 @@ fn an_ended_share_keeps_neither_its_secret_nor_its_copy() {
     // Only the ones that were shown count as told: the altered copy of the other stays.
     let shown = |shares: &Shares, whom: &str| {
         let of = shares.all().iter().find(|s| s.whom() == whom);
-        vec![of.unwrap().revision().to_owned()]
+        let of = of.unwrap();
+        vec![Seen::End(of.revision().to_owned(), of.ended().unwrap())]
     };
     let over = shown(&shares, "over");
     shares.told(&over);
@@ -420,6 +445,12 @@ fn a_connected_contact_gets_a_link_without_an_invitation() {
         key: KEY.into(),
         master: MASTER.into(),
     };
+    let contacts = [Contact {
+        name: "ana".into(),
+        relay: bound.relay.clone(),
+        who: bound.device(),
+        how: How::Linked,
+    }];
     let connected = Yes {
         bound: Some(bound.clone()),
         ..yes(&staged, "ana")
@@ -432,7 +463,14 @@ fn a_connected_contact_gets_a_link_without_an_invitation() {
         let link = made.link().unwrap().clone();
         assert_eq!((link.invite(), link.until()), (None, Some(days(7))));
         let new = shares
-            .new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", now())
+            .new_link_for(
+                &p.inbox(),
+                &contacts,
+                &owner(&relay),
+                "payments-api",
+                "ana",
+                now(),
+            )
             .unwrap();
         assert!(new.link().unwrap().invite().is_none() && new.link() != Some(&link));
         // Whom it is for outlives being stored; a share for a new person says so.
@@ -510,7 +548,7 @@ fn a_changed_copy_gets_no_new_link_and_costs_no_invitation() {
     p.alter(shares.all()[0].revision());
     let left = shares.guests_left(now());
     let new = |shares: &mut Shares, whom| {
-        let new = shares.new_link_for(&p.inbox(), &owner(&relay), "payments-api", whom, now());
+        let new = shares.new_link_for(&p.inbox(), &[], &owner(&relay), "payments-api", whom, now());
         new.map(|_| ())
     };
     assert!(matches!(new(&mut shares, "ana"), Err(Refused::Altered)));
@@ -544,7 +582,14 @@ fn a_link_is_shown_only_while_it_can_be_used() {
     // Another link took its place; or the share was stopped.
     let mut other = shares.clone();
     other
-        .new_link_for(&p.inbox(), &owner(&relay), "payments-api", "ana", now())
+        .new_link_for(
+            &p.inbox(),
+            &[],
+            &owner(&relay),
+            "payments-api",
+            "ana",
+            now(),
+        )
         .unwrap();
     let r = ready(&mut other, &id, false, now());
     assert!(matches!(r, Err(Refused::Over)));
@@ -611,7 +656,7 @@ fn a_link_that_would_be_too_long_is_refused_and_costs_no_invitation() {
         .unwrap();
     shares.add_guests(&[&two], days(30), now()).unwrap();
     let before = shares.clone();
-    let r = shares.new_link_for(&p.inbox(), &long, &project, "ana", now());
+    let r = shares.new_link_for(&p.inbox(), &[], &long, &project, "ana", now());
     assert!(matches!(r, Err(Refused::Link(_))), "{:?}", r.err());
     assert!(shares == before);
 }

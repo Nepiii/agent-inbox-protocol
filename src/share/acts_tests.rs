@@ -34,8 +34,9 @@ impl Place {
             key: &"A".repeat(43),
             master: &"I".repeat(43),
             from: "sam",
+            contacts: &[],
         };
-        let done = act(shares, &me, a, at);
+        let done = act(shares, &me, a, &|| at);
         shares.tidy(&inbox).unwrap();
         done
     }
@@ -160,7 +161,7 @@ fn a_share_past_its_last_day_is_over_whatever_is_asked() {
         };
         assert_eq!((live.len(), ended.len()), (0, ends));
         assert!(ended.iter().all(|r| r.ended == Some(End::Expired)));
-        let shown = ended.into_iter().map(|r| r.revision).collect();
+        let shown = ended.iter().filter_map(Row::notice).collect();
         p.act(&mut shares, Act::Told(shown), later);
     }
 }
@@ -222,7 +223,7 @@ fn an_end_after_the_list_was_shown_is_still_to_be_told() {
             panic!("no list");
         };
         let who = ended.iter().map(|r| r.whom.clone()).collect::<Vec<_>>();
-        let shown = ended.into_iter().map(|r| r.revision).collect::<Vec<_>>();
+        let shown = ended.iter().filter_map(Row::notice).collect::<Vec<_>>();
         (who, shown)
     };
     let (who, shown) = ended(&mut shares, end);

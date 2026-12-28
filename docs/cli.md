@@ -374,14 +374,15 @@ Inside `run`, type `help`. The commands are:
 | `links` | **Coming in 0.3, not in 0.2.x.** Lists what you share, with whom and until when, your unused invitations, and the name people see. It never shows a link. |
 | `stop <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Ends one share at once, on your side, and removes its copy. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. |
 | `new link <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Makes another link for a share and prints the message again. The old link no longer works. For someone who is not connected yet it uses one more invitation, and says how many are left. |
+| `digits <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** When somebody has used your link: asks for the 4 digits that person sent you. Three wrong entries, or 24 hours after it was first asked, end the link; the share stays, and `new link` makes another. The digits catch a mix-up; they do not prove who somebody is. |
 | `add invitations` | **Coming in 0.3, not in 0.2.x.** Takes the block of relay invitations your relay's operator gave you, pasted at this terminal and not shown. Each lets one new person make an account on your relay; a share with someone new uses one. |
 | `my name <name>` | **Coming in 0.3, not in 0.2.x.** Changes the name people see in links you make from now on. |
 | `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
 
 **Sharing a project** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x:** none of
-this works in a released version yet. This part makes the share and the link.
-The other side, `connect`, and the questions that come through a share are not built yet: until
-they are, a link cannot be used.
+this works in a released version yet. This part makes the share and the link, and connects the
+person who uses it. The command for the other side, `connect`, and the questions that come through
+a share are not built yet: until they are, a link cannot be used.
 
 - **What is copied.** `share ~/work/payments-api` offers the README, the changelog and the text
   files under `docs`; or you name the files, one on each line. Hidden files, links to other
@@ -399,11 +400,34 @@ they are, a link cannot be used.
   inbox counts those it has not given out; the relay can cancel one without your inbox hearing
   of it. A block for another relay, a cut one or an expired one adds nothing. One that was put
   in a link is not offered again when you paste its block again, until its own end.
+- **Who used it.** The person's screen shows 4 digits, and they send them to you in the chat where
+  you sent the link. When their request arrives, your inbox says so, and `digits` asks for them; if
+  it arrived while your inbox was closed, you are asked when you open it. Before they match, your
+  inbox sends nobody anything about the link. If the same account, device and keys are a contact of
+  yours already, the screen names it, and the project goes under it. If the request can't be from
+  the person the link is for, no digits are asked and the link ends. The digits catch a mix-up; they
+  do not prove who somebody is, so the contact is linked, not verified.
+- **Connecting, then connected.** After the digits match, your inbox makes one room for the two of
+  you and invites the other. `links` says `connecting` until their inbox is in it; that can take as
+  long as their computer sleeps. If the relay does not say within 24 hours whether it made the
+  room, the link ends.
+- **A link that ends before anybody is connected** leaves the share as it is: the files stay ready
+  for that person until its last day, and `new link` makes another link. `stop` ends the share too.
+- **When a share with a contact ends,** the person stays a contact, and you can share another project
+  with them without a new invitation, until you end the contact.
+- **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
+  So does a changed device or key of theirs, by itself: call them on a number you already had.
+  This version can't move a contact to a new device or key.
+- **No questions yet.** The first question that comes with a request is kept and not shown. Until
+  questions through a share are built, a contact made by a link can ask you nothing else, and you
+  can't ask or answer them: what they send is not read, and nothing is sent to them.
 - **Where it is kept.** The record of shares, links and invitations is in the inbox's encrypted
   store. The copies are plain files in the inbox's folder, in `shares`, readable by your user
-  only, and are removed when a share ends. Deleting the inbox's folder deletes them too; that is no
-  secure erasure. A share that ended by itself is said once, when you
-  open the inbox or type `links`.
+  only. When a share ends, nobody can ask its copy any more, and the copy is removed. That can wait:
+  a copy that was changed on your computer stays until you have been told, and one that can't be
+  removed now is tried again at the next share command or when the inbox opens. Deleting the inbox's
+  folder deletes the copies too; that is no secure erasure. A share that ended by itself is said
+  once, when you open the inbox or type `links` or `share`.
 
 **Which facts answer a question.** A fact answers a question in its project when the question
 contains one of the fact's synonyms, or when the question and the fact's statement share at

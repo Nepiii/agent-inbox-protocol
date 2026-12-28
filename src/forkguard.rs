@@ -58,6 +58,13 @@ impl LockFile {
             _open: held,
         })
     }
+
+    /// Another handle of the same lock, which holds it as long as this one. It counts as
+    /// open by itself: an agent's queue keeps one a moment longer than the agent does, and a
+    /// child started in that moment would have taken it along.
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        Self::open(|| self.file.try_clone())
+    }
 }
 
 impl std::ops::Deref for LockFile {

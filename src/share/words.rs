@@ -1,6 +1,8 @@
 //! What the window says after an act on shares.
 
-use super::acts::{Done, Row};
+use time::OffsetDateTime;
+
+use super::acts::{Done, LinkState, Row};
 use super::record::{End, Refused, Unused, MOST};
 use super::talk::day;
 use crate::cli::inert_text;
@@ -27,18 +29,29 @@ pub fn done(done: &Done) -> String {
         Done::Link { .. } => String::new(),
         Done::Stopped { row, still } => {
             let (project, whom) = (&row.project, &row.whom);
-            let mut text = if row.link_until.is_some() {
-                format!("The link for {whom} no longer works. {whom} can't ask {project} with it.")
-            } else {
-                format!(
+            let mut text = match row.link {
+                LinkState::Unused(_) | LinkState::Claimed(_) | LinkState::Connecting => format!(
+                    "The link for {whom} no longer works. {whom} can't ask {project} with it."
+                ),
+                LinkState::None => format!("You no longer share {project} with {whom}."),
+                LinkState::Connected => format!(
                     "{whom} can't ask {project} any more. What {whom} already received stays with\n\
                      {whom}."
-                )
+                ),
             };
             if !still.is_empty() {
                 text.push_str(&format!("\nYou still share it with {}.", still.join(", ")));
             }
             text
+        }
+        // Asked and answered in the window, with the time it is there.
+        Done::Look(..) | Done::Entered(..) | Done::Unsure(_) => String::new(),
+        Done::WhichDigits(rows) => {
+            let mut text = String::from("Several links wait for their digits. Name the one:\n");
+            for row in rows {
+                text.push_str(&format!("  digits {} {}\n", row.project, row.whom));
+            }
+            text + "Nothing was typed yet."
         }
         Done::Which { rows, link } => {
             let (command, end) = if *link {
@@ -84,19 +97,12 @@ pub fn done(done: &Done) -> String {
             "From now on, new links say:  {}\nPeople who are connected already see no change.",
             inert_text(name)
         ),
-        Done::Altered { row, made } => format!(
-            "The copy of {} for {} was changed on this computer after your yes.\n\
-             That share has ended, and {}.\n\
-             If you didn't change it, find out what did before you share it again:\n  \
-             share {}",
-            row.project,
-            row.whom,
-            if *made {
-                "its link does not work"
-            } else {
-                "no link was made"
-            },
-            inert_text(&row.folder)
+        Done::Altered { row, made } => altered(row, *made),
+        Done::OtherDevice(row) => format!(
+            "{}'s device or key is not the one you connected. No link was made.\n\
+             Call {} on a number you already had. This version can't move a contact to\n\
+             a new device or key.",
+            row.whom, row.whom
         ),
         Done::Passed { folder } => format!(
             "Nothing was shared: the last day on that screen has passed.\n\
@@ -133,10 +139,35 @@ pub fn to_send(row: &Row, message: &str) -> String {
 }
 
 fn state(row: &Row) -> String {
-    match row.link_until {
-        Some(until) => format!("link not used yet, until {}", day(until)),
-        None => format!("connected, until {}", day(row.until)),
+    match row.link {
+        LinkState::Unused(until) => format!("link not used yet, until {}", day(until)),
+        LinkState::Claimed(Some(until)) => format!(
+            "someone used the link; type the digits by {}",
+            crate::cli::local_soon(until, OffsetDateTime::now_utc())
+        ),
+        LinkState::Claimed(None) => "someone used the link; the digits are not typed yet".into(),
+        LinkState::Connecting => format!("connecting, waits for {}'s inbox", row.whom),
+        LinkState::Connected => format!("connected, until {}", day(row.until)),
+        LinkState::None => format!("no working link, share ends {}", day(row.until)),
     }
+}
+
+/// A copy was changed. `made`: its link was made already.
+fn altered(row: &Row, made: bool) -> String {
+    format!(
+        "The copy of {} for {} was changed on this computer after your yes.\n\
+         That share has ended, and {}.\n\
+         If you didn't change it, find out what did before you share it again:\n  \
+         share {}",
+        row.project,
+        row.whom,
+        if made {
+            "its link does not work"
+        } else {
+            "no link was made"
+        },
+        inert_text(&row.folder)
+    )
 }
 
 /// The shares that ended without the owner, each on lines of its own.
@@ -145,10 +176,17 @@ pub fn ended_lines(ended: &[Row]) -> String {
     for row in ended {
         let (project, whom) = (&row.project, &row.whom);
         text.push_str(&match row.ended {
-            Some(End::Altered) => format!(
-                "{project} for {whom} has ended: the copy on this computer was changed after you\n\
-                 said yes. Share it again to go on.\n"
-            ),
+            Some(End::Altered) => altered(row, true) + "\n",
+            // All of one contact's together, at the first of them.
+            Some(End::Changed) => {
+                let theirs = |r: &&Row| r.ended == Some(End::Changed) && r.whom == row.whom;
+                let mut all = ended.iter().filter(theirs);
+                if all.clone().next() != Some(row) {
+                    continue;
+                }
+                let projects: Vec<String> = all.by_ref().map(|r| r.project.clone()).collect();
+                super::digits::changed(whom, &projects) + "\n"
+            }
             _ => format!(
                 "{project} for {whom} has ended: {} was its last day.\n",
                 day(row.until)
@@ -170,6 +208,12 @@ fn list(live: &[Row], ended: &[Row], unused: Unused) -> String {
         text.push_str(&format!("{whom}\n"));
         for row in live.iter().filter(|r| r.whom == whom) {
             text.push_str(&format!("  {}    {}\n", row.project, state(row)));
+            let next = match row.link {
+                LinkState::None => "For a new one:  new link",
+                LinkState::Claimed(_) => "To type them:  digits",
+                _ => continue,
+            };
+            text.push_str(&format!("    {next} {} {whom}\n", row.project));
         }
     }
     if let Some(row) = live.first() {
@@ -223,6 +267,9 @@ fn refused(why: &Refused) -> String {
         Refused::OtherCopy | Refused::Altered => {
             "The copy changed after its list was shown. Share it again."
         }
+        Refused::Connected => "That person is connected already, and needs no link.",
+        // Said with the names, by the acts it can happen in.
+        Refused::Changed => "The contact's device or key is not the one you connected.",
         Refused::Passed => "The last day on that screen has passed.",
         Refused::Over => {
             return "This link can't be used any more, so there is no message to send.\n\
@@ -238,7 +285,6 @@ fn refused(why: &Refused) -> String {
 
 #[cfg(test)]
 mod tests {
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -249,10 +295,67 @@ mod tests {
             folder: "/synthetic".into(),
             whom: whom.into(),
             until: at,
+            link: if used {
+                LinkState::Connected
+            } else {
+                LinkState::Unused(at)
+            },
             revision: "synthetic".into(),
-            link_until: (!used).then_some(at),
             ended: None,
+            lost: None,
+            link_id: None,
         }
+    }
+
+    #[test]
+    fn the_list_says_who_has_to_do_what() {
+        let with = |link| {
+            let row = Row {
+                link,
+                ..row("ana", true)
+            };
+            list(&[row], &[], (0, None, true))
+        };
+        let soon = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        for (link, state, next) in [
+            (
+                LinkState::None,
+                "no working link, share ends 17 March",
+                "    For a new one:  new link payments-api ana",
+            ),
+            (
+                LinkState::Claimed(None),
+                "someone used the link; the digits are not typed yet",
+                "    To type them:  digits payments-api ana",
+            ),
+            (
+                LinkState::Claimed(Some(soon)),
+                "someone used the link; type the digits by to",
+                "    To type them:  digits payments-api ana",
+            ),
+        ] {
+            let text = with(link);
+            let at = text.find(state).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(text[at..].lines().nth(1), Some(next));
+            assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        }
+        assert!(!with(LinkState::Connected).contains("For a new one"));
+        let text = with(LinkState::Connecting);
+        assert!(text.contains("  payments-api    connecting, waits for ana's inbox\n"));
+        assert!(!text.contains("connected"), "{text}");
+    }
+
+    #[test]
+    fn a_changed_device_is_told_whole_in_every_list() {
+        let over = |project: &str| Row {
+            project: project.into(),
+            ended: Some(End::Changed),
+            ..row("ana", true)
+        };
+        let text = ended_lines(&[over("payments-api"), over("design-notes")]);
+        assert_eq!(text.matches("Call ana").count(), 1, "{text}");
+        let flat = text.replace('\n', " ");
+        assert!(flat.contains("payments-api, design-notes."), "{text}");
     }
 
     #[test]
@@ -272,7 +375,7 @@ mod tests {
             (list(vec![], vec![], 0), "You share nothing now."),
             (
                 list(live.clone(), vec![over], 3),
-                "payments-api for cy has ended",
+                "The copy of payments-api for cy was changed",
             ),
             (
                 list(live.clone(), vec![], 3),

@@ -5,8 +5,12 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 
+use super::connect::Digits;
 use super::link::Link;
-use super::record::{same_project, Bound, End, Owner, Refused, Share, Shares, Unused, Yes};
+use super::record::{
+    same_project, Bound, Contact, End, Entered, Look, Lost, Owner, Refused, Seen, Share, Shares,
+    Shown, Unused, Yes,
+};
 use super::talk::Agreed;
 use crate::relay::Origin;
 
@@ -20,6 +24,8 @@ pub struct Me<'a> {
     pub master: &'a str,
     /// Used only when the owner never gave a name: the first part of the account's.
     pub from: &'a str,
+    /// The contacts there are now.
+    pub contacts: &'a [Contact],
 }
 
 /// An owner's act. The relay is the one this session is on.
@@ -54,8 +60,15 @@ pub enum Act {
         link: String,
         changed: bool,
     },
-    /// The owner has seen that the shares of these copies ended.
-    Told(Vec<String>),
+    /// The digits of a claimed link are to be asked for. The first time starts their 24 hours.
+    Digits {
+        project: String,
+        whom: Option<String>,
+    },
+    /// Four digits, typed below that screen.
+    Enter { shown: Box<Shown>, typed: Digits },
+    /// The owner has seen this. See [`Shares::told`].
+    Told(Vec<Seen>),
 }
 
 impl Act {
@@ -72,11 +85,53 @@ pub struct Row {
     pub folder: String,
     pub whom: String,
     pub until: OffsetDateTime,
+    pub link: LinkState,
     /// The copy's own name: what tells two shares apart. Not shown.
     pub revision: String,
-    /// The link's last day while it is not used.
-    pub link_until: Option<OffsetDateTime>,
     pub ended: Option<End>,
+    /// Why its last link is over, if the share goes on without one.
+    pub lost: Option<Lost>,
+    /// The ID of its link, or of the last one if that is over. Not shown.
+    pub link_id: Option<String>,
+}
+
+/// How far the link of a share has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not used; its last day.
+    Unused(OffsetDateTime),
+    /// Used, and the digits are still to be typed: until when, once the owner was asked.
+    Claimed(Option<OffsetDateTime>),
+    /// The digits matched; the room for the two is not ready yet.
+    Connecting,
+    /// The room is ready: questions can be asked.
+    Connected,
+    /// It is over; the share goes on without one.
+    None,
+}
+
+/// What happened to a link without the owner doing anything just then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkNews {
+    /// Somebody used it; its digits can be typed. `opening`: it waited while the inbox was
+    /// closed.
+    Used { row: Row, opening: bool },
+    /// The room is ready. `known`: the contact was connected before, by another share.
+    Connected {
+        project: String,
+        name: String,
+        known: bool,
+    },
+    /// The link ended, and the share goes on without one.
+    Over(Row),
+    /// All shares with this contact ended.
+    Ended {
+        name: String,
+        projects: Vec<String>,
+        why: End,
+        /// The copies of the ended shares, of whose end the owner is still to be told.
+        revisions: Vec<String>,
+    },
 }
 
 impl Row {
@@ -86,9 +141,25 @@ impl Row {
             folder: share.folder().to_owned(),
             whom: share.whom().to_owned(),
             until: share.until(),
+            link: match share.link().and_then(Link::until) {
+                Some(until) => LinkState::Unused(until),
+                None if share.claimed() => LinkState::Claimed(share.digits_until()),
+                None if share.setup().is_some_and(|s| s.ready()) => LinkState::Connected,
+                None if share.used_by().is_some() => LinkState::Connecting,
+                None => LinkState::None,
+            },
             revision: share.revision().to_owned(),
-            link_until: share.link().and_then(Link::until),
             ended: share.ended(),
+            lost: share.lost(),
+            link_id: share.link_id().map(str::to_owned),
+        }
+    }
+
+    /// What the owner has seen once this row's end, or its link's, was written.
+    pub fn notice(&self) -> Option<Seen> {
+        match self.ended {
+            Some(why) => Some(Seen::End(self.revision.clone(), why)),
+            None => self.link_id.clone().map(Seen::Link),
         }
     }
 }
@@ -118,6 +189,8 @@ pub enum Done {
         /// Who still has this project.
         still: Vec<String>,
     },
+    /// The digits of several links are waited for: nothing changed.
+    WhichDigits(Vec<Row>),
     /// The project is shared with several people and none was named: nothing changed.
     Which {
         rows: Vec<Row>,
@@ -130,6 +203,14 @@ pub enum Done {
         known: usize,
         unused: Unused,
     },
+    /// No link: the contact it was for has another device or key.
+    OtherDevice(Row),
+    /// Somebody used the link: the question for the digits, or why there is none.
+    Look(Box<Asked>, Look),
+    /// What the digits did.
+    Entered(Box<Asked>, Entered),
+    /// The relay could not say now whether the claim still stands. No try was used.
+    Unsure(Box<Shown>),
     /// The message with the link may be shown.
     Ready,
     /// The copy was changed: the share has ended, and nothing of it is shown. `made`: it had
@@ -149,7 +230,33 @@ pub enum Done {
     Refused(Refused),
 }
 
-pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> Done {
+/// The share a digits screen is about, and what the contact it would go to has already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub row: Row,
+    pub has: Vec<String>,
+}
+
+/// The projects this contact is connected to by a link.
+fn has(shares: &Shares, name: &str) -> Vec<String> {
+    let of = |s: &&Share| s.ended().is_none() && s.used_by().is_some() && s.whom() == name;
+    let all = shares.all().iter().filter(of);
+    all.map(|s| s.project().to_owned()).collect()
+}
+
+pub(crate) fn asked(shares: &Shares, row: Row, look: &Look) -> Box<Asked> {
+    let name = match look {
+        Look::Digits(shown) => &shown.place.name,
+        Look::Misfit { why, .. } => why.name(),
+        Look::Late | Look::Nothing => &row.whom,
+    };
+    let has = has(shares, name);
+    Box::new(Asked { row, has })
+}
+
+/// `clock` gives the time now; what takes long reads it again.
+pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> OffsetDateTime) -> Done {
+    let now = clock();
     // Whatever is asked: a share whose last day has passed is over.
     shares.expire(now);
     match act {
@@ -211,10 +318,13 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
             let from = shares.from().unwrap_or(me.from).to_owned();
             let owner = me.on(&relay, &from);
             let made = shares
-                .new_link_for(me.inbox, &owner, &row.project, &row.whom, now)
+                .new_link_for(me.inbox, me.contacts, &owner, &row.project, &row.whom, now)
                 .map(Row::of);
             if matches!(made, Err(Refused::Altered)) {
                 return Done::Altered { row, made: false };
+            }
+            if matches!(made, Err(Refused::Changed)) {
+                return Done::OtherDevice(row);
             }
             linked(shares, made, true, now)
         }
@@ -250,8 +360,44 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTime) -> D
                 (Err(why), _) => Done::Refused(why),
             }
         }
-        Act::Told(revisions) => {
-            shares.told(&revisions);
+        Act::Digits { project, whom } => {
+            let named = |s: &Share| {
+                same_project(s.project(), &project)
+                    && whom.as_deref().is_none_or(|w| w == s.whom())
+                    && s.ended().is_none()
+            };
+            // Of several, the ones that wait for digits are meant.
+            let waiting = |s: &Share| named(s) && s.claimed();
+            let some = shares.all().iter().any(waiting);
+            let mut found: Vec<(String, Row)> = shares
+                .all()
+                .iter()
+                .filter(|s| if some { waiting(s) } else { named(s) })
+                .map(|s| (s.id().to_owned(), Row::of(s)))
+                .collect();
+            if found.len() > 1 {
+                return Done::WhichDigits(found.into_iter().map(|(_, row)| row).collect());
+            }
+            let Some((id, row)) = found.pop() else {
+                return Done::Refused(Refused::NoShare);
+            };
+            let look = shares.look(&id, me.contacts, now);
+            Done::Look(asked(shares, row, &look), look)
+        }
+        Act::Enter { shown, typed } => {
+            let mut row = rows(shares, |s| s.id() == shown.share);
+            let Some(row) = row.pop() else {
+                return Done::Refused(Refused::Over);
+            };
+            let entered = shares.enter(me.inbox, &shown, &typed, me.contacts, clock);
+            let look = match &entered {
+                Entered::Moved(look) => look.clone(),
+                _ => Look::Digits((*shown).clone()),
+            };
+            Done::Entered(asked(shares, row, &look), entered)
+        }
+        Act::Told(shown) => {
+            shares.told(&shown);
             Done::Told
         }
     }
@@ -302,6 +448,8 @@ fn one(shares: &Shares, project: &str, whom: Option<&str>, link: bool) -> Result
         s.ended().is_none()
             && same_project(s.project(), project)
             && whom.is_none_or(|w| w == s.whom())
+            // Who is connected needs no link, unless that is the one that was named.
+            && !(link && whom.is_none() && s.used_by().is_some())
     });
     match found.len() {
         0 => Err(Box::new(Done::Refused(Refused::NoShare))),

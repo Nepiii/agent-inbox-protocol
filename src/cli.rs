@@ -4438,14 +4438,14 @@ pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
     agent: &Agent<T>,
     output: &mut impl Write,
 ) {
-    use crate::share::acts::{Act, Done};
+    use crate::share::acts::{Act, Done, Row};
     let mut tell = |text: &str| {
         writeln!(output, "{}", text.trim_end_matches('\n')).and_then(|()| output.flush())
     };
     match agent.share(Act::List, OffsetDateTime::now_utc()).await {
         Ok(Done::List { ended, .. }) if !ended.is_empty() => {
             if tell(&crate::share::words::ended_lines(&ended)).is_ok() {
-                let shown = ended.into_iter().map(|row| row.revision).collect();
+                let shown = ended.iter().filter_map(Row::notice).collect();
                 // If this is not saved they are said again, not lost.
                 let _ = agent
                     .share(Act::Told(shown), OffsetDateTime::now_utc())
@@ -4459,6 +4459,18 @@ pub(crate) async fn tell_ended_shares<T: crate::transport::Transport>(
                  Nothing was deleted, and the rest of your inbox works.",
             );
         }
+    }
+    // Links that ended while nobody looked, each share going on without one.
+    let Ok(shares) = agent.shares().await else {
+        return;
+    };
+    for share in shares.late() {
+        let row = Row::of(share);
+        if tell(&lost_text(&row)).is_err() {
+            return;
+        }
+        let told = Act::Told(row.notice().into_iter().collect());
+        let _ = agent.share(told, OffsetDateTime::now_utc()).await;
     }
 }
 
@@ -5041,6 +5053,13 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         machine: false,
         about: "a new link; the old one stops working",
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "digits",
+        args: &["<project>", "[<person>]"],
+        machine: false,
+        about: "type the 4 digits of someone who used your link",
+    },
     RunCommand {
         name: "held",
         args: &[],
@@ -5242,6 +5261,26 @@ const AGENT_ASKED_KEPT: usize = 1024;
 /// Who an agent's question was asked of, when that is no longer known.
 const AGENT_ASKED_UNKNOWN: &str = "A contact";
 
+/// A moment within about a day, on this computer's clock: `today, 14:05`,
+/// `tomorrow, 14:05`; further away with its day.
+pub(crate) fn local_soon(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let day = |t: OffsetDateTime| {
+        // SAFETY: a `tm` is plain numbers and one pointer that is never read here.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let seconds: libc::time_t = t.unix_timestamp();
+        // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
+        // for the call.
+        let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
+        (!local.is_null()).then_some((tm.tm_year, tm.tm_yday))
+    };
+    let named = match (day(at), day(now), day(now + time::Duration::days(1))) {
+        (Some(d), Some(today), _) if d == today => "today".to_owned(),
+        (Some(d), _, Some(next)) if d == next => "tomorrow".to_owned(),
+        _ => crate::share::talk::day(at),
+    };
+    format!("{named}, {}", local_hh_mm(at))
+}
+
 /// `at` as the owner's clock shows it: hours and minutes in local time (the zone the
 /// C library has, from `TZ` or the system), or UTC when it cannot be had.
 fn local_hh_mm(at: OffsetDateTime) -> String {
@@ -5317,6 +5356,11 @@ enum Sharing {
         crate::share::acts::Row,
         Box<crate::share::Link>,
     ),
+    /// The digits for a link that somebody used are asked for.
+    Digits(
+        Box<crate::share::record::Shown>,
+        Box<crate::share::acts::Asked>,
+    ),
     /// The message is ready; whether it may be shown is being asked.
     Message(Box<Message>),
 }
@@ -5329,6 +5373,36 @@ struct Message {
     row: crate::share::acts::Row,
     link: Box<crate::share::Link>,
     example: Option<crate::share::message::Example>,
+}
+
+/// How a contact a link made stands in the list of contacts. `projects`: what is shared with
+/// them now.
+fn standing(projects: &[String]) -> String {
+    match projects {
+        [] => "linked, nothing shared now".to_owned(),
+        some => format!("linked, shares {}", some.join(", ")),
+    }
+}
+
+/// Why a link is over that ended without the owner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lost_text(row: &crate::share::acts::Row) -> String {
+    use crate::share::{digits, record::Lost};
+    match row.lost {
+        Some(Lost::Room) => digits::unmade(about(row)),
+        _ => digits::late(about(row)),
+    }
+}
+
+/// What a digits screen names of a share.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn about(row: &crate::share::acts::Row) -> crate::share::digits::About<'_> {
+    crate::share::digits::About {
+        project: &row.project,
+        typed: &row.whom,
+        folder: &row.folder,
+        until: row.until,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5902,7 +5976,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            ["share" | "links" | "stop" | "new" | "add" | "my", ..] => {
+            ["share" | "links" | "stop" | "new" | "digits" | "add" | "my", ..] => {
                 self.share_command(line.trim(), &words)
             }
             ["held"] => Some(Command::Summary),
@@ -6209,6 +6283,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
+                let linked = |p: &&Peer| p.pairing_id == pairing_id && p.projects.is_some();
+                if self.contacts.iter().any(|p| linked(&p)) {
+                    self.say(format!(
+                        "{} is connected by a link. This version can't ask them anything.\n\
+                         Nothing was asked.",
+                        self.who(&pairing_id)
+                    ));
+                    return None;
+                }
                 if !text.is_empty() {
                     // The question as typed after the contact, with its words as they were
                     // (only the spaces between them made single), without enclosing quotes.
@@ -7044,9 +7127,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.adding = false;
         // Ends the owner does not know of. They count as told only when they reached the
         // terminal.
-        let ended: Vec<String> = match &done {
-            Done::List { ended, .. } => ended.iter().map(|r| r.revision.clone()).collect(),
-            Done::Altered { row, .. } => vec![row.revision.clone()],
+        let ended: Vec<_> = match &done {
+            Done::List { ended, .. } => {
+                let shown = ended.iter().filter_map(|r| r.notice());
+                shown.collect()
+            }
+            Done::Altered { row, .. } => {
+                vec![crate::share::record::Seen::End(
+                    row.revision.clone(),
+                    crate::share::record::End::Altered,
+                )]
+            }
             _ => Vec::new(),
         };
         let told = Command::Share(Box::new(Act::Told(ended.clone())));
@@ -7133,12 +7224,96 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let text = crate::share::words::to_send(&message.row, &text);
                 self.say(message.before + text.as_str());
             }
+            (_, Done::Look(asked, look)) => self.digits_screen(asked, look, false),
+            (Some(Sharing::Digits(_, asked)), Done::Unsure(shown)) => {
+                self.sharing = Some(Sharing::Digits(shown, asked));
+                self.share_ask(crate::share::digits::unsure(), false);
+            }
+            (Some(Sharing::Digits(shown, _)), Done::Entered(asked, entered)) => {
+                self.digits_entered(shown, asked, entered);
+            }
             (_, done) => {
                 let shown = self.said(crate::share::words::done(&done));
                 if shown && !ended.is_empty() {
                     self.pending.push_back(told);
                 }
             }
+        }
+    }
+
+    /// The question for the digits, or why there is none. `moved`: the place changed while
+    /// the owner was typing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn digits_screen(
+        &mut self,
+        asked: Box<crate::share::acts::Asked>,
+        look: crate::share::record::Look,
+        moved: bool,
+    ) {
+        use crate::share::{digits, record::Look};
+        match look {
+            Look::Digits(shown) => {
+                let text = if moved {
+                    digits::moved(&shown, &asked.has)
+                } else {
+                    let soon = local_soon(shown.ends, OffsetDateTime::now_utc());
+                    digits::question(&shown, &asked.has, &soon)
+                };
+                self.sharing = Some(Sharing::Digits(Box::new(shown), asked));
+                // What was typed before this stood there is no answer to it.
+                self.share_ask(text, true);
+            }
+            Look::Misfit { why, .. } => {
+                let text = digits::misfit(about(&asked.row), &why, &asked.has);
+                self.link_over(&asked.row, text);
+            }
+            Look::Late => self.link_over(&asked.row, digits::late(about(&asked.row))),
+            Look::Nothing => {
+                let row = &asked.row;
+                self.say(digits::none(&row.project, &row.whom, row.link));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn digits_entered(
+        &mut self,
+        shown: Box<crate::share::record::Shown>,
+        asked: Box<crate::share::acts::Asked>,
+        entered: crate::share::record::Entered,
+    ) {
+        use crate::share::{acts::Done, digits, record::End, record::Entered};
+        match entered {
+            Entered::Matched { .. } => self.say(digits::matched(&shown)),
+            Entered::Wrong { left } => {
+                let text = digits::wrong(&shown, left);
+                self.sharing = Some(Sharing::Digits(shown, asked));
+                self.share_ask(text, false);
+            }
+            Entered::Last => self.link_over(&asked.row, digits::last(about(&asked.row))),
+            Entered::Gone => self.link_over(&asked.row, digits::gone(about(&asked.row))),
+            Entered::Moved(look) => self.digits_screen(asked, look, true),
+            Entered::Altered => {
+                let ended = vec![crate::share::record::Seen::End(
+                    asked.row.revision.clone(),
+                    End::Altered,
+                )];
+                let row = asked.row;
+                let altered = Done::Altered { row, made: true };
+                if self.said(crate::share::words::done(&altered)) {
+                    let told = crate::share::acts::Act::Told(ended);
+                    self.pending.push_back(Command::Share(Box::new(told)));
+                }
+            }
+        }
+    }
+
+    /// Says why a link is over. It counts as told only when it reached the terminal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_over(&mut self, row: &crate::share::acts::Row, text: String) {
+        if self.said(text) {
+            let told = crate::share::acts::Act::Told(row.notice().into_iter().collect());
+            self.pending.push_back(Command::Share(Box::new(told)));
         }
     }
 
@@ -7226,6 +7401,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 self.sharing = Some(Sharing::Example(choosing, row, link));
                 self.share_ask(text, fresh);
+            }
+            Some(Sharing::Digits(shown, asked)) => {
+                use crate::share::{connect::Digits, digits};
+                let line = line.trim();
+                if line.is_empty() {
+                    self.say(digits::later(about(&asked.row)));
+                    return None;
+                }
+                let typed = Digits::read(line);
+                self.sharing = Some(Sharing::Digits(shown.clone(), asked));
+                match typed {
+                    Some(typed) => {
+                        let act = crate::share::acts::Act::Enter { shown, typed };
+                        return Some(Command::Share(Box::new(act)));
+                    }
+                    None => self.share_ask(digits::not_digits().to_owned(), false),
+                }
             }
             _ => {}
         }
@@ -7365,6 +7557,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 whom: whom.first().map(owned),
                 relay,
             },
+            ["digits", project, whom @ ..] if whom.len() <= 1 => Act::Digits {
+                project: owned(project),
+                whom: whom.first().map(owned),
+            },
+            ["digits", ..] => {
+                self.say("To type them:  digits <project>, or  digits <project> <person>");
+                return None;
+            }
             ["share"] => {
                 self.say("Name the project's folder, for example:  share ~/work/payments-api");
                 return None;
@@ -7637,13 +7837,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 if peers.is_empty() {
                     self.say(NO_CONTACTS);
                 }
+                let mut named: Vec<String> = Vec::new();
                 for peer in peers {
+                    // One contact, also with a room for each project it is given.
+                    if let Some(name) = &peer.name {
+                        if named.contains(name) {
+                            continue;
+                        }
+                        named.push(name.clone());
+                    }
                     let id = inert(&peer.pairing_id);
                     let name = match &peer.name {
                         Some(name) => format!("{name}: {id}"),
                         None => format!("{id} (no name yet: rename {id} <name>)"),
                     };
-                    self.say(format!("{name}, {} ({})", inert(&peer.user_id), peer.state));
+                    let state = match (&peer.projects, peer.state) {
+                        (Some(projects), "linked" | "nothing-shared") => {
+                            standing(projects)
+                        }
+                        (_, state) => state.to_owned(),
+                    };
+                    self.say(format!("{name}, {} ({state})", inert(&peer.user_id)));
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
@@ -8436,6 +8650,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     (Some(name), "awaiting-room") => live.push(format!(
                         "{name} (confirmed here; waiting to join the pairing)"
                     )),
+                    // One contact, also with a room for each project it is given.
+                    (Some(name), _) if live.contains(name) => {}
                     (Some(name), _) => live.push(name.clone()),
                     (None, _) => unnamed.push(inert(&p.pairing_id)),
                 }
@@ -8508,6 +8724,47 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             inert(reason),
             who = self.who(pairing_id),
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self, news: crate::share::acts::LinkNews) {
+        use crate::share::{
+            acts::{Act, LinkNews},
+            digits,
+            record::End,
+        };
+        match news {
+            // Nothing is being typed yet: the question itself.
+            LinkNews::Used { row, opening: true } => {
+                let act = Act::Digits {
+                    project: row.project,
+                    whom: Some(row.whom),
+                };
+                self.pending.push_back(Command::Share(Box::new(act)));
+            }
+            LinkNews::Used { row, .. } => self.say(format!("* {}", digits::used(about(&row)))),
+            LinkNews::Connected {
+                project,
+                name,
+                known,
+            } => self.say(format!("* {}", digits::connected(&project, &name, known))),
+            LinkNews::Over(row) => self.link_over(&row, format!("* {}", lost_text(&row))),
+            LinkNews::Ended {
+                name,
+                projects,
+                why: End::Changed,
+                revisions,
+            } => {
+                let text = digits::changed(&name, &projects);
+                if self.said(format!("* {text}")) {
+                    let of = |r| crate::share::record::Seen::End(r, End::Changed);
+                    let told = revisions.into_iter().map(of);
+                    let told = Act::Told(told.collect());
+                    self.pending.push_back(Command::Share(Box::new(told)));
+                }
+            }
+            LinkNews::Ended { name, projects, .. } => self.say(digits::revoked(&name, &projects)),
+        }
     }
 
     fn waits_for(&mut self, pairing_id: &str) {
@@ -10133,6 +10390,7 @@ mod tests {
     fn terminal(input: &'static str) -> Terminal<&'static [u8], Vec<u8>> {
         let mut t = Terminal::new(input.as_bytes(), Vec::new());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: None,
             user_id: "@bob:relay.test".into(),
@@ -10600,6 +10858,7 @@ mod tests {
     fn the_opening_says_who_may_ask() {
         let mut t = Terminal::new(&b""[..], Vec::new());
         let peer = |id: &str, name: &str, state: &'static str| Peer {
+            projects: None,
             pairing_id: id.into(),
             name: Some(name.into()),
             user_id: "@synthetic:relay.test".into(),
@@ -11025,6 +11284,7 @@ mod tests {
         }]));
         assert!(matches!(t.next().await, Some(Command::Peers)));
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: None,
             user_id: "@synthetic-peer-account:relay.example".into(),
@@ -12199,6 +12459,7 @@ mod tests {
         let out = Shared::default();
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12261,6 +12522,7 @@ mod tests {
         let out = Shared::default();
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12326,6 +12588,7 @@ mod tests {
         let out = Shared::default();
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12422,6 +12685,7 @@ mod tests {
         let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
         t.contacts = vec![
             Peer {
+                projects: None,
                 pairing_id: "pairing-0001".into(),
                 name: Some("ana".into()),
                 user_id: "@ana:relay.test".into(),
@@ -12429,6 +12693,7 @@ mod tests {
                 paired_on: Some("2026-12-11".into()),
             },
             Peer {
+                projects: None,
                 pairing_id: "pairing-0002".into(),
                 name: None,
                 user_id: "@bo:relay.test".into(),
@@ -12601,6 +12866,7 @@ mod tests {
         );
         let mut t = Terminal::new(input, Broken);
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("bob".into()),
             user_id: "@bob:relay.test".into(),
@@ -12740,6 +13006,7 @@ mod tests {
         );
         t.prompt = true;
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -12774,6 +13041,7 @@ mod tests {
         let key = ItemKey::new("pairing-0001", "req-0001");
         let mut t = Terminal::new(&b""[..], Vec::new());
         t.contacts = vec![Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
@@ -13367,6 +13635,7 @@ mod tests {
         // Several: counted, and each contact named once.
         let mut t = named("quit\nn\n", "ana");
         t.contacts.push(Peer {
+            projects: None,
             pairing_id: "pairing-0002".into(),
             name: Some("sam".into()),
             user_id: "@sam:relay.test".into(),
@@ -13826,6 +14095,7 @@ mod tests {
             "@sam:relay.example.org",
         );
         t.contacts = vec![crate::owner::Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: Some("coded".into()),
             user_id: "@synthetic:relay.example.org".into(),
@@ -13840,13 +14110,14 @@ mod tests {
             key: &key,
             master: &key,
             from: "sam",
+            contacts: &[],
         };
         while let Some(command) = t.next().await {
             let Command::Share(act) = command else {
                 panic!("another command");
             };
             before(&act, &inbox, std::str::from_utf8(&t.out).unwrap());
-            let done = acts::act(shares, &me, *act, OffsetDateTime::now_utc());
+            let done = acts::act(shares, &me, *act, &OffsetDateTime::now_utc);
             shares.tidy(&inbox).unwrap();
             t.answer(Outcome::Share(Box::new(done)));
         }
@@ -14031,8 +14302,9 @@ mod tests {
             key: &key,
             master: &key,
             from: "sam",
+            contacts: &[],
         };
-        let done = crate::share::acts::act(&mut shares, &me, *act, OffsetDateTime::now_utc());
+        let done = crate::share::acts::act(&mut shares, &me, *act, &OffsetDateTime::now_utc);
         t.answer(Outcome::Share(Box::new(done)));
         let text = String::from_utf8(t.out.clone()).unwrap();
         assert!(text.contains("no message to send"), "{text}");
@@ -14572,6 +14844,7 @@ mod tests {
     #[test]
     fn the_opening_names_contacts_and_says_how_to_name_the_rest() {
         let peer = |id: &str, name: Option<&str>| Peer {
+            projects: None,
             pairing_id: id.into(),
             name: name.map(Into::into),
             user_id: "@synthetic:relay.test".into(),
@@ -15186,6 +15459,7 @@ approve 1
         assert!(!inert("mark\u{61c}here").contains('\u{61c}'));
         let mut t = terminal("");
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
+            projects: None,
             pairing_id: "pairing-0001".into(),
             name: None,
             user_id: "@x\u{1b}[2J:relay.test".into(),

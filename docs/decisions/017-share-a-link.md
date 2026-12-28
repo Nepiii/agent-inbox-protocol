@@ -94,7 +94,9 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
 
 - **One private message** holds: what it is, one example if the owner chose one, the address of a welcome page, the address of the
   install page on GitHub (the page, never a shell command), and the link as text to paste (`AIP1-LINK-…`). The install address stands in
-  the message itself, so that it does not depend on our site, which also serves the installer. The message holds no shell command. The
+  the message itself, so that it does not depend on our site, which also serves the installer. The message holds no shell command. Both addresses are for
+  someone new. A link without an invitation is for a person who is connected already: its message names neither address, and says to open
+  the inbox they used before and to paste the link there. The
   link is a secret, and the screen says to send it to that one person only.
 - **The page's address carries nothing about the link**: no secret, no name, no fragment. The page is static, reads no input, runs no outside
   script and measures nobody. It says what Agent Inbox is and where the install line is.
@@ -143,10 +145,16 @@ this link", never an exact repeat.
 | used | as below in this decision |
 | ended | the secret, the digits and any question held are deleted; silence |
 
+**A link that ends before anybody is connected by it does not end the share.** This holds for three wrong entries, the end of the 24 hours, a claim that cannot be from the person the link
+is for, a last day without use, and a room the relay never confirmed. In one commit the secret, the claim, the digits, the question and the saved text of the link are deleted; an old attempt gets
+silence from then on, also after a restart. The copy stays, for the same person, until the share's own last day, which nothing extends. Sam is told that the files stay ready, until when, and how to
+end that too. Only Sam's `new link` makes another, on the same share, after the copy and the contact are checked again; it takes no question and no example over from the old one. The relay invitation in
+the old link is not used again, and no screen says that it was withdrawn. `stop`, the last day, a changed copy, a changed device or key of a connected contact and `revoke` end the share itself, for good.
+
 - **The digits end 24 hours after Sam's inbox first shows the claim**, and never later than the link's `until`. Until it is shown, the claim waits with the
   link: Sam's computer may be asleep when Ana connects. The screen names that end. The end is computed from the time of the first showing, and both are written and flushed before the claim is shown, once, and kept across
   restarts; if it cannot be written, the claim is not shown. The notice without a window shows no claim and starts nothing.
-- One claimant, digits used once, and no new digits for the same link: after the end Sam makes a new link.
+- One claimant, digits used once, and no new digits for the same link: after the end Sam makes a new link on the same share.
 - **Three tries in all, across restarts.** A try is used by four digits that do not match. Under the link's lock, the comparison's outcome and the tries left are written in one commit, and only then
   shown. An empty line leaves it for later; anything else that is not four digits asks again. Neither uses one. If the commit fails, no outcome is shown and the inbox stops.
 - The comparison takes the same time for every entry. The digits work once.
@@ -501,7 +509,7 @@ of a known version).
 |---|---|
 | staging | staged (copy complete, digest computed); discarded (the import stopped) |
 | staged | admitted (the owner's `y` names this digest); discarded (`n`, or no answer within 7 days) |
-| admitted | superseded (an `update` admits a newer revision); ended (the link ends); quarantined (the copy does not match its manifest) |
+| admitted | superseded (an `update` admits a newer revision); ended (the share ends; a link that ends unconnected leaves it admitted); quarantined (the copy does not match its manifest) |
 | superseded, ended, quarantined, discarded | removed, by the rule below |
 
 **When a revision and what came from it are removed** (the note's proposal). A discarded
@@ -513,7 +521,9 @@ whole text was written to their terminal, and only of the shares it named: anoth
 meanwhile is still told. A share ends when the screen with the yes said, however long the yes took.
 A
 superseded revision is removed when no waiting reply, no prepared, handed or unknown send (the
-"sent" record, below) and no live grant cites it. When the link ends (`unlink`, expiry) its revisions,
+"sent" record, below) and no live grant cites it. A link that ends before anybody is connected by it
+removes nothing: the copy stays for the share until the share ends. When the share ends (`stop`, expiry,
+a changed copy, `revoke`, a changed device or key) its revisions,
 search data, waiting drafts and any per-question scratch are removed at once; only the "sent"
 record (the exact replies sent, 30 days) and the refusal counts remain. Removal is deletion of
 the files; the note claims nothing about the storage medium after that.
@@ -677,12 +687,14 @@ separate steps.
      (below), never a second accept;
    - used by another tuple (another key, another device of the same account, or another
      connect ID): one fixed refusal ("this link no longer works"), counted, and the owner's
-     `links` says "someone tried a used link";
+     `links` says "someone tried a used link". Once the room is ready nobody new is looked at
+     for this link (below), so a stranger may get no answer at all;
    - past its `until` or its grant's end, before its secret is removed: treated as ended, so
      silent, as in step 1.
 
 **An unrelated invitation or envelope is inert.** Envelopes from accounts the inbox has not
-paired with are looked at only while at least one link is live or connecting, at most 10 per
+paired with are looked at only while at least one link before its `until` is live or
+connecting, at most 10 per
 sender and 100 overall per hour (the note's proposal; the rest are dropped unread), with no
 notice to the owner beyond a daily count. The relay's account creation cost (Decision 009)
 stays the real limit on volume.
@@ -708,7 +720,9 @@ the store as it completes:
      intervals for up to 24 hours. Found: **created**, with that room. Not found by then: the
      operation stays **unknown**, connecting stops with "this link could not be connected;
      Sam can make a new one", and the link is ended (its secret deleted). A room that appears
-     later with that operation ID is left and forgotten. If the relay offers an idempotent
+     later with that operation ID is left and forgotten. No refusal is taken as
+     proof that nothing was made, HTTP 429 included: only an answer that names the room ends
+     the search. If the relay offers an idempotent
      create (to verify), it replaces this: the same request is re-sent with the same key.
    - **created:** the room ID is recorded; the next steps follow.
 2. **invite:** the requester's account is invited to that room, and to no other.

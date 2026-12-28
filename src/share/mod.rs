@@ -3,7 +3,10 @@
 //!
 //! - [`acts`]: what an owner can do with shares, each as one commit.
 //! - [`choose`]: which files are offered, and which names never are.
+//! - [`connect`]: the messages that connect one person through a link, and their proof.
 //! - [`copy`]: the copy, made once from the owner's folder and never written again.
+//! - [`digits`]: the screens when somebody has used a link.
+//! - [`setup`]: the steps of making the room for the two.
 //! - [`invitations`]: the block of relay invitations its operator gives an owner.
 //! - [`link`]: the line of text that carries a share to one person.
 //! - [`message`]: the text the owner sends to that person, with an example if they want one.
@@ -13,17 +16,23 @@
 //! - [`words`]: what the window says after each act.
 //! - [`search`]: plain words over the copy. No model, no network, no other program.
 //!
+//! - [`arrivals`]: how many messages from strangers are looked at.
+//!
 //! Nothing here sends anything. The questions that come through a share are a later part.
 
 pub mod acts;
+pub mod arrivals;
 pub mod choose;
+pub mod connect;
 pub mod copy;
+pub mod digits;
 mod fs;
 pub mod invitations;
 pub mod link;
 pub mod message;
 pub mod record;
 pub mod search;
+pub mod setup;
 pub mod snapshot;
 pub mod talk;
 pub mod words;
