@@ -20,7 +20,7 @@
 //!
 //! ```text
 //! <inbox>/shares/rev-<32 hex>/manifest      0400
-//! <inbox>/shares/rev-<32 hex>/files/...     folders 0500, files 0400
+//! <inbox>/shares/rev-<32 hex>/files/...     folders 0700, files 0400
 //! ```
 //!
 //! The caller holds the inbox's lock: two programs staging or sweeping at once is not
@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use super::choose::{is_docs_folder, is_readme, is_text_name, never_offered, Choice, Why};
 use super::fs;
 use super::snapshot::{
-    hex, manifest_bytes, manifest_digest, valid_path, ManifestEntry, Snapshot, SnapshotError,
-    MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES,
+    hex, manifest_bytes, manifest_digest, open_made, proves, valid_path, Flaw, ManifestEntry,
+    Snapshot, SnapshotError, MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES,
 };
 
 /// The folder of all copies, below the inbox's own folder.
@@ -162,7 +162,8 @@ fn stage_watched(
     write_new(&making.dir, MANIFEST, &manifest).map_err(StageError::Write)?;
     seal(&files).map_err(StageError::Write)?;
     // Read back from the disk, not from what was in memory.
-    let snapshot = Snapshot::load_from(files, &manifest, &digest).map_err(StageError::Verify)?;
+    let snapshot =
+        Snapshot::load_from(files, &manifest, &digest, true).map_err(StageError::Verify)?;
     let revision = format!("rev-{id}");
     making.publish(&revision).map_err(StageError::Write)?;
     Ok(Staged {
@@ -174,24 +175,36 @@ fn stage_watched(
 }
 
 /// The revision `revision` of `inbox`, verified against `digest`, the one the yes named.
+/// An error either proves that it is another one, or another's by now, or is
+/// [`SnapshotError::unread`].
 pub fn open(inbox: &Path, revision: &str, digest: &str) -> Result<Snapshot, SnapshotError> {
-    let folder = |e| SnapshotError::Folder(e);
+    let folder = |e: io::Error| match proves(&e) {
+        true => SnapshotError::Folder(e),
+        false => SnapshotError::Unread(e),
+    };
+    let flaw = |flaw| match flaw {
+        Flaw::Other(why) => SnapshotError::Folder(io::Error::other(why)),
+        Flaw::Unread(e) => SnapshotError::Unread(e),
+    };
     if !is_revision(revision) {
         return Err(folder(io::ErrorKind::InvalidInput.into()));
     }
+    const MISSING: &str = "is not there as the inbox made it";
     let shares = fs::open_folder(&inbox.join(SHARES)).map_err(folder)?;
-    let dir = fs::open_at(&shares, revision.as_ref(), libc::O_DIRECTORY).map_err(folder)?;
-    let file = fs::open_at(&dir, MANIFEST.as_ref(), libc::O_NONBLOCK).map_err(folder)?;
-    if fs::file_type(&file).map_err(folder)? != libc::S_IFREG {
+    let is_folder = libc::O_DIRECTORY;
+    let dir = open_made(&shares, revision, is_folder, true, 0o500, MISSING).map_err(flaw)?;
+    let file = open_made(&dir, MANIFEST, libc::O_NONBLOCK, true, 0o400, MISSING);
+    let file = file.map_err(flaw)?;
+    if fs::file_type(&file).map_err(SnapshotError::Unread)? != libc::S_IFREG {
         return Err(SnapshotError::Manifest("not a regular file".into()));
     }
     let mut manifest = Vec::new();
     File::from(file)
         .take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut manifest)
-        .map_err(folder)?;
-    let files = fs::open_at(&dir, FILES.as_ref(), libc::O_DIRECTORY).map_err(folder)?;
-    Snapshot::load_from(files, &manifest, digest)
+        .map_err(SnapshotError::Unread)?;
+    let files = open_made(&dir, FILES, is_folder, true, 0o500, MISSING).map_err(flaw)?;
+    Snapshot::load_from(files, &manifest, digest, true)
 }
 
 /// Removes one revision. One that is not there is not an error.

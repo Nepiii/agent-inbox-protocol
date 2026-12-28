@@ -1,5 +1,6 @@
 //! Synthetic questions only.
 
+use super::super::decided::Sort;
 use super::*;
 
 /// 26 December 2026, 12:00 UTC.
@@ -187,4 +188,208 @@ fn the_end_of_the_share_leaves_no_text() {
     assert_eq!((kept.unresolved(), kept.counts()), (0, (1, 0, 0)));
     assert!(!text(&kept).contains("refund"));
     assert_eq!(kept.take(Some(&question), at(2), NOON), Took::Again);
+}
+
+fn bound() -> Bound {
+    Bound {
+        to: super::super::connect::Device {
+            user: "@ana:relay.example.org".into(),
+            device: "DEV1".into(),
+            key: "synthetic-key".into(),
+            master: "synthetic-master".into(),
+        },
+        room: "!synthetic:relay.example.org".into(),
+        revision: "synthetic-revision".into(),
+        copy: "0".repeat(64),
+    }
+}
+
+fn line() -> Says {
+    let text = "Partly, by hand.".into();
+    Says::Line { text }
+}
+
+fn handing() -> Handing {
+    Handing {
+        transaction: "synthetic-transaction".into(),
+        event: "1".repeat(64),
+    }
+}
+
+/// One question that waits, and the yes to one line.
+fn decided() -> (Waiting, Question, String) {
+    let mut kept = Waiting::default();
+    let question = ask(NOON);
+    kept.take(Some(&question), None, NOON);
+    let id = kept.decide(question.id(), line(), bound(), NOON).unwrap();
+    (again(&kept), question, id)
+}
+
+fn became(kept: &Waiting) -> Became {
+    kept.decided().next().unwrap().0.became()
+}
+
+const REFUND: &str = "refund";
+const PARTLY: &str = "Partly";
+
+#[test]
+fn a_decision_is_taken_once_and_kept_whole_over_a_restart() {
+    let (mut kept, question, id) = decided();
+    assert_eq!(kept.questions().count(), 0, "it does not wait any more");
+    assert_eq!((kept.unresolved(), became(&kept)), (1, Became::Ready));
+    let ready: Vec<_> = kept.ready(NOON).collect();
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].answer.id() == id && ready[0].answer.question() == question.id());
+    assert!(*ready[0].answer.says() == line() && ready[0].bound == bound());
+    // No second yes, no other question, none at the end, and nothing with a wrong form.
+    let one = kept.clone();
+    let mut decide = |id: &str, says, now| kept.decide(id, says, bound(), now);
+    assert_eq!(decide(question.id(), line(), NOON), Err(NotDecided::Gone));
+    assert_eq!(decide(&"a".repeat(32), line(), NOON), Err(NotDecided::Gone));
+    assert!(kept == one);
+    let mut kept = Waiting::default();
+    let question = ask(NOON);
+    kept.take(Some(&question), None, NOON);
+    let two = Says::Line {
+        text: "One\ntwo".into(),
+    };
+    let form = kept.decide(question.id(), two, bound(), NOON);
+    assert_eq!(form, Err(NotDecided::Form));
+    let late = kept.decide(question.id(), line(), bound(), question.until());
+    assert_eq!(late, Err(NotDecided::Gone));
+    assert_eq!(kept.questions().count(), 1, "it still waits");
+}
+
+/// The text goes when it is handed over, and from there nothing leads back to a sending.
+#[test]
+fn what_was_handed_over_is_never_ready_again() {
+    let (mut kept, question, id) = decided();
+    assert!(!kept.confirm(&id) && !kept.unsure(&id), "it has not left");
+    let just = Duration::nanoseconds(1);
+    let mut late = kept.clone();
+    assert!(!late.hand(&id, handing(), question.until()));
+    assert!(late.hand(&id, handing(), question.until() - just));
+    assert!(kept.hand(&id, handing(), NOON) && !kept.hand(&id, handing(), NOON));
+    let kept = again(&kept);
+    assert_eq!((kept.unresolved(), became(&kept)), (1, Became::Handed));
+    assert!(!text(&kept).contains(PARTLY) && text(&kept).contains(REFUND));
+    let sure = |mut kept: Waiting| {
+        assert!(!kept.withdraw(&id) && !kept.hand(&id, handing(), NOON));
+        assert_eq!(kept.ready(NOON).count(), 0);
+        assert!(kept.confirm(&id) && !kept.confirm(&id) && !kept.unsure(&id));
+        assert_eq!((kept.unresolved(), became(&kept)), (0, Became::Confirmed));
+        assert!(!text(&kept).contains(REFUND));
+        let (decided, question) = kept.decided().next().unwrap();
+        assert!(question.is_none() && *decided.sort() == Sort::Line);
+        assert_eq!(decided.at(), Some(NOON));
+    };
+    sure(kept.clone());
+
+    // A restart in between: nobody knows. It is looked for, takes no place, and may be found.
+    let mut kept = kept;
+    assert!(kept.reopened() && !kept.reopened());
+    let mut kept = again(&kept);
+    assert_eq!((kept.unresolved(), became(&kept)), (0, Became::Unknown));
+    let (decided, asked) = kept.decided().next().unwrap();
+    assert_eq!(decided.looked_for(), Some((&*bound().room, &handing())));
+    assert_eq!(asked.unwrap().text(), question.text());
+    sure(kept.clone());
+    // Its question's text goes at its end; that it may have left stays.
+    assert_eq!(kept.next_end(), Some(question.until()));
+    assert!(kept.tidy(question.until()) && !kept.tidy(question.until()));
+    assert!(!text(&kept).contains(REFUND) && became(&kept) == Became::Unknown);
+    assert!(kept.decided().next().unwrap().0.looked_for().is_some());
+    assert_eq!((kept.next_end(), kept.counts()), (None, (0, 0, 0)));
+    assert!(kept.tidy(question.until() + KNOWN_AFTER) && kept.known.is_empty());
+}
+
+/// Its digest is known as long as the decision, and other bytes than those of the yes are never
+/// ready.
+#[test]
+fn only_the_bytes_of_the_yes_are_ready() {
+    use sha2::{Digest, Sha256};
+    let (mut kept, question, id) = decided();
+    let answer = kept.ready(NOON).next().unwrap().answer;
+    let digest = crate::relay::hex(&Sha256::digest(answer.object().as_bytes()));
+    let other = text(&kept).replace("by hand", "by mail");
+    let other: Waiting = serde_json::from_str(&other).unwrap();
+    assert_eq!(
+        (kept.ready(NOON).count(), other.ready(NOON).count()),
+        (1, 0)
+    );
+    assert!(kept.hand(&id, handing(), NOON) && kept.confirm(&id));
+    kept.tidy(question.until());
+    let (decided, _) = kept.decided().next().unwrap();
+    assert_eq!((decided.payload(), decided.bound()), (&*digest, &bound()));
+}
+
+/// Handed over as its share ends: from there on it may have been sent.
+#[test]
+fn what_is_handed_over_at_the_end_of_its_share_may_have_left() {
+    let (mut kept, _, id) = decided();
+    assert!(kept.hand(&id, handing(), NOON));
+    kept.end();
+    assert!(became(&kept) == Became::Unknown && !text(&kept).contains(REFUND));
+    assert!(kept.confirm(&id));
+}
+
+#[test]
+fn a_ready_answer_that_is_not_sent_leaves_no_text() {
+    let (kept, question, id) = decided();
+    type Way<'a> = &'a dyn Fn(&mut Waiting) -> bool;
+    let ways: [(&str, Way); 3] = [
+        ("taken back", &|k| k.withdraw(&id)),
+        ("the end", &|k| k.tidy(question.until())),
+        ("the share's end", &|k| {
+            k.end();
+            true
+        }),
+    ];
+    for (what, way) in ways {
+        let mut kept = kept.clone();
+        // A restart alone changes nothing of a yes.
+        assert!(!kept.reopened() && kept.ready(NOON).count() == 1);
+        assert!(way(&mut kept), "{what}");
+        let mut kept = again(&kept);
+        assert_eq!((kept.unresolved(), became(&kept)), (0, Became::Withdrawn));
+        let left = text(&kept);
+        assert!(!left.contains(REFUND) && !left.contains(PARTLY), "{what}");
+        assert!(!kept.hand(&id, handing(), NOON) && !kept.confirm(&id));
+        assert_eq!(kept.take(Some(&question), None, NOON), Took::Again);
+        let again = kept.decide(question.id(), line(), bound(), NOON);
+        assert_eq!(again, Err(NotDecided::Gone), "{what}");
+    }
+    // At its end it may not leave, also before anybody has tidied.
+    assert_eq!(kept.ready(question.until()).count(), 0);
+}
+
+#[test]
+fn a_refusal_is_owed_once_for_what_is_kept_as_over_a_limit() {
+    let mut kept = Waiting::default();
+    for _ in 0..A_DAY {
+        kept.take(Some(&ask(NOON)), None, NOON);
+    }
+    let over = ask(NOON);
+    assert_eq!(kept.take(Some(&over), None, NOON), Took::Over);
+    kept.take(Some(&over), None, NOON);
+    // Not for one that had ended, and none for what is no question.
+    kept.take(Some(&ask(NOON - Duration::days(8))), None, NOON);
+    kept.take(None, None, NOON);
+    let mut kept = again(&kept);
+    assert_eq!(kept.refusals(NOON).collect::<Vec<_>>(), [over.id()]);
+    assert_eq!(kept.refusals(over.until()).count(), 0);
+    assert!(!kept.refuse(over.id(), over.until()));
+    // The share's end, or its own: it is never said, whatever comes back.
+    type Way<'a> = &'a dyn Fn(&mut Waiting);
+    let ways: [Way; 2] = [&Waiting::end, &|k| assert!(k.tidy(over.until()))];
+    for way in ways {
+        let mut kept = kept.clone();
+        way(&mut kept);
+        let mut kept = again(&kept);
+        assert!(kept.refusals(NOON).count() == 0 && !kept.refuse(over.id(), NOON));
+    }
+    assert!(kept.refuse(over.id(), NOON) && !kept.refuse(over.id(), NOON));
+    let mut kept = again(&kept);
+    kept.take(Some(&over), None, NOON);
+    assert_eq!(kept.refusals(NOON).count(), 0);
 }

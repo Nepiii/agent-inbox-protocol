@@ -167,17 +167,19 @@ fn connected_only_after_the_first_room_named_and_then_the_secret_is_gone() {
     let a = all.get(&id).unwrap();
     assert!(!a.open() && a.digits().is_none() && a.request(now()).is_none());
     assert_eq!(a.owner(), &sam);
-    assert_eq!(a.question().unwrap().text(), "Can a refund be partial?");
+    let first = a.asking().questions().next().unwrap().1;
+    assert_eq!(first.text(), "Can a refund be partial?");
     assert!(!stored(&all).contains(link.secret()));
-    // The question lasts until its own end, connected or not, and no longer.
+    // The question lasts until its own end and no longer.
     let mut later = all.clone();
-    let ends = a.question().unwrap().until();
-    assert!(!later.forget(ends - Duration::nanoseconds(1)));
-    assert!(later.forget(ends) && !later.forget(ends));
+    let ends = first.until();
+    assert_eq!(later.next_end(), Some(ends));
+    assert!(!later.forget(ends - Duration::nanoseconds(1)) && !later.expire(ends));
+    assert!(later.forget(ends) && !later.forget(ends) && later.next_end().is_none());
     assert!(!stored(&later).contains("refund") && later.get(&id).unwrap().asks());
     let mut left = all.clone();
     assert!(left.stop(&id, Over::Stopped) && !left.stop(&id, Over::Stopped));
-    assert!(left.get(&id).unwrap().question().is_none());
+    assert!(left.get(&id).unwrap().asking().questions().next().is_none());
     let other = left.end_with(RELAY, &sam, Over::Changed);
     assert!(other.is_empty(), "it was over");
     assert!(all
@@ -254,6 +256,57 @@ fn each_end_takes_the_secret_the_digits_and_the_question_and_is_told_once() {
     assert!(row.why == Over::Unfinished && row.asks);
     assert!(!all.connected(&id, now()), "nothing revives it");
     assert_eq!(all.hear(Kind::Room, &room, &sam, now()), Heard::Nothing);
+}
+
+/// The first question goes on in the record of what was asked, and ends there with its time or
+/// with the connection. Nothing can be asked before the two are connected.
+#[test]
+fn the_first_question_waits_for_its_answer_once_they_are_connected() {
+    use super::super::answer::{Answer, Says};
+    use super::super::asking::{Came, How, Stands};
+    let link = link("sam", Some("synthetic-invite"));
+    let (mut all, id) = begun(&link);
+    let first = all.get(&id).unwrap().question().unwrap();
+    assert!(all.asking_of(&id).is_none());
+    let by = all.get(&id).unwrap().request(now()).unwrap().by();
+    let room = Envelope::room(&link, &by, ROOM).unwrap();
+    all.hear(Kind::Room, &room, &device("sam"), now());
+    assert!(all.asking_of(&id).is_none());
+    assert!(all.connected(&id, now()));
+    let all = Attempts::read(Some(&all.bytes())).unwrap();
+    let a = all.get(&id).unwrap();
+    let asked: Vec<_> = a.asking().questions().collect();
+    assert!(asked == [(Stands::Sent, first.clone())] && a.question().is_none());
+    assert_eq!(
+        a.line("sam".into(), true).question_until,
+        Some(first.until())
+    );
+    let mut late = all.clone();
+    assert!(!late.forget(first.until() - Duration::nanoseconds(1)));
+    assert!(late.forget(first.until()) && !stored(&late).contains("refund"));
+    let how = |all: &Attempts| {
+        let asking = all.get(&id).unwrap().asking();
+        asking.untold().map(|(_, how, _)| how).collect::<Vec<_>>()
+    };
+    assert_eq!(how(&late), [How::Sent]);
+    // The connection's end. What is known of the question can still be told, and found.
+    let mut ended = all.clone();
+    assert!(ended.stop(&id, Over::Changed) && ended.asking_of(&id).is_none());
+    assert!(!stored(&ended).contains("refund") && how(&ended) == [How::Sent]);
+    assert!(!ended.found(&id, first.id()));
+    assert!(ended.shown(&id, first.id(), Stands::Over(How::Sent)) && how(&ended).is_empty());
+    // An answer that is here is shown after it, and the texts go then.
+    let mut answered = all.clone();
+    let text = "Partly, by hand.".into();
+    let answer = Answer::new(first.id(), Says::Line { text }).unwrap();
+    let asking = answered.asking_of(&id).unwrap();
+    assert_eq!(asking.answered(Some(&answer), None), Came::Answered);
+    assert!(answered.stop(&id, Over::Stopped));
+    let mut answered = Attempts::read(Some(&answered.bytes())).unwrap();
+    assert!(stored(&answered).contains("Partly"));
+    assert!(!answered.shown("another", first.id(), Stands::Answered));
+    assert!(answered.shown(&id, first.id(), Stands::Answered));
+    assert!(!stored(&answered).contains("Partly") && !stored(&answered).contains("refund"));
 }
 
 /// Three ends, and the first of them counts; at that very moment nothing is sent any more.

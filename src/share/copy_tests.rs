@@ -594,6 +594,68 @@ fn a_copy_altered_on_the_disk_does_not_open() {
     assert_eq!(span, Err(super::super::snapshot::SpanError::Changed));
 }
 
+/// What proves another copy, and what proves nothing: only the first may end a share.
+#[test]
+fn a_copy_that_can_not_be_read_now_is_not_a_changed_one() {
+    use super::super::fs::tests::while_failing;
+    use super::super::snapshot::SpanError;
+    let p = Place::new("unread");
+    p.put("README.md", "one\n");
+    p.put("docs/a.md", "two\n");
+    let staged = p.docs().unwrap();
+    let (revision, digest) = (staged.revision.clone(), staged.snapshot.digest().to_owned());
+    let unread = || match open(&p.inbox(), &revision, &digest) {
+        Err(e) => Some(e.unread()),
+        Ok(_) => None,
+    };
+    let span = || staged.snapshot.verified_span(0, 1, 1).map(drop);
+    // Refused alone says nothing of the cause: the permissions here are as they were.
+    for errno in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+        libc::EIO,
+        libc::EACCES,
+    ] {
+        assert_eq!(while_failing(errno, unread), Some(true), "{errno}");
+        assert_eq!(
+            while_failing(errno, span),
+            Err(SpanError::Unread),
+            "{errno}"
+        );
+    }
+    for errno in [libc::ENOENT, libc::ELOOP, libc::ENOTDIR] {
+        assert_eq!(while_failing(errno, unread), Some(false), "{errno}");
+        assert_eq!(
+            while_failing(errno, span),
+            Err(SpanError::Changed),
+            "{errno}"
+        );
+    }
+    assert_eq!((unread(), span()), (None, Ok(())));
+
+    // Other permissions, on anything in it, whether they shut the inbox out or let others in.
+    let made = p.inbox().join(SHARES).join(&revision);
+    for (name, modes) in [
+        ("", [0o000, 0o755]),
+        ("manifest", [0o000, 0o444]),
+        ("files", [0o000, 0o750]),
+        ("files/docs", [0o000, 0o701]),
+        ("files/docs/a.md", [0o000, 0o440]),
+    ] {
+        let at = made.join(name);
+        let before = std::fs::metadata(&at).unwrap().permissions();
+        for mode in modes {
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(unread(), Some(false), "{name} {mode:o}");
+        }
+        std::fs::set_permissions(&at, before).unwrap();
+        assert_eq!(unread(), None, "{name}");
+    }
+    std::fs::remove_file(made.join("files/docs/a.md")).unwrap();
+    assert_eq!(unread(), Some(false), "a file that is gone");
+}
+
 #[test]
 fn copies_are_removed_by_name_and_what_a_stop_left_is_swept() {
     let p = Place::new("sweep");

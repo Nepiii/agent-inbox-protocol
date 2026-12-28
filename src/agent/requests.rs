@@ -22,6 +22,14 @@ const ATTEMPTS: &str = "agent-inbox.link-requests";
 const FIRST_REPEAT: Duration = Duration::from_secs(60);
 
 impl<T: Transport> Agent<T> {
+    /// Puts these bytes where the record of requests is.
+    #[cfg(feature = "test-support")]
+    pub async fn set_attempts_bytes(&self, bytes: &[u8]) {
+        let store = self.machine.store();
+        let set = store.set_custom_value(ATTEMPTS, bytes.to_vec()).await;
+        set.unwrap();
+    }
+
     /// The requests to connect made here. A record this version cannot read is an error.
     pub async fn attempts(&self) -> Result<Attempts, AgentError> {
         let stored = self.machine.store().get_custom_value(ATTEMPTS).await;
@@ -39,7 +47,9 @@ impl<T: Transport> Agent<T> {
         store
             .set_custom_value(ATTEMPTS, attempts.bytes())
             .await
-            .map_err(crypto_err)
+            .map_err(crypto_err)?;
+        *lock(&self.next_asked) = attempts.next_end();
+        Ok(())
     }
 
     /// Whether this inbox can use a link, before anybody is asked anything about it: the name
