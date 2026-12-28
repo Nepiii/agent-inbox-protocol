@@ -13,7 +13,7 @@ use std::{
 };
 
 use common::{
-    process::{wait_exit, DevRelay, Running},
+    process::{driver, wait_exit, DevRelay, Running},
     scratch,
 };
 
@@ -106,7 +106,7 @@ fn at_terminal_with(
     let mut argv = vec![
         "-I".to_owned(),
         "-c".to_owned(),
-        PTY.to_owned(),
+        driver(PTY),
         program().to_string_lossy().into_owned(),
         "--dir".to_owned(),
         dir.to_string_lossy().into_owned(),

@@ -86,7 +86,7 @@ impl Case<'_> {
             .args([
                 "-I",
                 "-c",
-                PTY,
+                &common::process::driver(PTY),
                 &case.to_string(),
                 env!("CARGO_BIN_EXE_agent-inbox"),
             ])
@@ -121,6 +121,8 @@ fn program() -> String {
 }
 
 const CTRL_C: &str = "\u{3}";
+/// The end of setup's first question.
+const LINK: &str = "No link: press Return.";
 
 #[test]
 fn a_person_without_an_inbox_gets_the_first_question() {
@@ -131,13 +133,13 @@ fn a_person_without_an_inbox_gets_the_first_question() {
         suggested.display()
     );
     let (screen, code) = Case {
-        steps: &[(&question, "\n"), ("Relay address: ", CTRL_C)],
+        steps: &[(LINK, "\n"), (&question, "\n"), ("Relay address: ", CTRL_C)],
         ..Default::default()
     }
     .run(&home, &["first-start"]);
     assert!(
         screen.starts_with(&format!(
-            "Installed.\nAnother day, in any window, this one line opens your inbox:\n  {}\nNow let's make your inbox.\n\nAgent Inbox: your agent asks another person's inbox,\nand they decide what is answered.\nYou have no inbox yet. Let's make one. To stop, press Control-C.\n{question}\nYour relay is the service",
+            "Installed.\nAnother day, in any window, this one line opens your inbox:\n  {}\nNow let's make your inbox.\n\nAgent Inbox: your agent asks another person's inbox,\nand they decide what is answered.\nYou have no inbox yet. Let's make one. To stop, press Control-C.\n\u{1b}[?2004hWere you sent a link? Paste it here (it is not shown).\n{LINK}\n\u{1b}[?2004l{question}\nYour relay is the service",
             program()
         )),
         "{screen}"
@@ -160,7 +162,11 @@ fn what_a_stopped_setup_left_is_no_inbox() {
             std::fs::write(dir.join("agent.lock"), "").unwrap();
         }
         let (screen, _) = Case {
-            steps: &[("keep its files? [", "\n"), ("Relay address: ", CTRL_C)],
+            steps: &[
+                (LINK, "\n"),
+                ("keep its files? [", "\n"),
+                ("Relay address: ", CTRL_C),
+            ],
             ..Default::default()
         }
         .run(&home, &["first-start"]);
@@ -177,27 +183,25 @@ fn what_was_typed_before_a_question_answers_nothing() {
     let home = home("first-start-ahead");
     let ahead = "another-folder\nhttp://127.0.0.1:1\n";
     let folder = "Where should your inbox keep its files?";
-    let (screen, _) = Case {
-        ahead,
-        steps: &[(folder, CTRL_C)],
-        ..Default::default()
+    let typed = "It was typed";
+    // Setup started by hand reads the waiting lines, and says that a link is pasted.
+    for (command, read) in [("first-start", false), ("setup", true)] {
+        let (screen, _) = Case {
+            ahead,
+            steps: &[(LINK, "\n"), (folder, CTRL_C)],
+            ..Default::default()
+        }
+        .run(&home, &[command]);
+        assert_eq!(screen.contains(typed), read, "{command}: {screen}");
+        assert!(!screen.contains("Your relay is"), "{command}: {screen}");
     }
-    .run(&home, &["first-start"]);
-    assert!(!screen.contains("Your relay is"), "{screen}");
-    // The control: setup, started by hand, takes the waiting line as before.
-    let (screen, _) = Case {
-        ahead,
-        steps: &[("Relay address: ", CTRL_C)],
-        ..Default::default()
-    }
-    .run(&home, &["setup"]);
-    assert!(screen.contains("Your relay is"), "{screen}");
     // Every question, not the first alone: of two lines pasted at one, only the first is taken.
     let bad = "not a relay\nnot a relay either\n";
     let refused = "That is not a relay address";
     for (args, times) in [("first-start", 1), ("setup", 2)] {
         let (screen, _) = Case {
             steps: &[
+                (LINK, "\n"),
                 (folder, "\n"),
                 ("Relay address: ", bad),
                 ("Relay address: ", CTRL_C),

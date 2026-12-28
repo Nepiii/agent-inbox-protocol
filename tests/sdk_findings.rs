@@ -15,12 +15,15 @@
 //!   library keeps its earlier copy.
 //! - F5: `OnlyTrustedDevices` shares a room key with the owner-signed device of a
 //!   verified user and not with an unsigned second device; `AllDevices` shares with both.
+//! - F6: a direct message from an account whose keys were never asked for does not open;
+//!   when they are asked for first, it does, larger than any link message, and names its
+//!   account and device.
 
 mod common;
 
 use std::collections::BTreeSet;
 
-use agent_inbox::transport::{Method, Transport, TransportError};
+use agent_inbox::transport::{Method, Transport};
 use common::*;
 use matrix_sdk_common::deserialized_responses::{VerificationLevel, VerificationState};
 use matrix_sdk_crypto::{
@@ -75,61 +78,6 @@ async fn sync(device: &RawDevice, since: &mut Option<String>) {
         .unwrap();
     *since = Some(next);
     device.drive().await;
-}
-
-/// Creates and publishes a cross-signing identity on this device, with its signature
-/// over this device.
-async fn publish_identity(device: &RawDevice) {
-    let b = device.machine.bootstrap_cross_signing(false).await.unwrap();
-    let k = &b.upload_signing_keys_req;
-    let mut body = json!({ "master_key": k.master_key, "self_signing_key": k.self_signing_key, "user_signing_key": k.user_signing_key });
-    let path = "/_matrix/client/v3/keys/device_signing/upload";
-    if let Err(TransportError::Status {
-        status: 401,
-        body: challenge,
-    }) = device
-        .tap
-        .call(Method::Post, path, Some(body.clone()))
-        .await
-    {
-        body["auth"] = json!({
-            "type": "m.login.password",
-            "identifier": { "type": "m.id.user", "user": device.account.user_id },
-            "password": device.account.password,
-            "session": challenge["session"],
-        });
-        device
-            .tap
-            .call(Method::Post, path, Some(body))
-            .await
-            .unwrap();
-    }
-    let signatures = serde_json::to_value(&b.upload_signatures_req.signed_keys).unwrap();
-    device
-        .tap
-        .call(
-            Method::Post,
-            "/_matrix/client/v3/keys/signatures/upload",
-            Some(signatures),
-        )
-        .await
-        .unwrap();
-}
-
-/// `observer` asks the relay for `of`'s keys now.
-async fn refresh(observer: &RawDevice, of: &RawDevice) {
-    let them = user(of);
-    observer
-        .machine
-        .update_tracked_users([them.as_ref()])
-        .await
-        .unwrap();
-    observer
-        .machine
-        .mark_all_tracked_users_as_dirty()
-        .await
-        .unwrap();
-    observer.drive().await;
 }
 
 /// `verifier` verifies `of`'s identity with its own user-signing key and publishes it.
@@ -449,4 +397,111 @@ async fn f5_only_trusted_devices_leaves_out_an_unsigned_second_device() {
         .unwrap();
     let (_, chosen) = encrypt_for(&bob, &alice, CollectStrategy::AllDevices).await;
     assert_eq!(chosen, BTreeSet::from([signed, unsigned]));
+}
+
+/// What the library makes of the direct messages waiting for `device`.
+async fn direct_messages(
+    device: &RawDevice,
+    before: impl AsyncFnOnce(),
+) -> Vec<matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent> {
+    let v = device
+        .tap
+        .call(Method::Get, "/_matrix/client/v3/sync?timeout=0", None)
+        .await
+        .unwrap();
+    before().await;
+    let events = serde_json::from_value(v["to_device"]["events"].clone()).unwrap();
+    let changes = EncryptionSyncChanges {
+        to_device_events: events,
+        changed_devices: &DeviceLists::default(),
+        one_time_keys_counts: &Default::default(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    let requirement = settings(TrustRequirement::CrossSigned);
+    let taken = device.machine.receive_sync_changes(changes, &requirement);
+    taken.await.unwrap().0
+}
+
+/// F6: with the agent's setting, a direct message from an account whose keys were never
+/// asked for does not open; when they are asked for first, it does, at the largest size a
+/// link's question can have, and it names the sender's account and device.
+#[tokio::test]
+async fn f6_a_stranger_s_direct_message_opens_only_after_their_keys_were_asked_for() {
+    use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent as Got;
+    let content = json!({ "text": "s".repeat(12_000) });
+    for asks in [false, true] {
+        let test = format!("f6-{asks}");
+        let (sam, ana) = (device(&test, "sam").await, device(&test, "ana").await);
+        publish_identity(&sam).await;
+        publish_identity(&ana).await;
+        send_direct(&ana, &sam.account, "aip1.synthetic", &content).await;
+        let got = direct_messages(&sam, async || {
+            if asks {
+                refresh(&sam, &ana).await;
+            }
+        });
+        let got = got.await;
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            Got::Decrypted {
+                raw,
+                encryption_info,
+            } if asks => {
+                let v: Value = serde_json::from_str(raw.json().get()).unwrap();
+                assert_eq!(
+                    (&v["type"], &v["content"]),
+                    (&json!("aip1.synthetic"), &content)
+                );
+                assert_eq!(encryption_info.sender, user(&ana));
+                let of = encryption_info.sender_device.as_ref().unwrap();
+                assert_eq!(of.as_str(), ana.account.device_id);
+            }
+            Got::UnableToDecrypt { .. } if !asks => {}
+            other => panic!("asks={asks}: {other:?}"),
+        }
+    }
+}
+
+/// F7, about the relay: a room keeps the operation ID its creator put in the creation
+/// content, the creator can read it back, and a room whose creation answer was lost is among
+/// the creator's joined rooms.
+#[tokio::test]
+async fn f7_a_room_whose_creation_answer_was_lost_is_found_by_its_operation_id() {
+    let sam = device("f7", "sam").await;
+    let create = async |operation: &str| {
+        let body = json!({
+            "preset": "private_chat",
+            "creation_content": { "aip1.operation": operation },
+            "initial_state": [{
+                "type": "m.room.encryption",
+                "state_key": "",
+                "content": { "algorithm": "m.megolm.v1.aes-sha2" }
+            }]
+        });
+        let path = "/_matrix/client/v3/createRoom";
+        sam.tap.call(Method::Post, path, Some(body)).await.unwrap()["room_id"].clone()
+    };
+    let other = create("synthetic-other").await;
+    // The answer is only looked at to check what is found without it.
+    let lost = create("synthetic-operation").await;
+    assert_ne!(other, lost);
+    let get = async |path: &str| sam.tap.call(Method::Get, path, None).await.unwrap();
+    let joined = get("/_matrix/client/v3/joined_rooms").await;
+    let mut found = Vec::new();
+    for room in joined["joined_rooms"].as_array().unwrap() {
+        let id = room
+            .as_str()
+            .unwrap()
+            .replace('!', "%21")
+            .replace(':', "%3A");
+        let made = get(&format!(
+            "/_matrix/client/v3/rooms/{id}/state/m.room.create/"
+        ))
+        .await;
+        if made["aip1.operation"] == "synthetic-operation" {
+            found.push(room.clone());
+        }
+    }
+    assert_eq!(found, [lost]);
 }

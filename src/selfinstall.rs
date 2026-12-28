@@ -1123,7 +1123,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             drop(file);
         });
-        smoke(&program, Duration::from_secs(10)).unwrap();
+        // A wide limit: in the unit tests a start waits until no other test has an inbox open
+        // (`forkguard`), and that wait comes out of the limit.
+        smoke(&program, Duration::from_secs(60)).unwrap();
         holder.join().unwrap();
         // One budget: busy for most of a 1 s limit, then a program that needs longer than
         // what is left: refused in time, with no fresh budget after the late start.
@@ -1136,17 +1138,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(700));
             drop(file);
         });
-        let started = Instant::now();
+        // Other tests' open inboxes can hold up a start, in the unit tests only: that time
+        // is not the smoke run's.
+        let (started, waited) = (Instant::now(), crate::forkguard::waited());
         let refusal = smoke(&slow, Duration::from_secs(1)).unwrap_err();
+        let took = started.elapsed() - (crate::forkguard::waited() - waited);
         holder.join().unwrap();
-        let took = started.elapsed();
         assert!(
             format!("{refusal:?}").contains("smoke-failed"),
             "{refusal:?}"
         );
         assert!(
             took < Duration::from_millis(1600),
-            "took {took:?}: a fresh budget was given"
+            "took {took:?}, without {:?} of waiting to start: a fresh budget was given",
+            crate::forkguard::waited() - waited
         );
         // Busy for longer than the limit: refused, with the error named.
         let file = std::fs::OpenOptions::new()

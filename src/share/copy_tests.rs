@@ -155,10 +155,10 @@ fn readme_and_docs_are_copied_exactly_and_nothing_else() {
     let rev = shares.join(&staged.revision);
     assert_eq!(mode(&shares), 0o700);
     for (path, bits) in [
-        ("", 0o500),
+        ("", 0o700),
         ("manifest", 0o400),
-        ("files", 0o500),
-        ("files/docs/deep/er", 0o500),
+        ("files", 0o700),
+        ("files/docs/deep/er", 0o700),
         ("files/README.md", 0o400),
         ("files/docs/deep/er/guide.rst", 0o400),
     ] {
@@ -275,6 +275,7 @@ fn a_device_is_not_a_file() {
         files: &files,
         entries: Vec::new(),
         left_out: Vec::new(),
+        other_names: Vec::new(),
         total: 0,
         names: 0,
         watch: &mut watch,
@@ -369,13 +370,36 @@ fn a_name_that_is_not_utf8_is_left_out() {
     );
 }
 
-/// A hard link cannot be told from any other file: it is copied, as the owner's own.
+/// A hard link is copied as the owner's own file, and named: it has another name somewhere.
 #[test]
-fn a_hard_link_is_a_file_like_any_other() {
+fn a_file_with_another_name_is_copied_and_named() {
     let p = Place::new("hard");
     std::fs::write(p.root.join("elsewhere.md"), "synthetic\n").unwrap();
     std::fs::hard_link(p.root.join("elsewhere.md"), p.project().join("README.md")).unwrap();
-    assert_eq!(paths(&p.docs().unwrap()), ["README.md"]);
+    let a = p.put("docs/a.md", "twice here\n");
+    std::fs::hard_link(&a, p.project().join("docs/b.md")).unwrap();
+    p.put("docs/one.md", "one name\n");
+    // Not copied, so not named.
+    std::fs::hard_link(&a, p.project().join("LICENSE")).unwrap();
+    let staged = p.docs().unwrap();
+    assert_eq!(staged.other_names, ["README.md", "docs/a.md", "docs/b.md"]);
+    assert_eq!(paths(&staged).len(), 4);
+    assert!(p.named(&["docs/one.md"]).unwrap().other_names.is_empty());
+    // A name given to the file while it is read counts; so does one taken away.
+    let one = p.project().join("docs/one.md");
+    let mut reads = 0;
+    let staged = p.watched(&mut |step, path| {
+        if step == Step::Read && path == "docs/one.md" {
+            reads += 1;
+            if reads == 1 {
+                std::fs::hard_link(&one, p.root.join("later.md")).unwrap();
+            }
+        }
+    });
+    let staged = staged.unwrap();
+    assert!(staged.other_names.contains(&"docs/one.md".to_owned()));
+    std::fs::remove_file(p.root.join("later.md")).unwrap();
+    assert!(p.named(&["docs/one.md"]).unwrap().other_names.is_empty());
 }
 
 #[test]
@@ -596,4 +620,72 @@ fn copies_are_removed_by_name_and_what_a_stop_left_is_swept() {
     expected.sort();
     assert_eq!(p.copies(), expected);
     assert!(p.root.join("stays.md").exists() && p.project().join("README.md").exists());
+}
+
+/// Its folders can be changed by their owner, so an entry can be replaced without its own
+/// mode being in the way. Nothing that was put there is used, before or after an opening.
+#[test]
+fn an_entry_that_was_replaced_is_never_used() {
+    let p = Place::new("replaced");
+    p.put("README.md", "one\n");
+    p.put("docs/in/a.md", "two\n");
+    let other = p.root.join("other");
+    std::fs::create_dir_all(other.join("in")).unwrap();
+    std::fs::write(other.join("new.md"), "three\n").unwrap();
+    std::fs::write(other.join("same.md"), "one\n").unwrap();
+    std::fs::write(other.join("in/a.md"), "two\n").unwrap();
+    type Replace<'a> = &'a dyn Fn(&Path);
+    let replaced: [(&str, Replace); 3] = [
+        ("another file", &|files| {
+            std::fs::rename(other.join("new.md"), files.join("README.md")).unwrap();
+        }),
+        ("a link to the same text", &|files| {
+            std::fs::remove_file(files.join("README.md")).unwrap();
+            symlink(other.join("same.md"), files.join("README.md")).unwrap();
+        }),
+        ("a folder that is a link", &|files| {
+            std::fs::remove_dir_all(files.join("docs")).unwrap();
+            symlink(&other, files.join("docs")).unwrap();
+        }),
+    ];
+    for (what, replace) in replaced {
+        let staged = p.docs().unwrap();
+        let (revision, digest) = (&staged.revision, staged.snapshot.digest());
+        let made = p.inbox().join(SHARES).join(revision);
+        let all = paths(&staged);
+        let at = all.iter().position(|n| n == "README.md").unwrap();
+        replace(&made.join("files"));
+        let r = open(&p.inbox(), revision, digest);
+        assert!(
+            matches!(r, Err(SnapshotError::Entry { .. })),
+            "{what}: {r:?}"
+        );
+        if what == "another file" || what == "a link to the same text" {
+            assert!(
+                staged.snapshot.verified_span(at as u32, 1, 1).is_err(),
+                "{what}"
+            );
+        }
+        // Removing it follows no link out of it.
+        remove(&p.inbox(), revision).unwrap();
+        assert!(!made.exists(), "{what}");
+        assert!(other.join("same.md").exists() && other.join("in/a.md").exists());
+    }
+    // One that was added is not in what the owner said yes to: nothing lists or reads it.
+    let staged = p.docs().unwrap();
+    let made = p.inbox().join(SHARES).join(&staged.revision);
+    std::fs::write(made.join("files/docs/more.md"), "four\n").unwrap();
+    let again = open(&p.inbox(), &staged.revision, staged.snapshot.digest()).unwrap();
+    assert_eq!(again.list(), staged.snapshot.list());
+}
+
+#[test]
+fn the_inbox_s_folder_can_be_deleted_with_its_copies() {
+    let p = Place::new("delete");
+    p.put("README.md", "one\n");
+    p.put("docs/deep/er/guide.md", "two\n");
+    stage(&p.project(), &Choice::ReadmeAndDocs, &p.inbox()).unwrap();
+    // What `rm -rf` does: no mode is changed first.
+    std::fs::remove_dir_all(p.inbox()).unwrap();
+    assert!(!p.inbox().exists());
 }

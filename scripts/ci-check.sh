@@ -57,6 +57,8 @@ quiet own-relay-test.py python3 -I "$here/own-relay-test.py"
 quiet macos-no-runner-test.py python3 -I "$here/macos-no-runner-test.py"
 # The draft's Mac program on a hosted Mac: the read-back from the draft, and the check there.
 quiet draft-mac-check-test.py python3 -I "$here/draft-mac-check-test.py"
+# After the tests, nothing they started may still run: the check that both test scripts end with.
+quiet leftovers-check-test.py python3 -I "$here/leftovers-check-test.py"
 # The operator's message in the guide carries step 1's own blocks; unfilled, it stops at checkout.
 quiet guide-step1-test.py python3 -I "$here/guide-step1-test.py"
 

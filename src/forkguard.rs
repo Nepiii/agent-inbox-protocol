@@ -58,6 +58,13 @@ impl LockFile {
             _open: held,
         })
     }
+
+    /// Another handle of the same lock, which holds it as long as this one. It counts as
+    /// open by itself: an agent's queue keeps one a moment longer than the agent does, and a
+    /// child started in that moment would have taken it along.
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        Self::open(|| self.file.try_clone())
+    }
 }
 
 impl std::ops::Deref for LockFile {
@@ -92,9 +99,22 @@ pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
     }
 }
 
+/// How long this thread has waited in [`spawning`] for lock files to be closed, in all. A
+/// test that measures time takes it out: the program itself never waits there.
+#[cfg(test)]
+pub(crate) fn waited() -> std::time::Duration {
+    imp::WAITED.get()
+}
+
 #[cfg(test)]
 mod imp {
+    use std::cell::Cell;
     use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        pub(super) static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
 
     /// How many lock files are open, and whether a child is being started.
     struct State {
@@ -144,10 +164,12 @@ mod imp {
     pub(super) struct Writing(());
 
     pub(super) fn writing() -> Writing {
+        let from = Instant::now();
         let mut state = state();
         while state.starting || state.open > 0 {
             state = wait(state);
         }
+        WAITED.set(WAITED.get() + from.elapsed());
         state.starting = true;
         Writing(())
     }
@@ -157,5 +179,29 @@ mod imp {
             state().starting = false;
             CHANGED.notify_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No child starts while a second handle of a lock is open, though the first is closed:
+    /// it would take a copy along, and the lock with it.
+    #[test]
+    fn a_second_handle_keeps_children_from_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let me = std::env::current_exe().unwrap();
+        let first = LockFile::open(|| File::open(&me)).unwrap();
+        let second = first.try_clone().unwrap();
+        drop(first);
+        let started = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| spawning(|| started.store(true, Ordering::SeqCst)));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!started.load(Ordering::SeqCst), "a child was let through");
+            drop(second);
+        });
+        assert!(started.load(Ordering::SeqCst));
     }
 }
