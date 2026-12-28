@@ -72,6 +72,18 @@ pub struct Bound {
 }
 
 impl Bound {
+    /// This contact as the inbox has it now.
+    pub fn to(contact: &Contact) -> Bound {
+        let who = contact.who.clone();
+        Bound {
+            relay: contact.relay.clone(),
+            user: who.user,
+            device: who.device,
+            key: who.key,
+            master: who.master,
+        }
+    }
+
     fn device(&self) -> Device {
         Device {
             user: self.user.clone(),
@@ -304,6 +316,8 @@ pub enum Refused {
     Connected,
     #[error("the contact is not the one the share was made for any more")]
     Changed,
+    #[error("the name does not mean the person it meant when that was asked")]
+    Person,
     #[error("the last day on the screen has passed")]
     Passed,
     #[error("the link is over, or is not the last one that was made")]

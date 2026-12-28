@@ -48,6 +48,8 @@ pub struct Using {
     /// What the project is called here.
     called: String,
     step: Step,
+    /// Whether a Return alone was asked about once.
+    asked: bool,
 }
 
 pub enum Next {
@@ -129,7 +131,7 @@ impl Using {
             (None, account) => {
                 let made = match account {
                     Account::New(_) => format!(
-                        "To carry them you get an account on {}. It is made at the end, when you \
+                        "For this you get an account on {}. It is made at the end, when you \
                          have said yes to everything.",
                         relay_name(&link)
                     ),
@@ -139,8 +141,8 @@ impl Using {
                 };
                 format!(
                     "You can send one question along now. This version can't show its answer or \
-                     send more. {} can read it. {made} Your inbox encrypts the question before \
-                     sending it. The relay still sees which accounts write to each other, when, \
+                     send more. {} can read the question. {made} Your inbox encrypts it before \
+                     sending. The relay still sees which accounts write to each other, when, \
                      and how much.",
                     capital(&from)
                 )
@@ -156,6 +158,7 @@ impl Using {
             called: link.project().to_owned(),
             beside,
             link,
+            asked: false,
             step: Step::Sender,
         };
         (using, text)
@@ -194,6 +197,14 @@ impl Using {
                 }
                 (self.called, self.step) = (name.to_owned(), Step::Question);
                 Next::Known
+            }
+            // The paste ends by itself, and Return is pressed after it out of habit.
+            Step::Sender if line.trim().is_empty() && !std::mem::replace(&mut self.asked, true) => {
+                self.step = Step::Sender;
+                ask(
+                    format!("{ONLY_RETURN}\nGo on? [y = yes / Return = stop]"),
+                    true,
+                )
             }
             Step::Sender => Next::Stop(fit(&format!(
                 "Stopped. This inbox hasn't used the link, and nobody was told.\nAsk {} another \
@@ -338,7 +349,10 @@ pub(super) fn capital(name: &str) -> String {
 /// What is asked before the paste.
 pub const ASK: &str = "Paste the link you were sent. It is not shown.\n\
                        Never give a link to an agent.\n\
-                       Paste it, then press Return (only Return = stop):";
+                       Paste it here (only Return = stop):";
+
+/// A Return alone where one may have been pressed out of habit, after a paste.
+pub const ONLY_RETURN: &str = "That was only Return: nothing is decided yet.";
 
 pub const NOT_WHOLE: &str = "This is not a whole link. Nothing was used.\n\
                              Copy it again, from AIP1-LINK to its last character.";
@@ -470,12 +484,43 @@ pub fn waiting(project: &str, from: &str, digits: &str, ends: Option<&str>) -> S
     let mut text = format!(
         "The relay has your request.\nSend this to {from}, in the chat where you got the link:\n  \
          {project}: {digits}\n\nNot connected yet: {from} types them when they next open their \
-         inbox."
+         inbox.\nStill not connected a day after you sent them? Call {from} on a number you \
+         already had."
     );
     if let Some(ends) = ends {
         text.push_str(&format!("\nYour question ends {ends}."));
     }
     fit(&text)
+}
+
+/// `setup`'s first question.
+pub const ASK_FIRST: &str =
+    "Were you sent a link? Paste it here (it is not shown).\nNo link: press Return.\n";
+
+/// The same, when the first link could not make the account.
+pub const ASK_NEW: &str =
+    "If you have a new link, paste it here (it is not shown).\nNot yet: press Return.\n";
+
+/// No answer settled it yet.
+pub const NOT_KNOWN: &str = "I don't know yet whether your account was made. Keep this inbox\n\
+                             running. It can check again when the relay answers.";
+
+/// The relay does not take the invitation in the link, and the account is not there.
+pub const NO_ACCOUNT: &str =
+    "This link can't make an account. Ask the person who sent it for a new one.";
+
+pub fn ask_for_another(reopen: &str) -> String {
+    format!("No account was made with the link.\nWhen you have a new one, open your inbox again:\n{reopen}")
+}
+
+/// The account is there.
+pub fn made(dir: &std::path::Path) -> String {
+    fit(&format!(
+        "Your account is made. To open your inbox again on this computer you need your \
+         passphrase, and this folder:\n  {}\nKeep the passphrase safe.\nIf you forget it, Agent \
+         Inbox can't recover it for you.",
+        inert_text(&dir.to_string_lossy())
+    ))
 }
 
 /// The request is saved, and the relay may or may not have it.

@@ -4,6 +4,7 @@ use time::Duration;
 
 use super::super::choose::Choice;
 use super::super::copy::{self, SHARES};
+use super::super::record::How;
 use super::*;
 
 struct Place(PathBuf);
@@ -248,4 +249,98 @@ fn a_yes_after_the_end_on_the_screen_shares_nothing_and_says_so() {
     );
     assert!(shares == before);
     assert_eq!(p.copies(), 0);
+}
+
+/// Between the screen and the yes, the name came to mean somebody else, or the one it meant is
+/// no such contact any more: nothing is shared, no invitation is used. As shown: a link without
+/// an invitation, beside the share there is.
+#[test]
+fn a_yes_holds_for_the_person_on_the_screen_alone() {
+    let p = Place::new("person");
+    let mut shares = Shares::default();
+    p.act(&mut shares, guests(2), now());
+    let first = p.agreed("api", "ana");
+    p.act(&mut shares, first, now());
+    let ana = Contact {
+        name: "ana".into(),
+        relay: "https://relay.example.org".into(),
+        who: super::super::connect::Device {
+            user: "@ana:relay.example.org".into(),
+            device: "ANADEV".into(),
+            key: "K".repeat(43),
+            master: "M".repeat(43),
+        },
+        how: How::Linked,
+    };
+    let inbox = p.inbox();
+    let mut say_yes = |bound: Option<&Contact>, contacts: &[Contact]| {
+        let Act::Share {
+            mut agreed, relay, ..
+        } = p.agreed("docs", "ana")
+        else {
+            unreachable!()
+        };
+        agreed.connected = bound.is_some();
+        let bound = bound.map(|c| Box::new(Bound::to(c)));
+        let a = Act::Share {
+            agreed,
+            bound,
+            relay,
+        };
+        let me = Me {
+            inbox: &inbox,
+            user: "@sam:relay.example.org",
+            device: "SYNTHETICDEV",
+            key: &"A".repeat(43),
+            master: &"I".repeat(43),
+            from: "sam",
+            contacts,
+        };
+        let before = shares.clone();
+        let done = act(&mut shares, &me, a, &|| now());
+        (done, before, shares.clone())
+    };
+    let with = |change: fn(&mut Contact)| {
+        let mut other = ana.clone();
+        change(&mut other);
+        other
+    };
+    let refused = [
+        vec![],
+        vec![with(|c| c.name = "bo".into())],
+        vec![with(|c| c.relay = "https://other.example.org".into())],
+        vec![with(|c| c.who.user = "@eve:relay.example.org".into())],
+        vec![with(|c| c.who.device = "OTHERDEV".into())],
+        vec![with(|c| c.who.key = "L".repeat(43))],
+        vec![with(|c| c.who.master = "N".repeat(43))],
+        vec![with(|c| c.how = How::Coded)],
+        vec![with(|c| c.how = How::Ended)],
+        vec![ana.clone(), with(|c| c.who.device = "OTHERDEV".into())],
+    ];
+    for contacts in refused {
+        let (done, before, after) = say_yes(Some(&ana), &contacts);
+        assert!(
+            matches!(done, Done::Refused(Refused::Person)),
+            "{contacts:?}"
+        );
+        assert!(before == after);
+    }
+    // Shown as somebody new, and a contact by now.
+    let (done, before, after) = say_yes(None, std::slice::from_ref(&ana));
+    assert!(matches!(done, Done::Refused(Refused::Person)));
+    assert!(before == after);
+
+    // Her ended connection of the same name takes nothing away from the live one.
+    let ended = with(|c| c.how = How::Ended);
+    let (done, before, after) = say_yes(Some(&ana), &[ana.clone(), ended]);
+    let Done::Link { link, left, .. } = done else {
+        panic!("not shared: {done:?}")
+    };
+    assert_eq!((link.invite(), left), (None, None));
+    assert_eq!(before.guests_left(now()), after.guests_left(now()));
+    assert!(
+        after.all().contains(&before.all()[0]),
+        "the first is as it was"
+    );
+    assert_eq!(after.all().len(), 2);
 }

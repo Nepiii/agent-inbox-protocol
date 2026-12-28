@@ -321,6 +321,16 @@ pub fn misfit(about: About<'_>, why: &Misfit, has: &[String]) -> String {
     fit(&format!("{text}\n\n{}{}", ready(about), stop(about)))
 }
 
+/// Digits that arrive when a request was accepted already come from another one: the inbox
+/// that sent them hears no more about it, so it is said here.
+fn instead(project: &str, whom: &str) -> String {
+    format!(
+        "If {whom} just sent you digits for this project that you did not already match, someone \
+         else may be connecting or connected in {whom}'s place. Call {whom} on a number you \
+         already had. To end it:\n  stop {project} with {whom}"
+    )
+}
+
 /// `digits` where there are none to type.
 pub fn none(project: &str, whom: &str, state: super::acts::LinkState) -> String {
     use super::acts::LinkState;
@@ -330,12 +340,13 @@ pub fn none(project: &str, whom: &str, state: super::acts::LinkState) -> String 
             day(until)
         ),
         LinkState::Connecting => format!(
-            "{whom} is being connected to {project}. There is nothing to type.\nThis finishes \
-             once {whom}'s inbox is running and online."
+            "{whom} is being connected to {project}. There is nothing to type.\n\n{}",
+            instead(project, whom)
         ),
-        LinkState::Connected => {
-            format!("{whom} is connected to {project} already. There is nothing to type.")
-        }
+        LinkState::Connected => format!(
+            "{whom} is connected to {project} already. There is nothing to type.\n\n{}",
+            instead(project, whom)
+        ),
         LinkState::Claimed(_) | LinkState::None => {
             format!("That link has ended. For a new one:\n  new link {project} {whom}")
         }

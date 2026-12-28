@@ -696,7 +696,8 @@ async fn a_changed_device_found_by_another_link_ends_both_directions() {
     };
     assert_eq!(live(&ana.agent.shares().await.unwrap()), 1);
 
-    let more = share(&sam, "third", "ana").await;
+    // As somebody new, by a name nobody has.
+    let more = share(&sam, "third", "ana-m").await;
     let second = login_second_device(&sam.account, "SECONDDEVICE").await;
     let _second = RawDevice::new(second).await;
     let more = use_link(&mut ana, &more).await.unwrap();

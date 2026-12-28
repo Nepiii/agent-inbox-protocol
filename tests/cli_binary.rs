@@ -15,6 +15,10 @@ use std::{
     io::BufReader,
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
 };
 
 use common::{
@@ -1518,13 +1522,22 @@ fn setup_on_a_terminal(root: &Path, pairs: &[&str]) -> String {
 
 /// The same for `command`: `setup`, or the installer's `first-start`.
 fn on_a_terminal(root: &Path, command: &str, pairs: &[&str]) -> String {
+    let home = Path::new("/nonexistent-synthetic-home");
+    // Setup's first question: no link.
+    let pairs = [&["No link: press Return.", ""], pairs].concat();
+    on_a_terminal_at(root, home, command, &pairs)
+}
+
+/// The same with this home folder, and setup's first question left to `pairs`. An answer that
+/// begins with an escape is a paste, and written as it is.
+fn on_a_terminal_at(root: &Path, home: &Path, command: &str, pairs: &[&str]) -> String {
     let helper = r#"
 import os, pty, select, sys, time
-program, command, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
+program, command, home, pairs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 steps = [(pairs[i].encode(), pairs[i + 1].encode()) for i in range(0, len(pairs), 2)]
 pid, fd = pty.fork()
 if pid == 0:
-    os.environ["HOME"] = "/nonexistent-synthetic-home"
+    os.environ["HOME"] = home
     os.execv(program, [program, command])
 seen = b""
 answered = 0
@@ -1540,9 +1553,11 @@ while time.monotonic() < end:
         if chunk:
             seen += chunk
     if answered < len(steps) and seen.count(steps[answered][0]) > [s[0] for s in steps[:answered]].count(steps[answered][0]):
-        time.sleep(0.1)
+        # A question for a yes takes nothing typed before it is shown whole.
+        time.sleep(0.3)
         # "^D" is the end of input (Ctrl-D), sent on its own.
-        os.write(fd, b"\x04" if steps[answered][1] == b"^D" else steps[answered][1] + b"\n")
+        reply = steps[answered][1]
+        os.write(fd, b"\x04" if reply == b"^D" else reply if reply[:1] == b"\x1b" else reply + b"\n")
         answered += 1
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -1574,6 +1589,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
         common::process::driver(helper),
         env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
         command.to_owned(),
+        home.to_str().unwrap().to_owned(),
     ];
     args.extend(pairs.iter().map(|p| (*p).to_owned()));
     let out = Command::new("python3")
@@ -2586,7 +2602,7 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     let program = env!("CARGO_BIN_EXE_agent-inbox");
 
     // No inbox yet: setup starts; Ctrl-D at its first question stops it, nothing made.
-    let (screen, code) = bare_on_a_terminal(&home, &[], "keep its files?", "^D");
+    let (screen, code) = bare_on_a_terminal(&home, &[], "No link: press Return.", "^D");
     assert!(
         screen.contains("You have no inbox yet. Let's make one."),
         "{screen}"
@@ -2603,7 +2619,7 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     let folder = left.join("agent-inbox");
     std::fs::create_dir_all(folder.join("crypto")).unwrap();
     std::fs::write(folder.join("agent.lock"), b"").unwrap();
-    let (screen, code) = bare_on_a_terminal(&left, &[], "keep its files?", "^D");
+    let (screen, code) = bare_on_a_terminal(&left, &[], "No link: press Return.", "^D");
     assert!(
         screen.contains("You have no inbox yet. Let's make one."),
         "{screen}"
@@ -2773,6 +2789,416 @@ fn paste(r: &mut Running, lines: &[String]) {
     r.type_raw(&format!("\x1b[200~{}\n\x1b[201~", lines.join("\n")));
 }
 
+/// Sam's window, after adding this invitation and sharing this folder; where its screen is, and
+/// the message with the link, as Sam copies it.
+fn shared_with(
+    sam: &Owner,
+    relay: &str,
+    invite: &str,
+    folder: &Path,
+    whom: &str,
+) -> (Running, usize, Vec<String>) {
+    let json = format!(
+        r#"{{"v":1,"relay":"{relay}","until":"2099-01-01T00:00:00Z","invites":["{invite}"]}}"#
+    );
+    let block = [
+        "AIP1-INVITATIONS".to_owned(),
+        encode_base64url(json.as_bytes()),
+        "AIP1-END".to_owned(),
+    ];
+    let mut s = sam.run();
+    let mut at = s.wait_for(0, "Your inbox is open in this window.").1;
+    s.type_line("add invitations");
+    at = s.wait_for(at, "(only Return = stop):").1;
+    paste(&mut s, &block);
+    at = s.wait_for(at, "Saved in your inbox.").1;
+    // Sam's name is asked for with the first share alone.
+    let named = std::fs::read_dir(sam.dir.join("shares")).is_ok();
+    let (at, message) = share_folder(&mut s, at, folder, whom, named);
+    (s, at, message)
+}
+
+/// The same in a window that is open: `share`, up to the message.
+fn share_folder(
+    s: &mut Running,
+    mut at: usize,
+    folder: &Path,
+    whom: &str,
+    named: bool,
+) -> (usize, Vec<String>) {
+    let from = s.text().len();
+    s.type_line(&format!("share {}", folder.display()));
+    at = s.wait_for(at, "[Return = 1]").1;
+    s.type_line("");
+    at = s.wait_for(at, "Who is it for?").1;
+    s.type_line(whom);
+    if !named {
+        at = s.wait_for(at, "What name do people know you by?").1;
+        s.type_line("Sam");
+    }
+    at = s.wait_for(at, "Share it?").1;
+    for (typed, says) in [
+        ("y", "Add an example to your message?"),
+        ("", "If they paste the line anywhere else"),
+    ] {
+        s.type_line(typed);
+        at = s.wait_for(at, says).1;
+    }
+    let screen = s.text();
+    let start = screen[from..].find(&format!("Paste this to {whom}, privately:"));
+    let message = screen[from + start.unwrap()..].lines().map(str::to_owned);
+    (at, message.collect())
+}
+
+fn link_in(message: &[String]) -> &str {
+    let mut words = message.iter().flat_map(|l| l.split_whitespace());
+    words.find(|w| w.starts_with("AIP1-LINK-")).unwrap()
+}
+
+/// Decision 017, "Making the account": somebody who has only the link gets an inbox, an account
+/// and the connection by one setup, on a relay that registers by invitation alone. A link whose
+/// invitation the relay does not take makes no account, and the next one goes on in the same
+/// inbox. Closed and opened again before the digits are typed, it connects.
+#[test]
+fn somebody_new_connects_with_nothing_but_the_link() {
+    const TOKEN: &str = "synthetic-invitation-new-0001";
+    let root = scratch("cli-setup-link");
+    let relay = common::start_relay_by_invitation("cli-setup-link-relay", TOKEN);
+    let sam = Owner::new(&root, "sam");
+    let init = ["init", "--relay", &relay.base, "--user", "sam"];
+    let mut command = sam.command(&init);
+    command.env("AGENT_INBOX_REGISTRATION_TOKEN", TOKEN);
+    sam.once_as(command, &init, "");
+    let folder = |name: &str| {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("README.md"), "Amounts are in cents.\n").unwrap();
+        folder
+    };
+    let used_up = "synthetic-used-up";
+    let (mut s, at, bad) = shared_with(&sam, &relay.base, used_up, &folder("first"), "bo");
+    s.type_line("quit");
+    s.wait_for(at, "Your inbox is closed.");
+    drop(s);
+    let api = folder("payments-api");
+    let (mut s, mut sat, message) = shared_with(&sam, &relay.base, TOKEN, &api, "ana");
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let pasted = |message: &[String]| format!("\x1b[200~{}\n\x1b[201~", message.join("\n"));
+    let (bad, good) = (pasted(&bad), pasted(&message));
+    let passphrase = "synthetic setup passphrase";
+    // Stopped at the first question: the relay heard nothing, and nothing was made.
+    let (first, go_on) = ("No link: press Return.", "Go on? [y = yes / Return = stop]");
+    // A Return after the paste, out of habit, is asked about once; so is one after a link that
+    // was cut.
+    let cut = good.replacen("AIP1-LINK-", "AIP1-LIN-", 1);
+    let typed = [first, &cut, first, "", first, &good, go_on, "", go_on, ""];
+    let screen = on_a_terminal_at(&root, &home, "setup", &typed);
+    assert!(
+        screen.contains("hasn't used the link, and nobody was told"),
+        "{screen}"
+    );
+    let habit = "That was only Return: nothing is decided yet.";
+    assert_eq!(screen.matches(habit).count(), 2, "{screen}");
+    assert!(!home.join("agent-inbox").exists(), "{screen}");
+
+    let (skip, words, yes) = (
+        "or Return to skip:",
+        "press Return to skip:",
+        "Return = no]",
+    );
+    // Typed too early, with the answer before it, a y is no yes.
+    let typed = [
+        first,
+        &good,
+        go_on,
+        "y",
+        "Type a new passphrase for your inbox",
+        passphrase,
+        "Again, to check",
+        passphrase,
+        skip,
+        "\ny",
+        yes,
+        "",
+    ];
+    let screen = on_a_terminal_at(&root, &home, "setup", &typed);
+    assert!(screen.contains("Nothing was made or sent"), "{screen}");
+    assert!(!home.join("agent-inbox").exists(), "{screen}");
+
+    let screen = on_a_terminal_at(
+        &root,
+        &home,
+        "setup",
+        &[
+            first,
+            &bad,
+            go_on,
+            "y",
+            "Type a new passphrase for your inbox",
+            passphrase,
+            "Again, to check",
+            passphrase,
+            skip,
+            "",
+            yes,
+            "y",
+            "If you have a new link, paste it here",
+            &good,
+            go_on,
+            "y",
+            skip,
+            "Are amounts in cents?",
+            words,
+            "",
+            yes,
+            "y",
+            "Not connected yet",
+            "quit",
+        ],
+    );
+    for part in [
+        "This link can't make an account.",
+        "Your account is made.",
+        "Send this to Sam, in the chat where you got the link:",
+        "agent-inbox stopped.",
+        "EXIT 0",
+    ] {
+        assert!(screen.contains(part), "{part}: {screen}");
+    }
+    assert_eq!(screen.matches("Your account is made.").count(), 1);
+    for secret in ["AIP1-LINK-", TOKEN, used_up, passphrase] {
+        assert!(!screen.contains(secret), "{secret} is on the screen");
+    }
+    // No pairing by codes is offered beside it.
+    assert!(!screen.contains("To add"), "{screen}");
+    let shown = screen.lines().find(|l| l.contains("  payments-api: "));
+    let digits = shown.unwrap().trim().rsplit(' ').next().unwrap();
+    assert_eq!(digits.len(), 4, "{screen}");
+
+    let mut ana = Command::new(program());
+    ana.arg("--dir")
+        .arg(home.join("agent-inbox"))
+        .arg("run")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AGENT_INBOX_STORE_PASSPHRASE", passphrase);
+    let mut a = Running::start_on_terminal(ana);
+    let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
+    let again = format!("payments-api    waits for sam. Your 4 digits: {digits}");
+    at = a.wait_for(at, &again).1;
+    sat = s.wait_for(sat, "used the link").1;
+    s.type_line("digits payments-api");
+    sat = s.wait_for(sat, "(Return = later)").1;
+    s.type_line(digits);
+    sat = s.wait_for(sat, "The digits match.").1;
+    at = a.wait_for(at, "You are connected to payments-api").1;
+    a.type_line("links");
+    at = a.wait_for(at, "payments-api    connected").1;
+
+    // A second project for the same person, by the name she has: no invitation is needed, and
+    // none is left. She pastes the link in her window, and presses Return after it.
+    let (next, message) = share_folder(&mut s, sat, &folder("design-notes"), "ana", true);
+    sat = next;
+    let link = agent_inbox::share::using::read(link_in(&message).as_bytes(), true).unwrap();
+    assert_eq!(link.invite(), None);
+    a.type_line("connect");
+    at = a.wait_for(at, "Paste it here (only Return = stop):").1;
+    a.type_raw(&pasted(&message));
+    at = a.wait_for(at, go_on).1;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.type_line("");
+    at = a.wait_for(at, habit).1;
+    at = a.wait_for(at, go_on).1;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.type_line("y");
+    at = a.wait_for(at, skip).1;
+    a.type_line("");
+    at = a.wait_for(at, yes).1;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.type_line("y");
+    let (line, next) = a.wait_for(at, "  design-notes: ");
+    at = next;
+    let digits = line
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .rsplit(' ')
+        .next()
+        .unwrap();
+    sat = s.wait_for(sat, "used the link").1;
+    s.type_line("digits design-notes");
+    sat = s.wait_for(sat, "(Return = later)").1;
+    s.type_line(digits);
+    sat = s.wait_for(sat, "The digits match.").1;
+    at = a.wait_for(at, "You are connected to design-notes").1;
+    // Digits that come once somebody is connected are somebody else's.
+    s.type_line("digits design-notes");
+    sat = s.wait_for(sat, "There is nothing to type.").1;
+    sat = s.wait_for(sat, "someone else").1;
+    sat = s.wait_for(sat, "stop design-notes with ana").1;
+    // The first share is as it was.
+    s.type_line("links");
+    sat = s.wait_for(sat, "payments-api    connected").1;
+    a.type_line("quit");
+    a.wait_for(at, "Your inbox is closed.");
+    assert!(!a.text().contains("Your account is made."));
+
+    // The same relay again: the link is for that inbox, and makes no second account.
+    let screen = on_a_terminal_at(&root, &home, "setup", &[first, &good]);
+    assert!(
+        screen.contains("You have an inbox on this link's relay already"),
+        "{screen}"
+    );
+    s.type_line("quit");
+    s.wait_for(sat, "Your inbox is closed.");
+}
+
+/// A way to the relay that can break: once `breaks` is set, the first registration with an
+/// invitation still arrives, its answer is lost, and nothing gets through any more until
+/// `breaks` is taken back. The address, and the number of such registrations.
+struct Way {
+    base: String,
+    breaks: Arc<AtomicBool>,
+    invited: Arc<AtomicUsize>,
+}
+
+impl Way {
+    fn to(relay: &str) -> Way {
+        use std::io::{Read, Write};
+        let relay = relay.strip_prefix("http://").unwrap().to_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (breaks, invited) = (Arc::default(), Arc::default());
+        let way = Way {
+            base,
+            breaks: Arc::clone(&breaks),
+            invited: Arc::clone(&invited),
+        };
+        let broken = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(mut client) = client else { continue };
+                if !breaks.load(SeqCst) {
+                    broken.store(false, SeqCst);
+                } else if broken.load(SeqCst) {
+                    continue;
+                }
+                let Ok(mut server) = std::net::TcpStream::connect(&relay) else {
+                    continue;
+                };
+                let (mut from, mut back) =
+                    (server.try_clone().unwrap(), client.try_clone().unwrap());
+                let lost = Arc::new(AtomicBool::new(false));
+                let losing = Arc::clone(&lost);
+                let broken_now = Arc::clone(&broken);
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 16 * 1024];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        // The relay has answered, so the account is made.
+                        if losing.load(SeqCst) {
+                            broken_now.store(true, SeqCst);
+                            break;
+                        }
+                        if back.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = back.shutdown(std::net::Shutdown::Both);
+                });
+                let (breaks, invited) = (Arc::clone(&breaks), Arc::clone(&invited));
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 16 * 1024];
+                    let mut seen = Vec::new();
+                    while let Ok(n @ 1..) = client.read(&mut buffer) {
+                        seen.extend_from_slice(&buffer[..n]);
+                        let stage = b"m.login.registration_token";
+                        if seen.windows(stage.len()).any(|w| w == stage) {
+                            seen.clear();
+                            invited.fetch_add(1, SeqCst);
+                            lost.store(breaks.load(SeqCst), SeqCst);
+                        }
+                        if server.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        way
+    }
+}
+
+/// Decision 017, "Making the account": the relay makes the account, its answer is lost, and the
+/// program is stopped before it could find out. The next opening finds the account by its login,
+/// without the invitation, and goes on to the request the one yes covered.
+#[test]
+fn an_account_whose_answer_was_lost_is_found_at_the_next_opening() {
+    const TOKEN: &str = "synthetic-invitation-lost-0001";
+    let root = scratch("cli-setup-lost");
+    let relay = common::start_relay_by_invitation("cli-setup-lost-relay", TOKEN);
+    let way = Way::to(&relay.base);
+    let sam = Owner::new(&root, "sam");
+    let init = ["init", "--relay", &way.base, "--user", "sam"];
+    let mut command = sam.command(&init);
+    command.env("AGENT_INBOX_REGISTRATION_TOKEN", TOKEN);
+    sam.once_as(command, &init, "");
+    let api = root.join("payments-api");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::write(api.join("README.md"), "Amounts are in cents.\n").unwrap();
+    let (mut s, at, message) = shared_with(&sam, &way.base, TOKEN, &api, "ana");
+    s.type_line("quit");
+    s.wait_for(at, "Your inbox is closed.");
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let good = format!("\x1b[200~{}\n\x1b[201~", message.join("\n"));
+    let passphrase = "synthetic setup passphrase";
+    let before = way.invited.load(SeqCst);
+    way.breaks.store(true, SeqCst);
+    let screen = on_a_terminal_at(
+        &root,
+        &home,
+        "setup",
+        &[
+            "No link: press Return.",
+            &good,
+            "Go on? [y = yes / Return = stop]",
+            "y",
+            "Type a new passphrase for your inbox",
+            passphrase,
+            "Again, to check",
+            passphrase,
+            "or Return to skip:",
+            "",
+            "Return = no]",
+            "y",
+            "I don't know yet whether your account was made.",
+            "\x03",
+        ],
+    );
+    assert!(!screen.contains("Your account is made."), "{screen}");
+    assert_eq!(way.invited.load(SeqCst) - before, 1, "{screen}");
+
+    let mut ana = Command::new(program());
+    ana.arg("--dir")
+        .arg(home.join("agent-inbox"))
+        .arg("run")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AGENT_INBOX_STORE_PASSPHRASE", passphrase);
+    way.breaks.store(false, SeqCst);
+    let mut a = Running::start_on_terminal(ana);
+    let mut at = a.wait_for(0, "Your account is made.").1;
+    at = a.wait_for(at, "Send this to Sam").1;
+    a.type_line("quit");
+    a.wait_for(at, "Your inbox is closed.");
+    assert_eq!(way.invited.load(SeqCst) - before, 1);
+}
+
 /// Decision 017: two people with inboxes of their own connect through a link, in two real
 /// windows, from `share` to `stop`. The link that was pasted is never on that screen.
 #[test]
@@ -2786,39 +3212,8 @@ fn two_open_sessions_connect_through_a_link() {
     let folder = root.join("payments-api");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("README.md"), "Amounts are in cents.\n").unwrap();
-    let json = format!(
-        r#"{{"v":1,"relay":"{}","until":"2099-01-01T00:00:00Z","invites":["synthetic-one"]}}"#,
-        relay.url
-    );
-    let block = [
-        "AIP1-INVITATIONS".to_owned(),
-        encode_base64url(json.as_bytes()),
-        "AIP1-END".to_owned(),
-    ];
-
-    let mut s = sam.run();
-    let mut sat = s.wait_for(0, "Your inbox is open in this window.").1;
-    s.type_line("add invitations");
-    sat = s.wait_for(sat, "(only Return = stop):").1;
-    paste(&mut s, &block);
-    sat = s.wait_for(sat, "Saved in your inbox.").1;
-    for (typed, says) in [
-        (&*format!("share {}", folder.display()), "[Return = 1]"),
-        ("", "Who is it for?"),
-        ("ana", "What name do people know you by?"),
-        ("Sam", "Share it?"),
-        ("y", "Add an example to your message?"),
-        ("", "If they paste the line anywhere else"),
-    ] {
-        s.type_line(typed);
-        sat = s.wait_for(sat, says).1;
-    }
-    let screen = s.text();
-    let start = screen.find("Paste this to ana, privately:").unwrap();
-    let message = screen[start..].lines().map(str::to_owned);
-    let message: Vec<String> = message.collect();
-    let mut link = message.iter().flat_map(|l| l.split_whitespace());
-    let link = link.find(|w| w.starts_with("AIP1-LINK-")).unwrap();
+    let (mut s, mut sat, message) = shared_with(&sam, &relay.url, "synthetic-one", &folder, "ana");
+    let link = link_in(&message);
 
     let mut a = ana.run();
     let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
@@ -2829,7 +3224,7 @@ fn two_open_sessions_connect_through_a_link() {
     at = a
         .wait_for(at, "This is not a whole link. Nothing was used.")
         .1;
-    // Return at the first question stops; the link can be pasted again.
+    // Return at the first question, and again, stops; the link can be pasted again.
     for answer in ["", "y"] {
         a.type_line("connect");
         at = a.wait_for(at, "(only Return = stop):").1;
@@ -2838,6 +3233,11 @@ fn two_open_sessions_connect_through_a_link() {
         at = a.wait_for(at, "Go on? [y = yes / Return = stop]").1;
         a.type_line(answer);
         if answer.is_empty() {
+            // Asked about once: it may be the Return after the paste.
+            at = a.wait_for(at, "That was only Return").1;
+            at = a.wait_for(at, "Go on? [y = yes / Return = stop]").1;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            a.type_line(answer);
             at = a.wait_for(at, "Stopped. This inbox hasn't used the link").1;
         }
     }
@@ -2863,7 +3263,7 @@ fn two_open_sessions_connect_through_a_link() {
     s.type_line(&digits);
     sat = s.wait_for(sat, "The digits match.").1;
     at = a.wait_for(at, "You are connected to payments-api").1;
-    s.wait_for(sat, "linked, not verified");
+    sat = s.wait_for(sat, "linked, not verified").1;
     a.type_line("links");
     at = a.wait_for(at, "From sam (@sam:").1;
     at = a.wait_for(at, "payments-api    connected").1;
