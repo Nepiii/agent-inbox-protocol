@@ -565,6 +565,8 @@ pub struct Tap {
     hang_when: Arc<Mutex<Option<HangWhen>>>,
     /// Requests whose path contains the fragment wait this long before they are sent.
     delay: Arc<Mutex<Option<(String, Duration)>>>,
+    /// Requests whose path contains the fragment are refused with this status and code.
+    refuse: Arc<Mutex<Option<(String, u16, String)>>>,
 }
 
 impl Tap {
@@ -581,6 +583,7 @@ impl Tap {
             hung: Arc::default(),
             hang_when: Arc::default(),
             delay: Arc::default(),
+            refuse: Arc::default(),
         }
     }
 
@@ -610,6 +613,12 @@ impl Tap {
     /// as over a slow relay. `None` restores normal service.
     pub fn delay(&self, slow: Option<(&str, Duration)>) {
         *self.delay.lock().unwrap() = slow.map(|(f, d)| (f.to_owned(), d));
+    }
+
+    /// Every later request whose path contains the fragment gets this refusal, and is noted
+    /// among those cut off. `None` restores normal service.
+    pub fn refuse(&self, with: Option<(&str, u16, &str)>) {
+        *self.refuse.lock().unwrap() = with.map(|(f, s, c)| (f.to_owned(), s, c.to_owned()));
     }
 
     pub fn clear_rewrite(&self) {
@@ -648,6 +657,12 @@ impl Transport for Tap {
             return Err(TransportError::Unreachable(
                 "interrupted by the test".into(),
             ));
+        }
+        let refused = self.refuse.lock().unwrap().clone();
+        if let Some((_, status, code)) = refused.filter(|(f, _, _)| path.contains(f.as_str())) {
+            self.cut_off.lock().unwrap().push(path.to_owned());
+            let body = json!({ "errcode": code });
+            return Err(TransportError::Status { status, body });
         }
         let hangs = self
             .hang
@@ -799,7 +814,7 @@ impl RawDevice {
         this
     }
 
-    async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
+    pub async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
         use ruma::api::IncomingResponseExt;
         let bytes = serde_json::to_vec(v).unwrap();
         let r = http::Response::builder()
@@ -1076,4 +1091,100 @@ pub fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w == needle.as_bytes())
+}
+
+/// Creates and publishes a cross-signing identity on this device, with its signature
+/// over this device.
+pub async fn publish_identity(device: &RawDevice) {
+    let b = device.machine.bootstrap_cross_signing(false).await.unwrap();
+    let k = &b.upload_signing_keys_req;
+    let mut body = json!({ "master_key": k.master_key, "self_signing_key": k.self_signing_key, "user_signing_key": k.user_signing_key });
+    let path = "/_matrix/client/v3/keys/device_signing/upload";
+    if let Err(TransportError::Status {
+        status: 401,
+        body: challenge,
+    }) = device
+        .tap
+        .call(Method::Post, path, Some(body.clone()))
+        .await
+    {
+        body["auth"] = json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": device.account.user_id },
+            "password": device.account.password,
+            "session": challenge["session"],
+        });
+        device
+            .tap
+            .call(Method::Post, path, Some(body))
+            .await
+            .unwrap();
+    }
+    let signatures = serde_json::to_value(&b.upload_signatures_req.signed_keys).unwrap();
+    device
+        .tap
+        .call(
+            Method::Post,
+            "/_matrix/client/v3/keys/signatures/upload",
+            Some(signatures),
+        )
+        .await
+        .unwrap();
+}
+
+/// `observer` asks the relay for this account's keys now.
+pub async fn follow(observer: &RawDevice, of: &Account) {
+    let them = ruma::UserId::parse(&of.user_id).unwrap();
+    observer
+        .machine
+        .update_tracked_users([them.as_ref()])
+        .await
+        .unwrap();
+    observer
+        .machine
+        .mark_all_tracked_users_as_dirty()
+        .await
+        .unwrap();
+    observer.drive().await;
+}
+
+pub async fn refresh(observer: &RawDevice, of: &RawDevice) {
+    follow(observer, &of.account).await;
+}
+
+/// Encrypts one message to `to`'s device outside any room and sends it.
+pub async fn send_direct(from: &RawDevice, to: &Account, kind: &str, content: &Value) {
+    use ruma::api::client::keys::claim_keys;
+    follow(from, to).await;
+    let them = ruma::UserId::parse(&to.user_id).unwrap();
+    let missing = from
+        .machine
+        .get_missing_sessions([them.as_ref()].into_iter());
+    if let Some((id, request)) = missing.await.unwrap() {
+        let body = json!({ "one_time_keys": request.one_time_keys });
+        let path = "/_matrix/client/v3/keys/claim";
+        let v = from.tap.call(Method::Post, path, Some(body)).await.unwrap();
+        let response: claim_keys::v3::Response = RawDevice::typed(&v).await;
+        from.machine
+            .mark_request_as_sent(&id, &response)
+            .await
+            .unwrap();
+    }
+    let device_id = to.device_id.as_str();
+    let device = from.machine.get_device(&them, device_id.into(), None);
+    let device = device.await.unwrap().unwrap();
+    let sealed = device
+        .encrypt_event_raw(
+            kind,
+            content,
+            matrix_sdk_crypto::CollectStrategy::AllDevices,
+        )
+        .await
+        .unwrap();
+    let path = format!(
+        "/_matrix/client/v3/sendToDevice/m.room.encrypted/{}",
+        ruma::TransactionId::new()
+    );
+    let body = json!({ "messages": { them.as_str(): { device_id: sealed } } });
+    from.tap.call(Method::Put, &path, Some(body)).await.unwrap();
 }

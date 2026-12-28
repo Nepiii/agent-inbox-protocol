@@ -4,8 +4,10 @@
 //! descriptor, one name at a time, following no link (so there is no longer path for
 //! `openat2` to resolve). What an opened descriptor is (`fstat`)
 //! decides; a regular file is read from that same descriptor, and read again if it changed
-//! meanwhile. The copy goes into a new folder below the inbox's own, is flushed, made
-//! read-only, and then read back and checked against its manifest before [`stage`] returns.
+//! meanwhile. The copy goes into a new folder below the inbox's own, is flushed, and
+//! then read back and checked against its manifest before [`stage`] returns. Only the owner
+//! can enter or change these folders (0700; files 0400). The inbox never edits a finished
+//! revision.
 //! The owner's files are only read.
 //!
 //! Two limits, for the owner to know when choosing files:
@@ -83,7 +85,7 @@ pub enum StageError {
     Verify(SnapshotError),
 }
 
-/// A finished copy: read-only, verified, and not yet anybody's to ask.
+/// A finished copy: verified, and not yet anybody's to ask.
 #[derive(Debug)]
 pub struct Staged {
     /// The name of its folder below [`SHARES`]. Generated; it says nothing about the project.
@@ -92,6 +94,10 @@ pub struct Staged {
     pub snapshot: Snapshot,
     /// What was met and is not in the copy.
     pub left_out: Vec<LeftOut>,
+    /// The copied files that had more than one name when they were read, by their path here.
+    /// The other name may be anywhere, this folder included. A file system that does not
+    /// count names says one, so a file that is not listed may have another name too.
+    pub other_names: Vec<String>,
 }
 
 /// Copies what `choice` takes from `folder` into the inbox folder `inbox`.
@@ -131,6 +137,7 @@ fn stage_watched(
         files: &files,
         entries: Vec::new(),
         left_out: Vec::new(),
+        other_names: Vec::new(),
         total: 0,
         names: 0,
         watch,
@@ -142,11 +149,13 @@ fn stage_watched(
     let Import {
         mut entries,
         left_out,
+        mut other_names,
         ..
     } = import;
     if entries.is_empty() {
         return Err(StageError::Nothing(left_out));
     }
+    other_names.sort_unstable();
     entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     let manifest = manifest_bytes(&entries);
     let digest = manifest_digest(&manifest);
@@ -160,6 +169,7 @@ fn stage_watched(
         revision,
         snapshot,
         left_out,
+        other_names,
     })
 }
 
@@ -197,6 +207,7 @@ pub fn remove(inbox: &Path, revision: &str) -> io::Result<()> {
 }
 
 /// Removes every revision whose name is not in `keep`, and what a stopped [`stage`] left.
+/// One that can't be removed keeps none of the others here; the next sweep tries it again.
 /// Anything else in the folder is not ours and stays.
 pub fn sweep(inbox: &Path, keep: &[&str]) -> io::Result<()> {
     let shares = match fs::open_folder(&inbox.join(SHARES)) {
@@ -204,14 +215,15 @@ pub fn sweep(inbox: &Path, keep: &[&str]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let mut all = Ok(());
     for name in fs::names_in(&shares, usize::MAX)? {
         let Some(text) = name.to_str() else { continue };
         let unfinished = text.strip_prefix("new-").is_some_and(is_id);
         if unfinished || (is_revision(text) && !keep.contains(&text)) {
-            remove_tree(&shares, &name)?;
+            all = all.and(remove_tree(&shares, &name));
         }
     }
-    Ok(())
+    all
 }
 
 fn is_id(text: &str) -> bool {
@@ -271,7 +283,6 @@ impl<'a> Making<'a> {
         crate::selfinstall::rename_noreplace_at(self.shares, &self.name, revision)?;
         // From here the copy has its final name: that is what a failure has to remove.
         self.name = revision.to_owned();
-        fs::set_mode(&self.dir, 0o500)?;
         sync(&self.dir)?;
         sync(self.shares)?;
         self.published = true;
@@ -292,6 +303,7 @@ struct Import<'a> {
     files: &'a OwnedFd,
     entries: Vec<ManifestEntry>,
     left_out: Vec<LeftOut>,
+    other_names: Vec<String>,
     total: u64,
     names: usize,
     watch: &'a mut dyn FnMut(Step, &str),
@@ -447,8 +459,8 @@ impl Import<'_> {
             return Err(StageError::TooManyFiles);
         }
         let room = MAX_TOTAL_BYTES - self.total;
-        let bytes = match self.read_unchanged(&file, path, room)? {
-            Ok(bytes) => bytes,
+        let (bytes, names) = match self.read_unchanged(&file, path, room)? {
+            Ok(read) => read,
             Err(why) => return Ok(Some(why)),
         };
         if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
@@ -456,6 +468,9 @@ impl Import<'_> {
         }
         self.write(path, &bytes).map_err(StageError::Write)?;
         self.total += bytes.len() as u64;
+        if names > 1 {
+            self.other_names.push(path.to_owned());
+        }
         self.entries.push(ManifestEntry {
             path: path.to_owned(),
             size: bytes.len() as u64,
@@ -465,22 +480,23 @@ impl Import<'_> {
     }
 
     /// The whole file from its descriptor, at most `room` bytes, as it was at one moment: if
-    /// it changed while it was read it is read once more, and then given up.
+    /// it changed while it was read it is read once more, and then given up. With it, how many
+    /// names the file had just before or just after, whichever is more.
     fn read_unchanged(
         &mut self,
         file: &File,
         path: &str,
         room: u64,
-    ) -> Result<Result<Vec<u8>, Why>, StageError> {
+    ) -> Result<Result<(Vec<u8>, u64), Why>, StageError> {
         for _ in 0..2 {
-            let Ok(before) = state_of(file) else {
+            let Ok((before, names_before)) = state_of(file) else {
                 return Ok(Err(Why::Unreadable));
             };
             let Ok(bytes) = read_at_most(file, room + 1) else {
                 return Ok(Err(Why::Unreadable));
             };
             (self.watch)(Step::Read, path);
-            let Ok(after) = state_of(file) else {
+            let Ok((after, names_after)) = state_of(file) else {
                 return Ok(Err(Why::Unreadable));
             };
             if before == after {
@@ -488,7 +504,7 @@ impl Import<'_> {
                     return Err(StageError::TooManyBytes);
                 }
                 if bytes.len() as i128 == i128::from(before.0) {
-                    return Ok(Ok(bytes));
+                    return Ok(Ok((bytes, names_before.max(names_after))));
                 }
             }
         }
@@ -518,16 +534,18 @@ impl Import<'_> {
 /// Size, modification time and change time: what says that a file was written to.
 type FileState = (i64, i64, i64, i64, i64);
 
+/// That, and the number of names the file has.
 #[allow(clippy::unnecessary_cast)] // the types differ between systems
-fn state_of(file: &File) -> io::Result<FileState> {
+fn state_of(file: &File) -> io::Result<(FileState, u64)> {
     let st = fs::stat(file)?;
-    Ok((
+    let state = (
         st.st_size as i64,
         st.st_mtime as i64,
         st.st_mtime_nsec as i64,
         st.st_ctime as i64,
         st.st_ctime_nsec as i64,
-    ))
+    );
+    Ok((state, st.st_nlink as u64))
 }
 
 fn read_at_most(file: &File, limit: u64) -> io::Result<Vec<u8>> {
@@ -557,14 +575,15 @@ fn sync(dir: &OwnedFd) -> io::Result<()> {
     File::from(dir.try_clone()?).sync_all()
 }
 
-/// Makes every folder from `dir` down read-only and flushes it.
+/// Flushes every folder from `dir` down. They stay writable for their owner (0700): in a 0500
+/// one nothing can be deleted, so `rm -rf` of the inbox would leave the copied files behind.
+/// So an entry can be replaced: what is used is checked against the manifest every time.
 fn seal(dir: &OwnedFd) -> io::Result<()> {
     for name in fs::names_in(dir, usize::MAX)? {
         if fs::type_at(dir, &name)? == libc::S_IFDIR {
             seal(&fs::open_at(dir, &name, libc::O_DIRECTORY)?)?;
         }
     }
-    fs::set_mode(dir, 0o500)?;
     sync(dir)
 }
 

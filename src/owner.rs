@@ -115,10 +115,28 @@ pub trait Channel: Outbox {
     fn joined(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Shares, ends or lists (Decision 017). Local: nothing is sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share(
+        &mut self,
+        _act: crate::share::acts::Act,
+        _now: OffsetDateTime,
+    ) -> impl Future<Output = Result<crate::share::acts::Done, String>> {
+        async { Err("this inbox cannot share".to_owned()) }
+    }
     /// Gives a pairing the owner's own name for its contact (Decision 015, 3): local, never
     /// sent.
-    fn name_pairing(&mut self, _pairing_id: &str, _name: &str) -> Result<(), String> {
-        Err("this inbox cannot name contacts".to_owned())
+    fn name_pairing(
+        &mut self,
+        _pairing_id: &str,
+        _name: &str,
+    ) -> impl Future<Output = Result<(), String>> {
+        async { Err("this inbox cannot name contacts".to_owned()) }
+    }
+    /// What happened to the links since this was last called (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
+        Vec::new()
     }
 }
 
@@ -187,10 +205,14 @@ pub struct Peer {
     /// The owner's own name for the contact (Decision 015, 3); local, never identity.
     pub name: Option<String>,
     pub user_id: String,
-    /// `active`, `awaiting-room`, `suspended` or `revoked`.
+    /// `active`, `awaiting-room`, `suspended` or `revoked`. For a contact a link made
+    /// `linked`, or `nothing-shared` when the shares are all over: never `active`, so nothing
+    /// ordinary is asked, answered or allowed there.
     pub state: &'static str,
     /// The day the pairing was made (UTC, year-month-day), if it was recorded.
     pub paired_on: Option<String>,
+    /// For a contact a link made: the projects shared with them now.
+    pub projects: Option<Vec<String>>,
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while
@@ -350,6 +372,9 @@ pub enum Command {
         pairing_id: String,
         name: String,
     },
+    /// Shares, ends or lists shares (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share(Box<crate::share::acts::Act>),
     /// Adds a fact (its ID is chosen when it is written), written first, then used.
     AddFact(Box<crate::inbox::Fact>),
     /// Writes a rule in place of any for the same pairing, type and project, then uses it.
@@ -441,6 +466,10 @@ pub enum Outcome {
     /// The pairing ID, the name it was given (`None` if naming it failed after the
     /// pairing was made) and the acceptance to pass back.
     Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
+    /// What a share command did; if it is not [`crate::share::acts::Done::Refused`], it is
+    /// committed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share(Box<crate::share::acts::Done>),
     /// The pairing ID and the name it was given.
     Confirmed(String, Option<String>),
     /// A fact was written and is used from now on: its project, and whether any contact
@@ -784,6 +813,9 @@ pub trait Console {
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
+    /// Something happened to a link the owner made (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self, _news: crate::share::acts::LinkNews) {}
     /// Nothing is sent to anybody or taken in, because the relay does not give the history of
     /// this pairing's room now. Told once; it is tried again by itself.
     fn waits_for(&mut self, _pairing_id: &str) {}
@@ -1482,6 +1514,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (pairing_id, reason) in self.channel.suspended() {
                 console.suspended(&pairing_id, &reason);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            for news in self.channel.link_news() {
+                console.link_news(news);
+            }
             self.tell_asks(console);
             for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
                 tell_refused(console, &key, scope, no_rule);
@@ -1929,7 +1965,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
                 match self.channel.accept(&invite).await {
                     Ok((pairing_id, acceptance)) => {
-                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        let named = self.channel.name_pairing(&pairing_id, &name).await.is_ok();
                         Outcome::Accepted(pairing_id, named.then_some(name), Box::new(acceptance))
                     }
                     Err(e) => Outcome::Failed(e),
@@ -1941,7 +1977,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
                 match self.channel.confirm(&acceptance).await {
                     Ok(pairing_id) => {
-                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        let named = self.channel.name_pairing(&pairing_id, &name).await.is_ok();
                         Outcome::Confirmed(pairing_id, named.then_some(name))
                     }
                     Err(e) => Outcome::Failed(e),
@@ -2049,8 +2085,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(why) => Outcome::Failed(why),
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Share(act) => match self.channel.share(*act, now).await {
+                Ok(done) => Outcome::Share(Box::new(done)),
+                Err(e) => Outcome::Failed(e),
+            },
             Command::Rename { pairing_id, name } => {
-                match self.channel.name_pairing(&pairing_id, &name) {
+                match self.channel.name_pairing(&pairing_id, &name).await {
                     Ok(()) => Outcome::Done,
                     Err(e) => Outcome::Failed(e),
                 }

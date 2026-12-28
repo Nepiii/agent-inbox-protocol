@@ -99,6 +99,9 @@ pub struct Pairing {
     /// never sent. Absent for a pairing made before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_on: Option<String>,
+    /// Set when this pairing was made by a link and not by comparing codes (Decision 017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Linked>,
     /// How far this room is known to have had nobody but the two in it, from its creation on
     /// (T2). After that event each sync answer is followed without a gap. Absent for a pairing
     /// from before this was recorded: its room is read once before it is used.
@@ -124,6 +127,25 @@ pub struct Covered {
     /// Whether the other side was seen to join. Written with the sync position, not before.
     #[serde(default)]
     pub peer_joined: bool,
+}
+
+/// Which share a pairing by a link belongs to, and on which side of it this inbox is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Linked {
+    /// The share's own ID. If this inbox used the link: the request's.
+    pub share: String,
+    /// What the owner called the project.
+    pub project: String,
+    /// The relay the link named: the pin holds for an account there.
+    pub relay: String,
+    /// This inbox used the other one's link: it may ask, and shares nothing by it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    /// The contact was ended, and not only this share. Until then the person stays a contact,
+    /// whom another project can be shared with, also while nothing is shared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

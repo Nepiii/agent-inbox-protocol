@@ -43,6 +43,17 @@ scripts/dev-toolchain.sh
 # are checked absent from the release program below.
 echo "== the release installer, with synthetic releases, on macOS's own tools"
 python3 -I scripts/install-release-test.py
+# However this ends, no program or helper of the tests may still run.
+inst=""
+# shellcheck disable=SC2329  # run by the trap
+finish() {
+  local code=$?
+  [ -z "$inst" ] || rm -rf "$inst"
+  echo "== leftovers"
+  python3 -I scripts/leftovers-check.py "${CARGO_TARGET_DIR:-target}" || code=1
+  exit "$code"
+}
+trap finish EXIT
 echo "== tests that apply on macOS"
 suites=target/macos-tests.txt
 mkdir -p target
@@ -154,7 +165,6 @@ echo "commit: $head"
 # any download [staging].
 echo "== installer"
 inst="$(mktemp -d "$HOME/aip-installer-check.XXXXXX")"
-trap 'rm -rf "$inst"' EXIT
 chmod 700 "$inst"
 mkdir -m 700 "$inst/archives" "$inst/site" "$inst/fake"
 for p in macos-arm64 linux-x86_64 linux-aarch64 linux-x86_64-musl; do

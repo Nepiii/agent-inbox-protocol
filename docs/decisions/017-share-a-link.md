@@ -94,7 +94,9 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
 
 - **One private message** holds: what it is, one example if the owner chose one, the address of a welcome page, the address of the
   install page on GitHub (the page, never a shell command), and the link as text to paste (`AIP1-LINK-…`). The install address stands in
-  the message itself, so that it does not depend on our site, which also serves the installer. The message holds no shell command. The
+  the message itself, so that it does not depend on our site, which also serves the installer. The message holds no shell command. Both addresses are for
+  someone new. A link without an invitation is for a person who is connected already: its message names neither address, and says to open
+  the inbox they used before and to paste the link there. The
   link is a secret, and the screen says to send it to that one person only.
 - **The page's address carries nothing about the link**: no secret, no name, no fragment. The page is static, reads no input, runs no outside
   script and measures nobody. It says what Agent Inbox is and where the install line is.
@@ -117,9 +119,9 @@ Layer 1's rules hold. This says how they are met, and what they do not catch.
   7 days later), `id` (128 random bits, 32 lower-case hex digits), `text` (1 to 2,000 characters; no control character but the line feed) and `v` (the number 1). At most
   8,400 bytes. A missing, unknown or repeated member, another type, other bytes than the canonical ones, or a larger object: the envelope fails authentication. Later questions
   use the same object.
-- **The MAC covers both.** The canonical input has twelve fields: the ten named below, then the digits, then the SHA-256 of the question object's bytes in lower-case hex. Both are
+- **The MAC covers both.** The canonical input has fourteen fields: the twelve named below, then the digits, then the SHA-256 of the question object's bytes in lower-case hex. Both are
   empty (length 0) in every message that is not `aip1/link/connect`; the second is empty when there is no question. So the digits and the question are bound to this link, account,
-  device, key and attempt. This is the only form: the ten-field input was never released and is refused. Test vectors, valid and invalid, are kept in the repository and used by
+  device, key and attempt. This is the only form: inputs with ten or twelve fields were never released and are refused. Test vectors, valid and invalid, are kept in the repository and used by
   both sides' tests.
 - **The attempt is saved before it is sent, and never changes.** Ana's inbox writes the connect ID, digits and question object, sealed, and flushes; every repeat is made from that record.
   Further questions wait in Ana's inbox until she is connected. So Ana types the first question before she connects. Before her yes she sees it, who gets it, and that it reaches
@@ -143,15 +145,21 @@ this link", never an exact repeat.
 | used | as below in this decision |
 | ended | the secret, the digits and any question held are deleted; silence |
 
+**A link that ends before anybody is connected by it does not end the share.** This holds for three wrong entries, the end of the 24 hours, a claim that cannot be from the person the link
+is for, a last day without use, and a room the relay never confirmed. In one commit the secret, the claim, the digits, the question and the saved text of the link are deleted; an old attempt gets
+silence from then on, also after a restart. The copy stays, for the same person, until the share's own last day, which nothing extends. Sam is told that the files stay ready, until when, and how to
+end that too. Only Sam's `new link` makes another, on the same share, after the copy and the contact are checked again; it takes no question and no example over from the old one. The relay invitation in
+the old link is not used again, and no screen says that it was withdrawn. `stop`, the last day, a changed copy, a changed device or key of a connected contact and `revoke` end the share itself, for good.
+
 - **The digits end 24 hours after Sam's inbox first shows the claim**, and never later than the link's `until`. Until it is shown, the claim waits with the
   link: Sam's computer may be asleep when Ana connects. The screen names that end. The end is computed from the time of the first showing, and both are written and flushed before the claim is shown, once, and kept across
   restarts; if it cannot be written, the claim is not shown. The notice without a window shows no claim and starts nothing.
-- One claimant, digits used once, and no new digits for the same link: after the end Sam makes a new link.
+- One claimant, digits used once, and no new digits for the same link: after the end Sam makes a new link on the same share.
 - **Three tries in all, across restarts.** A try is used by four digits that do not match. Under the link's lock, the comparison's outcome and the tries left are written in one commit, and only then
   shown. An empty line leaves it for later; anything else that is not four digits asks again. Neither uses one. If the commit fails, no outcome is shown and the inbox stops.
 - The comparison takes the same time for every entry. The digits work once.
 - **At the match, under the same lock, everything is checked again:** the 24 hours and `until`, that the link was not stopped, that the snapshot and the grant are the ones the yes named, and
-  that the relay's current answer for the pinned account, device and key is still the one claimed. If any fails, the link is not used.
+  that the relay's current answer still has the claimed account's master key and, as its only device, the claimed device with its key. If any fails, the link is not used.
 - **A match is one commit in the encrypted store:** link used, contact, room setup, digits deleted, the first question admitted once, through the ordinary checks for repeats, the day's number and
   its end. A question that ended meanwhile becomes a count only; the contact is made all the same. Other files of the inbox that name the contact are written from this record, and completed
   from it at the next start. Only after the commit does the inbox send the acknowledgment and make the room.
@@ -170,13 +178,13 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
 - **One contact on the screens.** Sam sees the shares together under one name. Ana sees each project by its own name, and that both are from Sam. She makes no new account.
 - **A link for a contact who is already connected carries no invitation:** its `invite` member is the empty text, and it can only be used from the inbox that holds the first share. Without that inbox it stops before anything is
   registered; it never falls back to a new account. If a link with an invitation is used from an inbox that has an account on that relay, the invitation is not used, and Sam's inbox does not give it out again.
-- **For whom a link was made is kept from the start, apart from the name.** With each link Sam's inbox stores either "somebody new" or the contact it is for, with its relay, account, device and full key as pinned then. A name typed,
-  changed or freed later changes nothing about that. A link without an invitation needs exactly one active, linked contact whose four pins are the same: checked before the link is used, on both sides, and again in the commit.
+- **For whom a link was made is kept from the start, apart from the name.** With each link Sam's inbox stores either "somebody new" or the contact it is for, with its relay, account, device, full device key and full master key as pinned then. A name typed,
+  changed or freed later changes nothing about that. A link without an invitation needs exactly one active, linked contact on that relay whose four pins are the same: checked before the link is used, on both sides, and again in the commit.
 - **An account that is used again is never treated as one the link made.** This holds for both kinds of link when Ana's inbox has an account on that relay:
   - before her yes, the screen says that she keeps the account she has;
   - nothing is registered, so the states and the recovery of "Making the account" below do not apply; the attempt begins at the connect envelope;
   - when the link is refused or ends, only this share is not made. The screen never offers to remove the inbox or to deactivate the account: the first share needs both.
-- **Who the contact is, is decided by account, device and full key, not by the typed name.** Only a claim that passes "Authentication first" below is looked at for this; any other gets silence and no notice.
+- **Who the contact is, is decided by the four pins, not by the typed name:** account, device, full device key and full master key. Below, "key" means both keys: another device key or another master key is "another key". Only a claim that passes "Authentication first" below is looked at for this; any other gets silence and no notice.
   - **Sam typed a new, unused name, and the claim is from a contact already connected:** all of account, device and key are the same as pinned for exactly one contact. Before Sam types the digits, the screen says under which contact
     the share will go. It goes there in the commit of the match, where this is checked again. No contact that exists is renamed. If that contact already has a share of that project, or it is not clear which contact is meant, no
     digits are asked and nothing is put anywhere: Sam is told, and the link ends.
@@ -363,7 +371,7 @@ the pull request that depends on it.
   compared; leading zeros.
 - **Before the match:** no reply of the program and no room action, checked at the relay; no search ran; a second claimant, and the first one again: silence, one
   claim.
-- **The MAC:** changed digits, another question, a question added or removed, a ten-field input, a question object that is not canonical, has an unknown or repeated member, another `until` or too many bytes: silence; the shared test vectors.
+- **The MAC:** changed digits, another question, a question added or removed, an input of ten or twelve fields, each master key changed or missing, a question object that is not canonical, has an unknown or repeated member, another `until` or too many bytes: silence; the shared test vectors.
 - **A changed repeat** of the claimed attempt, before and after the claim ended: nothing replaced, nothing reopened.
 - **At the match:** the end passed, the link stopped, the snapshot updated, the device's key changed just before: not used; the first question already ended: contact made, count only.
 - **The match:** stopped before and after the transaction: never a contact without its question, never the question twice.
@@ -463,9 +471,13 @@ gap between check and use.**
   and stopped at the size cap during the copy, not after. `fstat` again after the copy: if the
   size, modification time or change time differ, the file changed during the copy; it is copied
   once more, and if it changes again the import stops and names it.
-- The copy goes into a new revision folder (created exclusively), is flushed to disk, made
-  read-only (files 0400, folders 0500) and never written again. The manifest digest is computed
-  over the copy, not the source.
+- The copy goes into a new revision folder (created exclusively) and is flushed to disk. Only
+  the owner can enter or change these folders (0700; files 0400). The inbox never edits a
+  finished revision. (This said 0500 first: then deleting the inbox's folder left the copied
+  files behind.) An entry can be replaced by whoever can change the folders, so the bytes that
+  are used are checked against the approved manifest each time, following no link; if they
+  differ, nothing is given out and the share ends. Deleting is no secure erasure.
+  The manifest digest is computed over the copy, not the source.
 - Limits, checked before the yes is offered: text files only (UTF-8, no binaries), at most 500
   files and 20 MB per link (numbers to settle with the first pairs).
 
@@ -497,13 +509,21 @@ of a known version).
 |---|---|
 | staging | staged (copy complete, digest computed); discarded (the import stopped) |
 | staged | admitted (the owner's `y` names this digest); discarded (`n`, or no answer within 7 days) |
-| admitted | superseded (an `update` admits a newer revision); ended (the link ends); quarantined (the copy does not match its manifest) |
+| admitted | superseded (an `update` admits a newer revision); ended (the share ends; a link that ends unconnected leaves it admitted); quarantined (the copy does not match its manifest) |
 | superseded, ended, quarantined, discarded | removed, by the rule below |
 
 **When a revision and what came from it are removed** (the note's proposal). A discarded
-staging is removed at once. A quarantined revision is removed once the owner has been told. A
+staging is removed at once. A quarantined revision is removed once the owner has been told. A change is looked for before
+a new link is made, before an example is taken from the copy, and once more right before a message
+with a link is shown; a change found there ends the share, no link or example is shown, and a new
+link that was refused uses no invitation. The owner counts as told of a share's end only when the
+whole text was written to their terminal, and only of the shares it named: another that ended
+meanwhile is still told. A share ends when the screen with the yes said, however long the yes took.
+A
 superseded revision is removed when no waiting reply, no prepared, handed or unknown send (the
-"sent" record, below) and no live grant cites it. When the link ends (`unlink`, expiry) its revisions,
+"sent" record, below) and no live grant cites it. A link that ends before anybody is connected by it
+removes nothing: the copy stays for the share until the share ends. When the share ends (`stop`, expiry,
+a changed copy, `revoke`, a changed device or key) its revisions,
 search data, waiting drafts and any per-question scratch are removed at once; only the "sent"
 record (the exact replies sent, 30 days) and the refusal counts remain. Removal is deletion of
 the files; the note claims nothing about the storage medium after that.
@@ -536,6 +556,10 @@ JSON object with exactly these members:
   bytes, unpadded base64 as the relay publishes it), never a fingerprint or a prefix of it. The
   device's Curve25519 key is taken only from the relay's device-key answer, and only when that
   answer is signed by this Ed25519 key;
+- `master`: the **full** public key of the owner account's own identity (its cross-signing master key), in the
+  same form. A contact's pin has four values: account, device, device key and this one. All four come from the
+  link, so that none of them is the relay's word (review-security, 2026-12-26, before the form was released: a
+  link without it is refused, and nothing asks the relay for it instead);
 - `link`: the link ID (128 random bits);
 - `secret`: the link secret (256 random bits);
 - `invite`: the relay invitation (below), or the empty text in a link for a contact who is already connected;
@@ -551,16 +575,17 @@ that is malformed, not HTTPS or ambiguous. An acceptable origin is:
   port). *To verify before building* against the pilot relay's server name; a relay whose user
   IDs name a different host is refused until this rule is revisited;
 - in isolated development only (the inbox's development setting), also
-  `http://127.0.0.1:<port>` or `http://localhost:<port>`, as the pilot transport accepts today.
+  `http://127.0.0.1:<port>`: the number, as the program's own rule for a relay has it. The name
+  `localhost`, and any name below it, is refused with either scheme.
 
 **What is pinned.** The requester's consent screen names the canonical relay origin (in the
 form above) and the owner's account, and says "linked, not verified". It shows no digits of the
 key (review-security, 12-20: a few digits look like a check and prove nothing). Her inbox pins
-three things from the link and uses nothing else: that origin, that account, and the owner
-device's full identity key, compared byte for byte with the relay's answer. Her inbox talks only
+the origin and the four values of a contact's pin from the link, and uses nothing else: that account, its device,
+the device's full key and the account's full master key, each compared byte for byte with the relay's answer. Her inbox talks only
 to that origin: it follows no redirect, uses no `.well-known` discovery and no proxy, as the
-transport does today. It goes on only if the relay's answer for the owner's device carries
-exactly the pinned key. Nothing in the flow forwards the link or its invitation to another
+transport does today. It goes on only if the relay's answer for the owner's account has
+exactly the pinned master key and exactly one device, the pinned one, with the pinned key and signed by that identity. Nothing in the flow forwards the link or its invitation to another
 origin. "Linked" means only that the key came inside the link Sam sent; comparing a code
 (Decision 011) is the separate, independent step that makes the contact "verified".
 
@@ -619,8 +644,8 @@ only ever an account, with no right on the relay beyond any other.
 **First contact: one authenticated connect envelope.** Once her account exists, the
 requester's inbox sends one connect envelope, Olm-encrypted from its own device to the owner's
 pinned device as a to-device message, so that the owner's inbox can read it without joining or
-making any room. It carries the relay origin; the owner's user ID, device and key; the link
-ID; the requester's user ID, device ID and identity key; a connect ID (128 random bits, fixed
+making any room. It carries the relay origin; the owner's user ID, device, device key and master key; the link
+ID; the requester's user ID, device ID, device key and master key; a connect ID (128 random bits, fixed
 for this attempt); and `mac`. The secret itself is never sent.
 
 **Every MAC in this flow has one canonical, versioned input.** It is HMAC-SHA256, keyed with
@@ -628,9 +653,13 @@ the link secret, over this encoding (the note's proposal):
 - a label naming the message, one of `aip1/link/connect`, `aip1/link/accept`,
   `aip1/link/refuse` and `aip1/link/room`;
 - the version, one byte, `0x01`;
-- ten fields in this fixed order: relay origin (its canonical form), owner user ID, owner
-  device ID, owner key, link ID, requester user ID, requester device ID, requester identity
-  key, connect ID, room ID.
+- twelve fields in this fixed order: relay origin (its canonical form), owner user ID, owner
+  device ID, owner device key, owner master key, link ID, requester user ID, requester device ID,
+  requester device key, requester master key, connect ID, room ID; then the two of amendment 1,
+  the digits and the question's SHA-256: fourteen in all.
+
+In all four messages the owner's values are the saved link's, and the requester's those of the
+attempt, which never change.
 
 The label and each field are written as their length (4 bytes, big-endian) followed by their
 UTF-8 bytes. Keys are in unpadded base64 as the relay publishes them; IDs are exactly as
@@ -643,10 +672,12 @@ each with its own label; the requester's inbox acts on none that fails these che
 **Authentication first, then the link's state.** The owner's inbox handles an envelope in two
 separate steps.
 1. **Authenticate.** All of these must hold: the Olm message decrypts; its sender device and
-   key are the requester device and key the envelope names; the relay, owner and device fields
+   key are the requester device and key the envelope names; the relay and the owner's four values
    are its own; the link ID names a link whose secret it still holds (live or used); the
    envelope is in the encoding above, with version 1, and the MAC verifies; and the requester's
-   device belongs to the named requester account on the relay's current answer. **If any of
+   device belongs to the named requester account on the relay's current answer, as its only device, signed by the
+   identity whose master key the envelope names. Until the digits match, this only reads: Sam's inbox signs nothing
+   of the other account and uploads nothing. **If any of
    these fails, the inbox stays silent:** nothing is sent back, no key is shared, no room is
    joined or made, and nothing durable is kept beyond the daily count of failed attempts. An
    ended link has no secret (above), so its envelopes always end here.
@@ -656,12 +687,14 @@ separate steps.
      (below), never a second accept;
    - used by another tuple (another key, another device of the same account, or another
      connect ID): one fixed refusal ("this link no longer works"), counted, and the owner's
-     `links` says "someone tried a used link";
+     `links` says "someone tried a used link". Once the room is ready nobody new is looked at
+     for this link (below), so a stranger may get no answer at all;
    - past its `until` or its grant's end, before its secret is removed: treated as ended, so
      silent, as in step 1.
 
 **An unrelated invitation or envelope is inert.** Envelopes from accounts the inbox has not
-paired with are looked at only while at least one link is live or connecting, at most 10 per
+paired with are looked at only while at least one link before its `until` is live or
+connecting, at most 10 per
 sender and 100 overall per hour (the note's proposal; the rest are dropped unread), with no
 notice to the owner beyond a daily count. The relay's account creation cost (Decision 009)
 stays the real limit on volume.
@@ -687,7 +720,9 @@ the store as it completes:
      intervals for up to 24 hours. Found: **created**, with that room. Not found by then: the
      operation stays **unknown**, connecting stops with "this link could not be connected;
      Sam can make a new one", and the link is ended (its secret deleted). A room that appears
-     later with that operation ID is left and forgotten. If the relay offers an idempotent
+     later with that operation ID is left and forgotten. No refusal is taken as
+     proof that nothing was made, HTTP 429 included: only an answer that names the room ends
+     the search. If the relay offers an idempotent
      create (to verify), it replaces this: the same request is re-sent with the same key.
    - **created:** the room ID is recorded; the next steps follow.
 2. **invite:** the requester's account is invited to that room, and to no other.
@@ -739,12 +774,40 @@ effect. Its MAC would then carry that room's ID, in the encoding above.
 | owner, per share | connecting (room setup at create, invite, announce or ready) | connected (ready done); ended (with the link) |
 | owner, per share | connected | ended (with the link) |
 | requester, per attempt | envelope sent | acknowledged (a verified accept); refused (a verified refusal); expired (`until` passed with no answer) |
-| requester, per attempt | acknowledged | connected (a verified announcement, the room joined, the owner's device seen); ended (the grant ends) |
+| requester, per attempt | acknowledged | connected (a verified announcement, both seen in the room, the owner's device and keys seen); ended (24 hours after the first verified answer, a room that fails its checks, changed keys, or `stop`) |
+| requester, per attempt | connected | ended (`stop`, changed keys, the contact ended) |
 
 Until it is connected, refused or expired, the requester's inbox re-sends the same envelope at
 growing intervals (the note's proposal: from 1 minute, doubling, at most hourly), and sends
-nothing else. After an acknowledgment, `until` no longer stops the re-sending; the grant's end
-does.
+nothing else. Every repeat is the envelope as it was first made, its question included. The
+re-sending stops at `until`, also after an acknowledgment, because the owner's inbox answers nothing
+about a link from then on; at the question's own end, because the question is deleted then; and at
+the end of the requester's own time (next paragraph). Whichever is first counts.
+
+**The requester's own time.** From the first verified accept or announcement on, the requester's
+inbox has 24 hours to finish, written once with that answer. They run also past the link's `until`.
+Within them it joins, signs and connects; the time is read again just before each. Once they have
+passed, the attempt has ended for good: nothing is joined, signed or shown as connected any more, the
+person is told, and a new link is needed. (The requester's inbox does not know when the share ends, so
+that is no limit here. The owner's inbox may show the person as connected; its owner can end that.)
+
+**The question's own time.** The requester's inbox keeps its question until its answer was shown, its
+own end, or the end of the attempt, whichever is first, connected or not. It is deleted at its end
+also when the inbox is opened later without its relay.
+
+**One name for one project.** With one owner no two projects have the same name here, those that are
+only waited for included. It is asked for before the yes and checked again when the attempt is saved.
+
+**The requester's own end.** `stop` ends an attempt or a connection in the requester's inbox alone.
+Nothing is sent and the room is not left, so the screen says that no message goes to the owner. The
+attempt's secret, digits and question are deleted with it.
+
+**No signature before the room.** Sending the request takes on nothing about the owner. The owner's
+identity is signed only when the requester's inbox has found in one reading of the room's state that
+both it and the owner have joined, that the owner made the room, encryption, and nobody else. A
+reading that does not show both proves nothing, and is made again. A room that fails is its own
+reason, not a changed device. If the account, device or keys are not the pinned ones, and were those
+of a contact, everything with that contact ends, in both directions.
 
 **Tests before the connect code merges:**
 - **a create that commits late:** the create's response is lost, a joined-room read right after
@@ -1217,14 +1280,32 @@ amendment. Before anything is sent to the relay, her inbox
 writes and flushes, in the encrypted store: the account name it will register (random), the
 generated relay password, a fixed device ID and the invitation. Only then does it register.
 
+As built, the inbox is whole on the disk before that: the user ID is known beforehand, from the
+random name and the server in the link's `owner`. So every opening takes the ordinary way in, and
+settles the account first. The record says `prepared` only while nothing was sent; it is set to
+`unknown`, in the store, before the first request that may register. The invitation is deleted with
+the record, when the request to connect is saved in its own or the invitation was refused. After a
+refusal the inbox stays, and the password is deleted as well (it belonged to no account); if the
+program stops between the two, the next opening deletes it before anything else. A new link for the
+same relay starts again from `prepared` there, with a new password and all the questions and the yes
+asked again. A link that has ended registers nothing: its end is read again right before every
+request that registers, the last step included, and at the end itself none is sent. An account made
+earlier is still found by its login; where the login says that there is none, the answer is
+`refused`, and where it doesn't answer, `unknown`. An answer that names another account or device
+settles nothing. The first question is deleted at its own end here too: at an opening without the
+relay, and in an inbox that waits for it, which looks again no later than that. A call to the relay
+that is under way at that moment is not cut short: when it returns, the question is deleted before
+any further wait.
+
 | State | Meaning | Next |
 |---|---|---|
-| prepared | recovery state written; the registration may be in flight | made; refused; unknown |
+| prepared | recovery state written; nothing was sent to the relay | unknown, before the first request; refused, if the link has ended |
 | made | the relay confirmed the registration, or a login with the stored name, password and device ID succeeds | connect (layer 1) |
-| refused | the relay says the invitation is used, expired or deleted, and the stored credentials do not log in | final; the password and invitation are deleted |
-| unknown | no answer, or an answer that does not settle it | made or refused, by reconciliation |
+| refused | the relay says the invitation is used, expired or deleted, or the link has ended by this inbox's own clock; and no account was made: none was asked for, or the stored credentials do not log in | final; the password and invitation are deleted |
+| unknown | a registration may have been sent, and no answer has settled it | made or refused, by its answer or by reconciliation |
 
-**A lost response, a crash or a timeout.** From `prepared` or `unknown`, her inbox first logs in
+**A lost response, a crash or a timeout.** From `prepared`, her inbox registers at once: there is
+nothing to find. From `unknown`, it first logs in
 with the stored credentials; success is `made`. If the relay clearly refuses those credentials,
 it registers once more with the same name, password, device ID and invitation: success is
 `made`, "invitation not valid" is `refused`, and "name taken" with a failed login stays
