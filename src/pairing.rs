@@ -99,6 +99,31 @@ pub struct Pairing {
     /// never sent. Absent for a pairing made before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_on: Option<String>,
+    /// How far this room is known to have had nobody but the two in it, from its creation on
+    /// (T2). After that event each sync answer is followed without a gap. Absent for a pairing
+    /// from before this was recorded: its room is read once before it is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered: Option<Covered>,
+}
+
+impl Pairing {
+    /// Whether the history of this very room, with this very pin, is known.
+    pub fn is_covered(&self) -> bool {
+        let same = |c: &Covered| self.room_id.as_ref() == Some(&c.room_id) && c.pin == self.pin;
+        self.covered.as_ref().is_some_and(same)
+    }
+}
+
+/// What the history of a pairing's room was read for, and until where.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Covered {
+    pub room_id: String,
+    pub pin: Pin,
+    /// The ID of the last event read; empty for a room this inbox made itself.
+    pub boundary: String,
+    /// Whether the other side was seen to join. Written with the sync position, not before.
+    #[serde(default)]
+    pub peer_joined: bool,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

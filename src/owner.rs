@@ -213,6 +213,15 @@ pub trait Line: Clone {
     /// Deletes stored ciphertext that is due, then offers the rest to the relay. No
     /// delivery is begun for an entry that is due or whose pairing is gone.
     fn deliver(&self) -> impl Future<Output = Result<(), String>>;
+    /// Whether nothing is delivered yet, because what happened in the rooms while this inbox
+    /// did not look is not known.
+    fn waits_to_send(&self) -> bool {
+        false
+    }
+    /// The pairing whose room's history could not be read yet: everything waits for it.
+    fn waits_for(&self) -> Option<String> {
+        None
+    }
     /// The earliest time at which something stored is due for deletion (at once, if
     /// its pairing is gone), or at which a staged `unsupported` answer expires.
     fn next_deadline(&self) -> Option<OffsetDateTime>;
@@ -729,6 +738,19 @@ fn tell_refused(
     }
 }
 
+/// Tells once for which pairing everything waits, and once when that is over.
+fn tell_waits(line: &impl Line, told: &mut Option<String>, console: &mut impl Console) {
+    let now = line.waits_for();
+    if now == *told {
+        return;
+    }
+    match &now {
+        Some(pairing_id) => console.waits_for(pairing_id),
+        None => console.waits_no_more(),
+    }
+    *told = now;
+}
+
 /// Where the owner's commands come from and where the answers go.
 pub trait Console {
     /// The next command; `None` when there will be no more. May be dropped before it
@@ -778,6 +800,11 @@ pub trait Console {
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
+    /// Nothing is sent to anybody or taken in, because the relay does not give the history of
+    /// this pairing's room now. Told once; it is tried again by itself.
+    fn waits_for(&mut self, _pairing_id: &str) {}
+    /// What [`Console::waits_for`] told is over.
+    fn waits_no_more(&mut self) {}
     /// A reply was sent without asking the owner, under a binding of the facts it carries
     /// (answering without asking). Called in place of [`Console::settled`] for it.
     fn sent_without_asking(&mut self, key: &ItemKey) {
@@ -1384,6 +1411,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// halted has lost its held replies when this returns. For programs that do not
     /// run [`Owner::run`]; nothing here keeps a deadline while it waits.
     pub async fn sync(&mut self) -> Result<Vec<Answer>, OwnerError> {
+        let held = self.line.waits_to_send();
         let _ = self.line.deliver().await;
         let news = self.line.wait().await.map_err(OwnerError::Channel)?;
         let taken = self.channel.take_in(news).await;
@@ -1392,6 +1420,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let answers = self.answer_all(taken.as_deref().unwrap_or_default()).await;
         self.settle().await;
         taken.map_err(OwnerError::Channel)?;
+        if held {
+            // What waited for the first news after opening.
+            let _ = self.line.deliver().await;
+        }
         Ok(answers)
     }
 
@@ -1446,6 +1478,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let mut calls = self.agent_calls.take();
         // The relay is left alone until these times after it failed to answer.
         let mut listen_after: Option<OffsetDateTime> = None;
+        // The pairing the owner was told that everything waits for.
+        let mut waits: Option<String> = None;
         let mut deliver_after: Option<OffsetDateTime> = None;
         loop {
             // The queue's version is read before anything below asks the queue about a
@@ -1626,7 +1660,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     console.without_asking(&self.bound_without_asking());
                     console.answer(outcome);
                 }
-                Woke::News(Err(_)) => listen_after = Some((self.clock)() + RELAY_PAUSE),
+                Woke::News(Err(_)) => {
+                    listen_after = Some((self.clock)() + RELAY_PAUSE);
+                    tell_waits(&line, &mut waits, console);
+                }
                 Woke::News(Ok(news)) => {
                     // Taking in is not interrupted. It uses only the channel, so the
                     // desk and the line stay free. Whenever a deadline is reached, or
@@ -1748,6 +1785,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // Whatever became of the taking-in, `unsupported` answers it staged
                     // are owed now, with the deadline fixed when they were seen.
                     self.owe_unsupported();
+                    tell_waits(&line, &mut waits, console);
                     let Ok(requests) = taken else {
                         listen_after = Some((self.clock)() + RELAY_PAUSE);
                         continue;
