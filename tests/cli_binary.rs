@@ -19,7 +19,7 @@ use std::{
 
 use common::{
     example,
-    process::{wait_exit, DevRelay, Running},
+    process::{spawn, wait_exit, without_terminal, DevRelay, Ours, Running},
     scratch,
 };
 
@@ -597,7 +597,7 @@ sys.stdout.write(seen.decode("utf-8", "replace"))
 sys.stdout.write("\nEXIT %s\n" % (os.waitstatus_to_exitcode(status) if status is not None else "none"))
 "#;
     let listing = Command::new("python3")
-        .args(["-I", "-c", at_terminal])
+        .args(["-I", "-c", &common::process::driver(at_terminal)])
         .arg(program())
         .arg("--dir")
         .arg(&alice.dir)
@@ -1344,13 +1344,12 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
 
     // The warning, read as it comes: with --json one object, without it the line.
     for json in [true, false] {
-        let mut child = alice
-            .command(&args(json))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = Ours(spawn(
+            without_terminal(&alice.command(&args(json)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        ));
         let out = collect(child.stdout.take().unwrap());
         let err = collect(child.stderr.take().unwrap());
         wait_line(&err, "warning", |l| l.contains(WARNING));
@@ -1379,13 +1378,12 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
     // comes; a write that panicked would end the program with an error.
     for (case, full) in [("full", true), ("closed", false)] {
         let (stderr, keep) = stderr_pipe(full);
-        let mut child = alice
-            .command(&args(false))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap();
+        let mut child = Ours(spawn(
+            without_terminal(&alice.command(&args(false)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr)),
+        ));
         let _out = collect(child.stdout.take().unwrap());
         owner_loop_answers(&socket);
         stop(&mut child, &format!("run with standard error {case}"));
@@ -1573,7 +1571,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
     let mut args = vec![
         "-I".to_owned(),
         "-c".to_owned(),
-        helper.to_owned(),
+        common::process::driver(helper),
         env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
         command.to_owned(),
     ];
@@ -2556,7 +2554,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
         .args([
             "-I",
             "-c",
-            helper,
+            &common::process::driver(helper),
             env!("CARGO_BIN_EXE_agent-inbox"),
             wait_for,
             answer,
@@ -2885,7 +2883,8 @@ fn two_open_sessions_connect_through_a_link() {
     assert!(!screen.contains("synthetic-one"));
     let state = std::fs::read_to_string(ana.dir.join("state.json")).unwrap();
     assert!(!state.contains(link) && !state.contains("cents"));
-    drop((a, s));
+    s.type_line("quit");
+    s.wait_for(sat, "Your inbox is closed.");
     relay.stop();
 }
 

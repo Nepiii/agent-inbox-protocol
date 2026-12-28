@@ -24,6 +24,9 @@
 # workflow makes one per run). Formatting, lints and the doc tests (which check what
 # compiles, whatever the target) stay on the host's own target.
 #
+# At the end, also after a failure, it fails if a program or helper that the tests started
+# still runs (scripts/leftovers-check.py lists them).
+#
 # RUST_CHECK_PART splits the acceptance run in two, so that CI can run the halves as
 # parallel jobs on the same exact commit: `tests` (formatting, lints, every test, the
 # linked SQLite and the summary; not the release section) and `release` (with
@@ -114,7 +117,16 @@ echo "install record (version, pinned sha256 of the release asset): $(cat .relay
 
 status=0
 log="$(mktemp)"
-trap 'rm -f "$log" "$log.release"' EXIT
+# However this ends, no program or helper of the tests may still run (it would go on asking its
+# relay's port, which another program may have by then).
+finish() {
+  local code=$?
+  rm -f "$log" "$log.release"
+  echo "== leftovers"
+  python3 -I scripts/leftovers-check.py "$CARGO_TARGET_DIR" || code=1
+  exit "$code"
+}
+trap finish EXIT
 if [ "$part" != release ]; then
 echo "== format and lints"
 scripts/cargo.sh fmt --check
