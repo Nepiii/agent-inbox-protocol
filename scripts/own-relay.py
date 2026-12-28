@@ -2793,8 +2793,8 @@ def cmd_registration_reopen(host: Host) -> None:
                 write_guard_file("initialized", b"1\n")
             sync_dir(at(GUARD))
         if activated():
-            say("registration-reopen: done; the relay was restarted and registration is open again "
-                "(nothing was replayed: check accounts for any made before the stop)")
+            say("registration-reopen: done. The relay was restarted and the registration guard reopened. Run status "
+                "to check whether registration is enabled. Check accounts for any made before the stop")
         else:
             say("registration-reopen: recovered; the relay was restarted, and registration stays "
                 "fenced: protected registration is not activated (nothing was replayed)")
