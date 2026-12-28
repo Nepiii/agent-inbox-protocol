@@ -45,8 +45,8 @@ Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 The install line is in the operator's message, if you can verify that the message came from them (ask
 them in a call, for example), or on the
 [install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
-On that page, take only the line labelled v0.2.1. If it has none, wait, and
-do not use another version's line. Do you have v0.2.0, or an earlier 0.1.x? First read
+On that page, take only the line labelled v0.2.2. If it has none, wait, and
+do not use another version's line. Do you have an earlier version? First read
 [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x).
 
 Copy the line for your computer exactly as it is, all of it, and paste it into Terminal. It is one
@@ -56,9 +56,9 @@ It downloads the installer and checks it, then the program and checks it, before
 It worked if you see:
 
 ```
-Agent Inbox 0.2.1 for macOS (Apple silicon)
+Agent Inbox 0.2.2 for macOS (Apple silicon)
 Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.2.1.
+Matches the SHA-256 this installer pins for v0.2.2.
 Installed.
 Another day, in any window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
@@ -625,7 +625,7 @@ For each person:
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your
   terminal. Give it to them privately, in a message of its own, as you would a password.
 - **The install line**, if the install page on GitHub is not where they take it from: copy the one
-  labelled v0.2.1, whole, from [that page](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
+  labelled v0.2.2, whole, from [that page](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
   Never write it by hand.
 - **The relay's address.**
 
