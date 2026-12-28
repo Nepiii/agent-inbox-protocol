@@ -133,6 +133,17 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<(), String>> {
         async { Err("this inbox cannot name contacts".to_owned()) }
     }
+    /// When something that is kept from others ends next (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn next_end(&self) -> Option<OffsetDateTime> {
+        None
+    }
+    /// Ends what is due by `now`. Local: the relay is not asked. Afterwards
+    /// [`Channel::next_end`] is later than `now`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_due(&mut self, _now: OffsetDateTime) -> impl Future<Output = ()> {
+        async {}
+    }
     /// What happened to the links since this was last called (Decision 017).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
@@ -1515,6 +1526,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 console.suspended(&pairing_id, &reason);
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.channel.end_due((self.clock)()).await;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             for news in self.channel.link_news() {
                 console.link_news(news);
             }
@@ -1529,6 +1542,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
             let asks_due = self.asks_due();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let asks_due = [asks_due, self.channel.next_end()]
+                .into_iter()
+                .flatten()
+                .min();
             let reporting = self.requester.reports_pending();
             let woke = {
                 let due = reached(&mut held, &line, asks_due, &sleep_until);

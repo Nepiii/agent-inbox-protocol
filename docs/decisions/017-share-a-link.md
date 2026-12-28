@@ -271,6 +271,17 @@ replay mark is written first, and in another file than the encrypted store. For 
   message again. The relay's answer is then asked for from the old position.
 - **A repeat only repairs.** What is known, and what is repaired, is the pair of share and question ID, for the first question in a connect envelope too. A question ID already known for that share is not counted again, not shown again, and does not bring back a question that was answered, ended or deleted. The IDs are kept
   at least until the question's end and 30 days more.
+- **What the order rests on.** Within one encryption session the inbox takes in only a message with a higher index than any before it (T4). So a question is kept if the relay gives the
+  messages of a session in the order in which they were sent. A relay that gives a later one first makes the inbox drop the earlier one, which counts as a message that never arrived: Ana's
+  screen then says that no answer arrived before the end. A failed write never causes that, as nothing after it is taken in.
+- **If the record can't be read at a start,** the inbox does not open: neither the marks nor the ends can be made good then. It says so, asks the relay nothing and leaves the record as it was.
+- **Test records from before this path** are not taken over if they hold a used link with its first question: that form is not read any more, so such an inbox does not open with this version, and the record
+  is left as it was. Tests start with new inboxes. No released version has shares.
+- **When a share can keep no more IDs** (2,000), the first question without a place closes it for new ones until its end, also when old IDs are forgotten later: it could not be told from a repeat then. What
+  waits already stays. The owner is told once.
+- **What has ended takes no place:** it is ended before a new question is counted, at its own time while the inbox is open, whatever the relay does, and at the next start.
+- **Connecting waits as everything else does.** After a start, nothing leaves for a link either, a claim of keys, a signature, a room or a sealed message, before the relay's first answer was taken in; and
+  not while it is unknown what happened in a room. Reading goes on. What was put off goes on right after that, from the records.
 - This path is not enabled until crash tests with the real library, with several messages in one sync answer, have shown it.
 
 **Taking in a connect envelope** is different: it is an Olm message, and the encryption library uses up the key for it before the inbox can save anything. After a crash there, that message cannot be read

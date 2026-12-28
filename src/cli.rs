@@ -5928,6 +5928,8 @@ impl Message {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ShareKnown {
     live: Vec<crate::share::acts::Row>,
+    /// What others share with this inbox.
+    mine: Vec<crate::share::attempt::Line>,
     contacts: Vec<crate::share::record::Contact>,
     folder: String,
     guests: usize,
@@ -5965,10 +5967,18 @@ impl crate::share::talk::Known for ShareKnown {
             return Whom::Shared(row.until);
         }
         self.contact(name).map_or(Whom::New, |c| match c.how {
-            crate::share::record::How::Linked => Whom::Linked,
+            crate::share::record::How::Linked => Whom::Linked {
+                sharing: self.live.iter().any(|r| r.whom == name),
+            },
             crate::share::record::How::Coded => Whom::Coded,
-            crate::share::record::How::Ended => Whom::Ended,
+            crate::share::record::How::Ended { by_owner } => Whom::Ended { by_owner },
         })
+    }
+
+    fn both(&self, project: &str, name: &str) -> bool {
+        let same = crate::share::record::same_project;
+        let mut mine = self.mine.iter();
+        mine.any(|l| l.name == name && same(&l.project, project))
     }
 }
 
@@ -7669,8 +7679,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     unused,
                     from,
                     contacts,
+                    mine,
                     ended: over,
-                    ..
                 },
             ) => {
                 // Said and saved before anything new: a new share for the same person takes
@@ -7686,6 +7696,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 let known = ShareKnown {
                     live,
+                    mine,
                     guests: unused.0,
                     from,
                     account: self.share_name.clone(),
@@ -9412,6 +9423,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             LinkNews::NotConnected(row) => {
                 if self.said(format!("* {}", joining::not_connected(&row))) {
                     let told = Command::Share(Box::new(Act::Heard(row.id)));
+                    self.pending.push_back(told);
+                }
+            }
+            LinkNews::Closed(row) => {
+                if self.said(format!("* {}", crate::share::words::closed(&row))) {
+                    let told = vec![crate::share::record::Seen::Closed(row.revision)];
+                    let told = Command::Share(Box::new(Act::Told(told)));
                     self.pending.push_back(told);
                 }
             }

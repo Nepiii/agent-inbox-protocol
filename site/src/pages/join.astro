@@ -1,0 +1,49 @@
+---
+// Where the message to a person who was sent a link leads (Decision 017, amendment 1), until 0.3 is
+// released: it gives no install step, because the released version can't use a link. The full welcome
+// page replaces it with that release. No script, no input, nothing loaded but the site's own icon, so
+// it uses no shared layout. Page counts, if the site ever has them, leave this page out.
+const title = 'Did someone send you a project link?';
+const description = 'Project links need Agent Inbox 0.3. The current public release, v0.2.2, cannot use them.';
+const canonical = new URL(Astro.url.pathname, Astro.site).href;
+---
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{`${title} · Agent Inbox`}</title>
+<meta name="description" content={description}>
+<link rel="canonical" href={canonical}>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#1739b8">
+<meta property="og:title" content={title}>
+<meta property="og:description" content={description}>
+<style is:inline>
+:root{--paper:#efe4cc;--paper-2:#e7d8b9;--ink:#1739b8;--ink-3:#0a1d66;--text:#17224d;--muted:#4b5580;--line:rgba(23,57,184,.22);--on-ink:#f6efe0;
+--sans:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;--serif:'Iowan Old Style','Palatino Linotype',Palatino,'Book Antiqua',Georgia,serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--text);font:17px/1.6 var(--sans)}
+main{max-width:640px;margin:0 auto;padding:clamp(36px,8vw,88px) 20px 56px}
+h1{font:400 clamp(2.3rem,7vw,3.5rem)/1.04 var(--serif);letter-spacing:-.02em;color:var(--ink-3);margin:0 0 .45em;text-wrap:balance}
+.lead{font-size:1.14rem}
+p,.lead{margin:0 0 1.1em}
+.address{overflow-wrap:anywhere}
+a{color:var(--ink);text-underline-offset:.18em}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:2px}
+.small{font-size:.94rem;color:var(--muted)}
+footer{margin-top:34px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Did someone send you a project link?</h1>
+  <p class="lead">Project links need Agent Inbox 0.3. The current public release, v0.2.2, cannot use them.</p>
+  <p><strong>Keep your link secret.</strong> Do not forward it. Paste it only when Agent Inbox itself asks for it. Never paste it into a browser, at the Terminal's own prompt or into an AI agent.</p>
+  <p>Agreed in advance to test a preview? Open the Agent Inbox release page on GitHub named in your separate test instructions. Check that it is under <span class="address">github.com/Nepiii/agent-inbox-protocol/releases</span> and shows the exact version you agreed to test. If the page or its install steps are missing, or anything differs, stop and ask the project team. Never run a command from a chat.</p>
+  <p>Otherwise, wait for version 0.3. If you did not expect the link or are unsure who sent it, stop and check with the person another way you already trust.</p>
+  <footer class="small">Nobody sent you a link? <a href="/">See what Agent Inbox is</a></footer>
+</main>
+</body>
+</html>

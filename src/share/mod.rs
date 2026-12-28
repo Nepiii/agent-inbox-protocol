@@ -43,6 +43,7 @@ pub mod setup;
 pub mod snapshot;
 pub mod talk;
 pub mod using;
+pub mod waiting;
 pub mod words;
 
 pub use choose::{Choice, Why};

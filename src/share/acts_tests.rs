@@ -314,7 +314,7 @@ fn a_yes_holds_for_the_person_on_the_screen_alone() {
         vec![with(|c| c.who.key = "L".repeat(43))],
         vec![with(|c| c.who.master = "N".repeat(43))],
         vec![with(|c| c.how = How::Coded)],
-        vec![with(|c| c.how = How::Ended)],
+        vec![with(|c| c.how = How::Ended { by_owner: false })],
         vec![ana.clone(), with(|c| c.who.device = "OTHERDEV".into())],
     ];
     for contacts in refused {
@@ -331,7 +331,7 @@ fn a_yes_holds_for_the_person_on_the_screen_alone() {
     assert!(before == after);
 
     // Her ended connection of the same name takes nothing away from the live one.
-    let ended = with(|c| c.how = How::Ended);
+    let ended = with(|c| c.how = How::Ended { by_owner: false });
     let (done, before, after) = say_yes(Some(&ana), &[ana.clone(), ended]);
     let Done::Link { link, left, .. } = done else {
         panic!("not shared: {done:?}")

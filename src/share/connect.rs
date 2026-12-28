@@ -56,6 +56,10 @@ impl Kind {
     }
 }
 
+/// The type of a later question, encrypted in the room of its share. Its content is the
+/// question's object. The first question comes in the connect envelope instead.
+pub const QUESTION: &str = "aip1/question";
+
 /// The one answer to a message that is not exactly one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not a message of a link")]

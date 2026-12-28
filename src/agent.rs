@@ -1036,6 +1036,12 @@ pub struct Agent<T: Transport> {
     /// What happened to links since the owner was last told.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     link_news: Vec<crate::share::acts::LinkNews>,
+    /// What is still to be said about links, while nothing may leave.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    owed: Vec<links::Owed>,
+    /// When something in the record of shares ends next, as it was last written.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    next_end: Mutex<Option<OffsetDateTime>>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1089,7 +1095,9 @@ impl<T: Transport> Agent<T> {
         store
             .set_custom_value(SHARES, shares.bytes())
             .await
-            .map_err(crypto_err)
+            .map_err(crypto_err)?;
+        *lock(&self.next_end) = shares.next_end();
+        Ok(())
     }
 
     /// One owner's act on what is shared: on a copy of the record, committed whole, and only
@@ -1344,6 +1352,10 @@ impl<T: Transport> Agent<T> {
             clock: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             link_news: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            owed: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            next_end: Mutex::default(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1355,7 +1367,25 @@ impl<T: Transport> Agent<T> {
         // The state file exists from the first moment the key store does.
         agent.save()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Ok(shares) = agent.shares().await {
+        {
+            // The record leads. A stop between its write and that of a mark is made good
+            // before anything in it is forgotten, and before the relay is asked. If the record
+            // can't be read, neither is sure, so the inbox does not open, and the record stays.
+            let shares = agent.shares().await;
+            let mut shares = shares.map_err(|e| {
+                let why = match e {
+                    AgentError::State(why) => why,
+                    e => format!("the record of what is shared cannot be read: {e}"),
+                };
+                AgentError::State(format!(
+                    "{why}. The inbox did not open. The record of shares was left as it was."
+                ))
+            })?;
+            agent.marks_from_shares(&shares)?;
+            if shares.end_questions(OffsetDateTime::now_utc()) {
+                agent.set_shares(&shares).await?;
+            }
+            agent.next_end = Mutex::new(shares.next_end());
             // Read again when they are looked at: what is over by then says so.
             let waiting = shares.all().iter().filter(|s| s.claimed());
             agent.link_news = waiting
@@ -1364,6 +1394,7 @@ impl<T: Transport> Agent<T> {
                     opening: true,
                 })
                 .collect();
+            agent.closing_news(&shares);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Ok(mut attempts) = agent.attempts().await {
@@ -3048,16 +3079,21 @@ impl<T: Transport> Agent<T> {
                 master: p.pin.master_key.clone(),
             },
             how: match p.state {
-                PairingState::Suspended(_) if p.linked.is_some() => How::Ended,
+                PairingState::Suspended(_) if p.linked.is_some() => How::Ended { by_owner: false },
                 // One share is over, not the contact.
                 _ if p.linked.as_ref().is_some_and(|l| !l.ended) => How::Linked,
-                PairingState::Revoked => How::Ended,
+                PairingState::Revoked => How::Ended {
+                    by_owner: p.linked.as_ref().is_some_and(|l| !l.changed),
+                },
                 _ => How::Coded,
             },
         };
         let mut all: Vec<_> = self.state.pairings.values().map(contact).collect();
         // One room for each share, but one contact: what is live counts before what ended.
-        all.sort_by_key(|c: &Contact| c.how == How::Ended);
+        all.sort_by_key(|c: &Contact| match c.how {
+            How::Linked | How::Coded => 0,
+            How::Ended { by_owner } => 1 + u8::from(by_owner),
+        });
         let mut seen = Vec::new();
         all.retain(|c| {
             let linked = !c.relay.is_empty();
@@ -3179,9 +3215,9 @@ impl<T: Transport> Agent<T> {
                 continue;
             }
             let now = OffsetDateTime::now_utc();
-            let Some(until) = shares.knows(&envelope, now) else {
+            if shares.knows(&envelope, now).is_none() {
                 continue;
-            };
+            }
             let pin = pin_of(&who);
             let user = &encryption_info.sender;
             // Each request counts once, before anything is done about it: a stranger's was
@@ -3208,8 +3244,8 @@ impl<T: Transport> Agent<T> {
                 self.set_shares(&shares).await?;
             }
             match taken {
-                Taken::Again(share) => self.answer_again(&share).await?,
-                Taken::Refuse(refusal) => self.refuse_link(&refusal, until).await?,
+                Taken::Again(share) => self.say(links::Owed::Again(share)).await?,
+                Taken::Refuse(late) => self.say(links::Owed::Refusal(late)).await?,
                 Taken::Claimed => {
                     let of_link = |s: &&crate::share::record::Share| {
                         s.any_link().is_some_and(|l| l.id() == envelope.link_id())
@@ -3351,21 +3387,36 @@ impl<T: Transport> Agent<T> {
             .await?;
         }
 
+        // A room of this answer may have got its pairing only now. Its history is read first;
+        // the relay is asked for this answer again, with what was said there.
+        let unread = |p: &Pairing| {
+            let named = p.room_id.as_ref().is_some_and(|r| joined.contains_key(r));
+            named && p.state == PairingState::Active && !p.is_covered()
+        };
+        if self.state.pairings.values().any(unread) {
+            self.history.hold();
+            return Err(AgentError::HistoryOpen);
+        }
+
         let mut received = Vec::new();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let held = !self.history.settled();
         // Rooms that belong to no pairing are ignored entirely (P6).
         for (room_id, pairing_id) in &paired {
-            let open = |p: &Pairing| p.state == PairingState::Active && !p.is_covered();
-            if self.state.pairings.get(pairing_id).is_some_and(open) {
-                // Read first; the relay is asked for this answer again.
-                self.history.hold();
-                return Err(AgentError::HistoryOpen);
+            let timeline = joined[room_id].pointer("/timeline/events");
+            // What comes through a share has rules of its own (Decision 017): no desk, and
+            // no answer of any kind here.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(share) = self.questions_for(pairing_id) {
+                for event in timeline.and_then(Value::as_array).into_iter().flatten() {
+                    self.keep_question(pairing_id, room_id, &share, event)
+                        .await?;
+                }
+                continue;
             }
-            // What comes through a share has rules of its own (Decision 017), which are not
-            // built yet. Until then it is left unread: no desk, no answer of any kind.
             if self.is_linked(pairing_id) {
                 continue;
             }
-            let timeline = joined[room_id].pointer("/timeline/events");
             for event in timeline.and_then(Value::as_array).into_iter().flatten() {
                 if let Some(parsed) = self.accept_event(pairing_id, room_id, event).await? {
                     match parsed {
@@ -3407,6 +3458,12 @@ impl<T: Transport> Agent<T> {
             self.history.settle();
             // Wakes whoever delivers what waited.
             self.outgoing.touch();
+        }
+        // What was put off for links while nothing could leave. All of it is in the records and
+        // is gone on with at the next pass if it fails now: what was taken in is not lost for it.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if held && self.history.settled() {
+            let _ = self.links_put_off().await;
         }
         Ok(received)
     }
@@ -3594,6 +3651,42 @@ impl<T: Transport> Agent<T> {
         room_id: &str,
         event: &Value,
     ) -> Result<Option<Parsed>, AgentError> {
+        let Some(authentic) = self
+            .authenticate(pairing_id, room_id, event, Some(EVENT_TYPE))
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Advance durably first, hand the envelope on second (at most once). If the mark
+        // cannot be written, the error stops this sync and nothing is handed on.
+        self.mark_seen(pairing_id, authentic.session, authentic.index)?;
+        Ok(Some(envelope::parse(&authentic.plain["content"])))
+    }
+
+    /// Writes the replay mark of a message that is dealt with.
+    fn mark_seen(
+        &mut self,
+        pairing_id: &str,
+        session: String,
+        index: u32,
+    ) -> Result<(), AgentError> {
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Err(AgentError::PairingNotActive);
+        };
+        let mark = pairing.replay_marks.entry(session).or_insert(index);
+        *mark = index.max(*mark);
+        self.save()
+    }
+
+    /// B2 to B6 and T4 for one timeline event, of this type if one is named. Writes no mark:
+    /// whoever takes the message in decides what is written before it. `Ok(None)`: discarded.
+    async fn authenticate(
+        &mut self,
+        pairing_id: &str,
+        room_id: &str,
+        event: &Value,
+        only: Option<&str>,
+    ) -> Result<Option<Authentic>, AgentError> {
         let event_type = event["type"].as_str().unwrap_or_default();
         let sender = event["sender"].as_str().unwrap_or_default();
         if sender == self.user_id.as_str() {
@@ -3690,7 +3783,7 @@ impl<T: Transport> Agent<T> {
         if plain["room_id"] != room_id {
             return self.drop_event(DropReason::RoomMismatch);
         }
-        if plain["type"] != EVENT_TYPE {
+        if only.is_some_and(|only| plain["type"] != only) {
             return self.drop_event(DropReason::WrongEventType);
         }
 
@@ -3733,15 +3826,11 @@ impl<T: Transport> Agent<T> {
                 }
             }
         }
-        // Advance durably first, hand the envelope on second (at most once). If the mark
-        // cannot be written, the error stops this sync and nothing is handed on.
-        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
-            return Ok(None);
-        };
-        pairing.replay_marks.insert(session_id, index);
-        self.save()?;
-
-        Ok(Some(envelope::parse(&plain["content"])))
+        Ok(Some(Authentic {
+            plain,
+            session: session_id,
+            index,
+        }))
     }
 
     /// How many replay marks the store holds, across all its pairings (T4.7).
@@ -3753,7 +3842,7 @@ impl<T: Transport> Agent<T> {
             .sum()
     }
 
-    fn drop_event(&mut self, why: DropReason) -> Result<Option<Parsed>, AgentError> {
+    fn drop_event<X>(&mut self, why: DropReason) -> Result<Option<X>, AgentError> {
         self.dropped.push(why);
         Ok(None)
     }
@@ -3907,6 +3996,14 @@ fn pin_of(who: &crate::share::connect::Device) -> Pin {
         master_key: who.master.clone(),
         device_key: who.key.clone(),
     }
+}
+
+/// A message that is from the pinned device, in this room, and newer than the mark of its
+/// encryption session.
+struct Authentic {
+    plain: Value,
+    session: String,
+    index: u32,
 }
 
 /// Whether a look at a stranger's account came out well. What only says that it did not, or
@@ -4093,6 +4190,22 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 .map_err(|e| e.to_string())?;
         }
         Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn next_end(&self) -> Option<OffsetDateTime> {
+        *lock(&self.next_end)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn end_due(&mut self, now: OffsetDateTime) {
+        if crate::owner::Channel::next_end(self).is_some_and(|t| t <= now) {
+            let done = self.end_questions(now).await;
+            if done.is_err() {
+                // The store did not take it. Later again, and not at once and for ever.
+                *lock(&self.next_end) = Some(now + time::Duration::minutes(1));
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
