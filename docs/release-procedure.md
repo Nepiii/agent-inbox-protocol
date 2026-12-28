@@ -222,9 +222,10 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    jobs' SHA-256 values, and decide with review-security. Do not use "Re-run failed jobs" then.
 
    **Immediately before publishing**, read the draft afresh, whatever was checked before: its
-   release ID, that it is still a draft, its tag and the tag's commit, the five files with their
-   asset IDs, their SHA-256 values against `SHA256SUMS` and against the build jobs' logs, and
-   the attestations. review-security does this independently. Any difference holds the release.
+   release ID, that it is still a draft, its tag and the tag's commit, and the five files with
+   their asset IDs. Compare the four tars' SHA-256 values with `SHA256SUMS` and with the build
+   jobs' logs, `SHA256SUMS` itself with the one the release job printed, and the notes with
+   `docs/releases/<tag>.md` at the tagged commit. Verify the attestations. review-security does this independently. Any difference holds the release.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
 
@@ -257,7 +258,11 @@ specification), and nothing claims more than the release and its checked evidenc
 
 - **Before the tag:** fix it on `main` through review, and start again at step 1.
 - **After the tag, before publishing:**
-  - Delete the draft (`gh release delete v0.1.0 --yes`, which keeps the tag).
+  - Hold first, and delete nothing: compare by hand what exists (step 7). If only
+    `draft-on-mac` got no machine, keep the draft: that job may be re-run alone, or the lead's
+    approval and the owner's check stand in for it.
+  - Only if the owner then decides to give this release up: delete the draft
+    (`gh release delete v0.1.0 --yes`, which keeps the tag).
   - The tag, and any attestation already made, stay public and cannot be taken back.
   - Do not move or reuse the tag. The fix is released under the next version (for
     example `v0.1.1`), from step 1.
