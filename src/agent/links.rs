@@ -575,6 +575,8 @@ impl<T: Transport> Agent<T> {
                     relay: who.relay.clone(),
                     ended: false,
                 }),
+                // Its room is read from its creation before it is used (T2).
+                covered: None,
             },
         );
         self.save()

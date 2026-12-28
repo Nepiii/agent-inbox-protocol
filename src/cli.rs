@@ -8720,7 +8720,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
-            "* Your connection with {who} has stopped:\n  {}.\n  Nothing is sent to {who} or accepted from them any more.\n  To use it again: revoke it, retire it, and pair again.",
+            "* Your connection with {who} has stopped:\n  {}.\n  Nothing is sent to {who} or accepted from them any more.\n  Before you pair again, ask them on a number you already know what happened.\n  Then revoke it, retire it, and pair again.",
             inert(reason),
             who = self.who(pairing_id),
         ));
@@ -8765,6 +8765,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             }
             LinkNews::Ended { name, projects, .. } => self.say(digits::revoked(&name, &projects)),
         }
+    }
+
+    fn waits_for(&mut self, pairing_id: &str) {
+        self.say(format!(
+            "* Nothing is sent or received for any contact right now:\n  your relay does not give the earlier events of your room with {who}.\n  Your inbox keeps trying. What waits can expire, or be dropped if you quit.\n  To go on without {who}:  revoke {who}",
+            who = self.who(pairing_id),
+        ));
+    }
+
+    fn waits_no_more(&mut self) {
+        self.say("* Your inbox sends and receives again.");
     }
 
     /// Never question or answer text (agent requester H5, AR8): the contact, the owner's
@@ -10672,12 +10683,12 @@ mod tests {
         Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
         assert_eq!(
             printed(&t),
-            "* Your connection with pairing-0001 has stopped:\n  device key differs from the pin.\n  Nothing is sent to pairing-0001 or accepted from them any more.\n  To use it again: revoke it, retire it, and pair again.\n"
+            "* Your connection with pairing-0001 has stopped:\n  device key differs from the pin.\n  Nothing is sent to pairing-0001 or accepted from them any more.\n  Before you pair again, ask them on a number you already know what happened.\n  Then revoke it, retire it, and pair again.\n"
         );
         let mut t = terminal("");
         Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
         let out = printed(&t);
-        assert_eq!(out.lines().count(), 4, "{out}");
+        assert_eq!(out.lines().count(), 5, "{out}");
         assert!(!out.contains('\u{1b}'), "{out}");
     }
 

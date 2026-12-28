@@ -52,14 +52,16 @@ use time::OffsetDateTime;
 
 use crate::{
     envelope::{self, Envelope, EnvelopeDrop, Parsed, AIP_VERSION, EVENT_TYPE},
+    history::{self, History, Members, Verdict, Watched},
     pairing::{
-        Acceptance, AcceptanceKind, Invite, InviteKind, IssuedInvite, Pairing, PairingState, Pin,
+        Acceptance, AcceptanceKind, Covered, Invite, InviteKind, IssuedInvite, Pairing,
+        PairingState, Pin,
     },
     queue::{Outgoing, Queue, QueueStore, Undelivered, MAX_QUEUED},
     transport::{Method, Transport, TransportError},
 };
 
-const CS: &str = "/_matrix/client/v3";
+pub(crate) const CS: &str = "/_matrix/client/v3";
 
 /// The library refuses to decrypt anything from a device that is not cross-signed by its
 /// owner. That alone still admits an identity the owner never verified, so
@@ -108,6 +110,11 @@ pub enum AgentError {
     BindingFailed(BindFailure),
     #[error("pairing is not active")]
     PairingNotActive,
+    /// What happened in the rooms while this inbox did not look is not known yet (T2).
+    #[error(
+        "what happened while this inbox was closed is not read yet; nothing is sent before that"
+    )]
+    HistoryOpen,
     #[error("only a revoked pairing can be retired")]
     PairingNotRevoked,
     /// A contact's name was refused (Decision 015, 3): the text says why.
@@ -405,6 +412,8 @@ pub struct RelayLine<T> {
     queue: Queue,
     staged: Arc<Mutex<Staged>>,
     since: Arc<Mutex<Option<String>>>,
+    history: Arc<History>,
+    own: OwnedUserId,
     wait_ms: Arc<AtomicU32>,
     halted: Arc<AtomicBool>,
 }
@@ -416,6 +425,8 @@ impl<T> Clone for RelayLine<T> {
             queue: self.queue.clone(),
             staged: self.staged.clone(),
             since: self.since.clone(),
+            history: self.history.clone(),
+            own: self.own.clone(),
             wait_ms: self.wait_ms.clone(),
             halted: self.halted.clone(),
         }
@@ -430,16 +441,31 @@ impl<T: Transport> RelayLine<T> {
         Ok(())
     }
 
-    /// Asks the relay for what is new and waits up to `timeout_ms` for it. Changes
-    /// nothing.
+    /// Asks the relay for what is new and waits up to `timeout_ms` for it. What the relay left
+    /// out of its answer is read and put in its place; before that, the rooms whose history is
+    /// not known are read from their start. Until both are done nothing is given back, so
+    /// nothing new is taken in and the position stays. Changes nothing but what is held back.
     async fn sync(&self, timeout_ms: u32) -> Result<Value, AgentError> {
         self.running()?;
+        let relay = self.transport.as_ref();
+        self.history.check(relay, self.own.as_str()).await?;
+        // What waits to be sent waits for this answer.
+        let timeout_ms = if self.history.settled() {
+            timeout_ms
+        } else {
+            0
+        };
         let mut path = format!("{CS}/sync?timeout={timeout_ms}");
         let since = self.since.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(since) = since {
-            path.push_str(&format!("&since={}", enc(&since)));
+        if let Some(since) = &since {
+            path.push_str(&format!("&since={}", enc(since)));
         }
-        Ok(self.transport.call(Method::Get, &path, None).await?)
+        let mut answer = self.transport.call(Method::Get, &path, None).await?;
+        check_sync(&answer)?;
+        self.history
+            .complete(relay, since.as_deref(), &mut answer)
+            .await?;
+        Ok(answer)
     }
 
     /// Deletes what is due, then delivers queued ciphertext to the relay, oldest first,
@@ -449,8 +475,18 @@ impl<T: Transport> RelayLine<T> {
     /// again under the same transaction ID.
     async fn flush(&self) -> Result<(), AgentError> {
         self.running()?;
+        // The rooms may have changed while this inbox did not look.
+        if !self.history.settled() {
+            return match self.queue.len() {
+                0 => Ok(()),
+                _ => Err(AgentError::HistoryOpen),
+            };
+        }
         let send = |next: Outgoing| async move {
             self.running()?;
+            if !self.history.settled() {
+                return Err(AgentError::HistoryOpen);
+            }
             let path = format!(
                 "{CS}/rooms/{}/send/m.room.encrypted/{}",
                 enc(&next.room_id),
@@ -479,7 +515,18 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
             .map_err(|e| e.to_string())
     }
     async fn deliver(&self) -> Result<(), String> {
-        self.flush().await.map_err(|e| e.to_string())
+        match self.flush().await {
+            // Not a failure of the relay: the taking in of the first answer wakes whoever
+            // delivers.
+            Err(AgentError::HistoryOpen) => Ok(()),
+            done => done.map_err(|e| e.to_string()),
+        }
+    }
+    fn waits_to_send(&self) -> bool {
+        !self.history.settled()
+    }
+    fn waits_for(&self) -> Option<String> {
+        self.history.waits()
     }
     fn next_deadline(&self) -> Option<OffsetDateTime> {
         let staged = lock(&self.staged).next_deadline();
@@ -922,6 +969,8 @@ pub struct Agent<T: Transport> {
     outgoing: Queue,
     /// The sync position, as the line to the relay reads it.
     since: Arc<Mutex<Option<String>>>,
+    /// What is known of the rooms' past, shared with the line to the relay.
+    history: Arc<History>,
     /// Authenticated replies and acknowledgements that arrived while an owner's loop
     /// was taking in requests ([`crate::owner::Channel`]).
     arrived: Vec<Received>,
@@ -1201,6 +1250,7 @@ impl<T: Transport> Agent<T> {
         let mut agent = Self {
             transport: Arc::new(transport),
             since,
+            history: Arc::default(),
             machine,
             user_id,
             dir: dir.to_owned(),
@@ -2176,6 +2226,16 @@ impl<T: Transport> Agent<T> {
         let awaiting_peer = state == PairingState::Active;
         self.state.counter += 1;
         let id = format!("pairing-{:04}", self.state.counter);
+        // Its own new room is followed from its creation: the sync position is older.
+        let covered = room_id
+            .clone()
+            .filter(|_| awaiting_peer)
+            .map(|room_id| Covered {
+                room_id,
+                pin: pin.clone(),
+                boundary: String::new(),
+                peer_joined: false,
+            });
         self.state.pairings.insert(
             id.clone(),
             Pairing {
@@ -2190,6 +2250,7 @@ impl<T: Transport> Agent<T> {
                 awaiting_peer,
                 paired_on: Some(today()),
                 linked: None,
+                covered,
             },
         );
         self.save()?;
@@ -2457,6 +2518,8 @@ impl<T: Transport> Agent<T> {
             queue: self.outgoing.clone(),
             staged: self.staged.clone(),
             since: self.since.clone(),
+            history: self.history.clone(),
+            own: self.user_id.clone(),
             wait_ms: self.wait_ms.clone(),
             halted: self.halted.clone(),
         }
@@ -2491,6 +2554,16 @@ impl<T: Transport> Agent<T> {
 
     /// [`Agent::commit`], storing the event under `txn_id`, which the caller fixed
     /// before the take, so that it can ask the queue about it whatever happens later.
+    /// Asked again after everything a commit waits for: listening goes on beside it and may
+    /// have found an answer cut off.
+    fn not_held(&self) -> Result<(), AgentError> {
+        if self.history.settled() {
+            Ok(())
+        } else {
+            Err(AgentError::HistoryOpen)
+        }
+    }
+
     async fn commit_as(
         &mut self,
         pairing_id: &str,
@@ -2518,6 +2591,11 @@ impl<T: Transport> Agent<T> {
             return Err(AgentError::PairingNotActive.into());
         }
         let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
+        // Not even a room key leaves before it is known who was in the room meanwhile.
+        if !pairing.is_covered() {
+            return Err(AgentError::HistoryOpen.into());
+        }
+        self.not_held()?;
         let pin = pairing.pin.clone();
         let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::State("user ID".into()))?;
 
@@ -2547,6 +2625,7 @@ impl<T: Transport> Agent<T> {
             p.key_share_open = true;
         }
         self.save()?;
+        self.not_held()?;
 
         if let Some((txn, request)) = self
             .machine
@@ -2555,6 +2634,7 @@ impl<T: Transport> Agent<T> {
             .map_err(crypto_err)?
         {
             let body = json!({ "one_time_keys": request.one_time_keys, "timeout": 10_000 });
+            self.not_held()?;
             let v = self
                 .transport
                 .call(Method::Post, &format!("{CS}/keys/claim"), Some(body))
@@ -2596,6 +2676,7 @@ impl<T: Transport> Agent<T> {
                 .map_err(NotQueued::from);
         }
         for request in key_requests {
+            self.not_held()?;
             self.send_to_device(&request).await?;
         }
 
@@ -2604,6 +2685,7 @@ impl<T: Transport> Agent<T> {
         if not_after.is_some_and(|deadline| OffsetDateTime::now_utc() >= deadline) {
             return Err(NotQueued::Expired);
         }
+        self.not_held()?;
         // ---- The hand-over. From here on nothing is retried and nothing waits for the
         // relay. The given bytes become the event content as they are; they are not
         // parsed and serialised again on the way into the encryption library.
@@ -3071,6 +3153,40 @@ impl<T: Transport> Agent<T> {
             .ok_or(AgentError::Protocol("sync"))?
             .to_owned();
 
+        // First of all what was found of the rooms' past, and who was in them since: nothing
+        // of this answer is used, and no room is joined, before that.
+        self.judge_history()?;
+        let joined = v
+            .pointer("/rooms/join")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let paired: Vec<(String, String)> = joined
+            .keys()
+            .filter_map(|room| {
+                let of = |p: &&Pairing| p.room_id.as_ref() == Some(room);
+                let pairing = self.state.pairings.values().find(of)?;
+                Some((room.clone(), pairing.id.clone()))
+            })
+            .collect();
+        for (room_id, pairing_id) in &paired {
+            // Only of a pairing that is over: for any other one the line completed it.
+            let cut_off = joined[room_id].pointer("/timeline/limited") == Some(&Value::Bool(true));
+            let used =
+                |s: &PairingState| matches!(s, PairingState::Active | PairingState::AwaitingRoom);
+            if cut_off && self.pairing_state(pairing_id).is_some_and(used) {
+                self.history.hold();
+                return Err(AgentError::HistoryOpen);
+            }
+        }
+        self.check_departures(&v)?;
+        let mut peers_joined = Vec::new();
+        for (room_id, pairing_id) in &paired {
+            if self.check_members(pairing_id, &joined[room_id])? {
+                peers_joined.push(pairing_id.clone());
+            }
+        }
+
         #[allow(unused_mut)]
         let mut to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3137,45 +3253,28 @@ impl<T: Transport> Agent<T> {
         .await?;
 
         let mut received = Vec::new();
-        let joined = v
-            .pointer("/rooms/join")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for (room_id, room) in &joined {
-            // Rooms that belong to no pairing are ignored entirely (P6).
-            let Some(pairing_id) = self
-                .state
-                .pairings
-                .values()
-                .find(|p| p.room_id.as_deref() == Some(room_id))
-                .map(|p| p.id.clone())
-            else {
-                continue;
-            };
-            let events = |key: &str| {
-                room.pointer(key)
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let timeline = events("/timeline/events");
-            for event in events("/state/events").iter().chain(&timeline) {
-                self.check_membership(&pairing_id, event)?;
+        // Rooms that belong to no pairing are ignored entirely (P6).
+        for (room_id, pairing_id) in &paired {
+            let open = |p: &Pairing| p.state == PairingState::Active && !p.is_covered();
+            if self.state.pairings.get(pairing_id).is_some_and(open) {
+                // Read first; the relay is asked for this answer again.
+                self.history.hold();
+                return Err(AgentError::HistoryOpen);
             }
             // What comes through a share has rules of its own (Decision 017), which are not
             // built yet. Until then it is left unread: no desk, no answer of any kind.
-            if self.is_linked(&pairing_id) {
+            if self.is_linked(pairing_id) {
                 continue;
             }
-            for event in &timeline {
-                if let Some(parsed) = self.accept_event(&pairing_id, room_id, event).await? {
+            let timeline = joined[room_id].pointer("/timeline/events");
+            for event in timeline.and_then(Value::as_array).into_iter().flatten() {
+                if let Some(parsed) = self.accept_event(pairing_id, room_id, event).await? {
                     match parsed {
                         // Owed an `unsupported` answer. Nothing is prepared or sent here:
                         // that could wait for the relay and hold up what else arrived.
                         Parsed::Unsupported { request_id } => {
                             let staged = lock(&self.staged).push(
-                                &pairing_id,
+                                pairing_id,
                                 &request_id,
                                 OffsetDateTime::now_utc(),
                             );
@@ -3195,9 +3294,111 @@ impl<T: Transport> Agent<T> {
         }
 
         self.state.since = Some(next_batch.clone());
-        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_batch);
+        for pairing_id in peers_joined {
+            let pairing = self.state.pairings.get_mut(&pairing_id);
+            if let Some(covered) = pairing.and_then(|p| p.covered.as_mut()) {
+                covered.peer_joined = true;
+            }
+        }
         self.save()?;
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_batch);
+        // A pairing that is active by now and not read yet keeps everything waiting.
+        let open = |p: &Pairing| p.state == PairingState::Active && !p.is_covered();
+        if !self.state.pairings.values().any(open) && !self.history.settled() {
+            self.history.settle();
+            // Wakes whoever delivers what waited.
+            self.outgoing.touch();
+        }
         Ok(received)
+    }
+
+    /// Acts on what was read of the rooms' past, each for the very pairing, room and pin it
+    /// was read for. A pairing that is suspended or revoked by now stays as it is.
+    fn judge_history(&mut self) -> Result<(), AgentError> {
+        for found in self.history.take_found() {
+            let Some(pairing) = self.state.pairings.get_mut(&found.pairing_id) else {
+                continue;
+            };
+            let same = pairing.room_id.as_ref() == Some(&found.room) && pairing.pin == found.pin;
+            let used = matches!(
+                pairing.state,
+                PairingState::Active | PairingState::AwaitingRoom
+            );
+            if !same || !used {
+                continue;
+            }
+            match found.verdict {
+                Verdict::Clean(covered) => {
+                    pairing.covered = Some(covered);
+                    self.save()?;
+                }
+                Verdict::Third => self.suspend(&found.pairing_id, history::THIRD)?,
+                Verdict::Left => self.suspend(&found.pairing_id, history::LEFT)?,
+                Verdict::NotWhole(why) => {
+                    self.suspend(&found.pairing_id, &history::not_whole(why))?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The relay says that this account is no longer in a pairing's room, or was asked in
+    /// again: what happened there meanwhile may not be shown to it.
+    fn check_departures(&mut self, v: &Value) -> Result<(), AgentError> {
+        let named = |part: &str, room: &Option<String>| {
+            let rooms = v.pointer(part).and_then(Value::as_object);
+            room.as_ref()
+                .is_some_and(|r| rooms.is_some_and(|rooms| rooms.contains_key(r)))
+        };
+        let away = |p: &&Pairing| match p.state {
+            PairingState::Active => ["/rooms/leave", "/rooms/invite", "/rooms/knock"]
+                .iter()
+                .any(|part| named(part, &p.room_id)),
+            PairingState::AwaitingRoom => named("/rooms/leave", &p.room_id),
+            _ => false,
+        };
+        let pairings = self.state.pairings.values().filter(away);
+        let gone: Vec<String> = pairings.map(|p| p.id.clone()).collect();
+        for pairing_id in gone {
+            self.suspend(&pairing_id, history::LEFT)?;
+        }
+        Ok(())
+    }
+
+    /// Everything one sync answer says about the members of a pairing's room, in its order.
+    /// Returns whether the other side is seen to have joined.
+    fn check_members(&mut self, pairing_id: &str, room: &Value) -> Result<bool, AgentError> {
+        let Some(pairing) = self.state.pairings.get(pairing_id) else {
+            return Ok(false);
+        };
+        let known = pairing.covered.clone().filter(|_| pairing.is_covered());
+        let mut members = Members {
+            own: known.is_some(),
+            peer: known.as_ref().is_some_and(|c| c.peer_joined),
+        };
+        let events = |key: &str| room.pointer(key).and_then(Value::as_array);
+        // Without an order: each on its own.
+        for event in events("/state/events").into_iter().flatten() {
+            self.check_membership(pairing_id, event, &mut Members::default())?;
+        }
+        let timeline = events("/timeline/events").map_or(&[][..], Vec::as_slice);
+        // Up to the boundary they were read in their order before; the sync position may
+        // still be older.
+        let read = known.map_or(0, |c| {
+            let at = timeline.iter().position(|e| e["event_id"] == c.boundary);
+            at.map_or(0, |at| at + 1)
+        });
+        for (i, event) in timeline.iter().enumerate() {
+            let mut alone = Members::default();
+            let members = if i < read { &mut alone } else { &mut members };
+            self.check_membership(pairing_id, event, members)?;
+        }
+        Ok(members.peer)
+    }
+
+    /// The pairing everything waits for, while the history of its room cannot be read.
+    pub fn waits_for_history(&self) -> Option<String> {
+        self.history.waits()
     }
 
     /// Joins the room of a pairing that is waiting for it: exactly the room named in the
@@ -3228,16 +3429,41 @@ impl<T: Transport> Agent<T> {
                 }) => continue,
                 Err(e) => return Err(e.into()),
             }
-            if let Some(pairing) = self.state.pairings.get_mut(&pairing_id) {
-                pairing.state = PairingState::Active;
+            // Who was in it before is read before the pairing can be used. If that is not
+            // possible now, the join is asked for again, which changes nothing at the relay.
+            let Some(pairing) = self.state.pairings.get(&pairing_id) else {
+                continue;
+            };
+            let pin = pairing.pin.clone();
+            if !matches!(pairing.state, PairingState::AwaitingRoom) {
+                continue;
             }
-            self.save()?;
+            let own = self.user_id.to_string();
+            self.history.wait_for(&pairing_id);
+            let verdict = history::check_one(self.transport.as_ref(), &own, &room_id, &pin).await?;
+            match verdict {
+                Verdict::Clean(covered) => {
+                    if let Some(pairing) = self.state.pairings.get_mut(&pairing_id) {
+                        pairing.covered = Some(covered);
+                        pairing.state = PairingState::Active;
+                    }
+                    self.save()?;
+                }
+                Verdict::Third => self.suspend(&pairing_id, history::THIRD)?,
+                Verdict::Left => self.suspend(&pairing_id, history::LEFT)?,
+                Verdict::NotWhole(why) => self.suspend(&pairing_id, &history::not_whole(why))?,
+            }
         }
         Ok(())
     }
 
     /// T2: exactly two members. Anyone else joining or being invited stops the pairing.
-    fn check_membership(&mut self, pairing_id: &str, event: &Value) -> Result<(), AgentError> {
+    fn check_membership(
+        &mut self,
+        pairing_id: &str,
+        event: &Value,
+        members: &mut Members,
+    ) -> Result<(), AgentError> {
         if event["type"] != "m.room.member" {
             return Ok(());
         }
@@ -3245,12 +3471,9 @@ impl<T: Transport> Agent<T> {
             return Ok(());
         };
         let member = event["state_key"].as_str().unwrap_or_default();
-        let present = matches!(
-            event["content"]["membership"].as_str(),
-            Some("join" | "invite" | "knock")
-        );
-        if present && member != self.user_id.as_str() && member != pairing.pin.user_id {
-            self.suspend(pairing_id, "a third member appeared in the pairing room")?;
+        let breach = members.see(event, self.user_id.as_str(), &pairing.pin.user_id);
+        if let Some(breach) = breach {
+            self.suspend(pairing_id, &breach.reason())?;
         } else if pairing.awaiting_peer
             && member == pairing.pin.user_id
             && event["content"]["membership"].as_str() == Some("join")
@@ -3436,6 +3659,22 @@ impl<T: Transport> Agent<T> {
         Ok(None)
     }
 
+    /// The rooms of the pairings that are used or about to be.
+    fn watched(&self) -> BTreeMap<String, Watched> {
+        let used =
+            |p: &&Pairing| matches!(p.state, PairingState::Active | PairingState::AwaitingRoom);
+        let room = |p: &Pairing| {
+            let watched = Watched {
+                pairing_id: p.id.clone(),
+                pin: p.pin.clone(),
+                unchecked: p.state == PairingState::Active && !p.is_covered(),
+            };
+            Some((p.room_id.clone()?, watched))
+        };
+        let pairings = self.state.pairings.values();
+        pairings.filter(used).filter_map(room).collect()
+    }
+
     /// Writes the state so that it is on stable storage when this returns: new file,
     /// sync, atomic rename over the old one, sync of the directory.
     fn save(&self) -> Result<(), AgentError> {
@@ -3449,6 +3688,7 @@ impl<T: Transport> Agent<T> {
 
     fn write_state(&self) -> Result<(), AgentError> {
         use std::io::Write;
+        self.history.watch(self.watched());
         let tmp = self.dir.join("state.json.tmp");
         // A new owner-only file each time, never a leftover reused.
         let mut file = crate::ownerfile::staging(&tmp).map_err(state_err)?;
@@ -4035,6 +4275,11 @@ fn check_sync(v: &Value) -> Result<(), AgentError> {
     if !rooms.is_object() {
         return Err(bad());
     }
+    for part in ["leave", "invite", "knock"] {
+        if present(rooms, part).is_some_and(|r| !r.is_object()) {
+            return Err(bad());
+        }
+    }
     let Some(join) = present(rooms, "join") else {
         return Ok(());
     };
@@ -4046,7 +4291,7 @@ fn check_sync(v: &Value) -> Result<(), AgentError> {
             let Some(part) = present(room, part) else {
                 continue;
             };
-            if !part.is_object() {
+            if !part.is_object() || present(part, "limited").is_some_and(|l| !l.is_boolean()) {
                 return Err(bad());
             }
             if let Some(events) = present(part, "events") {
@@ -4075,7 +4320,7 @@ fn field<D: serde::de::DeserializeOwned + Default>(
 }
 
 /// Percent-encodes one path or query component.
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
