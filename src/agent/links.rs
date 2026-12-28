@@ -609,6 +609,8 @@ impl<T: Transport> Agent<T> {
                 awaiting_peer: false,
                 paired_on: Some(today()),
                 linked: Some(linked),
+                // Its room is read from its creation before it is used (T2).
+                covered: None,
             },
         );
         self.save()

@@ -104,22 +104,7 @@ impl Running {
     /// [`Running::type_line`] arrives on that terminal, and its output is read as usual.
     /// This shows input arriving on the controlling terminal, not that a person typed it.
     pub fn start_on_terminal(command: Command) -> Self {
-        let mut bridge = Command::new("python3");
-        bridge
-            .arg("-I")
-            .arg(repo().join("tests/support/pty_bridge.py"))
-            .arg(command.get_program())
-            .args(command.get_args());
-        for (key, value) in command.get_envs() {
-            match value {
-                Some(value) => bridge.env(key, value),
-                None => bridge.env_remove(key),
-            };
-        }
-        if let Some(dir) = command.get_current_dir() {
-            bridge.current_dir(dir);
-        }
-        let mut running = Self::start(bridge);
+        let mut running = Self::start(bridge(&command, true));
         if let Some(name) = Path::new(command.get_program()).file_name() {
             running.label = format!("{} on a terminal", name.to_string_lossy());
         }
@@ -248,33 +233,96 @@ pub fn without_prompt(line: &str) -> String {
     format!("{channel}{rest}")
 }
 
-/// When a test fails, every process it still holds shows what it printed (the wait that
-/// failed shows only its own process), and is stopped with [`stop`]: the process itself
-/// and, for a program on the pty bridge, that program, within about seven seconds. A
-/// process those start in turn is theirs to stop (the relay script stops its relay on
-/// SIGTERM). Nothing changes for a test that passes.
+/// A process a test still holds when it lets go of it is stopped with [`stop`], whether the
+/// test passed or failed: the process itself and, for a program on the pty bridge, that
+/// program and its group, within about seven seconds. A process those start in turn is
+/// theirs to stop (the relay script stops its relay on SIGTERM). When a test fails, each one
+/// shows what it printed first (the wait that failed shows only its own process).
 impl Drop for Running {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
+        if std::thread::panicking() {
+            // Best effort: a diagnostic that cannot be written must not stop the cleanup.
+            let pid = self.child.id();
+            let _ = writeln!(
+                std::io::stderr(),
+                "--- output of process {pid} ({}) when the test failed ---\n{}\n--- end of process {pid} ---",
+                self.label,
+                self.text()
+            );
         }
-        // Best effort: a diagnostic that cannot be written must not stop the cleanup.
-        let pid = self.child.id();
-        let _ = writeln!(
-            std::io::stderr(),
-            "--- output of process {pid} ({}) when the test failed ---\n{}\n--- end of process {pid} ---",
-            self.label,
-            self.text()
-        );
         stop(&mut self.child, Duration::from_secs(5));
     }
+}
+
+/// A process that a test starts and reads by itself: stopped like a [`Running`] when the test
+/// lets go of it.
+pub struct Ours(pub Child);
+
+impl std::ops::Deref for Ours {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Ours {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Ours {
+    fn drop(&mut self) {
+        stop(&mut self.0, Duration::from_secs(5));
+    }
+}
+
+/// `command` run by tests/support/pty_bridge.py, on a terminal of its own or in a session with
+/// none. A test process that is killed drops nothing; the bridge then ends the program and
+/// itself. A program that goes on until it is told to stop is started through this.
+fn bridge(command: &Command, terminal: bool) -> Command {
+    let mut bridge = Command::new("python3");
+    bridge
+        .arg("-I")
+        .arg(repo().join("tests/support/pty_bridge.py"));
+    if !terminal {
+        bridge.arg("--no-terminal");
+    }
+    bridge
+        .arg(std::process::id().to_string())
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => bridge.env(key, value),
+            None => bridge.env_remove(key),
+        };
+    }
+    if let Some(dir) = command.get_current_dir() {
+        bridge.current_dir(dir);
+    }
+    bridge
+}
+
+/// `command` in a session with no controlling terminal, as a service or an agent's harness
+/// starts it. It has the standard input, output and error given to the returned command;
+/// SIGTERM to that process reaches the program, and its exit status is the program's.
+pub fn without_terminal(command: &Command) -> Command {
+    bridge(command, false)
+}
+
+/// The text of a Python helper given with `-c` that drives a program on a terminal: it ends,
+/// and with its terminal the program, when this test process is gone.
+pub fn driver(helper: &str) -> String {
+    let parent = include_str!("../support/parent.py");
+    format!("{parent}end_with({})\n{helper}", std::process::id())
 }
 
 /// Stops a process a test started, within a bound: SIGTERM, up to `grace` for it to end,
 /// then a second SIGTERM, which the pty bridge turns into SIGKILL for its program (and
 /// which ends `run` too), up to two seconds more, then SIGKILL. Only this one process is
-/// signalled (and, through the bridge, the one program it forked): no search by name and
-/// no group-wide signal, so other tests' processes are never touched.
+/// signalled (and, through the bridge, the program it forked with its own group): no search by
+/// name, so other tests' processes are never touched.
 pub fn stop(child: &mut Child, grace: Duration) {
     let ended = |child: &mut Child, within: Duration| {
         let end = Instant::now() + within;

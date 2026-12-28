@@ -209,11 +209,8 @@ async fn without_its_record_nothing_is_asked_of_the_relay() {
 /// opening, though no relay answers there.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ended_question_is_gone_after_an_opening_without_the_relay() {
-    // Nothing listens there.
-    let gone = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    // Nothing listens there, nor does another test meanwhile.
+    let gone = "http://127.0.0.1:1".to_owned();
     let home = Home::new("question");
     let dir = home.inbox();
     let long_ago = OffsetDateTime::now_utc() - time::Duration::days(60);

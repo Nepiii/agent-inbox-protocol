@@ -86,7 +86,7 @@ impl Case<'_> {
             .args([
                 "-I",
                 "-c",
-                PTY,
+                &common::process::driver(PTY),
                 &case.to_string(),
                 env!("CARGO_BIN_EXE_agent-inbox"),
             ])

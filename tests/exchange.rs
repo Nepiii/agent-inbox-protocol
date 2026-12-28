@@ -1143,6 +1143,7 @@ async fn relay_sees_only_ciphertext_and_listed_metadata() {
         "/createRoom",
         "/join",
         "/sync",
+        "/messages?dir=",
         "/send/m.room.encrypted/",
     ];
     for call in &calls {
@@ -2910,7 +2911,10 @@ async fn a_storage_failure_after_encryption_is_uncertain_and_never_repeated() {
     drop(owner);
     let mut agent = open(&account, &tap, &dir).await;
     assert_eq!(agent.pending_outgoing(), 1);
-    agent.flush_outgoing().await.unwrap();
+    // Not before the first look at what happened meanwhile (T2).
+    assert!(agent.flush_outgoing().await.is_err());
+    assert_eq!(agent.pending_outgoing(), 1);
+    assert!(agent.sync_once(0).await.unwrap().is_empty());
     assert_eq!(agent.pending_outgoing(), 0);
     let (in_reply_to, task) = one_reply(&mut alice).await;
     assert_eq!((in_reply_to.as_str(), &task), ("req-b1", &shown.snapshot));
@@ -3037,6 +3041,8 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
     tap.interrupt(Some("/send/m.room.encrypted/"));
     let mut agent = open(&account, &tap, &dir).await;
     assert_eq!(agent.pending_outgoing(), 0);
+    // Nothing is prepared before the first look at what happened meanwhile (T2).
+    assert!(agent.sync_once(0).await.unwrap().is_empty());
 
     // A request waits until its own `expiresAt`, not for a fixed time; an event that
     // has no deadline of its own waits five minutes; an expired request is not
@@ -4052,10 +4058,12 @@ fn fill_marks(state: &mut Value, pairing: &str, total: usize) {
 /// key share (the agent discards the session it cannot vouch for).
 async fn next_message_in_a_new_session(party: Party, pairing: &str) -> Party {
     let pairing = pairing.to_owned();
-    with_state(party, move |state| {
+    let mut party = with_state(party, move |state| {
         state["pairings"][&pairing]["key_share_open"] = json!(true);
     })
-    .await
+    .await;
+    party.agent.sync_once(0).await.unwrap();
+    party
 }
 
 fn marks_of(party: &Party, pairing: &str) -> usize {
@@ -4584,4 +4592,582 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
         "the usual start changed its refusal"
     );
     assert!(!uploaded(&tap), "the identity was uploaded");
+}
+
+// ---- what happened while this inbox did not look (T2, T4) ---------------------------
+
+async fn send_requests(from: &mut Party, pairing: &str, tag: &str, n: usize) -> Vec<String> {
+    let mut sent = Vec::new();
+    for i in 0..n {
+        let id = format!("req-{tag}-{i}");
+        let request = Envelope::request(request_with_id(&id));
+        from.agent.send_unguarded(pairing, &request).await.unwrap();
+        sent.push(id);
+    }
+    sent
+}
+
+fn request_ids(received: &[agent_inbox::Received]) -> Vec<String> {
+    let id = |r: &agent_inbox::Received| match &r.parsed {
+        Parsed::Request { message, .. } => message["messageId"].as_str().unwrap().to_owned(),
+        other => panic!("not a request: {other:?}"),
+    };
+    received.iter().map(id).collect()
+}
+
+/// `who` is brought into the room by `by`, comes in, and leaves again.
+async fn passes_through(by: &Party, who: &Party, room: &str) {
+    let path = |what: &str| format!("/_matrix/client/v3/rooms/{room}/{what}");
+    let invite = json!({ "user_id": who.account.user_id });
+    let post = |p: &Party, what: &str, body: Value| {
+        let (tap, path) = (p.tap.clone(), path(what));
+        async move { tap.raw(Method::Post, &path, Some(body)).await.unwrap() }
+    };
+    post(by, "invite", invite).await;
+    post(who, "join", json!({})).await;
+    post(who, "leave", json!({})).await;
+}
+
+/// As a version before this one left it: nothing is known of the room's past.
+async fn from_before(party: Party, pairing: &str) -> Party {
+    let pairing = pairing.to_owned();
+    with_state(party, move |state| {
+        let record = state["pairings"][&pairing].as_object_mut().unwrap();
+        assert!(record.remove("covered").is_some());
+    })
+    .await
+}
+
+fn reads_of_history(party: &Party) -> usize {
+    let calls = party.tap.calls();
+    calls
+        .iter()
+        .filter(|c| c.path.contains("/messages?"))
+        .count()
+}
+
+/// More than the relay puts into one answer: all of it arrives, in order and once.
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_sent_during_a_long_absence_arrives_once() {
+    let mut alice = party("absence", "alice").await;
+    let mut bob = party("absence", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    for n in [9usize, 10, 11, 65] {
+        let sent = send_requests(&mut alice, &pa, &format!("n{n}"), n).await;
+        let got = bob.agent.sync_once(0).await.unwrap();
+        assert_eq!(request_ids(&got), sent);
+        assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    }
+    assert_eq!(bob.agent.dropped_total(), 0);
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+}
+
+/// A third account that came and went is found however much was said after it, as in an
+/// answer that is whole; nothing of that room is taken in, and it stays so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_member_who_left_is_found_behind_any_number_of_messages() {
+    for n in [2usize, 14, 70] {
+        let test = format!("passed-{n}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let carol = party(&test, "carol").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        passes_through(&alice, &carol, &room).await;
+        send_requests(&mut alice, &pa, "after", n).await;
+        assert!(bob.agent.sync_once(0).await.unwrap().is_empty(), "{n}");
+        assert!(is_suspended(bob.agent.pairing_state(&pb)), "{n}");
+        let bob = with_state(bob, |_| {}).await;
+        assert!(is_suspended(bob.agent.pairing_state(&pb)), "{n}");
+    }
+}
+
+/// One of the two is away for a while and comes back, seen by either side, in an answer that
+/// is whole and in one that is cut off: both ends are right, and the pairing still stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_was_away_in_between_stops_the_pairing() {
+    for (case, more) in [("whole", 0usize), ("cut", 14)] {
+        let test = format!("away-{case}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        let path = |what: &str| format!("/_matrix/client/v3/rooms/{room}/{what}");
+        let member = json!({ "user_id": alice.account.user_id });
+        // Bob made the room, so his account can remove hers and ask it in again.
+        for (who, what, body) in [
+            (&bob, "kick", member.clone()),
+            (&bob, "invite", member),
+            (&alice, "join", json!({})),
+        ] {
+            let done = who.tap.raw(Method::Post, &path(what), Some(body)).await;
+            done.unwrap();
+        }
+        send_requests(&mut alice, &pa, "after", more).await;
+        for (party, pairing) in [(&mut bob, &pb), (&mut alice, &pa)] {
+            assert!(party.agent.sync_once(0).await.unwrap().is_empty());
+            let Some(PairingState::Suspended(why)) = party.agent.pairing_state(pairing) else {
+                panic!("{case}: not suspended")
+            };
+            assert_eq!(
+                why,
+                "one of you left the pairing room or was removed from it"
+            );
+        }
+    }
+}
+
+/// This account is out of the room, and stays out: the relay names it among the rooms left.
+#[tokio::test(flavor = "multi_thread")]
+async fn being_out_of_the_room_stops_the_pairing() {
+    let mut alice = party("out", "alice").await;
+    let mut bob = party("out", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let path = format!("/_matrix/client/v3/rooms/{room}/leave");
+    let left = bob.tap.raw(Method::Post, &path, Some(json!({}))).await;
+    left.unwrap();
+    for (party, pairing) in [(&mut bob, &pb), (&mut alice, &pa)] {
+        assert!(party.agent.sync_once(0).await.unwrap().is_empty());
+        assert!(is_suspended(party.agent.pairing_state(pairing)));
+    }
+    let named = |c: &common::Call| {
+        c.response
+            .pointer("/rooms/leave")
+            .is_some_and(|r| r.get(&room).is_some())
+    };
+    assert!(bob.tap.calls().iter().any(named), "positive control");
+}
+
+/// Listening goes on beside a commit. When it finds an answer cut off while the commit waits
+/// for the relay, the commit ends before anything more leaves: no one-time key is claimed, no
+/// room key is sent, nothing is encrypted; also when no key would have been needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_found_during_a_commit_stops_the_commit() {
+    use agent_inbox::owner::Line;
+    for (case, waits_at, key_known) in [
+        ("query", "/keys/query", false),
+        ("claim", "/keys/claim", false),
+        ("known", "/keys/query", true),
+    ] {
+        let test = format!("midway-{case}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        if key_known {
+            let first = Envelope::request(request_with_id("first"));
+            bob.agent.send_unguarded(&pb, &first).await.unwrap();
+        }
+        send_requests(&mut alice, &pa, "gap", 14).await;
+        let before = bob.tap.calls().len();
+        bob.tap.interrupt(Some("/messages?"));
+        bob.tap.delay(Some((waits_at, Duration::from_secs(3))));
+        let line = bob.agent.line();
+        let listening = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(line.wait().await.is_err());
+        };
+        let midway = Envelope::request(request_with_id("midway"));
+        let (sent, ()) = tokio::join!(bob.agent.send_unguarded(&pb, &midway), listening);
+        assert!(sent.is_err(), "{case}");
+        assert_eq!(bob.agent.pending_outgoing(), 0, "{case}: it was encrypted");
+        let calls = bob.tap.calls().split_off(before);
+        let count = |what: &str| calls.iter().filter(|c| c.path.contains(what)).count();
+        assert_eq!(count(waits_at), 1, "{case}: positive control");
+        assert_eq!(count("/keys/claim"), usize::from(case == "claim"), "{case}");
+        assert_eq!(count("/sendToDevice/") + count("/send/m.room"), 0, "{case}");
+        // The same message goes once the gap is read.
+        bob.tap.interrupt(None);
+        bob.tap.delay(None);
+        assert_eq!(bob.agent.sync_once(0).await.unwrap().len(), 14, "{case}");
+        bob.agent.send_unguarded(&pb, &midway).await.unwrap();
+        let arrived = request_ids(&alice.agent.sync_once(300).await.unwrap());
+        assert_eq!(arrived.last().map(String::as_str), Some("midway"), "{case}");
+    }
+}
+
+/// An event about a member that can't be read stops the pairing wherever the answer has it:
+/// among the state, in the timeline, and as the event at which a gap is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_member_event_stops_the_pairing_wherever_it_is() {
+    for (case, more) in [("state", 1usize), ("timeline", 1), ("meeting", 14)] {
+        let test = format!("unreadable-{case}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        send_requests(&mut alice, &pa, "more", more).await;
+        bob.tap.rewrite(move |path, answer| {
+            let Some(room) = answer
+                .pointer_mut("/rooms/join")
+                .and_then(|j| j.get_mut(&room))
+            else {
+                return;
+            };
+            assert!(path.contains("/sync"));
+            let bad = json!({ "type": "m.room.member", "event_id": "$synthetic",
+                "state_key": "@carol:relay.test", "content": { "membership": 7 } });
+            if case == "state" {
+                room["state"] = json!({ "events": [bad] });
+            } else {
+                let first = &mut room["timeline"]["events"][0];
+                let id = first["event_id"].clone();
+                *first = bad;
+                first["event_id"] = id;
+            }
+        });
+        assert!(bob.agent.sync_once(0).await.unwrap().is_empty(), "{case}");
+        let Some(PairingState::Suspended(why)) = bob.agent.pairing_state(&pb) else {
+            panic!("{case}: not suspended")
+        };
+        assert!(
+            why.ends_with("it names a member unreadably"),
+            "{case}: {why}"
+        );
+    }
+}
+
+/// The reading of what was left out fails at each of its steps: nothing is taken in, nothing
+/// is sent, the position stays, also over a restart; then everything arrives once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_reading_loses_nothing_and_takes_nothing_in() {
+    let mut alice = party("broken", "alice").await;
+    let mut bob = party("broken", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let sent = send_requests(&mut alice, &pa, "gap", 120).await;
+    let position = stored(&bob)["since"].clone();
+    // One message was already prepared when the gap is found.
+    bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+    let before = Envelope::request(request_with_id("before"));
+    assert!(bob.agent.send_unguarded(&pb, &before).await.is_err());
+    let prepared = bob.tap.calls().len();
+    for page in 0..3 {
+        // The page is there but the connection breaks: from this one on, none.
+        let tap = bob.tap.clone();
+        let seen = std::sync::Mutex::new(0);
+        bob.tap.rewrite(move |path, _| {
+            let mut seen = seen.lock().unwrap();
+            *seen += usize::from(path.contains("/messages?"));
+            if *seen >= page {
+                tap.interrupt(Some("/messages?"));
+            }
+        });
+        assert!(bob.agent.sync_once(0).await.is_err(), "page {page}");
+        assert_eq!(bob.agent.waits_for_history().as_deref(), Some(&*pb));
+        let held = Envelope::request(request_with_id("held"));
+        assert!(bob.agent.send_unguarded(&pb, &held).await.is_err());
+        assert_eq!(bob.agent.pending_outgoing(), 1, "nothing is even prepared");
+        assert_eq!(stored(&bob)["since"], position);
+        bob.tap.clear_rewrite();
+        if page == 1 {
+            bob = with_state(bob, |_| {}).await;
+        }
+    }
+    let left = bob.tap.calls().split_off(prepared);
+    assert!(!left.iter().any(|c| c.path.contains("/sendToDevice/")));
+    assert!(!left
+        .iter()
+        .any(|c| c.path.contains("/send/m.room.encrypted/")));
+    bob.tap.interrupt(None);
+    let got = bob.agent.sync_once(0).await.unwrap();
+    assert_eq!(request_ids(&got), sent);
+    assert_eq!(bob.agent.waits_for_history(), None);
+    assert_eq!(bob.agent.pending_outgoing(), 0, "what waited has left");
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    let arrived = alice.agent.sync_once(300).await.unwrap();
+    assert_eq!(request_ids(&arrived), ["before"]);
+}
+
+/// The state cannot be written after the answer was read: the inbox stops, and after a
+/// restart everything that was not handed on before arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_after_the_reading_does_not_move_the_position() {
+    let mut alice = party("unwritten", "alice").await;
+    let mut bob = party("unwritten", "bob").await;
+    let (pa, _) = pair(&mut alice, &mut bob).await;
+    let sent = send_requests(&mut alice, &pa, "gap", 14).await;
+    let position = stored(&bob)["since"].clone();
+    let obstacle = bob.dir.join("state.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    assert!(bob.agent.sync_once(0).await.is_err());
+    assert_eq!(stored(&bob)["since"], position);
+    std::fs::remove_dir(&obstacle).unwrap();
+    let mut bob = with_state(bob, |_| {}).await;
+    assert_eq!(request_ids(&bob.agent.sync_once(0).await.unwrap()), sent);
+}
+
+/// An inbox from an older version: its room is read once from the creation before anything
+/// is sent or taken in. Clean: it goes on, and is not read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_inbox_with_a_clean_past_goes_on() {
+    let mut alice = party("older", "alice").await;
+    let mut bob = party("older", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    // Both sides of a pairing: the one that made the room and the one that joined it.
+    for (party_is_bob, pairing) in [(true, pb.clone()), (false, pa.clone())] {
+        let old = if party_is_bob { &mut bob } else { &mut alice };
+        old.tap.interrupt(Some("/send/m.room.encrypted/"));
+        let queued = Envelope::request(request_with_id("queued"));
+        assert!(old.agent.send_unguarded(&pairing, &queued).await.is_err());
+        old.tap.interrupt(None);
+    }
+    let sent = send_requests(&mut alice, &pa, "old", 0).await;
+    assert!(sent.is_empty());
+    let mut bob = from_before(bob, &pb).await;
+    let mut alice = from_before(alice, &pa).await;
+    for (party, pairing) in [(&mut bob, &pb), (&mut alice, &pa)] {
+        assert_eq!(party.agent.pending_outgoing(), 1);
+        assert!(party.agent.flush_outgoing().await.is_err());
+        let early = Envelope::request(request_with_id("early"));
+        assert!(party.agent.send_unguarded(pairing, &early).await.is_err());
+        assert_eq!(
+            party.agent.pending_outgoing(),
+            1,
+            "nothing is even prepared"
+        );
+        party.agent.sync_once(0).await.unwrap();
+        assert_eq!(party.agent.pending_outgoing(), 0);
+        let covered = &stored(party)["pairings"][pairing]["covered"];
+        assert!(covered["boundary"].as_str().unwrap().starts_with('$'));
+        let reads = reads_of_history(party);
+        party.agent.sync_once(0).await.unwrap();
+        assert_eq!(reads_of_history(party), reads, "read once");
+    }
+    // Each has the other's queued message; the older messages do not come again.
+    assert!(bob.agent.sync_once(300).await.unwrap().len() <= 1);
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+    assert_eq!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+}
+
+/// An older version went past a third account and saved its position behind it: found at the
+/// first start, before anything is sent. What it skipped does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_inbox_that_missed_a_third_member_is_suspended_and_sends_nothing() {
+    let mut alice = party("missed", "alice").await;
+    let mut bob = party("missed", "bob").await;
+    let carol = party("missed", "carol").await;
+    let dave = party("missed", "dave").await;
+    let mut dave = dave;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let (pd, pb_dave) = pair(&mut dave, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    passes_through(&alice, &carol, &room).await;
+    send_requests(&mut alice, &pa, "skipped", 14).await;
+    // The position the older version would have saved: after all of it.
+    let news = bob
+        .tap
+        .raw(Method::Get, "/_matrix/client/v3/sync?timeout=0", None);
+    let position = news.await.unwrap()["next_batch"].clone();
+    for pairing in [&pb, &pb_dave] {
+        bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+        let queued = Envelope::request(request_with_id("queued"));
+        assert!(bob.agent.send_unguarded(pairing, &queued).await.is_err());
+        bob.tap.interrupt(None);
+    }
+    let mut bob = with_state(from_before(bob, &pb).await, move |state| {
+        state["since"] = position;
+    })
+    .await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+    assert_eq!(bob.agent.pending_outgoing(), 2);
+
+    // The relay can't be reached at first: nothing is decided, and nobody is suspended.
+    bob.tap.interrupt(Some("/messages?"));
+    assert!(bob.agent.sync_once(0).await.is_err());
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+    assert_eq!(bob.agent.pending_outgoing(), 2);
+    bob.tap.interrupt(None);
+    let mut bob = with_state(bob, |_| {}).await;
+
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    let Some(PairingState::Suspended(why)) = bob.agent.pairing_state(&pb) else {
+        panic!("not suspended")
+    };
+    assert_eq!(why, "a third member appeared in the pairing room");
+    // The other contact goes on: only its message has left.
+    assert_eq!(
+        bob.agent.pairing_state(&pb_dave),
+        Some(&PairingState::Active)
+    );
+    assert_eq!(bob.agent.pending_outgoing(), 0);
+    assert_eq!(dave.agent.sync_once(300).await.unwrap().len(), 1);
+    let sends = bob.tap.calls();
+    let to_alice = |c: &&common::Call| {
+        c.path.contains("/send/m.room.encrypted/") && c.path.contains(&room[1..])
+    };
+    assert_eq!(sends.iter().filter(to_alice).count(), 0);
+    let _ = pd;
+}
+
+/// The history of a contact's room can't be had: that contact is suspended with that reason,
+/// and the others go on. A pairing that was revoked or suspended before is not read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_that_cannot_be_had_suspends_that_contact_alone() {
+    let mut alice = party("unread", "alice").await;
+    let mut bob = party("unread", "bob").await;
+    let mut dave = party("unread", "dave").await;
+    let mut erin = party("unread", "erin").await;
+    let (_, pb) = pair(&mut alice, &mut bob).await;
+    let (pd, pb_dave) = pair(&mut dave, &mut bob).await;
+    let (_, pb_erin) = pair(&mut erin, &mut bob).await;
+    bob.agent.revoke(&pb_erin).await.unwrap();
+    let revoked_at = bob.tap.calls().len();
+    let mut old = from_before(bob, &pb).await;
+    for pairing in [&pb_dave, &pb_erin] {
+        old = from_before(old, pairing).await;
+    }
+    let mut bob = old;
+    let room = bob.agent.pairing_room(&pb).unwrap()[1..].to_owned();
+    bob.tap.rewrite(move |path, answer| {
+        if path.contains("/messages?dir=f") && path.contains(&room) {
+            answer["chunk"].as_array_mut().unwrap().remove(0);
+        }
+    });
+    let sent = send_requests(&mut dave, &pd, "after", 3).await;
+    assert_eq!(request_ids(&bob.agent.sync_once(0).await.unwrap()), sent);
+    let Some(PairingState::Suspended(why)) = bob.agent.pairing_state(&pb) else {
+        panic!("not suspended")
+    };
+    assert!(
+        why.starts_with("earlier events in the pairing room can't be read"),
+        "{why}"
+    );
+    assert_eq!(
+        bob.agent.pairing_state(&pb_dave),
+        Some(&PairingState::Active)
+    );
+    assert_eq!(
+        bob.agent.pairing_state(&pb_erin),
+        Some(&PairingState::Revoked)
+    );
+    let calls = bob.tap.calls().split_off(revoked_at);
+    let room = bob.agent.pairing_room(&pb_erin).unwrap()[1..].to_owned();
+    assert!(!calls
+        .iter()
+        .any(|c| c.path.contains("/messages?") && c.path.contains(&room)));
+}
+
+/// The side that joins reads who was in the room before it: a third account there keeps the
+/// pairing from ever becoming active.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_member_before_the_join_keeps_the_pairing_from_starting() {
+    let mut alice = party("before", "alice").await;
+    let mut bob = party("before", "bob").await;
+    let carol = party("before", "carol").await;
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pb, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    passes_through(&bob, &carol, &room).await;
+    let pa = alice.agent.confirm(&acceptance).await.unwrap();
+    for _ in 0..5 {
+        alice.agent.sync_once(200).await.unwrap();
+        assert_ne!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+    }
+    assert!(is_suspended(alice.agent.pairing_state(&pa)));
+}
+
+/// Stops the loop when told to, and keeps what it was told.
+#[derive(Default)]
+struct Waiting {
+    told: Vec<String>,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl agent_inbox::owner::Console for Waiting {
+    async fn next(&mut self) -> Option<agent_inbox::owner::Command> {
+        match self.stop.as_mut() {
+            Some(stop) => {
+                let _ = stop.await;
+                Some(agent_inbox::owner::Command::Stop)
+            }
+            None => std::future::pending().await,
+        }
+    }
+    fn answer(&mut self, _: agent_inbox::owner::Outcome) {}
+    fn suspended(&mut self, pairing_id: &str, _: &str) {
+        self.told.push(format!("suspended {pairing_id}"));
+    }
+    fn waits_for(&mut self, pairing_id: &str) {
+        self.told.push(format!("waits for {pairing_id}"));
+    }
+    fn waits_no_more(&mut self) {
+        self.told.push("goes on".into());
+    }
+}
+
+/// While the history can't be read, the running inbox says once for whom everything waits,
+/// still destroys what is due, and still stops at once. When the relay gives it again, what
+/// was sent meanwhile is received, without a new start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_inbox_says_what_it_waits_for_and_still_expires_and_stops() {
+    use agent_inbox::{owner::Answer, release::Released};
+    let mut alice = party("waits", "alice").await;
+    let mut bob = party("waits", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+    let mut billing = request_now("req-due", "billing.question", time::Duration::seconds(8));
+    billing["parts"] = json!([{ "text": "What is the invoice amount for the seed order?" }]);
+    assert_eq!(
+        ask(&mut alice, &pa, &mut owner, billing).await,
+        Answer::Composed(Released::Held)
+    );
+    for i in 0..14 {
+        let more = request_now(
+            &format!("req-m{i}"),
+            "activity.query",
+            time::Duration::hours(1),
+        );
+        alice
+            .agent
+            .send_unguarded(&pa, &Envelope::request(more))
+            .await
+            .unwrap();
+    }
+    // The reading never gets an answer: what is due is destroyed, and the inbox stops.
+    tap.hang(Some("/messages?"));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut console = Waiting {
+        stop: Some(stopped),
+        ..Default::default()
+    };
+    let stopping = async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        stop.send(()).unwrap();
+        std::time::Instant::now()
+    };
+    let (_, asked) = tokio::join!(owner.run(&mut console, real_sleep), stopping);
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(
+        owner.held().count(),
+        0,
+        "the reply was kept past its deadline"
+    );
+    assert!(!tap.hung.lock().unwrap().is_empty(), "positive control");
+
+    // It fails instead: told once, though it is tried several times; then it goes on.
+    tap.hang(None);
+    tap.interrupt(Some("/messages?"));
+    let tries = tap.cut_off.lock().unwrap().len();
+    let mut console = Waiting::default();
+    let back = async {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(tap.cut_off.lock().unwrap().len() >= tries + 2);
+        tap.interrupt(None);
+    };
+    let running =
+        tokio::time::timeout(Duration::from_secs(16), owner.run(&mut console, real_sleep));
+    let (ended, ()) = tokio::join!(running, back);
+    assert!(ended.is_err(), "the loop goes on by itself");
+    assert_eq!(console.told, [format!("waits for {pb}"), "goes on".into()]);
+    // Each of the fourteen was refused by the rules, and each refusal has left.
+    let answers = alice.agent.sync_once(300).await.unwrap();
+    assert_eq!(answers.len(), 14);
 }

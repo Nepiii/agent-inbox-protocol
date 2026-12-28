@@ -17,6 +17,11 @@ import sys
 import termios
 import time
 
+sys.dont_write_bytecode = True  # the checkout stays as it is
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from parent import end_with  # noqa: E402
+
+end_with(os.getppid())
 binary, directory, relay, mode, wrapper = sys.argv[1:6]
 passphrase = b"synthetic-typed-passphrase"
 password = b"synthetic-typed-password"

@@ -262,7 +262,7 @@ print(drained)
     let mut full = vec![BIN];
     full.extend_from_slice(args);
     let out = Command::new("python3")
-        .args(["-I", "-c", helper])
+        .args(["-I", "-c", &process::driver(helper)])
         .args(&full)
         .current_dir(cwd)
         .output()
@@ -535,16 +535,18 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     // controlling terminal (setsid): it reads no owner command at all, and standard input
     // (piped here) only for listings: the owner verbs on it are refused, its end closes
     // it alone, and run keeps serving until SIGTERM stops it cleanly (#71).
-    let mut held = Command::new("setsid")
-        .args([BIN, "--dir", &a, "run"])
+    let mut command = Command::new(BIN);
+    command
+        .args(["--dir", &a, "run"])
         .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
         .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
-        .envs(env_of(&sa))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .envs(env_of(&sa));
+    let mut held = process::Ours(process::spawn(
+        process::without_terminal(&command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    ));
     let held_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let reader = {
         let out = held.stdout.take().unwrap();
@@ -675,9 +677,9 @@ fn a_headless_run_with_unread_output_still_stops_at_once() {
     // directory is long (this path is 102 bytes there, as in tests/cli_binary.rs).
     let endpoint = scratch("headless-ep").join("ep");
     let socket = endpoint.join("inbox.sock");
-    let mut held = Command::new("setsid")
+    let mut command = Command::new(BIN);
+    command
         .args([
-            BIN,
             "--dir",
             &d,
             "run",
@@ -686,12 +688,13 @@ fn a_headless_run_with_unread_output_still_stops_at_once() {
         ])
         .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
         .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
-        .envs(env_of(&s))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped()) // never read
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .envs(env_of(&s));
+    let mut held = process::Ours(process::spawn(
+        process::without_terminal(&command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()) // never read
+            .stderr(Stdio::null()),
+    ));
     let start = std::time::Instant::now();
     while !socket.exists() {
         if let Some(status) = held.try_wait().unwrap() {
@@ -917,7 +920,8 @@ sys.stdout.write(seen.decode("utf-8", "replace"))
 sys.stdout.write("\nEXIT %d\n" % code)
 "#;
     let program = env!("CARGO_BIN_EXE_agent-inbox");
-    let mut all = vec!["-I", "-c", helper, answer, program];
+    let helper = process::driver(helper);
+    let mut all = vec!["-I", "-c", &helper, answer, program];
     all.extend_from_slice(args);
     let out = Command::new("python3")
         .args(&all)
@@ -2158,7 +2162,8 @@ sys.stdout.write("\nMARKING-AT-QUESTION %s\n" % ("none" if not marked else "on" 
 sys.stdout.write("\nEXIT %d\n" % code)
 "#;
     let program = env!("CARGO_BIN_EXE_agent-inbox");
-    let mut all = vec!["-I", "-c", helper, paste, answer, program];
+    let helper = process::driver(helper);
+    let mut all = vec!["-I", "-c", &helper, paste, answer, program];
     all.extend_from_slice(args);
     let out = Command::new("python3")
         .args(&all)
