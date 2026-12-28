@@ -901,8 +901,9 @@ def incomplete() -> bool:
 
 # ---------------------------------------------------------------- status
 
-def status(host: Host, quiet: bool = False) -> bool:
-    """Every check, read-only. True if all pass."""
+def status(host: Host, quiet: bool = False, starting: bool = False) -> bool:
+    """Every check, read-only. True if all pass. `starting` (the check of a start) makes one exception:
+    a quarantine that the running guard is shown to hold is no reason to take the relay down again."""
     results: list[tuple[bool, str]] = []
 
     def check(ok: bool, line: str) -> None:
@@ -951,7 +952,8 @@ def status(host: Host, quiet: bool = False) -> bool:
         check(not activation_unlisted(), "activation: " + ("not made by registration-activate: remove "
               f"{ACTIVATION}" if activation_unlisted() else "as recorded"))
         gstate = guard_state()
-        check(gstate in ("open", "not activated"), "registration guard: " + {
+        held = starting and gstate in ("quarantine", "inflight") and quarantine_held(host)
+        check(held or gstate in ("open", "not activated"), "registration guard: " + {
             "open": "open (one registration at a time)",
             "quarantine": "QUARANTINED: an exchange's outcome is unknown; run registration-reopen",
             "inflight": "an exchange is in flight (or was, when it stopped)",
@@ -1700,7 +1702,7 @@ def commit_and_start(host: Host) -> None:
         if backend_registration() in ("on", "off"):
             break
         time.sleep(1)
-    if not status(host, quiet=True):
+    if not status(host, quiet=True, starting=True):
         marker(MARK_INCOMPLETE, True)
         stop_services(host)
         status(host)
@@ -2036,6 +2038,36 @@ def guard_refuses_a_token_elsewhere() -> bool:
         return False
     finally:
         conn.close()
+
+
+def guard_refuses_registration() -> bool:
+    """Asked live: the running guard answers a registration, which holds nothing, with 'closed'."""
+    conn = http.client.HTTPConnection("127.0.0.1", GUARD_PORT, timeout=10)
+    try:
+        conn.request("POST", "/_matrix/client/v3/register", body=b"{}", headers={"Content-Type": "application/json"})
+        answer = conn.getresponse()
+        return answer.status == 503 and b"Registration is closed on this relay" in answer.read(4096)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def quarantine_held(host: Host) -> bool:
+    """A quarantine whose own record is there, as the guard writes it (no record is no evidence, and an
+    in-flight one is not enough), held by the committed guard, which runs and refuses registration.
+    Not to be asked under GuardBoundary: the live checks need the guard's own turn. A guard that just
+    started turns an in-flight record into a quarantine: a few seconds are given for that. Existing
+    accounts can then go on, and registration-reopen, which needs the relay running, can be used."""
+    for wait in (1,) * 9 + (0,):
+        state = guard_state()
+        if state not in ("quarantine", "inflight"):
+            return False
+        if (state == "quarantine" and unsettled_records(("quarantine",))[0] and not unsettled_records()[1]
+                and guard_live_identity(host)[0] and guard_refuses_a_token_elsewhere() and guard_refuses_registration()):
+            return True
+        time.sleep(wait)
+    return False
 
 
 def cmd_registration_activate(host: Host, confirm=input) -> None:
@@ -2517,14 +2549,14 @@ def live_identity(host: Host) -> tuple[bool, list[str]]:
     return ok, lines
 
 
-def unsettled_records() -> tuple[set, list[str]]:
+def unsettled_records(names: tuple = ("quarantine", "inflight")) -> tuple[set, list[str]]:
     """Every record of an exchange whose outcome is unknown (the quarantine and a standalone
     in-flight record), read under the guard's boundary. Returns the invocations they name, and
     the problems: a record that cannot be read, or is not one the guard writes for the relay
     unit's own group, is a problem (the guard has never written one without a group)."""
     invocations, problems = set(), []
     import stat as _stat
-    for name in ("quarantine", "inflight"):
+    for name in names:
         path = at(f"{GUARD}/{name}")
         if not os.path.lexists(path):  # as the guard itself judges presence
             continue

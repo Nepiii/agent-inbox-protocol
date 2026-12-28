@@ -246,11 +246,14 @@ only as what is behind it. The guard is closed:
 
 - before `registration-activate`;
 - in a quarantine. This is the one change that needs no command: the guard closes registration by
-  itself when it cannot tell how one ended, and only `registration-reopen` opens it again;
+  itself when it cannot tell how one ended, and only `registration-reopen` opens it again. While its
+  record is there and the guard is seen to refuse registration, the relay starts again after a stop, and
+  existing accounts go on;
 - when its state is missing or cannot be read.
 
-While it is closed, `invites` still lists what exists and `uninvite` still cancels; neither changes
-the expiry or the number of uses of any other invitation.
+Before activation and in such a quarantine, `invites` still lists what exists and `uninvite` still cancels;
+neither changes the expiry or the number of uses of any other invitation. Both restart the relay. If the
+guard's state is missing or cannot be read, or its record is not one it writes, the relay does not start again.
 
 The relay's own setting changes only when the operator runs a command. With the guard open, `status`
 says which of these holds:
