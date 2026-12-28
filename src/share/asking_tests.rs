@@ -13,6 +13,7 @@ fn ask(at: OffsetDateTime) -> Question {
 
 fn handing() -> Handing {
     Handing {
+        room: "!synthetic:relay.example.org".into(),
         transaction: "synthetic-transaction".into(),
         event: "1".repeat(64),
     }

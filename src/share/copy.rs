@@ -174,6 +174,12 @@ fn stage_watched(
     })
 }
 
+/// Until it is set to `None`, no file of a copy can be opened on this thread.
+#[cfg(feature = "test-support")]
+pub fn set_failing(errno: Option<i32>) {
+    super::fs::faults::set_failing(errno);
+}
+
 /// The revision `revision` of `inbox`, verified against `digest`, the one the yes named.
 /// An error either proves that it is another one, or another's by now, or is
 /// [`SnapshotError::unread`].

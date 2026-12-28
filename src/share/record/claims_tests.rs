@@ -653,7 +653,7 @@ fn a_copy_that_was_changed_connects_nobody() {
 /// The copy can't be read at that moment: nothing is decided by it, and later all goes on.
 #[test]
 fn a_copy_that_can_not_be_read_now_connects_nobody_and_ends_nothing() {
-    use crate::share::fs::tests::while_failing;
+    use crate::share::fs::faults::while_failing;
     let p = Disk::new("claim-unread");
     let mut shares = one(&p);
     let (revision, link) = {
@@ -1051,6 +1051,7 @@ fn what_became_of_an_answer_outlives_a_new_share_of_that_name() {
     let decided = waiting.decide(question.id(), Says::Line { text }, bound, now());
     let answer = decided.unwrap();
     let handing = Handing {
+        room: "!synthetic:relay.example.org".into(),
         transaction: "synthetic".into(),
         event: "1".repeat(64),
     };
