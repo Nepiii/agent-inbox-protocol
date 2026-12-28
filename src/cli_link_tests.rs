@@ -248,15 +248,14 @@ async fn an_ended_question_is_gone_after_an_opening_without_the_relay() {
 /// when that call returns, before the next wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_that_ends_during_a_call_is_gone_before_the_next_wait() {
-    let week = time::Duration::days(7);
-    let asked = OffsetDateTime::now_utc() + time::Duration::seconds(8) - week;
-    let question = Question::ask("Can a refund be partial?", asked).unwrap();
-    let ends = question.until();
+    // The question's end, known only once the inbox is set up and open.
+    let end = Arc::new(Mutex::new(None));
     let first = Arc::new(Mutex::new(None));
-    let seen = first.clone();
+    let (its_end, seen) = (end.clone(), first.clone());
     let relay = Front::new(move |_, _| {
         let now = OffsetDateTime::now_utc();
         seen.lock().unwrap().get_or_insert(now);
+        let ends: OffsetDateTime = its_end.lock().unwrap().expect("asked before it was set");
         if let Ok(left) = Duration::try_from(ends - now) {
             std::thread::sleep(left + Duration::from_millis(50));
         }
@@ -264,13 +263,19 @@ async fn a_question_that_ends_during_a_call_is_gone_before_the_next_wait() {
     });
     let home = Home::new("during");
     let dir = home.inbox();
-    let joining = joining(&relay.base, asked);
-    assert_eq!(joining.question().unwrap().until(), ends);
-    init_from_link(&dir, USER, joining, &mut secrets())
+    let made = joining(&relay.base, OffsetDateTime::now_utc());
+    init_from_link(&dir, USER, made, &mut secrets())
         .await
         .unwrap();
     let (mut local, config, origin) = home.open().await;
-    let mut account = local.loaded.new_account().await.unwrap().unwrap();
+    // Only now the record with the question that ends soon: how long the setup and the opening
+    // took, on a slow computer, is no part of its time.
+    let week = time::Duration::days(7);
+    let asked = OffsetDateTime::now_utc() + time::Duration::seconds(8) - week;
+    let joining = joining(&relay.base, asked);
+    let ends = joining.question().unwrap().until();
+    *end.lock().unwrap() = Some(ends);
+    let mut account = Account::prepared(joining);
     account.set(State::Unknown);
     local.loaded.set_new_account(&account).await.unwrap();
 
