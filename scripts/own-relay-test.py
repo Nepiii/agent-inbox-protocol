@@ -894,6 +894,8 @@ class Faults(unittest.TestCase):
         ours = json.dumps({"nftables": [{"chain": {"family": "inet", "table": r.NFT_TABLE, "name": "input",
                                                    "hook": "input", "policy": "drop"}}]})
         self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, ours)})), [], "its own table is not a conflict")
+        other = ours.replace('"inet"', '"ip"')
+        self.assertTrue(r.firewall_problems(FakeHost({("nft",): (0, other)})), "the same name in another family is")
 
     def test_legacy_iptables_tables_in_the_kernel_are_refused(self):
         empty = json.dumps({"nftables": []})
@@ -984,6 +986,183 @@ class Faults(unittest.TestCase):
         self.assertEqual(foreign.read_text(), "keep me")
         self.assertFalse(r.at(r.MANIFEST).exists())
 
+    def test_teardown_after_an_install_cut_off_behind_the_firewall_takes_the_table(self):
+        """Cut off before the firewall unit is recorded: teardown removes the table, or says it could not."""
+        nothing = lambda *a, **k: None  # noqa: E731
+
+        class CutOff(BaseException):
+            pass
+
+        def cut(host, files, stage):
+            raise CutOff
+        args = SimpleNamespace(name="relay.example.org", ssh_from=["192.0.2.0/24"], allow_from=["192.0.2.0/24"])
+        for table_goes in (True, False):
+            with self.subTest(table_goes=table_goes):
+                with mock.patch.multiple(r, check_clone=lambda: "0" * 40, check_system=lambda h: "aarch64", check_conflicts=nothing,
+                                         check_name_resolves=lambda n: ["192.0.2.1"], check_prerequisites=nothing,
+                                         check_ssh_session=nothing, check_identity=nothing, ensure_users=nothing,
+                                         validate_staged=nothing, firewall_problems=lambda h: [], stage_binaries=nothing,
+                                         apply_firewall=cut), \
+                        contextlib.redirect_stdout(io.StringIO()), self.assertRaises(CutOff):
+                    r.install(FakeHost(), args)
+                self.assertFalse(r.Manifest().owns("units", "aip-relay-firewall.service"))
+                host, said = FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), io.StringIO()
+                with mock.patch.multiple(r, live_fingerprint=lambda h: None if table_goes else "still there"), \
+                        contextlib.redirect_stdout(said):
+                    self.assertEqual(r.teardown(host, confirm=lambda _: "?"), table_goes)
+                self.assertIn(("nft", "delete", "table", "inet", r.NFT_TABLE), host.calls)
+                self.assertEqual("not shown absent" in said.getvalue(), not table_goes)
+
+    def install_up_to_the_firewall(self, host, loads=lambda *a: None):
+        """The real install; `loads` stands where the firewall is applied, and ends it."""
+        nothing = lambda *a, **k: None  # noqa: E731
+        args = SimpleNamespace(name="relay.example.org", ssh_from=["192.0.2.0/24"], allow_from=["192.0.2.0/24"])
+        with mock.patch.multiple(r, check_clone=lambda: "0" * 40, check_system=lambda h: "aarch64",
+                                 check_name_resolves=lambda n: ["192.0.2.1"], check_prerequisites=nothing,
+                                 check_ssh_session=nothing, check_identity=nothing, ensure_users=nothing,
+                                 validate_staged=nothing, stage_binaries=nothing, apply_firewall=loads), \
+                contextlib.redirect_stdout(io.StringIO()):
+            r.install(host, args)
+
+    def table_host(self, tables, ruleset='{"nftables": []}'):
+        return FakeHost({("id", "-u"): (1, ""), ("nft", "-j"): (0, ruleset), ("nft", "list", "tables"): tables,
+                         ("systemctl", "is-active"): (3, "inactive\n")})
+
+    TABLE = (0, "table inet aip_relay\n")
+
+    def test_a_table_of_this_name_without_a_record_is_somebody_elses(self):
+        changed = lambda h: [c for c in h.calls if c[0] == "nft" and c[1:2] not in (("-j",), ("list",))]  # noqa: E731
+        for tables in (self.TABLE, (1, "")):  # there, or not readable
+            host = self.table_host(tables)
+            with self.assertRaisesRegex(r.Stop, "refused, nothing changed"):
+                self.install_up_to_the_firewall(host)
+            self.assertFalse(r.at(r.STATE).exists())
+            self.assertEqual(changed(host), [])
+        # It appears after the first check: seen again under the lock, and never recorded.
+        seen = iter([(0, ""), self.TABLE])
+        host = self.table_host(lambda: next(seen))
+        with self.assertRaisesRegex(r.Stop, "refused before the firewall change"):
+            self.install_up_to_the_firewall(host)
+        self.assertFalse(r.Manifest().owns("nft", True))
+        self.assertEqual(changed(host), [])
+        # Teardown of what that install did make leaves it, and says so.
+        said = io.StringIO()
+        host = self.table_host(self.TABLE)
+        with contextlib.redirect_stdout(said):
+            self.assertTrue(r.teardown(host, confirm=lambda _: "?"))
+        self.assertIn("teardown: left as it is: an nftables table inet aip_relay is loaded", said.getvalue())
+        self.assertEqual(changed(host), [])
+        self.assertEqual(r.foreign_table(self.table_host((0, "table inet aip_relay_2\ntable ip aip_relay\n")), r.Manifest()), [])
+
+    RULES_NEW, RULES_BEFORE = "a" * 16, "b" * 16
+
+    def waiting(self, **kw):
+        """A waiting change exactly as the real apply_firewall leaves it when it is cut off after the load."""
+        class CutOff(BaseException):
+            pass
+
+        def loads(cmd, check=True, **_):
+            host.calls.append(tuple(cmd))
+            if "-f" in cmd and "systemd-run" not in cmd:
+                raise CutOff
+            out = "active" if "is-active" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        host = FakeHost()
+        host.run = loads
+        rules = f'table inet aip_relay {{\n\tcomment "aip-relay {self.RULES_NEW}"\n}}\n'
+        with mock.patch.multiple(r, live_fingerprint=lambda h: None), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(CutOff):
+            r.apply_firewall(host, {f"{r.ETC}/firewall.nft": (rules, 0o600, "root", "root"), "_ssh_from": ["192.0.2.0/24"]}, r.ROOT)
+        path = r.at(f"{r.STATE}/firewall-pending")
+        record = json.loads(path.read_text())
+        self.assertEqual((record["new"], record["previous"]), (self.RULES_NEW, None))
+        path.write_text(json.dumps({**record, **kw}))
+        return record
+
+    def table_with(self, fingerprint):
+        host = self.table_host(self.TABLE)
+        host.rules = {("nft", "list", "table", "inet"): (0, f'comment "aip-relay {fingerprint}"' if fingerprint else "comment"), **host.rules}
+        return host
+
+    def test_an_older_table_is_known_by_its_unit_or_a_whole_waiting_change(self):
+        class Reached(BaseException):
+            pass
+
+        def reached(*a):
+            raise Reached
+        for known, live in (("unit", None), ("new rules", self.RULES_NEW), ("previous rules", self.RULES_BEFORE)):
+            with self.subTest(known):
+                m = r.Manifest()
+                m.own("paths", r.STATE)
+                if known == "unit":
+                    m.own("units", "aip-relay-firewall.service")
+                else:
+                    self.waiting(previous=self.RULES_BEFORE if known == "previous rules" else None)
+                with self.assertRaises(Reached):
+                    self.install_up_to_the_firewall(self.table_with(live), reached)
+                self.assertTrue(r.Manifest().owns("nft", True))
+                r.at(f"{r.STATE}/firewall-pending").unlink(missing_ok=True)
+                m = r.Manifest()
+                m.data.update(nft=False, units=[])
+                m.save()
+
+    def damaged(self):
+        whole = self.waiting()
+        less = lambda k: {x: v for x, v in whole.items() if x != k}  # noqa: E731
+        bad = {f"no {k}": less(k) for k in whole} | {
+            "only a unit": {"unit": whole["unit"]}, "another unit": {**whole, "unit": "ssh"}, "another nonce": {**whole, "nonce": "f" * 16},
+            "a short nonce": {**whole, "nonce": "f"}, "another file": {**whole, "rollback_file": "/etc/passwd"},
+            "a file of another change": {**whole, "rollback_file": f"{r.STATE}/firewall-rollback-{'f' * 16}.nft"},
+            "no fingerprint": {**whole, "new": "unknown"}, "no new rules": {**whole, "new": None}, "a bad previous one": {**whole, "previous": "unknown"},
+            "no addresses": {**whole, "allowed": []}, "a bad address": {**whole, "allowed": ["192.0.2.0/24", "x"]}, "one text": {**whole, "allowed": "192.0.2.1"},
+            "a list": [1], "empty": {}, "null": None, "a number": 5}
+        return [(k, json.dumps(v)) for k, v in bad.items()] + [("not JSON", "{"), ("an empty file", "")]
+
+    def test_a_damaged_record_stops_everything_before_any_part_of_it_is_used(self):
+        """Also where the firewall's unit is recorded: no service stopped, no rollback fenced, no file removed."""
+        cases = self.damaged()
+        path, victim = r.at(f"{r.STATE}/firewall-pending"), r.at("/etc/passwd")
+        victim.parent.mkdir(parents=True, exist_ok=True)
+        victim.write_text("theirs")
+        m = r.Manifest()
+        m.own("paths", r.STATE)
+        r.write_file(f"{r.DATA}/db", "data", 0o600)
+        m.own("paths", r.DATA)
+        for unit in (True, False):
+            m.data["units"] = ["aip-relay-firewall.service"] if unit else []
+            m.save()
+            for name, text in cases:
+                with self.subTest(name, unit=unit):
+                    path.write_text(text)
+                    before = sorted(str(p) for p in r.at(r.STATE).rglob("*"))
+                    host = self.table_with(self.RULES_NEW)
+                    self.assertFalse(r.loaded_by_waiting_change(host))
+                    with self.assertRaisesRegex(r.Stop, "is damaged"):
+                        r.teardown(host, confirm=lambda _: "?")
+                    with self.assertRaisesRegex(r.Stop, "is damaged"):
+                        r.reconcile_pending_firewall(host)
+                    self.assertFalse([c for c in host.calls if c[0] != "nft" or c[1] not in ("-j", "list")], "nothing was done")
+                    with self.assertRaisesRegex(r.Stop, "is damaged" if unit else "no record of making it"):
+                        self.install_up_to_the_firewall(host)
+                    self.assertFalse([c for c in host.calls if c[0] == "systemctl" and c[1] != "is-active"], "no service was touched")
+                    self.assertFalse(r.Manifest().owns("nft", True))
+                    self.assertEqual((path.read_text(), victim.read_text()), (text, "theirs"))
+                    self.assertLessEqual(set(before), {str(p) for p in r.at(r.STATE).rglob("*")}, "nothing was removed")
+
+    def test_a_whole_record_does_not_prove_other_rules_in_force(self):
+        self.waiting()
+        r.Manifest().own("paths", r.STATE)
+        for live in ("c" * 16, None):
+            host = self.table_with(live)
+            with self.assertRaisesRegex(r.Stop, "no record of making it"):
+                self.install_up_to_the_firewall(host)
+            self.assertFalse(r.Manifest().owns("nft", True))
+        said, host = io.StringIO(), self.table_with("c" * 16)
+        with contextlib.redirect_stdout(said):
+            self.assertTrue(r.teardown(host, confirm=lambda _: "?"))
+        self.assertFalse([c for c in host.calls if c[:2] == ("nft", "delete")], "the table stays")
+        self.assertIn("left as it is: an nftables table inet aip_relay", said.getvalue())
+
     def test_teardown_destroys_nothing_after_a_failed_stop(self):
         m = r.Manifest()
         r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted", "allow": []}), 0o600)
@@ -1071,15 +1250,17 @@ class Faults(unittest.TestCase):
         self.assertTrue(any(c[:2] == ("systemctl", "stop") and c[-1].endswith(".service") for c in host.calls),
                         "the rollback was fenced before the claim")
 
+    EARLIER = "0" * 16
+
     def pending_rerun(self, rules):
         new = r.render_nft(["192.0.2.0/24"])
         prev = r.render_nft(["198.51.100.0/24"])
         r.write_file(f"{r.ETC}/firewall.nft", prev, 0o600)
-        r.write_file(f"{r.STATE}/firewall-rollback-old.nft", prev, 0o600)
+        r.write_file(f"{r.STATE}/firewall-rollback-{self.EARLIER}.nft", prev, 0o600)
         r.write_file(f"{r.STATE}/firewall-pending", json.dumps({
-            "nonce": "old", "unit": "aip-relay-fw-rollback-old", "session": "", "allowed": ["192.0.2.0/24"],
+            "nonce": self.EARLIER, "unit": f"aip-relay-fw-rollback-{self.EARLIER}", "session": "", "allowed": ["192.0.2.0/24"],
             "new": r.nft_fingerprint(new), "previous": r.nft_fingerprint(prev),
-            "rollback_file": f"{r.STATE}/firewall-rollback-old.nft"}), 0o600)
+            "rollback_file": f"{r.STATE}/firewall-rollback-{self.EARLIER}.nft"}), 0o600)
         stage = r.ROOT / "stage"
         stage.mkdir()
         (stage / "firewall.nft").write_text(new)
@@ -1112,7 +1293,7 @@ class Faults(unittest.TestCase):
         orig = host.run
 
         def run(cmd, check=True, **kw):
-            if cmd[1:2] == ["-f"] and cmd[-1].endswith("firewall-rollback-old.nft"):
+            if cmd[1:2] == ["-f"] and cmd[-1].endswith(f"firewall-rollback-{self.EARLIER}.nft"):
                 state["fp"] = prev_fp
             return orig(cmd, check, **kw)
         host.run = run
@@ -1261,7 +1442,7 @@ class Faults(unittest.TestCase):
         r.write_file(f"{r.DATA}/db", "data", 0o600)
         m.own("paths", r.DATA)
         m.own("nft", True)
-        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({"unit": "aip-relay-fw-rollback-x"}), 0o600)
+        self.waiting()
 
         def is_active():
             return (0, "active\n") if host.calls[-1][-1].startswith("aip-relay-fw-rollback") else (3, "inactive\n")
@@ -1289,7 +1470,7 @@ class Faults(unittest.TestCase):
             ("nft", "list", "tables"): (0, "table inet aip_relay\n"),
             ("systemd-run",): (1, "")})
         host.rules[("nft", "list", "table")] = (0, f'table inet aip_relay {{\n\tcomment "aip-relay {prev_fp}"\n}}\n')
-        r.at(f"{r.STATE}/firewall-rollback-old.nft").unlink()  # interrupted after the payload went
+        r.at(f"{r.STATE}/firewall-rollback-{self.EARLIER}.nft").unlink()  # interrupted after the payload went
         with self.assertRaises(r.Stop):
             r.apply_firewall(host, files, stage)  # stops at the fresh attempt's systemd-run
         self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists(), "retired, recovery restartable")
