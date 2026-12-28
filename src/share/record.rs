@@ -16,17 +16,18 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use super::connect::{Claimant, Device};
+use super::connect::{Claimant, Device, Question};
 use super::copy;
 use super::link::{Link, Making};
 use super::setup::Setup;
 use super::snapshot::Snapshot;
+use super::waiting::{self, Took, Waiting};
 use crate::relay::Origin;
 
 mod claims;
 
 pub use claims::{
-    Contact, Entered, How, Look, Lost, Misfit, Place, Shown, Taken, DIGITS_LAST, TRIES,
+    Contact, Entered, How, Late, Look, Lost, Misfit, Place, Shown, Taken, DIGITS_LAST, TRIES,
 };
 
 /// How long a link can be used to connect, unless its invitation ends sooner.
@@ -128,8 +129,6 @@ enum State {
         by: Claimant,
         /// The room for the two, as far as it is made.
         setup: Setup,
-        /// The question that came with the request, until the room is ready.
-        question: Option<String>,
     },
     /// The share goes on without a link that works, until the owner makes a new one.
     Unlinked {
@@ -151,6 +150,8 @@ pub enum Seen {
     End(String, End),
     /// The link with this ID is over; the share goes on.
     Link(String),
+    /// The share with this copy takes no new questions.
+    Closed(String),
 }
 
 /// One share: a copy, for one person.
@@ -174,6 +175,9 @@ pub struct Share {
     until: OffsetDateTime,
     /// How often somebody else tried its link while it was in use.
     others: u32,
+    /// What came through it, from the match on: the first question too.
+    #[serde(default, skip_serializing_if = "Waiting::is_empty")]
+    waiting: Waiting,
     state: State,
 }
 
@@ -276,6 +280,11 @@ impl Share {
     /// How often somebody else tried the link while it was in use.
     pub fn others(&self) -> u32 {
         self.others
+    }
+
+    /// The questions of this share, and what became of them.
+    pub fn waiting(&self) -> &Waiting {
+        &self.waiting
     }
 
     pub fn ended(&self) -> Option<End> {
@@ -529,6 +538,7 @@ impl Shares {
             made: whole(now),
             until,
             others: 0,
+            waiting: Waiting::default(),
             state: State::Live {
                 link: Box::new(link),
             },
@@ -677,6 +687,7 @@ impl Shares {
     fn end(&mut self, at: usize, why: End) {
         // Who stopped it knows; the other ends are told to the owner once.
         let told = why == End::Stopped;
+        self.shares[at].waiting.end();
         self.shares[at].state = State::Ended { why, told };
     }
 
@@ -687,7 +698,69 @@ impl Shares {
             .filter(|&i| self.shares[i].ended().is_none() && self.shares[i].until <= now)
             .collect();
         over.iter().for_each(|&i| self.end(i, End::Expired));
-        self.expire_links(now) || !over.is_empty()
+        let mut tidied = false;
+        for share in &mut self.shares {
+            tidied |= share.waiting.tidy(now);
+        }
+        self.expire_links(now) || !over.is_empty() || tidied
+    }
+
+    /// Ends what somebody connected asked and whose time is over: single questions, and those of
+    /// a share whose last day has passed. Links and claims stay as they are.
+    pub fn end_questions(&mut self, now: OffsetDateTime) -> bool {
+        let before = self.clone();
+        for at in 0..self.shares.len() {
+            let share = &self.shares[at];
+            if share.used_by().is_some() && share.ended().is_none() && share.until <= now {
+                self.end(at, End::Expired);
+            }
+            self.shares[at].waiting.tidy(now);
+        }
+        *self != before
+    }
+
+    /// When [`Shares::end_questions`] has something to do next.
+    pub fn next_end(&self) -> Option<OffsetDateTime> {
+        let live = |s: &&Share| s.used_by().is_some() && s.ended().is_none();
+        let ends = |s: &Share| s.waiting.next_end().map_or(s.until, |q| q.min(s.until));
+        self.shares.iter().filter(live).map(ends).min()
+    }
+
+    /// Shares that take no new questions, which the owner has not been told.
+    pub fn closing(&self) -> impl Iterator<Item = &Share> {
+        let live = |s: &&Share| s.ended().is_none() && s.waiting.closing();
+        self.shares.iter().filter(live)
+    }
+
+    /// The step before the relay was asked for a room, again: only while it is certain that it
+    /// was not asked.
+    pub fn not_asked(&mut self, share: &str, operation: &str) -> bool {
+        self.shares.iter_mut().any(|s| match &mut s.state {
+            State::Used { setup, .. } => {
+                s.id == share && setup.operation() == operation && setup.not_asked()
+            }
+            _ => false,
+        })
+    }
+
+    /// Takes in what came through `room`, from the person this share is connected to.
+    /// `None`: there is no such share now, or that is not its room, and nothing changed.
+    pub fn take_question(
+        &mut self,
+        share: &str,
+        room: &str,
+        question: Option<&Question>,
+        place: waiting::Place<'_>,
+        now: OffsetDateTime,
+    ) -> Option<Took> {
+        let its_room = |s: &Share| match s.setup().map(|setup| setup.step()) {
+            Some(super::setup::Step::Ready { room: its }) => its == room,
+            _ => false,
+        };
+        let used =
+            |s: &&mut Share| s.id == share && s.used_by().is_some() && s.until > now && its_room(s);
+        let share = self.shares.iter_mut().find(used)?;
+        Some(share.waiting.take(question, Some(place), now))
     }
 
     /// The copy of a live share, checked whole against the digest of the yes. One that does
@@ -722,6 +795,9 @@ impl Shares {
     /// share, and also of the next link that ended the same way.
     pub fn told(&mut self, shown: &[Seen]) {
         for share in &mut self.shares {
+            if shown.contains(&Seen::Closed(share.revision.clone())) {
+                share.waiting.told();
+            }
             let now = match &share.state {
                 State::Ended { why, .. } => Seen::End(share.revision.clone(), *why),
                 State::Unlinked { link, .. } => Seen::Link(link.clone()),

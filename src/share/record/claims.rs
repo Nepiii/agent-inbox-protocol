@@ -55,8 +55,9 @@ pub enum How {
     Linked,
     /// Paired by comparing codes.
     Coded,
-    /// Ended; the name is taken until it is retired.
-    Ended,
+    /// Ended; the name is taken until it is retired. `by_owner`: known to be the owner's own
+    /// decision, and not another device or key.
+    Ended { by_owner: bool },
 }
 
 /// A contact as the inbox has it at this moment.
@@ -108,8 +109,20 @@ pub enum Taken {
     /// The request that was accepted already, once more: the owner's side goes on from where
     /// it stands. The share's ID.
     Again(String),
-    /// Another request for a link that is used: the one fixed refusal, to send.
-    Refuse(Box<Envelope>),
+    /// Another request for a link that is used: the one fixed refusal is due. What is sent is
+    /// what [`Shares::refusal`] says when it can leave.
+    Refuse(Box<Late>),
+}
+
+/// A request that came too late, and what it was too late for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Late {
+    share: String,
+    link: String,
+    /// The request that was accepted.
+    accepted: Claimant,
+    /// The one that came too late.
+    by: Claimant,
 }
 
 /// A claim as the owner sees it before the digits. Neither the digits nor the question.
@@ -233,15 +246,33 @@ impl Shares {
                 Taken::Silence { changed }
             }
             State::Used { by: used, .. } if *used == by => Taken::Again(share.id.clone()),
-            State::Used { .. } => {
+            State::Used { by: used, .. } => {
                 share.others = share.others.saturating_add(1);
-                match Envelope::answer(&link, &by, false) {
-                    Ok(refusal) => Taken::Refuse(Box::new(refusal)),
-                    Err(_) => Taken::Silence { changed: true },
-                }
+                Taken::Refuse(Box::new(Late {
+                    share: share.id.clone(),
+                    link: link.id().to_owned(),
+                    accepted: used.clone(),
+                    by,
+                }))
             }
             State::Unlinked { .. } | State::Ended { .. } => silence,
         }
+    }
+
+    /// The refusal for a request that came too late, and until when it may leave. `None` if it
+    /// is not due any more: the share is over or its time is, the link is another one or its
+    /// time is over, or the request that was accepted is not the one it was.
+    pub fn refusal(&self, late: &Late, now: OffsetDateTime) -> Option<(Envelope, OffsetDateTime)> {
+        let share = self.shares.iter().find(|s| s.id == late.share)?;
+        let State::Used { by, .. } = &share.state else {
+            return None;
+        };
+        let link = share.open_link(now).filter(|l| l.id() == late.link)?;
+        if *by != late.accepted || *by == late.by {
+            return None;
+        }
+        let refusal = Envelope::answer(link, &late.by, false).ok()?;
+        Some((refusal, link.until()?.min(share.until)))
     }
 
     /// Whether anyone can come by a link now: only then are strangers' messages looked at.
@@ -418,13 +449,16 @@ impl Shares {
             .as_deref()
             .and_then(|q| Question::read(q).ok());
         let late = asked.as_ref().is_some_and(|q| q.until() <= now);
-        let question = asked.filter(|_| !late);
+        let question = asked.clone().filter(|_| !late);
         share.state = State::Used {
             setup: Setup::new(link.id(), &by.connect),
             link: link.clone(),
             by: by.clone(),
-            question: question.as_ref().map(Question::object),
         };
+        if let Some(asked) = &asked {
+            // With the match, in one commit. One that ended meanwhile is only counted.
+            share.waiting.take(Some(asked), None, now);
+        }
         share.whom.clone_from(&shown.place.name);
         // An ended share of that project and person gives its place to this one.
         let (id, project) = (share.id.clone(), share.project.clone());
@@ -509,6 +543,7 @@ impl Shares {
         let told = !matches!(why, Lost::Late | Lost::Room);
         let link = self.shares[at].any_link().map(|l| l.id().to_owned());
         let link = link.unwrap_or_default();
+        self.shares[at].waiting.end();
         self.shares[at].state = State::Unlinked { why, link, told };
     }
 

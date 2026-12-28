@@ -109,6 +109,11 @@ impl<T: Transport> Agent<T> {
     ) -> Result<String, AgentError> {
         use crate::share::using;
         let (link, question) = (&joining.link, joining.question());
+        // Nothing leaves before the first answer of the relay was taken in: at once, so that the
+        // digits can be shown here. If it does not come, the request is saved and goes later.
+        if !self.open_for_links() {
+            let _ = self.sync_once(0).await;
+        }
         let relay = crate::share::link::written(relay);
         let now = OffsetDateTime::now_utc();
         let used = self.use_link(link, &relay, &joining.called, question.as_ref(), now);
@@ -315,6 +320,11 @@ impl<T: Transport> Agent<T> {
                 continue;
             };
             let named = asked.room().is_some_and(&news);
+            // Each step begins with something that leaves. It goes on right after the hold.
+            if !self.open_for_links() {
+                self.pauses.forget(id);
+                continue;
+            }
             if !named && !self.pauses.due(id, Instant::now()) {
                 continue;
             }
@@ -323,6 +333,7 @@ impl<T: Transport> Agent<T> {
                 None => self.send_connect(&asked).await.map(|()| false),
             };
             match went {
+                Ok(_) if !self.open_for_links() => self.pauses.forget(id),
                 Ok(true) => self.pauses.forget(id),
                 Ok(false) => self.pauses.wait_from(id, Instant::now(), FIRST_REPEAT),
                 Err(
@@ -401,8 +412,10 @@ impl<T: Transport> Agent<T> {
             return Ok(true);
         }
         let (clock, finish) = (self.clock.clone(), asked.finish());
-        let on = move |work: &'static str| finish.is_some_and(|f| clock.after(work) < f);
-        if !on("the record") {
+        let in_time = |work: &'static str| finish.is_some_and(|f| clock.after(work) < f);
+        let history = self.history.clone();
+        let on = |work: &'static str| in_time(work) && history.settled();
+        if !in_time("the record") {
             self.end_request(asked.id(), Over::Unfinished).await?;
             return Ok(true);
         }
@@ -448,6 +461,10 @@ impl<T: Transport> Agent<T> {
             return Ok(true);
         }
         let bound = self.bind_while(&pin, true, &on).await?;
+        if !bound && !history.settled() {
+            // Not over: nothing was signed, and it goes on after the hold.
+            return Ok(false);
+        }
         let mut attempts = self.attempts().await?;
         let now = self.clock.after("the last reading");
         if bound && attempts.connected(asked.id(), now) {
@@ -604,6 +621,7 @@ impl<T: Transport> Agent<T> {
                 relay: asked.relay().to_owned(),
                 mine: true,
                 ended: false,
+                changed: false,
             };
             self.add_linked(&contact, linked, room)?;
             self.link_news.push(LinkNews::Joined {

@@ -14,7 +14,10 @@ use agent_inbox::share::{
     talk::Agreed,
     Choice, Link,
 };
-use agent_inbox::{owner::Channel, transport::Method};
+use agent_inbox::{
+    owner::{Channel, Line},
+    transport::Method,
+};
 use common::*;
 use time::{Duration, OffsetDateTime};
 
@@ -74,6 +77,10 @@ async fn use_link(ana: &mut Party, link: &Link) -> Result<String, Unfit> {
     let now = OffsetDateTime::now_utc();
     let question = Question::ask("Can a refund be partial?", now).unwrap();
     let relay = link.relay().to_owned();
+    // Nothing leaves before the first answer of the relay was taken in.
+    if Line::waits_to_send(&ana.agent.line()) {
+        look(ana).await;
+    }
     let used = ana
         .agent
         .use_link(link, &relay, link.project(), Some(&question), now)
@@ -158,14 +165,14 @@ async fn two_inboxes_connect_and_a_second_project_goes_under_the_same_contact() 
         Err(Unfit::Here { over: false })
     );
 
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let mut ana = restart(ana).await;
     let entered = digits(&mut sam, "payments-api", &ana, &id).await;
     let Entered::Matched { question, .. } = entered else {
         panic!("{entered:?}");
     };
     assert_eq!(question.unwrap().text(), "Can a refund be partial?");
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
     let news = Channel::link_news(&mut ana.agent);
     let accepted = LinkNews::Accepted {
@@ -179,7 +186,7 @@ async fn two_inboxes_connect_and_a_second_project_goes_under_the_same_contact() 
         asks: true,
     };
     assert_eq!(news, [accepted.clone(), joined("payments-api", false)]);
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let connected = |n: &LinkNews| matches!(n, LinkNews::Connected { known: false, .. });
     assert!(Channel::link_news(&mut sam.agent).iter().any(connected));
     let room = sam.agent.pairing_room("pairing-0001").unwrap().to_owned();
@@ -191,12 +198,12 @@ async fn two_inboxes_connect_and_a_second_project_goes_under_the_same_contact() 
     let under = ana.agent.link_fits(&more, relay, now);
     assert_eq!(under, Ok(Some("sam-r".into())));
     let second = use_link(&mut ana, &more).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let entered = digits(&mut sam, "design-notes", &ana, &second).await;
     assert!(matches!(entered, Entered::Matched { .. }));
     let mut ana = restart(ana).await;
-    ana.agent.sync_once(0).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
+    look(&mut sam).await;
     let news = Channel::link_news(&mut ana.agent);
     assert_eq!(news.last(), Some(&joined("design-notes", true)));
 
@@ -250,12 +257,12 @@ async fn who_comes_second_is_refused_and_told() {
     let mut bo = party("second", "bo").await;
     let link = share(&sam, "payments-api", "ana").await;
     let first = use_link(&mut bo, &link).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let entered = digits(&mut sam, "payments-api", &bo, &first).await;
     assert!(matches!(entered, Entered::Matched { .. }));
     let id = use_link(&mut ana, &link).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
+    look(&mut ana).await;
     let over = State::Over {
         why: Over::Refused,
         told: false,
@@ -292,7 +299,7 @@ async fn digits_are_shown_only_when_the_relay_has_the_request() {
     let request = saved.request(OffsetDateTime::now_utc()).unwrap();
     ana.tap.interrupt(None);
     let mut ana = restart(ana).await;
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert_eq!(state(&ana, &id).await, State::Sent {});
     let news = Channel::link_news(&mut ana.agent);
     assert!(matches!(&news[..], [LinkNews::Sent(line)] if line.digits.is_some()));
@@ -301,9 +308,9 @@ async fn digits_are_shown_only_when_the_relay_has_the_request() {
     assert!(again == Some(request));
     // Not again before its pause is over.
     let sent = count(&ana, Method::Put, Kind::Connect.label());
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert_eq!(count(&ana, Method::Put, Kind::Connect.label()), sent);
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let entered = digits(&mut sam, "payments-api", &ana, &id).await;
     assert!(matches!(entered, Entered::Matched { .. }));
 }
@@ -314,10 +321,75 @@ async fn matched(test: &str) -> (Party, Party, String) {
     let mut ana = party(test, "ana").await;
     let link = share(&sam, "payments-api", "ana").await;
     let id = use_link(&mut ana, &link).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let entered = digits(&mut sam, "payments-api", &ana, &id).await;
     assert!(matches!(entered, Entered::Matched { .. }));
     (sam, ana, id)
+}
+
+/// A link used before the first answer of the relay was taken in: the request, with its first
+/// question, is saved and leaves right after it, once. Then the inbox loses track in the middle
+/// of entering the room, just before it signs: nothing is over, and it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_and_the_way_in_wait_until_something_may_leave() {
+    let mut sam = party("held", "sam").await;
+    let ana = party("held", "ana").await;
+    let link = share(&sam, "payments-api", "ana").await;
+    let mut ana = restart(ana).await;
+    let began = ana.tap.calls().len();
+    let now = OffsetDateTime::now_utc();
+    let question = Question::ask("Can a refund be partial?", now).unwrap();
+    let relay = link.relay().to_owned();
+    let used = ana
+        .agent
+        .use_link(&link, &relay, link.project(), Some(&question), now);
+    let id = used.await.unwrap().unwrap();
+    assert_eq!(state(&ana, &id).await, State::Saved {});
+    assert_eq!(leaving(&ana, began), 0);
+    // The relay does not answer: still nothing.
+    ana.tap.interrupt(Some("/sync"));
+    assert!(ana.agent.sync_once(0).await.is_err());
+    ana.tap.interrupt(None);
+    assert_eq!(leaving(&ana, began), 0);
+    // Held again just before a key of the owner's would be claimed.
+    let (hold, held) = (ana.agent.hold(), Mutex::new(false));
+    ana.agent.set_link_clock(Some(Arc::new(move |work| {
+        let mut held = held.lock().unwrap();
+        *held |= work == "the missing sessions";
+        if *held {
+            hold();
+        }
+        OffsetDateTime::now_utc()
+    })));
+    ana.agent.sync_once(0).await.unwrap();
+    assert_eq!(leaving(&ana, began), 0);
+    assert_eq!(state(&ana, &id).await, State::Saved {});
+    ana.agent.set_link_clock(None);
+    ana.agent.sync_once(0).await.unwrap();
+    assert_eq!(state(&ana, &id).await, State::Sent {});
+    let news = Channel::link_news(&mut ana.agent);
+    let shown = |n: &LinkNews| matches!(n, LinkNews::Sent(line) if line.id == id);
+    assert!(news.iter().any(shown), "{news:?}");
+    assert_eq!(count(&ana, Method::Put, "/sendToDevice/"), 1);
+
+    look(&mut sam).await;
+    let entered = digits(&mut sam, "payments-api", &ana, &id).await;
+    assert!(matches!(entered, Entered::Matched { .. }));
+    let signed = count(&ana, Method::Post, "/signatures/upload");
+    let hold = ana.agent.hold();
+    ana.agent.set_link_clock(Some(Arc::new(move |work| {
+        if work == "signing" {
+            hold();
+        }
+        OffsetDateTime::now_utc()
+    })));
+    let _ = ana.agent.sync_once(0).await;
+    assert_eq!(count(&ana, Method::Post, "/signatures/upload"), signed);
+    assert!(matches!(state(&ana, &id).await, State::Announced { .. }));
+    ana.agent.set_link_clock(None);
+    look(&mut ana).await;
+    look(&mut ana).await;
+    assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
 }
 
 /// Whatever fails on the way into the room, also with a restart: she says connected only at
@@ -336,13 +408,13 @@ async fn a_stop_at_any_step_into_the_room_goes_on_with_the_same_one() {
         assert_eq!(ana.agent.pairing_state("pairing-0001"), None);
         ana = restart(ana).await;
     }
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
     let ana = restart(ana).await;
     let active = Some(&PairingState::Active);
     assert_eq!(ana.agent.pairing_state("pairing-0001"), active);
     assert_eq!(ana.agent.pairing_state("pairing-0002"), None);
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     assert_eq!(sam.agent.pairing_state("pairing-0001"), active);
     assert_eq!(count(&sam, Method::Post, "/createRoom"), 1);
 }
@@ -382,7 +454,7 @@ async fn a_room_that_is_not_for_the_two_connects_nobody() {
                 }
             });
         }
-        ana.agent.sync_once(0).await.unwrap();
+        look(&mut ana).await;
         let over = State::Over {
             why: Over::Room,
             told: false,
@@ -402,6 +474,7 @@ async fn an_owner_with_another_device_by_then_is_not_connected() {
     let early = async {
         let sam = party("device", "sam").await;
         let mut ana = party("device", "ana").await;
+        look(&mut ana).await;
         let link = share(&sam, "payments-api", "ana").await;
         let second = login_second_device(&sam.account, "SECONDDEVICE").await;
         let _second = RawDevice::new(second).await;
@@ -441,17 +514,17 @@ async fn an_owner_with_another_device_by_then_is_not_connected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_fails_later_leaves_the_first_project_and_revoke_ends_them_all() {
     let (mut sam, mut ana, first) = matched("first").await;
-    ana.agent.sync_once(0).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
+    look(&mut sam).await;
     let mut bo = party("first", "bo").await;
     let link = share(&sam, "design-notes", "ana-m").await;
     let taken = use_link(&mut bo, &link).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let entered = digits(&mut sam, "design-notes", &bo, &taken).await;
     assert!(matches!(entered, Entered::Matched { .. }));
     let second = use_link(&mut ana, &link).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
+    look(&mut ana).await;
     assert!(matches!(
         state(&ana, &second).await,
         State::Over {
@@ -478,7 +551,7 @@ async fn what_fails_later_leaves_the_first_project_and_revoke_ends_them_all() {
         ));
     }
     let mut ana = restart(ana).await;
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     let revoked = Some(&PairingState::Revoked);
     assert_eq!(ana.agent.pairing_state("pairing-0001"), revoked);
     assert_eq!(ana.agent.pairing_state("pairing-0002"), None);
@@ -514,14 +587,14 @@ async fn a_room_state_without_this_account_connects_nobody() {
         }
     });
     let signed = count(&ana, Method::Post, "/signatures/upload");
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert!(count(&ana, Method::Get, "/state") > 0);
     assert!(matches!(state(&ana, &id).await, State::Announced { .. }));
     assert_eq!(count(&ana, Method::Post, "/signatures/upload"), signed);
     assert_eq!(ana.agent.pairing_state("pairing-0001"), None);
     ana.tap.rewrite(|_, _| {});
     let mut ana = restart(ana).await;
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert!(matches!(state(&ana, &id).await, State::Connected { .. }));
 }
 
@@ -560,7 +633,7 @@ async fn a_connection_that_is_not_done_in_its_time_ends_for_good() {
         let all = ana.agent.attempts().await.unwrap();
         let finish = all.get(&id).unwrap().finish().unwrap();
         let reached = late_after(&mut ana, work, finish);
-        ana.agent.sync_once(0).await.unwrap();
+        look(&mut ana).await;
         let at = reached.lock().unwrap().expect(work);
         let later = ana.tap.calls().split_off(at);
         let gave = later.iter().filter(|c| {
@@ -574,7 +647,7 @@ async fn a_connection_that_is_not_done_in_its_time_ends_for_good() {
         };
         assert_eq!(state(&ana, &id).await, over(false), "{work}");
         let mut ana = restart(ana).await;
-        ana.agent.sync_once(0).await.unwrap();
+        look(&mut ana).await;
         assert_eq!(state(&ana, &id).await, over(false), "{work}");
         assert_eq!(ana.agent.pairing_state("pairing-0001"), None, "{work}");
         let news = Channel::link_news(&mut ana.agent);
@@ -671,8 +744,8 @@ async fn two_waiting_links_never_have_one_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_device_found_by_another_link_ends_both_directions() {
     let (mut sam, mut ana, first) = matched("both").await;
-    ana.agent.sync_once(0).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
+    look(&mut sam).await;
     share_with(&ana, "payments-api", "sam-r", Some(&sam)).await;
     share_with(&ana, "notes", "sam-r", Some(&sam)).await;
     let stop = |whom: Option<&str>| Act::Stop {
@@ -719,6 +792,9 @@ async fn a_changed_device_found_by_another_link_ends_both_directions() {
         assert_eq!(live(&ana.agent.shares().await.unwrap()), 0);
         let state = ana.agent.pairing_state("pairing-0001").cloned();
         assert_ne!(state, Some(PairingState::Active));
+        // No quick way to the same name again.
+        let ended = Some(How::Ended { by_owner: false });
+        assert_eq!(known(&ana, "sam-r").await, ended);
     }
 }
 
@@ -731,11 +807,11 @@ async fn an_accepted_request_is_not_repeated_past_its_own_time() {
     let mut ana = party("norooms", "ana").await;
     let link = share(&sam, "payments-api", "ana").await;
     let id = use_link(&mut ana, &link).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     sam.tap.interrupt(Some("/createRoom"));
     let entered = digits(&mut sam, "payments-api", &ana, &id).await;
     assert!(matches!(entered, Entered::Matched { .. }));
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     assert_eq!(state(&ana, &id).await, State::Accepted {});
     let all = ana.agent.attempts().await.unwrap();
     let finish = all.get(&id).unwrap().finish().unwrap();
@@ -746,7 +822,7 @@ async fn an_accepted_request_is_not_repeated_past_its_own_time() {
         let before = count(&ana, Method::Put, Kind::Connect.label())
             + count(&ana, Method::Put, "/sendToDevice/");
         let reached = late_after(&mut ana, "the sealing", then);
-        ana.agent.sync_once(0).await.unwrap();
+        look(&mut ana).await;
         assert!(reached.lock().unwrap().is_some(), "it was sealed");
         let after = count(&ana, Method::Put, Kind::Connect.label())
             + count(&ana, Method::Put, "/sendToDevice/");
@@ -767,7 +843,7 @@ async fn an_accepted_request_is_not_repeated_past_its_own_time() {
         told: false,
     };
     assert_eq!(state(&ana, &id).await, over);
-    ana.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
     let news = Channel::link_news(&mut ana.agent);
     assert!(
         matches!(&news[..], [LinkNews::NotConnected(row)] if row.id == id),
@@ -780,13 +856,13 @@ async fn an_accepted_request_is_not_repeated_past_its_own_time() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_one_request_ends_no_other_goes_on_with() {
     let (mut sam, mut ana, first) = matched("stale").await;
-    ana.agent.sync_once(0).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut ana).await;
+    look(&mut sam).await;
     let waiting = share(&sam, "design-notes", "ana-n").await;
     let waiting = use_link(&mut ana, &waiting).await.unwrap();
     let named = share(&sam, "third", "ana-t").await;
     let named = use_link(&mut ana, &named).await.unwrap();
-    sam.agent.sync_once(0).await.unwrap();
+    look(&mut sam).await;
     let entered = digits(&mut sam, "third", &ana, &named).await;
     assert!(matches!(entered, Entered::Matched { .. }));
     ana.tap.interrupt(Some("/join"));
@@ -808,7 +884,7 @@ async fn what_one_request_ends_no_other_goes_on_with() {
     for reopened in [false, true] {
         if reopened {
             ana = restart(ana).await;
-            ana.agent.sync_once(0).await.unwrap();
+            look(&mut ana).await;
         }
         for id in [&first, &waiting, &named, &last] {
             let state = state(&ana, id).await;

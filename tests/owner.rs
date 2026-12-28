@@ -155,6 +155,9 @@ struct Wire {
     take_in_stores_until: Option<OffsetDateTime>,
     /// If set: a committed refusal is stored as ciphertext with this deadline.
     refusals_stored_until: Option<OffsetDateTime>,
+    /// Something of a share ends then; and when it was ended.
+    share_ends: Option<OffsetDateTime>,
+    share_ended_at: Vec<OffsetDateTime>,
     /// Counts changes of what is stored and of the pairing, for the owner's timer.
     version: tokio::sync::watch::Sender<u64>,
     /// News waiting for `wait`: requests, and whether taking them in halts the pairing.
@@ -268,6 +271,17 @@ impl Channel for Recorder {
         wire.revoked = true;
         wire.version.send_modify(|v| *v += 1);
         Ok(())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn next_end(&self) -> Option<OffsetDateTime> {
+        self.wire.borrow().share_ends
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn end_due(&mut self, now: OffsetDateTime) {
+        let mut wire = self.wire.borrow_mut();
+        if wire.share_ends.take_if(|end| *end <= now).is_some() {
+            wire.share_ended_at.push(now);
+        }
     }
     fn retire(&mut self, _: &str) -> Result<(), String> {
         Err("only a revoked pairing can be retired".into())
@@ -826,6 +840,18 @@ async fn an_idle_running_owner_destroys_a_held_reply_at_its_deadline() {
         assert_eq!(b.owner.held().count(), held, "at {stop}");
         assert!(b.out().is_empty());
     }
+}
+
+/// Nothing happens, the relay is silent, and a question from a share reaches its end: it is
+/// ended then, once.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(start_paused = true)]
+async fn an_idle_running_owner_ends_a_share_s_question_on_time() {
+    let mut b = bench("idle-share");
+    let end = at("2030-02-12T11:00:00Z");
+    b.wire.borrow_mut().share_ends = Some(end);
+    b.run(vec![("2030-02-12T12:00:00Z", Command::Stop)]).await;
+    assert_eq!(b.wire.borrow().share_ended_at, [end]);
 }
 
 /// The relay stops answering. In each case the held replies are gone at the deadline,

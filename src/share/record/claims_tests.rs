@@ -141,9 +141,10 @@ fn the_digits_connect_one_person_once() {
     assert_eq!(shares.take(&first, &ana.who, &[], now()), Taken::Again(id));
     let bo = by("bo", "DEV1", 'a');
     let e = request(&shares, 0, &bo, false);
-    let Taken::Refuse(refusal) = shares.take(&e, &bo.who, &[], now()) else {
+    let Taken::Refuse(late) = shares.take(&e, &bo.who, &[], now()) else {
         panic!("not refused");
     };
+    let (refusal, _) = shares.refusal(&late, now()).unwrap();
     let link = shares.all()[0].any_link().unwrap();
     assert!(refusal.proves(Kind::Refuse, link) && refusal.by() == bo);
     let again = shares.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
@@ -348,7 +349,7 @@ fn the_place_is_by_account_device_and_key() {
     let same = by("ana", "DEV1", 'a');
     let device2 = by("ana", "DEV2", 'a');
     let cleo = by("cleo", "DEV1", 'a');
-    let ended = contact("ana", "ana", How::Ended);
+    let ended = contact("ana", "ana", How::Ended { by_owner: false });
     type Want = Result<Place, Misfit>;
     let table: Vec<(&str, Vec<Contact>, &Claimant, Want)> = vec![
         // The typed name is a contact's.
@@ -528,7 +529,7 @@ fn a_link_for_a_contact_fits_only_that_contact() {
         ..ana.clone()
     };
     let gone = Contact {
-        how: How::Ended,
+        how: How::Ended { by_owner: false },
         ..ana
     };
     for contacts in [vec![], vec![moved], vec![gone]] {
@@ -710,6 +711,79 @@ fn a_room_that_never_shows_itself_ends_the_link_and_not_the_share() {
     assert!(!shares.step(&id, &operation, Step::Created { room }, now()));
 }
 
+/// A refusal that waited is judged again when it can leave: it is for that share, that link and
+/// that accepted request, and only while all three stand.
+#[test]
+fn a_refusal_that_waited_is_due_only_while_nothing_has_changed() {
+    let (p, mut shares) = matched("late-refusal");
+    let bo = by("bo", "DEV1", 'b');
+    let e = request(&shares, 0, &bo, false);
+    let Taken::Refuse(late) = shares.take(&e, &bo.who, &[], now()) else {
+        panic!("not refused");
+    };
+    let others = shares.all()[0].others();
+    let shares = restarted(&shares);
+    let share = &shares.all()[0];
+    let end = share.any_link().unwrap().until().unwrap();
+    let (refusal, until) = shares.refusal(&late, now()).unwrap();
+    assert!(refusal.proves(Kind::Refuse, share.any_link().unwrap()) && refusal.by() == bo);
+    assert_eq!(
+        (until, shares.all()[0].others()),
+        (end.min(share.until()), others)
+    );
+    // Up to the last moment, and not at it; and with whichever of the two ends first.
+    let just = Duration::nanoseconds(1);
+    assert!(shares.refusal(&late, until - just).is_some());
+    assert!(shares.refusal(&late, until).is_none());
+    let mut short = shares.clone();
+    short.shares[0].until = now() + Duration::hours(1);
+    let (_, sooner) = short.refusal(&late, now()).unwrap();
+    assert_eq!(sooner, now() + Duration::hours(1));
+    assert!(short.refusal(&late, sooner).is_none());
+
+    let gone = |what: &str, change: &dyn Fn(&mut Shares)| {
+        let mut other = shares.clone();
+        change(&mut other);
+        assert!(other.refusal(&late, now()).is_none(), "{what}");
+    };
+    gone("stopped", &|s| s.stop("payments-api", "ana").unwrap());
+    gone("ended, revoked", &|s| s.end(0, End::Revoked));
+    gone("ended, another device", &|s| s.end(0, End::Changed));
+    gone("the link given up", &|s| s.unlink(0, Lost::Room));
+    gone("another link in its place", &|s| {
+        s.unlink(0, Lost::Room);
+        let relay = origin();
+        let made = s.new_link_for(
+            &p.inbox(),
+            &[],
+            &owner(&relay),
+            "payments-api",
+            "ana",
+            now(),
+        );
+        made.unwrap();
+        // And that one used by the same person.
+        let ana = by("ana", "DEV1", 'a');
+        claim(s, 0, &ana, &[]);
+        let screen = shown(s, 0, &[], now());
+        let done = s.enter(&p.inbox(), &screen, &digits("0482"), &[], &now);
+        assert!(matches!(done, Entered::Matched { .. }));
+    });
+    let accept = |s: &mut Shares, who: Claimant| {
+        let State::Used { by, .. } = &mut s.shares[0].state else {
+            panic!("not used");
+        };
+        *by = who;
+    };
+    gone("another accepted request", &|s| {
+        accept(s, by("ana", "DEV1", 'c'));
+    });
+    gone("the late one is the accepted one", &|s| {
+        accept(s, bo.clone())
+    });
+    gone("another share", &|s| s.shares[0].id = "0".repeat(32));
+}
+
 #[test]
 fn a_share_that_is_stopped_while_it_connects_takes_no_further_step() {
     let (_p, mut shares) = matched("stopped");
@@ -834,4 +908,95 @@ fn a_receipt_is_for_one_link() {
     let mut shares = restarted(&shares);
     shares.told(&seen);
     assert_eq!(shares.late().count(), 0);
+}
+
+/// The first question is kept with the match, and what comes later beside it, until the share
+/// ends: then no text stays.
+#[test]
+fn questions_wait_with_their_share_and_end_with_it() {
+    use super::super::super::waiting::{Place, Took};
+    let place = |index| Place {
+        session: "synthetic-session",
+        index,
+    };
+    let (p, shares) = matched("waiting");
+    let mut shares = restarted(&shares);
+    let id = shares.all()[0].id().to_owned();
+    let first = shares.all()[0].waiting().questions().next().unwrap();
+    assert_eq!(first.text(), "Can a refund be partial?");
+    // Nothing comes through a room before it is this share's.
+    const ROOM: &str = "!synthetic:relay.example";
+    let early = shares.clone();
+    assert_eq!(
+        shares.take_question(&id, ROOM, Some(&first), place(0), now()),
+        None
+    );
+    assert!(shares == early);
+    let operation = shares.all()[0].setup().unwrap().operation().to_owned();
+    let room = || ROOM.to_owned();
+    for step in [
+        Step::InFlight { since: now() },
+        Step::Created { room: room() },
+        Step::Invited { room: room() },
+        Step::Announced { room: room() },
+        Step::Ready { room: room() },
+    ] {
+        assert!(shares.step(&id, &operation, step, now()));
+    }
+    // The first one again, now through the room.
+    let took = shares.take_question(&id, ROOM, Some(&first), place(0), now());
+    assert_eq!(took, Some(Took::Again));
+    let more = Question::ask("Can a refund be split?", now()).unwrap();
+    let took = shares.take_question(&id, ROOM, Some(&more), place(1), now());
+    assert_eq!(took, Some(Took::Waiting));
+    assert_eq!(restarted(&shares).all()[0].waiting().unresolved(), 2);
+
+    let before = shares.clone();
+    let strange = shares.take_question("another", ROOM, Some(&more), place(2), now());
+    assert!(strange.is_none() && shares == before);
+    let elsewhere = shares.take_question(&id, "!other:relay.example", Some(&more), place(2), now());
+    assert!(elsewhere.is_none() && shares == before);
+
+    // Each way it can end.
+    type End = fn(&mut Shares);
+    let ends: [(&str, End); 3] = [
+        ("stopped", |s| s.stop("payments-api", "ana").unwrap()),
+        ("last day", |s| {
+            let until = s.all()[0].until();
+            assert!(s.expire(until));
+        }),
+        ("no room", |s| {
+            let one = s.connecting().next().unwrap();
+            let operation = one.setup().unwrap().operation().to_owned();
+            let id = one.id().to_owned();
+            assert!(s.step(&id, &operation, Step::InFlight { since: now() }, now()));
+            assert!(s.give_up(now() + Duration::hours(24)));
+        }),
+    ];
+    for (how, end) in ends {
+        let mut over = if how == "no room" {
+            early.clone()
+        } else {
+            shares.clone()
+        };
+        end(&mut over);
+        assert_eq!(over.all()[0].waiting().unresolved(), 0, "{how}");
+        assert!(!stored(&over).contains("refund"), "{how}");
+        let took = over.take_question(&id, ROOM, Some(&more), place(3), now());
+        assert_eq!(took, None, "{how}");
+    }
+    drop(p);
+}
+
+/// Its own time ends a question, and not the share.
+#[test]
+fn a_question_ends_by_itself_and_its_text_goes() {
+    let (_p, mut shares) = matched("question-end");
+    let first = shares.all()[0].waiting().questions().next().unwrap();
+    assert!(!shares.expire(first.until() - Duration::nanoseconds(1)));
+    assert!(shares.expire(first.until()) && !shares.expire(first.until()));
+    let one = &shares.all()[0];
+    assert!(one.ended().is_none() && one.used_by().is_some());
+    assert_eq!(one.waiting().counts(), (1, 0, 0));
+    assert!(!stored(&shares).contains("refund"));
 }
