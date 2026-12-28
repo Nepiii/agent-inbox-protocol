@@ -1,0 +1,360 @@
+//! Every text about an open question or an own one, with the longest names there are: it fits
+//! the window, and it says no more than is known. Synthetic texts only.
+
+use time::OffsetDateTime;
+
+use super::acts::{LinkState, Row};
+use super::answer::{Quote, Says};
+use super::asked::{self, Tells};
+use super::asking::{How, NotAsked, Stands};
+use super::attempt::Line;
+use super::decided::Became;
+use super::opened::{self, Said, Why};
+use super::record::End;
+
+const PROJECT: &str = "a-project-with-a-long-name-for-this";
+const NAME: &str = "bartholomew-of-synthetic";
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_798_200_000).unwrap()
+}
+
+fn row(ended: Option<End>) -> Row {
+    Row {
+        project: PROJECT.into(),
+        folder: "/synthetic/project".into(),
+        whom: NAME.into(),
+        until: now(),
+        link: LinkState::Connected,
+        revision: "synthetic".into(),
+        ended,
+        lost: None,
+        link_id: None,
+        waiting: 0,
+        cut: 0,
+    }
+}
+
+fn line() -> Line {
+    Line {
+        id: "synthetic".into(),
+        project: PROJECT.into(),
+        theirs: PROJECT.into(),
+        from: "Sam".into(),
+        name: NAME.into(),
+        owner: "@sam:relay.example.org".into(),
+        digits: None,
+        connected: true,
+        linked: true,
+        asks: false,
+        question_until: None,
+        until: None,
+        open: 0,
+        today: 0,
+    }
+}
+
+fn tells(what: Stands) -> Tells {
+    Tells {
+        id: "synthetic".into(),
+        question: "synthetic".into(),
+        what,
+        project: PROJECT.into(),
+        name: NAME.into(),
+        text: Some("Is this\u{1b}[31m synthetic?".into()),
+        asked: Some(now() - time::Duration::minutes(12)),
+        until: Some(now() + time::Duration::days(5)),
+        says: None,
+        now: true,
+        unreached: false,
+        sending: false,
+        why: None,
+    }
+}
+
+fn fits(text: &str) {
+    assert!(!text.contains('\u{1b}'), "{text}");
+    for line in text.lines() {
+        // A command, a name or another's text stays whole.
+        let whole = line.starts_with("  ");
+        assert!(whole || line.chars().count() <= 80, "{line}");
+    }
+    // A name that was not filled in. An escaped character has braces of its own.
+    let filled = text.replace("\\u{1b}", "");
+    assert!(!filled.contains(['{', '}']), "{text}");
+}
+
+/// Wrapped once: no line of this one paragraph ends before the next word would not fit.
+fn wrapped_once(text: &str) {
+    let lines: Vec<&str> = text.lines().collect();
+    for (at, two) in lines.windows(2).enumerate() {
+        let mark = if at == 0 { 2 } else { 0 };
+        let next = two[1].split(' ').next().unwrap().chars().count();
+        let with = mark + two[0].chars().count() + 1 + next;
+        assert!(with > 80, "{with}: {text}");
+    }
+}
+
+#[test]
+fn what_is_said_of_an_answer_fits_and_is_true() {
+    let all = [
+        Became::Ready,
+        Became::Handed,
+        Became::Unknown,
+        Became::Confirmed,
+        Became::Withdrawn,
+    ];
+    let ends = [
+        None,
+        Some(End::Altered),
+        Some(End::Changed),
+        Some(End::Stopped),
+        Some(End::Expired),
+    ];
+    for became in all {
+        for ended in ends {
+            for why in [None, Some(Why::Device), Some(Why::Room)] {
+                for unreached in [false, true] {
+                    let said = Said {
+                        share: "synthetic".into(),
+                        answer: "synthetic".into(),
+                        row: row(ended),
+                        became,
+                        ends: now() + time::Duration::days(3),
+                        so_far: "So far: 1 answer.".into(),
+                        unreached,
+                        sending: false,
+                        found: false,
+                        why,
+                    };
+                    let after = opened::after(&said, "14:32", now());
+                    let news = opened::news(&said, "14:32", now());
+                    for text in [after, format!("* {news}")] {
+                        fits(&text);
+                        // Not sent only where it never left; sent only where the relay said so.
+                        let text = text.replace('\n', " ");
+                        let not = text.contains("ot sent");
+                        assert_eq!(not, matches!(became, Became::Ready | Became::Withdrawn));
+                        assert_eq!(text.contains("Sent, 14:32"), became == Became::Confirmed);
+                    }
+                }
+            }
+        }
+    }
+    for text in [
+        opened::altered(&row(Some(End::Altered))),
+        opened::unread(&row(None), 12),
+        opened::later(12, now(), now()),
+        opened::gone(true),
+        opened::gone(false),
+    ] {
+        fits(&text);
+    }
+}
+
+#[test]
+fn what_is_said_of_a_question_fits_and_promises_no_answer() {
+    let open = [Stands::Ready, Stands::Handed, Stands::Sent, Stands::Unknown];
+    let over = [How::NotSent, How::Withdrawn, How::Sent, How::Unknown];
+    let over = over.map(Stands::Over);
+    let last = [Stands::NotTaken, Stands::Withdrawn];
+    for what in open.into_iter().chain(over).chain(last) {
+        for why in [None, Some(Why::Device), Some(Why::Room)] {
+            for unreached in [false, true] {
+                let told = Tells {
+                    why,
+                    unreached,
+                    sending: false,
+                    ..tells(what)
+                };
+                let text = asked::tells(&told, now());
+                fits(&text);
+                assert!(!text.contains("will appear"), "{text}");
+                let unsure = matches!(
+                    what,
+                    Stands::Handed | Stands::Unknown | Stands::Over(How::Unknown)
+                );
+                let flat = text.replace('\n', " ");
+                assert_eq!(flat.contains("may have been sent"), unsure, "{text}");
+                if open.contains(&what) {
+                    wrapped_once(&text);
+                }
+            }
+        }
+    }
+    for why in [NotAsked::Day, NotAsked::Open, NotAsked::Ended] {
+        for typed in [false, true] {
+            fits(&asked::not(&line(), why, typed, now()));
+        }
+    }
+    fits(&asked::waits(&line()));
+}
+
+#[test]
+fn each_kind_of_answer_names_where_it_comes_from() {
+    let quote = Says::Quote {
+        copied: "2026-12-25T12:00:00Z".into(),
+        passages: vec![Quote {
+            path: "docs/refunds.md".into(),
+            first: 2,
+            last: 3,
+            text: "A refund\u{1b}[2J can\nbe partial.\n".into(),
+        }],
+    };
+    let own = Says::Line {
+        text: "In March.".into(),
+    };
+    for (says, part) in [
+        (
+            quote,
+            "be partial.\n   from docs/refunds.md, lines 2-3, copied 25 December",
+        ),
+        (
+            own,
+            "   | In March.\n   written by bartholomew-of-synthetic, not from the files",
+        ),
+        (
+            Says::NothingShared {},
+            "   Nothing in what bartholomew-of-synthetic shared answers this.\n",
+        ),
+        (
+            Says::NoAnswer {},
+            "   bartholomew-of-synthetic sent no answer to this one.",
+        ),
+    ] {
+        let told = Tells {
+            says: Some(says),
+            ..tells(Stands::Answered)
+        };
+        let text = asked::tells(&told, now());
+        fits(&text);
+        assert!(text.contains(part), "{text}");
+        assert!(
+            text.contains("Answered, 12 minutes after you asked:\n"),
+            "{text}"
+        );
+        // When it came is not known after an opening, and the question is gone after its end.
+        let later = Tells {
+            now: false,
+            ..told.clone()
+        };
+        assert!(asked::tells(&later, now()).contains("\nThe answer:\n"));
+        let late = Tells {
+            what: Stands::Late,
+            text: None,
+            asked: None,
+            ..told
+        };
+        let text = asked::tells(&late, now());
+        fits(&text);
+        assert!(
+            text.replace('\n', " ")
+                .contains("came after its question had ended"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_connection_with_and_without_a_question_is_said_in_full() {
+    for asks in [true, false] {
+        for known in [true, false] {
+            fits(&super::joining::joined(PROJECT, NAME, known, asks));
+        }
+    }
+    let text = super::joining::joined(PROJECT, NAME, true, true);
+    assert!(text.contains(&format!("If {NAME} answers")), "{text}");
+}
+
+fn waits(n: usize, whom: &str, hours: i64) -> opened::Waits {
+    opened::Waits {
+        key: opened::Key {
+            share: whom.into(),
+            question: n.to_string(),
+        },
+        project: "payments-api".into(),
+        whom: whom.into(),
+        ends: now() + time::Duration::hours(hours),
+        text: format!("Is it number {n}?\n\u{1b}[2J{}", "synthetic ".repeat(12)),
+    }
+}
+
+#[test]
+fn the_list_of_what_waits_shows_how_each_begins() {
+    let mut all: Vec<_> = (1..12).map(|n| waits(n, "ana", 30)).collect();
+    all.insert(0, waits(12, "ben", 2));
+    let number = |key: &opened::Key| key.question.parse().unwrap();
+    let text = opened::list(&all, false, now(), number);
+    fits(&text);
+    for line in text.lines().filter(|l| l.contains(" | ")) {
+        assert!(
+            line.chars().count() <= 80 && line.contains('\u{2026}'),
+            "{line}"
+        );
+    }
+    assert!(
+        text.starts_with(
+            "12 questions wait for you.\npayments-api, from ben:\n  12  | Is it number 12?"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("(ends ").count(), 1, "{text}");
+    assert_eq!(text.matches("payments-api, from ana:").count(), 1, "{text}");
+    assert_eq!(text.matches("Is it number").count(), 10, "{text}");
+    assert!(
+        text.contains("2 more. To see them:  questions all\n"),
+        "{text}"
+    );
+    let text = opened::list(&all, true, now(), number);
+    assert_eq!(text.matches("Is it number").count(), 12, "{text}");
+    assert!(!text.contains(" more."), "{text}");
+}
+
+#[test]
+fn both_sides_see_in_their_lists_what_is_open() {
+    let asked = |open, today| super::attempt::Line {
+        open,
+        today,
+        ..line()
+    };
+    let text = super::using::list(&[asked(1, 3)]);
+    let part = format!("connected, 1 question waits for {NAME}, 3 of 20 asked today");
+    assert!(text.contains(&part), "{text}");
+    assert!(super::using::list(&[asked(0, 0)]).contains("    connected\n"));
+}
+
+/// Every way to type it, against who and what has the name.
+#[test]
+fn a_word_after_ask_means_one_thing_or_nothing_is_asked() {
+    use super::asked::{means, Contact, Means};
+    let contact = |linked| Contact {
+        pairing_id: "pairing-0001".into(),
+        linked,
+    };
+    let rest = |text: &str| -> Vec<String> { text.split_whitespace().map(Into::into).collect() };
+    let from = format!("from {NAME}");
+    let project = |text: &str| Means::Project(vec![line()], text.to_owned());
+    for (who, named, typed, is) in [
+        (None, false, "Is it?", Means::Nothing),
+        (None, true, "Is it?", project("Is it?")),
+        (None, true, &*from, project("")),
+        (None, true, "from where?", project("from where?")),
+        (Some(false), false, "Is it?", Means::Person),
+        (Some(false), false, &*from, Means::Person),
+        (Some(false), true, "Is it?", Means::Both(vec![line()])),
+        (Some(false), true, "", Means::Both(vec![line()])),
+        (Some(false), true, "from where?", Means::Both(vec![line()])),
+        (Some(false), true, &*from, project("")),
+        (Some(false), true, "--project general Is it?", Means::Person),
+        (Some(true), false, "Is it?", Means::Person),
+        (Some(true), true, "Is it?", project("Is it?")),
+    ] {
+        let lines = if named { vec![line()] } else { vec![] };
+        let who = who.map(contact);
+        assert_eq!(
+            means(who.as_ref(), lines, &rest(typed)),
+            is,
+            "{who:?} {named} {typed}"
+        );
+    }
+}

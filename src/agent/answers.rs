@@ -10,24 +10,54 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::share::acts::LinkNews;
 use crate::share::answer::{Answer, NoQuote, NotTaken, Quote, Says, ANSWER, NOT_TAKEN};
-use crate::share::asking::Stands;
+use crate::share::asking::{Came, Stands};
 use crate::share::attempt::Attempts;
 use crate::share::connect::{Device, QUESTION};
-use crate::share::decided::Handing;
+use crate::share::decided::{Became, Handing};
+use crate::share::opened::{self, Why};
 use crate::share::record::{Refused, Share, Shares};
 use crate::share::waiting::Place;
 use crate::share::Snapshot;
 
 /// One message that may be due.
-#[derive(Clone)]
-enum Due {
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Due {
     /// The owner's answer with this ID, on this share.
     Answer { share: String, id: String },
     /// That this question was beyond a limit.
     Refusal { share: String, question: String },
     /// This inbox's own question, on this request.
     Question { request: String, id: String },
+}
+
+/// How long what is approved may take before it is said that it can't leave now.
+const SOON: time::Duration = time::Duration::seconds(10);
+/// An answer older than this was fetched, and did not come just now.
+const LIVE: time::Duration = time::Duration::minutes(1);
+
+/// The longest one look may keep this inbox from everything else.
+const LOOK_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// When it is looked for what may have been sent.
+pub(super) struct Look {
+    next: Option<tokio::time::Instant>,
+    pause: std::time::Duration,
+    /// What was looked for already, the longest ago first: a room that takes all the time of a
+    /// look never keeps the others from theirs.
+    done: Vec<Due>,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            next: None,
+            pause: std::time::Duration::from_secs(20),
+            done: Vec::new(),
+        }
+    }
 }
 
 /// Where a checked message goes, and what it says.
@@ -62,6 +92,12 @@ pub(super) fn content_digest(content: &Value) -> Option<String> {
     Some(crate::relay::hex(&Sha256::digest(one.as_bytes())))
 }
 
+pub(super) fn is_unreached(pass: &Result<(), AgentError>) -> bool {
+    let failed =
+        |e: &AgentError| matches!(e, AgentError::Transport(TransportError::Unreachable(_)));
+    pass.as_ref().is_err_and(failed)
+}
+
 /// The room of this share, once the two are connected in it.
 fn ready_room(share: &Share) -> Option<&str> {
     share.setup().filter(|s| s.ready())?.step().room()
@@ -82,13 +118,180 @@ impl<T: Transport> Agent<T> {
     pub async fn send_for_shares(&mut self) -> Result<(), AgentError> {
         self.ensure_running()?;
         self.left_behind().await?;
-        for due in self.due_for_shares().await? {
+        let mut all = self.due_for_shares().await?;
+        // A room the relay does not answer for never keeps the others from their turn: what was
+        // not tried yet goes first, then what failed longest ago.
+        all.sort_by_key(|due| self.held_up.iter().position(|held| held == due));
+        for due in all {
             if !self.history.settled() {
                 return Ok(());
             }
-            self.send_one(&due).await?;
+            let sent = self.send_one(&due).await;
+            if let Due::Answer { share, id } = &due {
+                self.tell_answer(share, id, false).await?;
+            }
+            if let Due::Question { request, id } = &due {
+                self.tell_question(request, id).await?;
+            }
+            if sent.is_err() {
+                self.held_up.retain(|held| *held != due);
+                self.held_up.push(due.clone());
+            }
+            sent?;
+        }
+        self.held_up.clear();
+        Ok(())
+    }
+
+    /// Said to be on its way: if it still waits in a few seconds, that is said then.
+    pub(super) fn tell_soon(&mut self, due: Due) {
+        self.on_its_way
+            .push((due, OffsetDateTime::now_utc() + SOON));
+    }
+
+    /// Says of what was to leave within seconds, and did not, that it still waits.
+    pub(super) async fn tell_waits(&mut self, now: OffsetDateTime) -> Result<(), AgentError> {
+        let late = |(_, at): &(Due, OffsetDateTime)| *at <= now;
+        let (late, rest) = std::mem::take(&mut self.on_its_way)
+            .into_iter()
+            .partition(late);
+        self.on_its_way = rest;
+        let late: Vec<(Due, OffsetDateTime)> = late;
+        for (due, _) in late {
+            match due {
+                Due::Answer { share, id } => {
+                    let said = opened::said(&self.shares().await?, &share, &id, 0);
+                    let said = said.filter(|s| s.became == Became::Ready);
+                    let news = said.map(|s| LinkNews::Answered(Box::new(s)));
+                    self.link_news.extend(news);
+                }
+                Due::Question { request, id } => {
+                    let tells = self.tells_of(&request, &id).await?;
+                    let tells = tells.filter(|t| t.what == Stands::Ready);
+                    let news = tells.map(|t| LinkNews::Tells(Box::new(t)));
+                    self.link_news.extend(news);
+                }
+                Due::Refusal { .. } => {}
+            }
         }
         Ok(())
+    }
+
+    /// What is wrong with the connection of this share, or of this request of the inbox's own.
+    pub(super) fn halted_for(&self, share: &str, mine: bool) -> Option<Why> {
+        let of = |p: &&Pairing| {
+            let linked = p.linked.as_ref();
+            linked.is_some_and(|l| l.mine == mine && l.share == share)
+        };
+        match &self.state.pairings.values().find(of)?.state {
+            PairingState::Suspended(why) if why == history::LEFT || why == history::THIRD => {
+                Some(Why::Room)
+            }
+            PairingState::Suspended(_) => Some(Why::Device),
+            _ => None,
+        }
+    }
+
+    /// Tells the owner what became of an answer, unless it still waits.
+    async fn tell_answer(&mut self, share: &str, id: &str, found: bool) -> Result<(), AgentError> {
+        let said = opened::said(&self.shares().await?, share, id, 0);
+        if let Some(mut said) = said.filter(|s| s.became != Became::Ready) {
+            let last = said.became == Became::Withdrawn;
+            let key = (share.to_owned(), id.to_owned());
+            if last && !self.told_answers.insert(key) {
+                return Ok(());
+            }
+            said.found = found;
+            said.why = said.why.or_else(|| self.halted_for(share, false));
+            self.link_news.push(LinkNews::Answered(Box::new(said)));
+        }
+        Ok(())
+    }
+
+    /// Says of each answer that never left that it did not, whatever ended it: a check, its
+    /// question's end, or the share's. Once in this window, and again after an opening until the
+    /// owner has seen it.
+    pub(super) async fn tell_withdrawn(&mut self) -> Result<(), AgentError> {
+        let mut all = Vec::new();
+        for (share, _, _, waiting) in self.shares().await?.questions() {
+            let untold = waiting.decided().filter(|(d, _)| d.untold());
+            all.extend(untold.map(|(d, _)| (share.to_owned(), d.id().to_owned())));
+        }
+        for (share, id) in all {
+            self.tell_answer(&share, &id, false).await?;
+        }
+        Ok(())
+    }
+
+    /// The same of a question of this inbox. Its end is told apart from this.
+    async fn tell_question(&mut self, request: &str, id: &str) -> Result<(), AgentError> {
+        let tells = self.tells_of(request, id).await?;
+        let tells = tells.filter(|t| matches!(t.what, Stands::Sent | Stands::Unknown));
+        let news = tells.map(|t| LinkNews::Tells(Box::new(t)));
+        self.link_news.extend(news);
+        Ok(())
+    }
+
+    /// Right after the owner's yes: one pass, and what became of this answer in it. The yes is
+    /// recorded, whatever the pass comes to.
+    pub(super) async fn send_now(
+        &mut self,
+        share: &str,
+        answer: &str,
+        files: usize,
+    ) -> Result<opened::Done, AgentError> {
+        let pass = self.send_for_shares().await;
+        // Said as the result of the yes, and not once more.
+        let this = |n: &LinkNews| matches!(n, LinkNews::Answered(s) if s.answer == answer);
+        self.link_news.retain(|n| !this(n));
+        let mut said = opened::said(&self.shares().await?, share, answer, files);
+        if let Some(said) = &mut said {
+            said.unreached = is_unreached(&pass);
+            said.sending = said.became == Became::Ready && !said.unreached;
+            if said.sending {
+                self.tell_soon(Due::Answer {
+                    share: share.to_owned(),
+                    id: answer.to_owned(),
+                });
+            }
+            said.why = said.why.or_else(|| self.halted_for(share, false));
+        }
+        Ok(said.map_or(opened::Done::Gone { answered: false }, |s| {
+            opened::Done::Said(Box::new(s))
+        }))
+    }
+
+    /// Says once in this window that nobody will find out about this answer: it was looked for at
+    /// the relay after its question's end, `since`, and not found.
+    async fn tell_unsettled(
+        &mut self,
+        share: &str,
+        looked: &str,
+        since: OffsetDateTime,
+    ) -> Result<(), AgentError> {
+        let all = opened::unsettled(&self.shares().await?, since);
+        for unsettled in all
+            .into_iter()
+            .filter(|u| u.share == share && u.answer == looked)
+        {
+            let key = (unsettled.share.clone(), unsettled.answer.clone());
+            if self.told_answers.insert(key) {
+                self.link_news.push(LinkNews::Unsettled(unsettled));
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks for what may have been sent: soon after it was handed over, and ever more rarely.
+    /// Never for long, as nothing else of this inbox goes on meanwhile.
+    pub(super) async fn look_if_due(&mut self) {
+        let now = tokio::time::Instant::now();
+        if self.look.next.is_some_and(|next| now < next) {
+            return;
+        }
+        self.look.next = Some(now + self.look.pause);
+        self.look.pause = (self.look.pause * 2).min(LONGEST_PAUSE);
+        let _ = tokio::time::timeout(LOOK_FOR, self.look_for_sent()).await;
     }
 
     /// A pass before this one was dropped after it had written `handed`.
@@ -443,6 +646,9 @@ impl<T: Transport> Agent<T> {
     }
 
     async fn became(&mut self, due: &Due, has: bool) -> Result<(), AgentError> {
+        if !has {
+            self.look = Look::default();
+        }
         match due {
             Due::Answer { share, id } => {
                 let mut shares = self.shares().await?;
@@ -476,6 +682,7 @@ impl<T: Transport> Agent<T> {
         self.ensure_running()?;
         self.left_behind().await?;
         let own = self.user_id.to_string();
+        let since = self.clock.after("the start of a look");
         let mut looked = Vec::new();
         for (share, _, _, waiting) in self.shares().await?.questions() {
             for (decided, _) in waiting.decided() {
@@ -497,11 +704,26 @@ impl<T: Transport> Agent<T> {
                 looked.push((due, handing.clone()));
             }
         }
+        let done = &mut self.look.done;
+        done.retain(|done| looked.iter().any(|(due, _)| due == done));
+        looked.sort_by_key(|(due, _)| done.iter().position(|done| done == due));
         for (due, handing) in looked {
+            // Before it is looked for: what follows can be cut off.
+            self.look.done.retain(|done| *done != due);
+            self.look.done.push(due.clone());
             let relay = self.transport.as_ref();
             let is = |event: &Value| is_that(event, &handing);
-            if history::has_own(relay, &own, &handing.room, is).await {
+            let found = history::has_own(relay, &own, &handing.room, is).await;
+            if let (Some(false), Due::Answer { share, id }) = (found, &due) {
+                self.tell_unsettled(share, id, since).await?;
+            }
+            if found == Some(true) {
                 self.became(&due, true).await?;
+                match &due {
+                    Due::Answer { share, id } => self.tell_answer(share, id, true).await?,
+                    Due::Question { request, id } => self.tell_question(request, id).await?,
+                    Due::Refusal { .. } => {}
+                }
             }
         }
         Ok(())
@@ -545,7 +767,18 @@ impl<T: Transport> Agent<T> {
             asking.not_taken(NotTaken::read(&object).ok().as_ref(), place);
         } else {
             let answer = Answer::read(&object).ok();
-            asking.answered(answer.filter(|_| plain["type"] == ANSWER).as_ref(), place);
+            let answer = answer.filter(|_| plain["type"] == ANSWER);
+            if asking.answered(answer.as_ref(), place) == Came::Answered {
+                // How long it took is only said of one that did not lie at the relay. By the
+                // relay's own word: nothing else hangs on it.
+                let sent = event["origin_server_ts"].as_i64();
+                let sent = sent.and_then(|ms| {
+                    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+                });
+                let live = sent.is_some_and(|at| OffsetDateTime::now_utc() - at < LIVE);
+                let of = answer.filter(|_| live).map(|a| a.question().to_owned());
+                self.just_came.extend(of);
+            }
         }
         self.set_attempts(&attempts).await?;
         self.mark_seen(pairing_id, authentic.session, authentic.index)

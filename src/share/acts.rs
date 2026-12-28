@@ -77,6 +77,8 @@ pub enum Act {
     Heard(String),
     /// About a link this inbox was sent.
     Mine(super::attempt::Act),
+    /// About the questions that wait for the owner.
+    Question(super::opened::Act),
 }
 
 impl Act {
@@ -101,6 +103,10 @@ pub struct Row {
     pub lost: Option<Lost>,
     /// The ID of its link, or of the last one if that is over. Not shown.
     pub link_id: Option<String>,
+    /// The questions that wait for the owner; and, of a share that ended, those that ended with
+    /// it.
+    pub waiting: usize,
+    pub cut: usize,
 }
 
 /// How far the link of a share has come.
@@ -129,6 +135,8 @@ pub enum LinkNews {
         project: String,
         name: String,
         known: bool,
+        /// What was asked with the request, and can be opened from now on.
+        waits: Option<super::opened::Waits>,
     },
     /// The link ended, and the share goes on without one.
     Over(Row),
@@ -143,6 +151,14 @@ pub enum LinkNews {
         /// A question went along.
         asks: bool,
     },
+    /// A question came, and waits for the owner.
+    Asked(super::opened::Waits),
+    /// Whether this answer left stays unknown.
+    Unsettled(super::opened::Unsettled),
+    /// How a question of this inbox's own stands now, or its answer.
+    Tells(Box<super::asked::Tells>),
+    /// What became of an answer after the turn of the owner's yes.
+    Answered(Box<super::opened::Said>),
     /// The share takes no new questions: more were sent than it can keep apart.
     Closed(Row),
     /// The relay has the request now, which it did not at once: the digits can be sent.
@@ -177,6 +193,11 @@ impl Row {
             ended: share.ended(),
             lost: share.lost(),
             link_id: share.link_id().map(str::to_owned),
+            waiting: share.waiting().questions().count(),
+            cut: match share.ended() {
+                Some(_) => share.waiting().cut_short(OffsetDateTime::now_utc()),
+                None => 0,
+            },
         }
     }
 
@@ -264,6 +285,8 @@ pub enum Done {
     Told,
     /// About a link this inbox was sent.
     Mine(Box<super::attempt::Done>),
+    /// About the questions that wait for the owner.
+    Question(super::opened::Done),
     /// Shared by this inbox and with it: which one is meant? Nothing changed.
     WhichWay {
         rows: Vec<Row>,
@@ -492,6 +515,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
         }
         // Of the other record; the agent has done it.
         Act::Heard(_) | Act::Mine(_) => Done::Told,
+        Act::Question(act) => Done::Question(super::opened::act(shares, me, act, now)),
         Act::Told(shown) => {
             shares.told(&shown);
             Done::Told

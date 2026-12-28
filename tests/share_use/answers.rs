@@ -8,6 +8,13 @@ use agent_inbox::share::{
     record::{End, Refused, Shares},
     waiting::{Took, A_DAY},
 };
+use agent_inbox::{
+    owner::Channel,
+    share::{
+        acts::{Done, LinkNews},
+        asked, opened,
+    },
+};
 use serde_json::Value;
 
 use super::*;
@@ -16,16 +23,16 @@ const SENT: &str = "/send/m.room.encrypted/";
 
 /// Two connected inboxes and Ana's first question at Sam's. The first `usize` calls that send
 /// into a room are over by then: `sends` counts from there.
-struct Two {
-    sam: Party,
-    ana: Party,
+pub(super) struct Two {
+    pub(super) sam: Party,
+    pub(super) ana: Party,
     /// Ana's request, and Sam's share.
-    id: String,
-    share: String,
-    question: Question,
+    pub(super) id: String,
+    pub(super) share: String,
+    pub(super) question: Question,
 }
 
-async fn two(test: &str) -> Two {
+pub(super) async fn two(test: &str) -> Two {
     let (mut sam, mut ana, id) = matched(test).await;
     look(&mut ana).await;
     look(&mut sam).await;
@@ -53,7 +60,7 @@ async fn two(test: &str) -> Two {
     }
 }
 
-fn sends(of: &Party) -> usize {
+pub(super) fn sends(of: &Party) -> usize {
     count(of, Method::Put, SENT)
 }
 
@@ -103,7 +110,7 @@ async fn became(sam: &Party, share: &str, answer: &str) -> Became {
     decided.became()
 }
 
-async fn ask(ana: &Party, id: &str, text: &str) -> Question {
+pub(super) async fn ask(ana: &Party, id: &str, text: &str) -> Question {
     let now = OffsetDateTime::now_utc();
     let question = Question::ask(text, now).unwrap();
     let mut attempts = ana.agent.attempts().await.unwrap();
@@ -876,7 +883,17 @@ async fn an_answer_that_waited_past_the_end_is_late_until_thirty_days() {
         assert!(asking.hand(question.id(), handing, question.asked_at()));
         assert!(asking.confirm(question.id()));
     }
+    attempts.forget(now);
     t.ana.agent.set_attempts_bytes(&attempts.bytes()).await;
+    // In this very window both ends are told and seen before anything comes.
+    let over = [known.id(), forgotten.id()];
+    let told = last(&mut t.ana).await;
+    let ended: Vec<_> = told.iter().map(|t| (&*t.question, t.what)).collect();
+    assert_eq!(ended, over.map(|id| (id, Stands::Over(How::Sent))));
+    for question in [&known, &forgotten] {
+        shown(&mut t.ana, &t.id, question, Stands::Over(How::Sent)).await;
+    }
+    assert!(last(&mut t.ana).await.is_empty());
     // Sam's inbox has them as new ones, so that it answers.
     let mut shares = t.sam.agent.shares().await.unwrap();
     let waiting = shares.waiting_of(&t.share).unwrap();
@@ -911,4 +928,604 @@ async fn an_answer_that_waited_past_the_end_is_late_until_thirty_days() {
     assert_eq!(late, [known.id()]);
     assert!(asking.answer(forgotten.id()).is_none());
     assert_eq!(asking.questions().count(), 1, "only the first is open");
+    // Told once in this window, once more after an opening, and never again once it was seen.
+    let mut ana = t.ana;
+    for round in 0..2 {
+        let told = last(&mut ana).await;
+        assert_eq!(told.len(), 1, "{round}");
+        assert_eq!(
+            (&*told[0].question, told[0].what),
+            (known.id(), Stands::Late)
+        );
+        // Something else changes the record.
+        let more = Question::ask("Synthetic change?", OffsetDateTime::now_utc()).unwrap();
+        let send = asked::Act::Send {
+            id: t.id.clone(),
+            question: more,
+        };
+        channel(&mut ana, Act::Mine(attempt::Act::Ask(send))).await;
+        assert!(last(&mut ana).await.is_empty(), "{round}");
+        ana = restart(ana).await;
+    }
+    last(&mut ana).await;
+    shown(&mut ana, &t.id, &known, Stands::Late).await;
+    let mut ana = restart(ana).await;
+    assert!(last(&mut ana).await.is_empty());
+}
+
+/// What this inbox tells now of its own questions that came to an end.
+async fn last(ana: &mut Party) -> Vec<asked::Tells> {
+    Channel::end_due(&mut ana.agent, OffsetDateTime::now_utc()).await;
+    let news = Channel::link_news(&mut ana.agent);
+    news.iter().filter_map(tells).cloned().collect()
+}
+
+/// What this inbox tells now of the answers its owner said yes to.
+async fn answered(sam: &mut Party) -> Vec<opened::Said> {
+    Channel::end_due(&mut sam.agent, OffsetDateTime::now_utc()).await;
+    let news = Channel::link_news(&mut sam.agent).into_iter();
+    let said = news.filter_map(|n| match n {
+        LinkNews::Answered(said) => Some(*said),
+        _ => None,
+    });
+    said.collect()
+}
+
+/// Sam's window: opens the question that ends first, and says yes to one line of his own.
+async fn yes(sam: &mut Party, key: opened::Key, says: Says) -> opened::Done {
+    let open = Act::Question(opened::Act::Open(key));
+    let Done::Question(opened::Done::Opened(opened)) = channel(sam, open).await else {
+        panic!("it does not open")
+    };
+    let act = opened::Act::Say(Box::new(opened::Yes {
+        key: opened.key,
+        says,
+        bound: opened.bound,
+        files: opened.copy.len(),
+    }));
+    let Done::Question(done) = channel(sam, Act::Question(act)).await else {
+        panic!()
+    };
+    done
+}
+
+async fn channel(of: &mut Party, act: Act) -> Done {
+    let now = OffsetDateTime::now_utc();
+    Channel::share(&mut of.agent, act, now).await.unwrap()
+}
+
+async fn waiting(sam: &mut Party) -> Vec<opened::Waits> {
+    let list = Act::Question(opened::Act::List {
+        opening: false,
+        all: false,
+    });
+    let Done::Question(opened::Done::List { waits, .. }) = channel(sam, list).await else {
+        panic!()
+    };
+    waits
+}
+
+async fn shown(ana: &mut Party, id: &str, question: &Question, what: Stands) {
+    let act = asked::Act::Shown {
+        id: id.into(),
+        question: question.id().into(),
+        what,
+    };
+    channel(ana, Act::Mine(attempt::Act::Ask(act))).await;
+}
+
+/// What the owner's window does, act by act: a question is listed and opened with its copy, the
+/// yes sends it at once, and the same question can't be answered again. The other side is told
+/// once, again after a restart as long as it was not shown, and then never more.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_question_is_answered_once_and_its_answer_told_until_it_was_shown() {
+    let mut t = two("answers-window").await;
+    let waits = waiting(&mut t.sam).await;
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        (&*waits[0].project, &*waits[0].whom),
+        ("payments-api", "ana")
+    );
+    assert_eq!(waits[0].ends, t.question.until());
+    let key = waits[0].key.clone();
+    let opened::Done::Said(said) = yes(&mut t.sam, key.clone(), line("Only by hand.")).await else {
+        panic!()
+    };
+    assert_eq!(said.became, Became::Confirmed);
+    assert_eq!(said.so_far, "So far: 1 answer.");
+    assert_eq!(sends(&t.sam), 1);
+    let news = Channel::link_news(&mut t.sam.agent);
+    let again = |n: &LinkNews| matches!(n, LinkNews::Answered(_));
+    assert!(!news.iter().any(again), "said once: {news:?}");
+    assert!(waiting(&mut t.sam).await.is_empty());
+    let again = channel(&mut t.sam, Act::Question(opened::Act::Open(key))).await;
+    assert!(matches!(
+        again,
+        Done::Question(opened::Done::Gone { answered: true })
+    ));
+
+    let mut ana = t.ana;
+    for round in 0..2 {
+        look(&mut ana).await;
+        for turn in 0..2 {
+            Channel::end_due(&mut ana.agent, OffsetDateTime::now_utc()).await;
+            let news = Channel::link_news(&mut ana.agent);
+            let told: Vec<_> = news.iter().filter_map(tells).collect();
+            assert_eq!(told.len(), 1 - turn, "{round} {turn}");
+            let Some(told) = told.first() else { continue };
+            assert_eq!(told.what, Stands::Answered);
+            assert_eq!(told.text.as_deref(), Some(t.question.text()));
+            assert!(told.says == Some(line("Only by hand.")));
+            assert_eq!(told.now, round == 0);
+            // Another one changes the record before this one was shown.
+            let text = format!("Synthetic more {round}?");
+            let more = Question::ask(&text, OffsetDateTime::now_utc()).unwrap();
+            let send = asked::Act::Send {
+                id: t.id.clone(),
+                question: more,
+            };
+            channel(&mut ana, Act::Mine(attempt::Act::Ask(send))).await;
+        }
+        ana = restart(ana).await;
+    }
+    shown(&mut ana, &t.id, &t.question, Stands::Answered).await;
+    let mut ana = restart(ana).await;
+    look(&mut ana).await;
+    Channel::end_due(&mut ana.agent, OffsetDateTime::now_utc()).await;
+    let news = Channel::link_news(&mut ana.agent);
+    assert_eq!(news.iter().filter_map(tells).count(), 0);
+}
+
+fn tells(news: &LinkNews) -> Option<&asked::Tells> {
+    match news {
+        LinkNews::Tells(tells) => Some(tells),
+        _ => None,
+    }
+}
+
+/// A copy that can't be read now opens nothing and ends nothing; a changed one ends the share.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_opens_only_beside_the_copy_of_the_yes() {
+    let mut t = two("answers-open").await;
+    let key = waiting(&mut t.sam).await[0].key.clone();
+    let open = || Act::Question(opened::Act::Open(key.clone()));
+    agent_inbox::share::copy::set_failing(Some(24));
+    let done = channel(&mut t.sam, open()).await;
+    agent_inbox::share::copy::set_failing(None);
+    assert!(matches!(done, Done::Question(opened::Done::Unread(..))));
+    assert_eq!(waiting(&mut t.sam).await.len(), 1);
+    let shares = t.sam.agent.shares().await.unwrap();
+    std::fs::remove_file(find(&t.sam.dir, shares.all()[0].revision(), "README.md")).unwrap();
+    let done = channel(&mut t.sam, open()).await;
+    assert!(matches!(done, Done::Question(opened::Done::Altered(_))));
+    assert!(waiting(&mut t.sam).await.is_empty());
+    assert_eq!(sends(&t.sam), 0);
+}
+
+/// Two rooms fail at the relay, and then one of them no more: its answer leaves within two
+/// passes, though the other room goes on failing. The relay being away is said as that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_that_fails_does_not_keep_the_others_from_their_turn() {
+    let mut t = two("answers-turns").await;
+    let more = share(&t.sam, "design-notes", "ana-m").await;
+    let second = use_link(&mut t.ana, &more).await.unwrap();
+    look(&mut t.sam).await;
+    digits(&mut t.sam, "design-notes", &t.ana, &second).await;
+    for _ in 0..2 {
+        look(&mut t.ana).await;
+        look(&mut t.sam).await;
+    }
+    let waits = waiting(&mut t.sam).await;
+    assert_eq!(waits.len(), 2);
+    let shares = t.sam.agent.shares().await.unwrap();
+    let first = shares.all().iter().find(|s| s.id() == t.share).unwrap();
+    let room = first
+        .setup()
+        .unwrap()
+        .step()
+        .room()
+        .unwrap()
+        .replace(':', "%3A");
+    let room = room.replace('!', "%21");
+    // Neither room is answered for at first.
+    t.sam.tap.interrupt(Some("/state"));
+    let of = |first: bool| {
+        let w = waits.iter().find(|w| (w.key.share == t.share) == first);
+        w.unwrap().key.clone()
+    };
+    let opened::Done::Said(said) = yes(&mut t.sam, of(true), line("The first.")).await else {
+        panic!()
+    };
+    assert_eq!((said.became, said.unreached), (Became::Ready, true));
+    let opened::Done::Said(said) = yes(&mut t.sam, of(false), line("The second.")).await else {
+        panic!()
+    };
+    assert_eq!((said.became, said.unreached), (Became::Ready, true));
+    // Then the second one is, and the first still not: after at most one turn that fails.
+    t.sam.tap.interrupt(Some(&format!("{room}/state")));
+    let mut failed = 0;
+    while sends(&t.sam) == 0 {
+        failed += usize::from(t.sam.agent.send_for_shares().await.is_err());
+        assert!(failed < 3, "the first room keeps the second from its turn");
+    }
+    t.sam.tap.interrupt(None);
+    look(&mut t.sam).await;
+    t.sam.agent.send_for_shares().await.unwrap();
+    assert_eq!(sends(&t.sam), 2);
+    let news = Channel::link_news(&mut t.sam.agent);
+    let later = |n: &&LinkNews| matches!(n, LinkNews::Answered(s) if s.became == Became::Confirmed);
+    assert_eq!(news.iter().filter(later).count(), 2);
+}
+
+/// It never becomes clear: that is said after a look past the question's end, not before one and
+/// not while the relay can't be reached. It is said until the owner has seen it, and it stays
+/// unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn that_nobody_will_find_out_is_said_after_a_last_look_and_once() {
+    let mut t = two("answers-never").await;
+    let id = say(&t.sam, &t.share, &t.question, line("Only by hand.")).await;
+    t.sam.tap.interrupt(Some(SENT));
+    t.sam.agent.send_for_shares().await.unwrap();
+    t.sam.tap.interrupt(None);
+    assert_eq!(became(&t.sam, &t.share, &id).await, Became::Unknown);
+    let told = |of: &mut Party| {
+        let news = Channel::link_news(&mut of.agent);
+        let news = news.into_iter().filter_map(|n| match n {
+            LinkNews::Unsettled(unsettled) => Some(unsettled),
+            _ => None,
+        });
+        news.collect::<Vec<_>>()
+    };
+    t.sam.agent.look_for_sent().await.unwrap();
+    assert!(told(&mut t.sam).is_empty(), "the question is still open");
+    let end = t.question.until();
+    let mut sam = t.sam;
+    for round in 0..2 {
+        clock(&mut sam, move |_| end);
+        sam.tap.interrupt(Some("/messages?"));
+        sam.agent.look_for_sent().await.unwrap();
+        assert!(told(&mut sam).is_empty(), "{round}: not looked yet");
+        sam.tap.interrupt(None);
+        sam.agent.look_for_sent().await.unwrap();
+        let all = told(&mut sam);
+        assert_eq!(all.len(), 1, "{round}");
+        assert_eq!((&*all[0].answer, &*all[0].whom), (&*id, "ana"));
+        sam.agent.look_for_sent().await.unwrap();
+        assert!(told(&mut sam).is_empty(), "{round}: once in a window");
+        if round == 1 {
+            let seen = opened::Act::GivenUp {
+                share: all[0].share.clone(),
+                answer: id.clone(),
+            };
+            channel(&mut sam, Act::Question(seen)).await;
+        }
+        sam = restart(sam).await;
+    }
+    clock(&mut sam, move |_| end);
+    sam.agent.look_for_sent().await.unwrap();
+    assert!(told(&mut sam).is_empty(), "the owner has seen it");
+    assert_eq!(became(&sam, &t.share, &id).await, Became::Unknown);
+    assert_eq!(sends(&sam), 0);
+}
+
+/// Types `lines` in this inbox's window. What was asked of a contact, and what was on the screen.
+pub(super) async fn typed(of: &mut Party, lines: &str) -> (Vec<(String, String)>, String) {
+    use agent_inbox::{
+        cli::Terminal,
+        owner::{Command, Console, Outcome},
+    };
+    let relay = agent_inbox::relay::Origin::parse(&of.account.base).unwrap();
+    let input = tokio::io::BufReader::new(lines.as_bytes());
+    let (mut screen, mut asked) = (Vec::new(), Vec::new());
+    let user = of.account.user_id.clone();
+    let mut window = Terminal::new(input, &mut screen).with_sharing(of.dir.clone(), relay, &user);
+    window.names(&Channel::peers(&of.agent));
+    while let Some(command) = window.next().await {
+        match command {
+            Command::Share(act) => {
+                let done = Channel::share(&mut of.agent, *act, OffsetDateTime::now_utc()).await;
+                window.answer(Outcome::Share(Box::new(done.unwrap())));
+            }
+            Command::Ask {
+                pairing_id,
+                message,
+            } => {
+                let text = message["parts"][0]["text"].as_str().unwrap().to_owned();
+                asked.push((pairing_id, text));
+            }
+            _ => panic!("another command"),
+        }
+    }
+    drop(window);
+    (asked, String::from_utf8(screen).unwrap())
+}
+
+/// A contact by codes and a project have one name, or the project is called like a contact's
+/// ID, also after a rename: nothing goes to either until it is said which. Each has a complete
+/// command. What names only one goes where it always went.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_means_a_contact_and_a_project_goes_to_neither() {
+    let mut t = two("answers-names").await;
+    let mut bo = party("answers-names", "bo").await;
+    let (_, with_bo) = pair(&mut bo, &mut t.ana).await;
+    let ana = &mut t.ana;
+    for (id, to) in [(&*with_bo, "bo"), ("pairing-0001", "sam")] {
+        Channel::name_pairing(&mut ana.agent, id, to).await.unwrap();
+    }
+    // Only one is meant.
+    let (asked, _) = typed(ana, "ask bo from sam\nask bo\nIs it late?\n").await;
+    let to_bo = |text: &str| (with_bo.clone(), text.to_owned());
+    assert_eq!(asked, [to_bo("from sam"), to_bo("Is it late?")]);
+    let (asked, text) = typed(ana, "ask payments-api Is it late?\n\n").await;
+    assert!(
+        asked.is_empty() && text.contains("Your question to payments-api"),
+        "{text}"
+    );
+    let sent = sends(ana);
+
+    Channel::name_pairing(&mut ana.agent, &with_bo, "payments-api")
+        .await
+        .unwrap();
+    for rest in ["Is it late?", "", "from bo", "from sam now"] {
+        let (asked, text) = typed(ana, &format!("ask payments-api {rest}\ny\ny\n")).await;
+        assert!(asked.is_empty(), "{rest}: {asked:?}");
+        assert!(
+            text.contains("payments-api means a contact and a project here."),
+            "{text}"
+        );
+        assert!(
+            text.contains("  ask payments-api --project general <question>\n"),
+            "{text}"
+        );
+        assert!(text.contains("  ask payments-api from sam\n"), "{text}");
+        assert!(!text.contains("Send it?"), "{text}");
+    }
+    let line = "ask payments-api --project general Is it late?\n";
+    let (asked, _) = typed(ana, line).await;
+    assert_eq!(asked, [to_bo("Is it late?")]);
+    let (asked, text) = typed(ana, "ask payments-api from sam\nIs it late?\n\n\n").await;
+    assert!(asked.is_empty() && text.contains("shared by sam"), "{text}");
+    assert!(
+        text.contains("Send it?") && text.contains("Nothing was sent."),
+        "{text}"
+    );
+
+    // The person who shares it is called like it: a person of a link is asked through a
+    // project only, so the project is meant, and its own screen comes first.
+    Channel::name_pairing(&mut ana.agent, &with_bo, "bo")
+        .await
+        .unwrap();
+    let sam = "pairing-0001";
+    Channel::name_pairing(&mut ana.agent, sam, "payments-api")
+        .await
+        .unwrap();
+    let (asked, text) = typed(ana, "ask payments-api Is it late?\n\n").await;
+    assert!(asked.is_empty() && text.contains("Send it?"), "{text}");
+
+    // A project called like bo's ID.
+    let mut attempts = ana.agent.attempts().await.unwrap();
+    let text = String::from_utf8(attempts.bytes()).unwrap();
+    let named = text.replace("\"payments-api\"", &format!("\"{with_bo}\""));
+    assert_ne!(text, named);
+    attempts = agent_inbox::share::attempt::Attempts::read(Some(named.as_bytes())).unwrap();
+    ana.agent.set_attempts_bytes(&attempts.bytes()).await;
+    let (asked, text) = typed(ana, &format!("ask {with_bo} Is it late?\n")).await;
+    assert!(
+        asked.is_empty() && text.contains("means a contact and a project here."),
+        "{text}"
+    );
+    let (asked, _) = typed(ana, "ask bo Is it late?\n").await;
+    assert_eq!(asked, [to_bo("Is it late?")]);
+    assert_eq!(sends(ana), sent, "nothing left without a yes");
+}
+
+/// An answer that never left is told of, whatever ended it: its question's end, its share's, or
+/// a check. Once in a window, and after an opening until it was seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_never_left_is_told_until_it_was_seen() {
+    let mut t = two("answers-never-left").await;
+    let id = say(&t.sam, &t.share, &t.question, line("Only by hand.")).await;
+    assert!(answered(&mut t.sam).await.is_empty(), "it still waits");
+    let good = t.sam.agent.shares().await.unwrap();
+    for what in ["the question", "the share"] {
+        let mut shares = good.clone();
+        match what {
+            "the question" => assert!(shares.end_questions(t.question.until())),
+            _ => assert!(shares.end_questions(shares.all()[0].until())),
+        }
+        keep(&t.sam, &shares).await;
+        for round in 0..2 {
+            let told = answered(&mut t.sam).await;
+            assert_eq!(told.len(), 1, "{what} {round}");
+            assert_eq!(
+                (&*told[0].answer, told[0].became),
+                (&*id, Became::Withdrawn)
+            );
+            assert_eq!(told[0].row.ended.is_some(), what == "the share");
+            keep(&t.sam, &shares).await;
+            assert!(answered(&mut t.sam).await.is_empty(), "{what} {round}");
+            t.sam = restart(t.sam).await;
+            keep(&t.sam, &shares).await;
+        }
+        answered(&mut t.sam).await;
+        let seen = opened::Act::GivenUp {
+            share: t.share.clone(),
+            answer: id.clone(),
+        };
+        channel(&mut t.sam, Act::Question(seen)).await;
+        t.sam = restart(t.sam).await;
+        assert!(answered(&mut t.sam).await.is_empty(), "{what}");
+    }
+    assert_eq!(sends(&t.sam), 0);
+}
+
+/// The share gave its place to another one before it was clear whether its answer had left. The
+/// relay has it: that is told once, for the share it was for, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_found_after_the_share_was_replaced_is_told_for_that_share() {
+    let mut t = two("answers-replaced").await;
+    let id = say(&t.sam, &t.share, &t.question, line("Only by hand.")).await;
+    t.sam.tap.rewrite(|path, answer| {
+        if path.contains(SENT) {
+            *answer = serde_json::json!({});
+        }
+    });
+    t.sam.agent.send_for_shares().await.unwrap();
+    t.sam.tap.clear_rewrite();
+    assert_eq!(became(&t.sam, &t.share, &id).await, Became::Unknown);
+    answered(&mut t.sam).await;
+    let stop = Act::Stop {
+        project: "payments-api".into(),
+        whom: None,
+    };
+    channel(&mut t.sam, stop).await;
+    share_with(&t.sam, "payments-api", "ana", Some(&t.ana)).await;
+    let shares = t.sam.agent.shares().await.unwrap();
+    assert!(shares.all().iter().all(|s| s.id() != t.share), "replaced");
+    for round in 0..2 {
+        t.sam.agent.look_for_sent().await.unwrap();
+        let told = answered(&mut t.sam).await;
+        assert_eq!(told.len(), 1 - round, "{round}");
+        let Some(told) = told.first() else { continue };
+        assert_eq!((&*told.share, &*told.answer), (&*t.share, &*id));
+        assert_eq!((told.became, told.found), (Became::Confirmed, true));
+        assert_eq!(
+            (&*told.row.project, &*told.row.whom),
+            ("payments-api", "ana")
+        );
+        let text = opened::news(told, "14:32", OffsetDateTime::now_utc());
+        assert!(
+            text.contains("the relay has your answer") && !text.contains("14:32"),
+            "{text}"
+        );
+    }
+    assert_eq!(sends(&t.sam), 1);
+}
+
+/// While the owner picks, a file of the copy is found changed. It is back by the time that is
+/// recorded: the share ends all the same. One that only can't be read ends nothing, and what
+/// was found of another copy ends nothing either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_seen_while_picking_ends_the_share_though_the_file_is_back() {
+    let mut t = two("answers-pick").await;
+    let key = waiting(&mut t.sam).await[0].key.clone();
+    let shares = t.sam.agent.shares().await.unwrap();
+    let revision = shares.all()[0].revision().to_owned();
+    let file = find(&t.sam.dir, &revision, "README.md");
+    let bytes = std::fs::read(&file).unwrap();
+
+    let open = Act::Question(opened::Act::Open(key.clone()));
+    let Done::Question(opened::Done::Opened(opened)) = channel(&mut t.sam, open).await else {
+        panic!("it does not open")
+    };
+    let pick = |copy| Quote::from(copy, "README.md", 1, 1).err();
+    agent_inbox::share::copy::set_failing(Some(24));
+    let unread = pick(&opened.copy);
+    agent_inbox::share::copy::set_failing(None);
+    assert_eq!(unread, Some(agent_inbox::share::answer::NoQuote::Unread));
+    let done = channel(&mut t.sam, Act::Question(opened::Act::Unread(key.clone()))).await;
+    assert!(matches!(done, Done::Question(opened::Done::Unread(..))));
+    assert_eq!(waiting(&mut t.sam).await.len(), 1);
+
+    let changed = |revision: &str| opened::Act::Changed {
+        share: key.share.clone(),
+        revision: revision.to_owned(),
+    };
+    let done = channel(&mut t.sam, Act::Question(changed("another"))).await;
+    assert!(matches!(done, Done::Question(opened::Done::Gone { .. })));
+    assert_eq!(waiting(&mut t.sam).await.len(), 1);
+
+    let (mut reply, _) = agent_inbox::share::reply::Reply::start(
+        opened.about.clone(),
+        opened.question.clone(),
+        opened.copy,
+    );
+    writable(&file);
+    std::fs::write(&file, vec![b'x'; bytes.len()]).unwrap();
+    reply.line("Synthetic");
+    assert!(reply.line("1") == agent_inbox::share::reply::Next::Changed);
+    std::fs::write(&file, &bytes).unwrap();
+    let done = channel(&mut t.sam, Act::Question(changed(&revision))).await;
+    assert!(matches!(done, Done::Question(opened::Done::Altered(_))));
+    let sam = restart(t.sam).await;
+    let shares = sam.agent.shares().await.unwrap();
+    assert_eq!(shares.all()[0].ended(), Some(End::Altered));
+}
+
+fn writable(file: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// One room never answers a look. It takes the time of one look; the answer in the other room is
+/// found at the next. In the other order, what was not found past its question's end is told
+/// before the slow one takes the rest of the time, and of the slow one nothing is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_look_hides_neither_a_hit_nor_a_miss() {
+    let mut t = two("answers-slow").await;
+    let more = share(&t.sam, "design-notes", "ana-m").await;
+    let second = use_link(&mut t.ana, &more).await.unwrap();
+    look(&mut t.sam).await;
+    digits(&mut t.sam, "design-notes", &t.ana, &second).await;
+    for _ in 0..2 {
+        look(&mut t.ana).await;
+        look(&mut t.sam).await;
+    }
+    let shares = t.sam.agent.shares().await.unwrap();
+    let other = shares.all().iter().find(|s| s.id() != t.share).unwrap();
+    let theirs = other.waiting().questions().next().unwrap();
+    let (other, end) = (
+        other.id().to_owned(),
+        theirs.until().max(t.question.until()),
+    );
+    let path = |share: &str| {
+        let of = shares.all().iter().find(|s| s.id() == share).unwrap();
+        let room = of.setup().unwrap().step().room().unwrap();
+        let room = room.replace('!', "%21").replace(':', "%3A");
+        format!("{room}/messages")
+    };
+    // The first is at the relay, and the second is not.
+    let hit = say(&t.sam, &t.share, &t.question, line("The first.")).await;
+    t.sam.tap.rewrite(|path, answer| {
+        if path.contains(SENT) {
+            *answer = serde_json::json!({});
+        }
+    });
+    t.sam.agent.send_for_shares().await.unwrap();
+    t.sam.tap.clear_rewrite();
+    let miss = say(&t.sam, &other, &theirs, line("The second.")).await;
+    t.sam.tap.interrupt(Some(SENT));
+    t.sam.agent.send_for_shares().await.unwrap();
+    t.sam.tap.interrupt(None);
+    let unknown = t.sam.agent.shares().await.unwrap();
+    answered(&mut t.sam).await;
+
+    let look_once = async |sam: &mut Party| {
+        let look = sam.agent.look_for_sent();
+        tokio::time::timeout(std::time::Duration::from_secs(3), look).await
+    };
+    // The one that is not there is slow: at the latest the second look finds the other.
+    t.sam.tap.hang(Some(&path(&other)));
+    for _ in 0..2 {
+        assert!(look_once(&mut t.sam).await.is_err());
+    }
+    assert_eq!(became(&t.sam, &t.share, &hit).await, Became::Confirmed);
+    assert_eq!(answered(&mut t.sam).await.len(), 1);
+
+    // Now the one that is there is slow, and both questions are over.
+    t.sam = restart(t.sam).await;
+    keep(&t.sam, &unknown).await;
+    clock(&mut t.sam, move |_| end);
+    t.sam.tap.hang(Some(&path(&t.share)));
+    let mut told = Vec::new();
+    for _ in 0..2 {
+        assert!(look_once(&mut t.sam).await.is_err());
+        let news = Channel::link_news(&mut t.sam.agent).into_iter();
+        told.extend(news.filter_map(|n| match n {
+            LinkNews::Unsettled(u) => Some((u.share, u.answer)),
+            _ => None,
+        }));
+    }
+    assert_eq!(told, [(other.clone(), miss.clone())]);
+    assert_eq!(sends(&t.sam), 1);
 }

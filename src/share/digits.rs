@@ -31,7 +31,7 @@ fn listed(projects: &[String]) -> String {
 }
 
 /// The window's width.
-const WIDE: usize = 80;
+pub(super) const WIDE: usize = 80;
 
 /// Breaks each line at its spaces so that it fits the window. A line that begins with two
 /// spaces is a command or a name to copy, and stays whole.
@@ -116,6 +116,11 @@ pub fn later(about: About<'_>) -> String {
         "Later, then. To type them:\n  digits {} {}",
         about.project, about.typed
     )
+}
+
+/// Another command was typed instead of them.
+pub fn not_checked(project: &str, typed: &str) -> String {
+    format!("The digits were not checked. To type them:\n  digits {project} {typed}")
 }
 
 /// Not the digits, and more tries are left.
@@ -211,17 +216,23 @@ pub fn matched(shown: &Shown) -> String {
     ))
 }
 
-/// The room is ready. `known`: the contact was there before this share.
-pub fn connected(project: &str, name: &str, known: bool) -> String {
+/// The room is ready. `known`: the contact was there before this share. `waits`: how the window
+/// calls the question that waits already.
+pub fn connected(project: &str, name: &str, known: bool, waits: Option<usize>) -> String {
     let what = if known {
         format!("{project} is now under {name}")
     } else {
         format!("{name} is connected to {project}")
     };
-    // Goes when questions through a share are built.
-    fit(&format!(
-        "{what}: linked, not verified.\nThis version can't show or answer {name}'s questions yet."
-    ))
+    let next = match waits {
+        Some(number) => format!("1 question from {name} waits:\n  open {number}"),
+        None => {
+            format!(
+                "When {name} asks something, it appears here. No answer goes out without your yes."
+            )
+        }
+    };
+    fit(&format!("{what}: linked, not verified.\n{next}"))
 }
 
 /// Somebody used a link just now. A question over what the owner may be typing would take
@@ -409,8 +420,8 @@ mod tests {
             texts.push(misfit(about, &why(name.into()), has));
         }
         texts.extend([used(about), revoked(name, has), changed(name, has)]);
-        texts.extend([unmade(about), connected(project, name, false)]);
-        texts.push(connected(project, name, true));
+        texts.extend([unmade(about), connected(project, name, false, None)]);
+        texts.push(connected(project, name, true, Some(12)));
         let ends = [
             LinkState::Unused(at()),
             LinkState::Connecting,

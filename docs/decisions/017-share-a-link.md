@@ -324,7 +324,8 @@ does not, her screen says not connected yet, and then that the link has ended. B
   share or the question ends. Who is in the room is asked of the relay before any work on its keys: with anybody else in it, or after one of the two left, the connection is suspended; without a clear answer that both are in it, the message waits. That is what the relay says at that moment, and it can change afterwards. After `handed` was written the time and any hold are looked at
   a last time: if it may not leave by then, it is not sent, and stays `unknown`. A refusal passes the same checks, and is never said if one fails. What only can't begin yet (the relay can't be reached, or it is not known what happened in the room) leaves the record `ready`. A copy that
   can't be read at that moment is a failed check: the answer is withdrawn and the share stays. One that changed ends the share.
-- **The look is bounded:** at most the newest 500 events of that room, in at most one minute.
+- **The look is bounded:** at most the newest 500 events of that room, in at most one minute. The inbox looks soon after the hand-over and then ever more rarely, at least 20 seconds and at most an hour
+  apart, for at most 5 seconds at a time. For an answer it looks once more after the question's end; if it is not found then, the owner is told once that nobody will find out, and the look ends. A relay that can't be reached is no look.
 - **The size:** an answer of 40,000 bytes, the most there can be, was 53,761 bytes encrypted at the relay of the tests, whose limit for one event is 65,536.
 - **Unknown is never shown as sent or as not sent**, also after `stop` or the end: "may have been sent".
 - **What is deleted, and when:**

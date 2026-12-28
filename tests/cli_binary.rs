@@ -1120,10 +1120,14 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
     let confirm = ["--non-interactive", "pair", "confirm", "--code", &code];
     alice.once_as(loose(&alice, &confirm), &confirm, &acceptance);
     assert!(!leftover.exists(), "the leftover was not replaced");
-    // `run` opens the inbox's markers; once it is running, SIGTERM stops it.
+    // `run` opens the inbox's markers; once it is running, SIGTERM stops it. Between its
+    // first line and its loop a signal ends it at once, with 143, so it has to have answered
+    // something: only the loop does that.
     for owner in [&alice, &bob] {
         let mut running = Running::start(loose(owner, &["run"]));
         running.wait_for(0, "Your inbox is open in this window.");
+        running.type_line("held");
+        running.wait_for(0, "Nothing is held.");
         assert!(Command::new("kill")
             .args(["-TERM", &running.child.id().to_string()])
             .status()
@@ -3268,9 +3272,63 @@ fn two_open_sessions_connect_through_a_link() {
     a.type_line("links");
     at = a.wait_for(at, "From sam (@sam:").1;
     at = a.wait_for(at, "payments-api    connected").1;
-    // An ordinary question to such a contact goes nowhere.
+    // A question to the person and not to a project goes nowhere.
     a.type_line("ask sam Are amounts in cents?");
     at = a.wait_for(at, "Nothing was asked.").1;
+
+    // What went along with the request waits for Sam: he opens it, picks a place, sees what
+    // leaves, and says yes. She reads it.
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+    sat = s.wait_for(sat, "1 question from ana waits:").1;
+    s.type_line("open 1");
+    sat = s.wait_for(sat, "   | Are amounts in cents?").1;
+    sat = s.wait_for(sat, "1  README.md, line 1").1;
+    sat = s.wait_for(sat, "Return = later]").1;
+    s.type_line("1");
+    sat = s
+        .wait_for(sat, "To ana, about payments-api, this and nothing else:")
+        .1;
+    sat = s.wait_for(sat, "Send it?").1;
+    pause();
+    s.type_line("y");
+    // At once, or a few seconds later if the new room was not known well enough yet.
+    sat = s.wait_for(sat, "Sent, ").1;
+    at = a.wait_for(at, "You asked payments-api:").1;
+    at = a.wait_for(at, "   | Are amounts in cents?").1;
+    at = a.wait_for(at, "   | Amounts are in cents.").1;
+    at = a.wait_for(at, "from README.md, line 1, copied").1;
+
+    // The next one from her window, answered in his own words.
+    a.type_line("ask payments-api When is it done?");
+    at = a.wait_for(at, "or press Return to skip:").1;
+    a.type_line("finished");
+    at = a.wait_for(at, "   | When is it done? (finished)").1;
+    at = a.wait_for(at, "Send it?").1;
+    pause();
+    a.type_line("y");
+    at = a
+        .wait_for(at, "The relay has your question to payments-api.")
+        .1;
+    sat = s.wait_for(sat, "To read and answer it:  open 2").1;
+    s.type_line("questions");
+    sat = s.wait_for(sat, "1 question waits for you.").1;
+    s.type_line("open 2");
+    sat = s.wait_for(sat, "Return = later]").1;
+    s.type_line("");
+    sat = s.wait_for(sat, "To open it again:  open 2").1;
+    s.type_line("open 2");
+    sat = s.wait_for(sat, "Return = later]").1;
+    s.type_line("w");
+    sat = s.wait_for(sat, "at most 300 characters:").1;
+    s.type_line("In March.");
+    sat = s.wait_for(sat, "Send it?").1;
+    pause();
+    s.type_line("y");
+    sat = s
+        .wait_for(sat, "So far: 2 answers, 1 line from 1 of 1 file.")
+        .1;
+    at = a.wait_for(at, "   | In March.").1;
+    at = a.wait_for(at, "written by sam, not from the files").1;
     a.type_line("stop payments-api");
     at = a.wait_for(at, "[y = yes / Return = keep]").1;
     a.type_line("y");
@@ -3631,7 +3689,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // The same sessions: Alice asks by name and gets Bob's answer, shown by name.
     at = until_active(&mut a, at, false);
     a.type_line("ask carol --type fact.lookup --project example-garden-app");
-    at = a.wait_for(at, "No contact is called carol").1;
+    at = a.wait_for(at, "No contact or project is called carol").1;
     a.type_line("ask bob --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");

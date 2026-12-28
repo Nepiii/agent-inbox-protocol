@@ -243,6 +243,42 @@ impl Waiting {
         })
     }
 
+    /// The answers of which nobody knows whether they left, though their question is over: they
+    /// are looked for no longer once the owner was told.
+    pub fn unsettled(&self, now: OffsetDateTime) -> impl Iterator<Item = &Decided> {
+        let over = move |k: &&Known| k.until().is_none_or(|u| u <= now);
+        self.known
+            .iter()
+            .filter(over)
+            .filter_map(|k| match &k.fate {
+                Fate::Decided(d) if d.looked_for().is_some() => Some(&**d),
+                _ => None,
+            })
+    }
+
+    /// Those that ended undecided before their own time: with the share.
+    pub fn cut_short(&self, now: OffsetDateTime) -> usize {
+        let cut = |k: &&Known| k.fate == Fate::Ended && k.until().is_some_and(|u| u > now);
+        self.known.iter().filter(cut).count()
+    }
+
+    /// Whether the owner decided about this question already.
+    pub fn is_decided(&self, question: &str) -> bool {
+        let of = |k: &Known| k.id == question && matches!(k.fate, Fate::Decided(_));
+        self.known.iter().any(of)
+    }
+
+    /// The owner was told so.
+    pub fn give_up(&mut self, answer: &str) -> bool {
+        self.answer(answer).is_some_and(|(d, _)| d.give_up())
+    }
+
+    /// The end of the question that this answer is for.
+    pub fn answer_until(&self, answer: &str) -> Option<OffsetDateTime> {
+        let of = |k: &&Known| matches!(&k.fate, Fate::Decided(d) if d.id() == answer);
+        self.known.iter().find(of)?.until()
+    }
+
     /// The answers that may leave at `now` if everything else about them holds.
     pub fn ready(&self, now: OffsetDateTime) -> impl Iterator<Item = Ready> + '_ {
         let lasts = move |k: &&Known| k.until().is_some_and(|u| u > now);

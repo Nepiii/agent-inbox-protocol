@@ -154,6 +154,9 @@ pub struct Line {
     pub question_until: Option<OffsetDateTime>,
     /// The last moment to connect.
     pub until: Option<OffsetDateTime>,
+    /// The questions that wait for its owner, and how many were asked today (UTC).
+    pub open: usize,
+    pub today: usize,
 }
 
 /// What this inbox's person does with a link they were sent.
@@ -171,6 +174,8 @@ pub enum Act {
     Stop { project: String, name: String },
     /// The yes to that: the request's ID.
     Leave(String),
+    /// About asking it something.
+    Ask(super::asked::Act),
 }
 
 /// What that did.
@@ -196,6 +201,8 @@ pub enum Done {
     Over,
     /// Nothing of that name.
     None,
+    /// About asking it something.
+    Ask(super::asked::Done),
 }
 
 /// What an answer did.
@@ -244,6 +251,7 @@ impl Attempt {
     /// `name`: the contact's. `linked`: it is one already.
     pub fn line(&self, name: String, linked: bool) -> Line {
         let waits = matches!(self.state, State::Sent {});
+        let (open, today) = self.asking().counts(OffsetDateTime::now_utc());
         Line {
             id: self.id().to_owned(),
             project: self.project().to_owned(),
@@ -257,6 +265,8 @@ impl Attempt {
             asks: self.asks,
             question_until: self.first_until(),
             until: self.until(),
+            open,
+            today,
         }
     }
 
