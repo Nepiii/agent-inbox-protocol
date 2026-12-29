@@ -227,7 +227,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    jobs' logs, `SHA256SUMS` itself with the one the release job printed, and the notes with
    `docs/releases/<tag>.md` at the tagged commit. Verify the attestations. review-security does this independently. Any difference holds the release.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
-   release public.
+   release public. The workflow has marked a candidate (`vX.Y.Z-rc.N`) as a pre-release, and
+   its read-back has checked that; leave the mark as it is. Afterwards, read back that a
+   candidate is a pre-release and that the latest release is still the one before it.
 
 ## The site at release
 
