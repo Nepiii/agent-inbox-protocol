@@ -5,8 +5,9 @@
 //!
 //! **Whatever is in the store is also in memory.** An entry is added to memory first and
 //! then written; an entry is removed from the store first and only then from memory. So
-//! a removal that was cut short is still visible and is made again, and nothing that
-//! was deleted from memory can come back from the store after a restart.
+//! nothing that was deleted from memory can come back from the store after a restart. The
+//! task that writes the store also forgets what a confirmed write left out, so a removal is
+//! finished whether or not whoever asked for it still waits.
 //!
 //! Writes are made by one task, one at a time and each to its end, in the order of the
 //! changes they record. Dropping the future of whoever asked for a write does not stop
@@ -64,8 +65,8 @@ struct Entry {
     /// that write: nothing is dispatched that is not stored (agent requester G6).
     added_in: u64,
     /// Set when its removal has been sent to the store: the number of the first write
-    /// that no longer contains it. It is no longer delivered, and it leaves memory when
-    /// the store has confirmed that write or a later one.
+    /// that no longer contains it. It is no longer delivered, and the writing task takes it
+    /// out of memory when the store has confirmed that write or a later one.
     leaving: Option<u64>,
 }
 
@@ -83,7 +84,8 @@ struct Inner {
     /// To the one task that writes the store. A snapshot sent here is written in the
     /// order it was sent, to the end, whether or not its sender is still waiting.
     writer: tokio::sync::mpsc::UnboundedSender<Job>,
-    entries: Mutex<Vec<Entry>>,
+    /// Shared with the writing task, which forgets what the store has confirmed as gone.
+    entries: Arc<Mutex<Vec<Entry>>>,
     /// Pairings that are revoked or halted. Their entries are due at once.
     gone: Mutex<BTreeSet<String>>,
     /// Set when a write failed: memory and store may differ.
@@ -119,6 +121,13 @@ impl Queue {
         let version = Arc::new(tokio::sync::watch::Sender::new(0));
         let confirmed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (announce, confirm) = (version.clone(), confirmed.clone());
+        let stored = stored.into_iter().map(|event| Entry {
+            event,
+            added_in: 0,
+            leaving: None,
+        });
+        let entries = Arc::new(Mutex::new(stored.collect::<Vec<_>>()));
+        let kept = entries.clone();
         // The only place the store is written. A write is never abandoned half-way:
         // dropping the future of whoever asked for it does not reach this task, and
         // the next write is not started before this one has finished.
@@ -132,8 +141,14 @@ impl Queue {
                     announce.send_modify(|v| *v += 1);
                 } else if !write_failed.load(Ordering::SeqCst) {
                     // What this write holds is stored from now on; a delivery waiting
-                    // for it is woken.
+                    // for it is woken. Exactly what it and every earlier one left out is
+                    // forgotten, whether or not whoever asked still waits. An entry that a
+                    // later removal marked meanwhile is still in the store, in this very
+                    // write, and stays in memory until its own write is confirmed.
                     confirm.store(number, Ordering::SeqCst);
+                    kept.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|e| e.leaving.is_none_or(|left_out_by| left_out_by > number));
                     announce.send_modify(|v| *v += 1);
                 }
                 drop(held_open);
@@ -142,16 +157,7 @@ impl Queue {
         });
         Self(Arc::new(Inner {
             writer,
-            entries: Mutex::new(
-                stored
-                    .into_iter()
-                    .map(|event| Entry {
-                        event,
-                        added_in: 0,
-                        leaving: None,
-                    })
-                    .collect(),
-            ),
+            entries,
             gone: Mutex::default(),
             failed,
             version,
@@ -253,8 +259,9 @@ impl Queue {
     }
 
     /// The earliest time at which an entry is due for deletion: its own deadline, or at
-    /// once if its pairing is gone or its removal is under way. `None` if nothing is
-    /// queued, or after a failed write.
+    /// once if its pairing is gone. An entry whose removal is with the writing task is not
+    /// due: that task finishes it by itself (after a failed write the queue has stopped).
+    /// `None` if there is no other entry, or after a failed write.
     pub fn next_deadline(&self) -> Option<OffsetDateTime> {
         if self.failed() {
             return None;
@@ -262,8 +269,9 @@ impl Queue {
         let gone = self.gone();
         self.entries()
             .iter()
+            .filter(|e| e.leaving.is_none())
             .map(|e| {
-                if e.leaving.is_some() || gone.contains(&e.event.pairing_id) {
+                if gone.contains(&e.event.pairing_id) {
                     OffsetDateTime::UNIX_EPOCH
                 } else {
                     e.event.keep_until
@@ -332,37 +340,59 @@ impl Queue {
         .await
     }
 
+    /// [`Queue::prune`] without waiting for the store: from the return on nothing that is due
+    /// is delivered, and the writing task deletes it. Until the store has confirmed that, it
+    /// stays in memory as leaving. If the write fails the queue stops; if the program ends
+    /// first, the next start deletes what is due before it asks the relay anything.
+    pub fn begin_prune(&self, now: OffsetDateTime) {
+        let gone = self.gone();
+        // An error means that the queue has stopped already.
+        let _ = self.begin_removal(|e| now >= e.keep_until || gone.contains(&e.pairing_id));
+    }
+
     async fn remove_where(&self, goes: impl Fn(&Outgoing) -> bool) -> Result<(), String> {
+        let Some(until) = self.begin_removal(goes)? else {
+            return Ok(());
+        };
+        // If this wait is dropped, the write still happens, and the writing task forgets
+        // the entries once the store has confirmed it.
+        let mut version = self.0.version.subscribe();
+        let ended = |_: &u64| self.failed() || self.0.confirmed.load(Ordering::SeqCst) >= until;
+        let _ = version.wait_for(ended).await;
+        match self.0.confirmed.load(Ordering::SeqCst) >= until {
+            true => Ok(()),
+            false => Err("the store was not written".into()),
+        }
+    }
+
+    /// Marks what goes and sends the write without it to the writing task. Returns the number
+    /// of the write that has to be confirmed before nothing marked is stored any more, also
+    /// what an earlier call marked. Nothing is written for what is on its way already.
+    fn begin_removal(&self, goes: impl Fn(&Outgoing) -> bool) -> Result<Option<u64>, String> {
         if self.failed() {
             return Err("the queue of undelivered events is not usable".into());
         }
         // Marked and sent to the store in one step. From here the entries are not
         // delivered any more, and no later write of the queue contains them.
-        let (number, written) = {
+        let (until, new) = {
             let mut entries = self.entries();
             let number = self.0.writes.load(Ordering::SeqCst) + 1;
+            let mut new = false;
             for entry in entries.iter_mut() {
                 if entry.leaving.is_none() && goes(&entry.event) {
                     entry.leaving = Some(number);
+                    new = true;
                 }
             }
-            if !entries.iter().any(|e| e.leaving.is_some()) {
-                return Ok(());
+            if new {
+                let _ = self.submit(&entries);
             }
-            self.submit(&entries)
+            (entries.iter().filter_map(|e| e.leaving).max(), new)
         };
-        self.changed();
-        // If this wait is dropped, the write still happens; the entries stay in memory,
-        // marked, and are due at once, so the removal is finished by the next prune.
-        Self::confirmed(written).await?;
-        // This write is in the store, and so is every earlier one (they are written in
-        // order). Exactly the entries those writes left out are forgotten. An entry
-        // that a later removal marked meanwhile is still in the store, in this very
-        // write, and stays in memory until its own write is confirmed.
-        self.entries()
-            .retain(|e| e.leaving.is_none_or(|left_out_by| left_out_by > number));
-        self.changed();
-        Ok(())
+        if new {
+            self.changed();
+        }
+        Ok(until)
     }
 
     /// Sends what the store should hold now to the writing task: every entry that is
@@ -543,10 +573,15 @@ mod tests {
                 "{removal}: no write started"
             );
             assert_eq!(disk.ids().len(), 3, "positive control: not written yet");
-            // Memory has not forgotten what the store still holds, the entries are not
-            // offered for delivery, and they are due at once.
+            // Memory has not forgotten what the store still holds, and the entries are not
+            // offered for delivery. They are no deadline either: their removal is under way.
+            // Another entry that is due (here: its pairing is gone) still is one.
             assert_eq!(in_memory(&queue).len(), 3);
-            assert_eq!(queue.next_deadline(), Some(OffsetDateTime::UNIX_EPOCH));
+            let due = match removal {
+                "prune" => at(900),
+                _ => OffsetDateTime::UNIX_EPOCH,
+            };
+            assert_eq!(queue.next_deadline(), Some(due), "{removal}");
             assert_ne!(
                 queue.first(at(50)).map(|e| e.txn_id),
                 Some("overdue".into())
@@ -573,7 +608,8 @@ mod tests {
             );
             assert!(disk.ids().contains(&"new".to_owned()));
 
-            // The removal is finished by the next prune; store and memory agree.
+            // The abandoned removal is finished in memory too, and nobody asked again.
+            assert!(!in_memory(&queue).contains(&"overdue".to_owned()));
             disk.let_through(8);
             queue.prune(at(100)).await.unwrap();
             assert_eq!(in_memory(&queue), ["stays", "new"]);
@@ -677,6 +713,60 @@ mod tests {
                 assert_eq!(disk.ids(), ["stays"]);
                 assert_eq!(in_memory(&queue), ["stays"]);
             }
+        }
+    }
+
+    /// A deletion that nobody waits for: begun at once behind a write that hangs, marked, not
+    /// delivered and no deadline any more, but in memory until the store confirms it. It is
+    /// written once however often it is begun. Whoever does wait, waits for that write. If it
+    /// fails, the entry stays in memory, is not delivered, and the queue stops.
+    #[tokio::test]
+    async fn a_deletion_that_is_begun_waits_for_nobody_and_forgets_nothing_early() {
+        for fails in [false, true] {
+            let (queue, disk) = stocked();
+            if fails {
+                *disk.fails.lock().unwrap() = Some(2);
+            }
+            let pushing = queue.clone();
+            let pushing =
+                tokio::spawn(async move { pushing.push(entry("new", "pairing-0001", 900)).await });
+            settle().await;
+            queue.begin_prune(at(100));
+            queue.begin_prune(at(100));
+            assert_eq!(in_memory(&queue).len(), 4, "forgotten too early");
+            assert_eq!(disk.ids(), ["overdue", "revoked", "stays"]);
+            assert_eq!(queue.next_deadline(), Some(at(900)));
+            assert_eq!(queue.first(at(50)).unwrap().txn_id, "stays");
+            assert!(!queue.holds("overdue") && !queue.holds("revoked"));
+
+            let mut waiting = std::pin::pin!(queue.prune(at(100)));
+            for _ in 0..2 {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), waiting.as_mut())
+                        .await
+                        .is_err(),
+                    "told of a deletion that is not on the disk"
+                );
+                // The write of the new entry, which still holds all of them.
+                if *disk.started.lock().unwrap() == 1 {
+                    disk.let_through(1);
+                    settle().await;
+                    assert_eq!(disk.ids().len(), 4);
+                    assert_eq!(in_memory(&queue).len(), 4);
+                }
+            }
+            pushing.await.unwrap().unwrap();
+            disk.let_through(1);
+            assert_eq!(waiting.await.is_err(), fails);
+            assert_eq!(*disk.started.lock().unwrap(), 2, "written more than once");
+            let left: &[&str] = match fails {
+                false => &["stays", "new"],
+                true => &["overdue", "revoked", "stays", "new"],
+            };
+            assert_eq!(in_memory(&queue), left);
+            assert_eq!(disk.ids(), left);
+            assert_eq!(queue.failed(), fails);
+            assert!(!queue.holds("overdue"));
         }
     }
 
@@ -848,5 +938,119 @@ mod tests {
             .await
             .expect("the failure was not announced");
         assert_eq!(queue.settlement("f"), crate::owner::Settlement::Failed);
+    }
+
+    struct Nothing;
+    impl crate::inbox::FactScopes for Nothing {
+        fn scope(&self, _: &str) -> Option<crate::inbox::FactScope> {
+            None
+        }
+    }
+
+    /// Encrypts a refusal and stores it, as the agent does.
+    struct Wire {
+        queue: Queue,
+        encrypted: Vec<String>,
+    }
+    impl crate::release::Outbox for Wire {
+        fn pairing_active(&self, _: &str) -> bool {
+            true
+        }
+        async fn commit_reply(
+            &mut self,
+            _: crate::release::Approved<'_>,
+        ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
+            unreachable!("nothing is held")
+        }
+        async fn commit_refusal(
+            &mut self,
+            refusal: crate::release::Refusal<'_>,
+        ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
+            use crate::release::Handoff;
+            let pairing = refusal.pairing_id().to_owned();
+            let request = refusal.take().to_owned();
+            self.encrypted.push(request.clone());
+            Ok(
+                match self.queue.push(entry(&request, &pairing, 900)).await {
+                    Ok(()) => Handoff::Committed,
+                    Err(why) => Handoff::Uncertain(why),
+                },
+            )
+        }
+    }
+
+    /// The hand-over of a refusal is dropped after its ciphertext went to the store's writing
+    /// task. The owner is told that it may not have gone out. That very ciphertext is still
+    /// stored, and is in the queue for the relay once, after a restart too; taken off once, as
+    /// after a delivery, it does not come back. (No relay is part of this test.) The refusal is
+    /// not offered again, so nothing is encrypted a second time. If the write fails, nothing is
+    /// there to send, and nothing is made again either.
+    #[tokio::test]
+    async fn a_refusal_whose_caller_went_away_is_uncertain_and_its_stored_copy_goes_once() {
+        for write in ["works", "works, restart", "fails"] {
+            let disk = Disk::holding(&[]);
+            let queue = Queue::new(disk.clone(), Vec::new(), ());
+            let mut wire = Wire {
+                queue: queue.clone(),
+                encrypted: Vec::new(),
+            };
+            let rules = crate::inbox::RuleTable::default();
+            let world = crate::release::World {
+                time: at(100),
+                rules: &rules,
+                facts: &Nothing,
+            };
+            let mut desk = crate::release::Desk::default();
+            assert!(desk.refuse("pairing-0001", "r1", at(900)));
+            {
+                // Dropped as soon as the store's writing task has begun, however long that takes.
+                let begun = async {
+                    while *disk.started.lock().unwrap() == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = desk.reevaluate(&world, &mut wire) => panic!("ended without the store"),
+                    _ = begun => {}
+                }
+            }
+            assert_eq!(*disk.started.lock().unwrap(), 1, "the write had begun");
+            assert!(disk.ids().is_empty(), "positive control: not written yet");
+            assert!(queue.first(at(101)).is_none(), "sent before it was stored");
+            assert!(desk.take_refusals_uncertain(), "{write}: not told");
+            assert!(!desk.take_refusals_uncertain(), "{write}: told twice");
+
+            if write == "fails" {
+                *disk.fails.lock().unwrap() = Some(1);
+            }
+            disk.let_through(1);
+            while queue.settlement("r1") == crate::owner::Settlement::Pending {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let queue = match write {
+                "works, restart" => {
+                    let kept = disk.disk.lock().unwrap().clone();
+                    Queue::new(disk.clone(), kept, ())
+                }
+                _ => queue,
+            };
+            let mut taken_off = Vec::new();
+            disk.let_through(4);
+            while let Some(next) = queue.first(at(102)) {
+                assert!(taken_off.len() < 3, "it comes back");
+                queue.remove(&next.txn_id).await.unwrap();
+                taken_off.push(next.txn_id);
+            }
+            let once: &[&str] = if write == "fails" { &[] } else { &["r1"] };
+            assert_eq!(taken_off, once, "{write}");
+            assert!(disk.ids().is_empty(), "{write}: left in the store");
+
+            // Later passes hand over nothing more, and there is nothing more to tell.
+            desk.reevaluate(&world, &mut wire).await;
+            desk.reevaluate(&world, &mut wire).await;
+            assert_eq!(wire.encrypted, ["r1"], "{write}: encrypted again");
+            assert!(desk.owed().is_empty());
+            assert!(!desk.take_refusals_uncertain(), "{write}");
+        }
     }
 }

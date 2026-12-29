@@ -663,9 +663,14 @@ state, in this order, and yields exactly one result:
   that it could not be stored. In neither case is the reply encrypted or released a
   second time. If the ciphertext could not be stored, or the hand-over was abandoned
   after the library had taken the snapshot, the owner is told that the outcome is
-  uncertain, never that nothing was handed over. "Retains" is about what the agent
-  keeps and could use again: the item on the desk, its record, anything a retry would
-  read. It does not describe the library's own working memory during the encryption.
+  uncertain, never that nothing was handed over. For a uniform refusal or an
+  `unsupported` answer the owner is told so without which one it was. Uncertain also
+  covers ciphertext that was stored although the hand-over was abandoned: that same
+  ciphertext may still be sent to the relay, also more than once, subject to expiry and
+  revocation. That the relay accepts it does not mean that it was received. "Retains" is
+  about what the agent keeps and could use again: the item on the desk, its record,
+  anything a retry would read. It does not describe the library's own working memory
+  during the encryption.
   Before the library has taken the snapshot, there are two cases. A transient failure
   (the relay cannot be reached) or an abandoned attempt leaves the item and its
   approval record as they were, to be put through the gate again. If the attempt finds
@@ -679,14 +684,19 @@ state, in this order, and yields exactly one result:
   encrypted event for the paired device and what is needed to route it (pairing, room,
   transaction ID, deadline); it never holds plaintext, keys or fact text. An entry is
   deleted when the relay confirms delivery, when its deadline is reached, and when its
-  pairing is revoked or halted. The deadline of a reply or refusal is the `expiresAt`
+  pairing is revoked or halted (G12a says when a hand-over that is already taken may delay
+  that deletion). The deadline of a reply or refusal is the `expiresAt`
   of the request it answers. The deadline of the agent's own request is that request's
   `expiresAt`; a request is not encrypted at or after it. An event with no usable
   request deadline (`received`, `unsupported`) has a deadline 5 minutes after it was
   encrypted. An entry is deleted from the store before the agent forgets it, and
   writes of the queue reach the store in the order of the changes they record, also
   when the step that asked for one is abandoned; so an interrupted deletion is made
-  again and a deleted entry cannot reappear after a restart. Once an entry is due, or
+  again and a deleted entry cannot reappear after a restart. A running agent need not
+  wait for the store to confirm a deletion at a deadline before it goes on. Once a store
+  failure is known, the running agent starts no further deliveries or retries; one already
+  under way may still reach the relay, and at a restart what the store still holds counts
+  again, subject to its deadline and pairing. Once an entry is due, or
   its pairing is revoked or halted, the agent begins no delivery of it and retries
   none; the same holds after its deletion. This is a statement about what the agent
   does, not about the network: a delivery that was already under way may have reached
@@ -712,6 +722,16 @@ state, in this order, and yields exactly one result:
     revocation takes effect when it is found, before any further request to the
     relay: from that moment nothing held or stored for the pairing is sent, and both
     are destroyed without waiting for the step in which it was found to finish.
+    Expiry takes effect at the deadline. If the library has already taken a snapshot
+    (G10a), only the remaining local work of that one hand-over may delay cleanup. This
+    holds for the deadline of a held item, of undelivered ciphertext, of an open question
+    of the owner or of a requester, and for the end of a requester's grant and of a
+    share. Cleanup starts as soon as the hand-over finishes. The reference implementation
+    abandons unfinished work at the first opportunity at or after the earliest
+    outstanding deadline plus 10 seconds and reports uncertainty under G10a. This bounds
+    the allowed wait, not disk or scheduling time. Before another take, delivery or
+    retry, everything due is processed. This extends no permission, validity or send
+    time. A halt and a revocation still apply immediately when known.
     Receiving does not wait for a delivery or a hand-over to finish. This is the way an agent is meant to be run; deletion at the deadline
     depends on it.
   - G12b. **Not running.** In 0.1 held items and approval records exist only in the

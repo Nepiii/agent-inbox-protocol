@@ -373,6 +373,8 @@ pub struct Desk {
     in_hand: Option<OffsetDateTime>,
     /// Deadline of the refusal that is in the middle of a hand-over, if any.
     refusal_in_hand: Option<OffsetDateTime>,
+    /// A refusal was taken and what became of it is not known, since this was last asked.
+    refusals_uncertain: bool,
     /// The count behind [`MAX_OWED`], shared with a transport's staging.
     owed_count: std::sync::Arc<OwedCount>,
     /// Set from the moment a transport takes a reply's or an answer's bytes until
@@ -406,7 +408,7 @@ struct Owed {
 /// the second time: a point at which whoever drives a pass over the desk can look at
 /// other work, and drop the pass, between two items.
 #[derive(Default)]
-struct GiveWay(bool);
+pub(crate) struct GiveWay(bool);
 
 impl Future for GiveWay {
     type Output = ();
@@ -466,6 +468,7 @@ impl Default for Desk {
             deadline: tokio::sync::watch::Sender::new(None),
             in_hand: None,
             refusal_in_hand: None,
+            refusals_uncertain: false,
             owed_count: std::sync::Arc::default(),
             committing: std::sync::Arc::default(),
             refusals: Vec::new(),
@@ -516,12 +519,19 @@ struct RefusalInHand<'d> {
     desk: &'d mut Desk,
     owed: Option<Owed>,
     taken: AtomicBool,
+    /// What became of it is known. Otherwise, if it was taken, the attempt was dropped after
+    /// the hand-over, and its outcome is uncertain.
+    known: bool,
 }
 
 impl Drop for RefusalInHand<'_> {
     fn drop(&mut self) {
         self.desk.committing.store(false, Ordering::SeqCst);
         self.desk.refusal_in_hand = None;
+        if self.taken.load(Ordering::SeqCst) && !self.known {
+            self.desk.refusals_uncertain = true;
+            self.desk.outcomes.send_modify(|n| *n += 1);
+        }
         if !self.taken.load(Ordering::SeqCst) {
             if let Some(owed) = self.owed.take() {
                 // To the back: the next attempt starts with another one.
@@ -834,6 +844,12 @@ impl Desk {
         self.outcomes.subscribe()
     }
 
+    /// Whether the outcome of a refusal became uncertain since this was last asked: it was
+    /// taken, and is not offered again. Not which, nor how many.
+    pub fn take_refusals_uncertain(&mut self) -> bool {
+        std::mem::take(&mut self.refusals_uncertain)
+    }
+
     /// The outcome recorded for this reply and not yet taken, if any.
     pub fn finished(&self, key: &ItemKey) -> Option<Released> {
         self.finished
@@ -869,10 +885,11 @@ impl Desk {
             self.refusal_in_hand = Some(owed.not_after);
             self.announce();
             let committing = self.committing.clone();
-            let in_hand = RefusalInHand {
+            let mut in_hand = RefusalInHand {
                 desk: self,
                 owed: Some(owed),
                 taken: AtomicBool::new(false),
+                known: false,
             };
             let committed = {
                 let Some(owed) = in_hand.owed.as_ref() else {
@@ -894,6 +911,7 @@ impl Desk {
                 continue;
             }
             // Handed over, or never to be: expired or the pairing is gone.
+            in_hand.known = !taken || committed == Ok(Handoff::Committed);
             in_hand.taken.store(true, Ordering::SeqCst);
             drop(in_hand);
             GiveWay::default().await;
