@@ -4271,6 +4271,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 let done = self.mine(act, now).await.map_err(|e| e.to_string())?;
                 return Ok(Done::Mine(Box::new(done)));
             }
+            Act::Still(came) => {
+                let still = self.still_there(&came).await;
+                return still.map(Done::Still).map_err(|e| e.to_string());
+            }
             Act::Stop { project, whom } => {
                 let means = self.stop_means(&project, whom.as_deref()).await;
                 if let Some(done) = means.map_err(|e| e.to_string())? {

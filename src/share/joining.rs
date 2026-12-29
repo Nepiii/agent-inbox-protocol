@@ -1,14 +1,14 @@
 //! What the window says to the person who used a link (design-ux's screens A4 and A5).
 
 use super::attempt::{Over, Row};
-use super::digits::fit;
+use super::digits::fit_news;
 use super::using::capital;
 use crate::cli::inert_text;
 
 /// The owner's inbox accepted the request.
 pub fn accepted(project: &str, from: &str) -> String {
     let (project, from) = (inert_text(project), inert_text(from));
-    fit(&format!(
+    fit_news(&format!(
         "{project}: {from}'s inbox has accepted. Connecting…"
     ))
 }
@@ -27,7 +27,7 @@ pub fn joined(project: &str, name: &str, known: bool, asks: bool) -> String {
     } else {
         "To ask it something:".to_owned()
     };
-    fit(&format!(
+    fit_news(&format!(
         "You are connected to {project}: linked, not verified.{beside}\nYour inbox can't see \
          whether {name} still takes questions.\n{next}\n  ask \
          {project}"
@@ -50,7 +50,7 @@ pub fn not_connected(row: &Row) -> String {
     let why = match row.why {
         // A refusal comes only after digits matched for another request: this is a warning.
         Over::Refused => {
-            return fit(&format!(
+            return fit_news(&format!(
                 "Another request through the link to {project} was accepted first. You are not connected \
                  to it.{ended}\nIf that wasn't you, call {from} on a number you already had: \
                  someone else may be connected in your place. {} can end it with  stop.\nYour \
@@ -64,13 +64,13 @@ pub fn not_connected(row: &Row) -> String {
              you as connected; {from} can end that with  stop."
         ),
         Over::Room => {
-            return fit(&format!(
+            return fit_news(&format!(
                 "{project} is not connected: its room is not an encrypted one that {from} made for \
                  just the two of you.{ended}\nCall {from} on a number you already had."
             ))
         }
         Over::Left => {
-            return fit(&format!(
+            return fit_news(&format!(
                 "You are not connected to {project}. The relay shows that {from}'s account is no \
                  longer part of this connection.{ended}\nThis ends only this one connection.\n\
                  To connect, you need a new link from {from}. If you don't know why, ask \
@@ -79,14 +79,14 @@ pub fn not_connected(row: &Row) -> String {
         }
         Over::Stopped => format!("You gave up the link to {project}."),
         Over::Changed => {
-            return fit(&format!(
+            return fit_news(&format!(
                 "{project} has ended here: {from}'s account doesn't have the device and key of \
                  the link.\nCall {from} on a number you already had, even if {from} wrote to you \
                  about it.{ended}"
             ))
         }
     };
-    fit(&format!(
+    fit_news(&format!(
         "{why} You are not connected to it.{ended} Your account and your other projects are \
          unchanged.\nAsk {from} for a new link."
     ))
@@ -127,6 +127,7 @@ mod tests {
         for text in all {
             assert!(!text.contains('\u{202e}'), "{text}");
             assert!(!text.contains("\nyou are connected"), "{text}");
+            let text = format!("* {text}");
             assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
         }
     }

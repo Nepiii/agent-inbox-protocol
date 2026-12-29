@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use super::acts::Row;
 use super::attempt::{Line, Unfit};
 use super::connect::{text_fits, Question, MAX_TEXT};
-use super::digits::fit;
+use super::digits::{fit, fit_news};
 use super::link::{name_fits, Link, PREFIX};
 use super::record::same_project;
 use super::talk::is_word;
@@ -560,7 +560,7 @@ pub fn waiting(project: &str, from: &str, digits: &str, ends: Option<&str>) -> S
     if let Some(ends) = ends {
         text.push_str(&format!("\nYour question ends {ends}."));
     }
-    fit(&text)
+    fit_news(&text)
 }
 
 /// `setup`'s first question.

@@ -780,6 +780,20 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Whether this is a terminal, and this program is the one in front in it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_live_terminal(fd: Option<std::os::fd::RawFd>) -> bool {
+    // SAFETY: these only ask about a descriptor and this process.
+    fd.is_some_and(|fd| unsafe { libc::isatty(fd) == 1 && libc::tcgetpgrp(fd) == libc::getpgrp() })
+}
+
+/// Whether this window came over ssh, or is in tmux or screen.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn may_be_shared() -> bool {
+    let signs = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY"];
+    signs.iter().any(|name| std::env::var_os(name).is_some())
+}
+
 /// Discards what was typed on the terminal `fd` and not read yet, an unfinished line
 /// included; `false` if that failed.
 fn discarded_waiting_input(fd: std::os::fd::RawFd) -> bool {
@@ -5070,6 +5084,8 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let joins = false;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let just_asked = joins;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(joining) = joining {
         let text = agent.join_first(&joining, &share_relay.0).await?;
         if !text.is_empty() {
@@ -5083,10 +5099,13 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Ok(shares) = agent.shares().await {
+    let mut shares = joins || agent.connected_by_a_link().await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Ok(all) = agent.shares().await {
         use crate::share::acts::{LinkState, Row};
-        let rows = shares.all().iter().filter(|s| s.ended().is_none());
+        let rows = all.all().iter().filter(|s| s.ended().is_none());
         for row in rows.map(Row::of) {
+            shares = true;
             if row.link == LinkState::Connecting {
                 joins = true;
                 let _ = writeln!(output, "{}", crate::share::words::still_connecting(&row));
@@ -5204,6 +5223,10 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         terminal = terminal.with_sharing(dir.clone(), share_relay.0, &share_relay.1);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        terminal = terminal.with_bell(just_asked, shares);
     }
     if joins {
         terminal = terminal.with_a_request_open();
@@ -5387,6 +5410,21 @@ pub struct Terminal<R, W> {
     /// The questions of shares the owner was told of, in the order of their numbers.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     numbered: Vec<crate::share::opened::Key>,
+    /// When this window rings: see [`crate::share::bell`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    bell: crate::share::bell::Bell,
+    /// The whole offer was on this window's screen: only then can the bell be turned on.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    bell_offered: bool,
+    /// Whether others may have this window open, too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    bell_shared: fn() -> bool,
+    /// Whether what it would ring is the live terminal of this inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    bell_rings: fn(Option<std::os::fd::RawFd>) -> bool,
+    /// Said before [`Terminal::opening_notice`]: the offer, or (false) only that it is off.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    bell_at_opening: Option<bool>,
     /// What a `stop` was typed instead of, until the stop was answered, and then until it is
     /// known whether it still waits.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5745,6 +5783,20 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         args: &["<contact>", "<name>"],
         machine: false,
         about: "change your name for a contact (yours only, never sent)",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "bell on",
+        args: &[],
+        machine: false,
+        about: "ring in this window when something waits",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
+        name: "bell off",
+        args: &[],
+        machine: false,
+        about: "ring no more in this window",
     },
     RunCommand {
         name: "quit",
@@ -6265,6 +6317,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             numbered: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            bell: crate::share::bell::Bell::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            bell_offered: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            bell_shared: may_be_shared,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            bell_rings: is_live_terminal,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            bell_at_opening: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             instead: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             put_back: None,
@@ -6670,6 +6732,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             ["share" | "connect" | "links" | "stop" | "new" | "digits" | "add" | "my"
             | "questions" | "open" | "take", ..] => self.share_command(line.trim(), &words),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ["bell", on @ ..] => {
+                use crate::share::bell;
+                match on {
+                    ["on"] => self.bell_command(true),
+                    ["off"] => self.bell_command(false),
+                    _ if self.bell.is_on() => self.say(bell::IS_ON),
+                    _ => self.say(bell::IS_OFF),
+                }
+                None
+            }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
             ["peers"] | ["contacts"] => Some(Command::Peers),
@@ -7208,6 +7281,79 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.share_name = name.unwrap_or_default().to_owned();
         self.share_from = Some((inbox, relay));
         self
+    }
+
+    /// What the opening says of the bell. `asked`: a link was just used, and its digits are on
+    /// the screen, so the waiting begins now. `shares`: this inbox shares something or is
+    /// connected to something.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_bell(mut self, asked: bool, shares: bool) -> Self {
+        if (asked || shares) && (self.bell_rings)(self.paste_terminal) {
+            self.bell_at_opening = Some(asked);
+        }
+        self
+    }
+
+    /// The offer, or only that it is off, before the first prompt.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn bell_opening(&mut self) {
+        match self.bell_at_opening.take() {
+            Some(true) => self.offer_bell(),
+            Some(false) => self.say(format!("\n{}", crate::share::bell::IS_OFF)),
+            None => {}
+        }
+    }
+
+    /// How the bell is offered and what others may notice of it, once in a window: where the
+    /// waiting begins, or at the first `bell on`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn offer_bell(&mut self) {
+        use crate::share::bell;
+        let not_now = self.bell_offered || self.bell.is_on();
+        if not_now || !(self.bell_rings)(self.paste_terminal) {
+            return;
+        }
+        let more = if (self.bell_shared)() {
+            bell::SHARED
+        } else {
+            ""
+        };
+        // An offer that broke off, or may not have left, was not shown: the next `bell on`
+        // says all of it again.
+        if self.said(format!("\n{}\n{more}", bell::OFFER).trim_end()) {
+            self.bell_offered = true;
+            self.bell_at_opening = None;
+        }
+    }
+
+    /// `bell on`, `bell off`. Before the offer was on this window's screen, `bell on` shows it
+    /// and rings nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn bell_command(&mut self, on: bool) {
+        use crate::share::bell;
+        if !on {
+            self.bell.turn_off();
+            return self.say(bell::OFF);
+        }
+        if !(self.bell_rings)(self.paste_terminal) {
+            return self.say(bell::NOWHERE);
+        }
+        if !self.bell_offered {
+            // The offer begins with an empty line of its own.
+            self.say(format!("\n{}", bell::FIRST));
+            return self.offer_bell();
+        }
+        self.bell.turn_on();
+        self.ring();
+        self.say(bell::ON);
+    }
+
+    /// The one byte, to this inbox's own terminal and nowhere else.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ring(&mut self) {
+        if !self.writing_to_machine && (self.bell_rings)(self.paste_terminal) {
+            let _ = self.out.write_all(b"\x07").and_then(|()| self.out.flush());
+        }
     }
 
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
@@ -7845,6 +7991,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             // Nothing to say, and whatever is being asked goes on.
             return;
         }
+        if let Done::Still(still) = done {
+            // What came is still there, and nothing was typed since: the one ring for it.
+            if still && self.bell.ring(tokio::time::Instant::now()) {
+                self.ring();
+            }
+            return;
+        }
         if let Some(back) = self.put_back.take() {
             return self.say_put_back(back, &done);
         }
@@ -7961,6 +8114,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let text = crate::share::message::message(link, ends, message.example.as_ref());
                 let text = crate::share::words::to_send(&message.row, &text);
                 self.say(message.before + text.as_str());
+                self.offer_bell();
             }
             (_, Done::Look(asked, look)) => self.digits_screen(asked, look, false),
             (_, Done::Mine(done)) => self.link_used(*done),
@@ -8290,6 +8444,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Done::Used(line) => {
                 let text = using::to_send(&line).unwrap_or_else(|| using::unsent(&line));
                 self.say(text);
+                self.offer_bell();
             }
             // Its news says why, once.
             Done::Over => {}
@@ -8705,6 +8860,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         };
         self.pairing = None;
         self.pairing_cancel = None;
+        self.bell.typed();
         // The terminal goes back to typing before anything is said.
         let read = read.map(|(terminal, read)| {
             drop(terminal);
@@ -9701,6 +9857,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Tick,
             /// A question or an approved reply is not confirmed as sent for a while.
             Unconfirmed,
+            /// Something came a minute ago, and nothing was typed since.
+            Bell,
         }
         loop {
             if self.input_unusable {
@@ -9762,12 +9920,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 if self.pairing.is_none() {
                     self.pairing_cancel = None;
                 }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                self.bell.typed();
                 continue;
             }
             // The prompt, once for each wait for a command (not inside a question), after the
             // last command's own result line when that line is on its way.
             let holding = self.holding_prompt();
             if self.waiting.is_none() && !holding {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                self.bell_opening();
                 if let Some(line) = self.opening_notice.take() {
                     self.say(format!("\n{line}"));
                 }
@@ -9792,6 +9954,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 None
             };
             let unconfirmed = self.unconfirmed_due();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let rings = self.bell.due();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let rings: Option<tokio::time::Instant> = None;
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
                 tokio::select! {
@@ -9815,6 +9981,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                             None => std::future::pending::<()>().await,
                         }
                     } => Got::Unconfirmed,
+                    _ = async {
+                        match rings {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Got::Bell,
                     line = async {
                         match machine.as_mut() {
                             Some(machine) => machine.next_line().await.ok().flatten(),
@@ -9832,6 +10004,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     self.tell_unconfirmed();
                     continue;
                 }
+                Got::Bell => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        // Looked at once more by whoever holds the records.
+                        let still = crate::share::acts::Act::Still(self.bell.over());
+                        self.reply_to_machine = false;
+                        return Some(Command::Share(Box::new(still)));
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    continue;
+                }
                 Got::Stop => {
                     self.stop = None;
                     return Some(Command::Stop);
@@ -9839,6 +10022,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 // The owner's input ended: so does the loop, as before.
                 Got::Owner(None) => return None,
                 Got::Owner(Some((line, ended))) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    self.bell.typed();
                     self.prompted.set(false);
                     self.line_ended = ended;
                     if let Some(command) = self.read(&line) {
@@ -10147,6 +10332,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self, news: crate::share::acts::LinkNews) {
+        if let Some(came) = crate::share::bell::arrival(&news) {
+            self.bell.arrived(came, tokio::time::Instant::now());
+        }
         use crate::share::{
             acts::{Act, LinkNews},
             digits, joining, opened,
@@ -11318,6 +11506,10 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "cli_link_tests.rs"]
 mod link_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "cli_bell_tests.rs"]
+mod bell_tests;
 
 #[cfg(test)]
 mod tests {

@@ -12,6 +12,7 @@ use super::*;
 use crate::pairing::Linked;
 use crate::share::acts::{LinkNews, Row};
 use crate::share::attempt::Over;
+use crate::share::bell::Arrival;
 use crate::share::connect::{Device, Envelope, Kind, Question, QUESTION};
 use crate::share::record::{Contact, End, How, Late, Leave, Lost, Share, Shares};
 use crate::share::setup::Step;
@@ -302,6 +303,44 @@ impl<T: Transport> Agent<T> {
             }
         }
         self.pairings_from_shares().await
+    }
+
+    /// Whether any of what came for the bell is still there: digits to type, a connection, a
+    /// question that waits, an answer's connection. The records say it, not the relay.
+    pub(super) async fn still_there(&self, came: &[Arrival]) -> Result<bool, AgentError> {
+        let shares = self.shares().await?;
+        let lines = self.lines().await?;
+        let attempts = self.attempts().await?;
+        // After the reading: what ended meanwhile is over.
+        let now = OffsetDateTime::now_utc();
+        let live = |s: &&Share| s.ended().is_none() && s.until() > now;
+        Ok(came.iter().any(|came| match came {
+            Arrival::Used { revision } => {
+                let mut live = shares.all().iter().filter(live);
+                live.any(|s| s.revision() == revision && s.waits_for_digits(now))
+            }
+            Arrival::Connected { project, whom } => {
+                let mut live = shares.all().iter().filter(live);
+                live.any(|s| {
+                    s.project() == project
+                        && s.whom() == whom
+                        && s.setup().is_some_and(|setup| setup.ready())
+                })
+            }
+            Arrival::Joined { project, name } => {
+                let mut on = lines.iter().filter(|l| l.connected);
+                on.any(|l| l.project == *project && l.name == *name)
+            }
+            Arrival::Asked(key) => {
+                let mut live = shares.all().iter().filter(live);
+                live.any(|s| {
+                    let mut waiting = s.waiting().questions();
+                    s.id() == key.share
+                        && waiting.any(|q| q.id() == key.question && q.until() > now)
+                })
+            }
+            Arrival::Answered { id } => attempts.get(id).is_some(),
+        }))
     }
 
     /// Leaves the rooms of shares that ended before their two people were connected: exactly those
