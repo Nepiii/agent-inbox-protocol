@@ -86,6 +86,11 @@ pub trait Channel: Outbox {
     fn suspended(&mut self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// How many messages were given up because their key did not come, since the owner was last
+    /// told. Not each time at once: nobody can make the inbox write line after line.
+    fn given_up(&mut self) -> usize {
+        0
+    }
     /// The pairings of this channel and the state of each, for a listing.
     fn peers(&self) -> Vec<Peer>;
     /// Makes an invite with this session's login (Decision 015, 1). Not every channel can.
@@ -851,6 +856,8 @@ pub trait Console {
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
+    /// So many messages were given up: their key did not come in time.
+    fn given_up(&mut self, _how_many: usize) {}
     /// Something happened to a link the owner made (Decision 017).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self, _news: crate::share::acts::LinkNews) {}
@@ -1581,6 +1588,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // Suspended pairings: at the first turn every one, then each new one, once.
             for (pairing_id, reason) in self.channel.suspended() {
                 console.suspended(&pairing_id, &reason);
+            }
+            match self.channel.given_up() {
+                0 => {}
+                some => console.given_up(some),
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.channel.end_due((self.clock)()).await;

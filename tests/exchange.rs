@@ -621,9 +621,18 @@ async fn replayed_event_is_dropped() {
     );
 }
 
+/// How many messages without their key a pairing keeps, as its state file says.
+fn kept_unread(party: &Party, pairing: &str) -> usize {
+    let state = std::fs::read(party.dir.join("state.json")).unwrap();
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    let unread = &state["pairings"][pairing]["unread"];
+    unread.as_array().map_or(0, Vec::len)
+}
+
 /// B4: an event counts only in the room of its own pairing. The relay moves a genuine
 /// event from Carol's pairing room into Alice's, first as it is, then relabelled as
-/// sent by Alice. Both are discarded.
+/// sent by Alice. The first is discarded. For the second no key is known in that room, so it is
+/// kept unread like any message before its key (B6); Carol's key never opens it there.
 #[tokio::test(flavor = "multi_thread")]
 async fn event_moved_between_rooms_is_dropped() {
     let mut alice = party("moved", "alice").await;
@@ -644,10 +653,7 @@ async fn event_moved_between_rooms_is_dropped() {
         .unwrap();
 
     let alice_user = alice.account.user_id.clone();
-    for (relabel, expected) in [
-        (false, DropReason::UnpairedSender),
-        (true, DropReason::Undecryptable),
-    ] {
+    for (relabel, expected) in [(false, Some(DropReason::UnpairedSender)), (true, None)] {
         let mut moved = genuine.clone();
         moved["event_id"] = json!(format!("$moved-{relabel}"));
         if relabel {
@@ -661,9 +667,17 @@ async fn event_moved_between_rooms_is_dropped() {
         });
         let got = bob.agent.sync_once(0).await.unwrap();
         assert!(got.is_empty(), "a moved event was accepted: {got:?}");
-        assert_eq!(bob.agent.dropped().last(), Some(&expected));
+        let dropped = bob.agent.dropped().len();
+        assert_eq!(dropped, 1, "the relabelled one is not judged yet");
+        if let Some(expected) = expected {
+            assert_eq!(bob.agent.dropped(), [expected]);
+        }
         bob.tap.clear_rewrite();
     }
+    let kept = [&pb_alice, &pb_carol].map(|id| kept_unread(&bob, id));
+    assert_eq!(kept, [1, 0]);
+    let got = deliver(&mut carol, &pc, &mut bob, &Envelope::request(request())).await;
+    assert!(got.iter().all(|g| g.pairing_id == pb_carol));
     assert_eq!(
         bob.agent.pairing_state(&pb_alice),
         Some(&PairingState::Active)
@@ -1652,7 +1666,8 @@ async fn old_room_is_refused_when_pairing_again() {
         1
     );
 
-    // The relay replays the old room's message into the new room: not accepted.
+    // The relay replays the old room's message into the new room: not accepted. The agent has
+    // no key for it there, so it waits unread (B6), and is no more read with the next answer.
     let new_room = acceptance.room_id.clone();
     bob.tap.rewrite(move |path, response| {
         if path.contains("/sync") {
@@ -1660,8 +1675,11 @@ async fn old_room_is_refused_when_pairing_again() {
         }
     });
     let dropped_before = bob.agent.dropped().len();
-    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
-    assert_eq!(bob.agent.dropped().len(), dropped_before + 1);
+    for _ in 0..2 {
+        assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+        assert_eq!(kept_unread(&bob, &pb2), 1);
+    }
+    assert_eq!(bob.agent.dropped().len(), dropped_before);
     assert_eq!(bob.agent.pairing_state(&pb2), Some(&PairingState::Active));
 }
 
@@ -4360,7 +4378,7 @@ async fn at_the_stores_bound_retiring_old_pairings_recovers() {
         1
     );
 
-    // The first room's ciphertext, replayed into the new room: not admitted.
+    // The first room's ciphertext, replayed into the new room: not admitted, kept unread (B6).
     let new_room = acceptance.room_id.clone();
     bob.tap.rewrite(move |path, response| {
         if path.contains("/sync") {
@@ -4368,8 +4386,11 @@ async fn at_the_stores_bound_retiring_old_pairings_recovers() {
         }
     });
     let dropped_before = bob.agent.dropped_total();
-    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
-    assert_eq!(bob.agent.dropped_total(), dropped_before + 1);
+    for _ in 0..2 {
+        assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+        assert_eq!(kept_unread(&bob, &pb3), 1);
+    }
+    assert_eq!(bob.agent.dropped_total(), dropped_before);
     assert_eq!(bob.agent.pairing_state(&pb3), Some(&PairingState::Active));
 }
 

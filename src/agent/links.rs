@@ -1123,6 +1123,8 @@ impl<T: Transport> Agent<T> {
                 // Its room is read from its creation before it is used (T2).
                 covered: None,
                 departed: None,
+                unread: Vec::new(),
+                given_up: Vec::new(),
             },
         );
         self.soon.store(true, Ordering::Relaxed);

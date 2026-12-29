@@ -90,7 +90,9 @@ Matrix references are to
      storage, replacing the old value atomically) and only then hands the envelope on.
      Compare and advance are one step; two deliveries of one index cannot both pass.
   4. Admission is therefore at most once. If the agent stops between the durable advance
-     and the hand-over, that message is lost and is not admitted again.
+     and the hand-over, that message is lost and is not admitted again. This includes a
+     stop between two messages of one answer of the relay, and a message whose key came
+     late (B6).
   5. A mark is kept for as long as its session key remains usable by the agent. Marks
      are stored with the pairing they belong to; they are never cleared while the
      pairing exists, also after it is revoked. The owner MAY **retire** a revoked
@@ -297,7 +299,44 @@ comparisons with the pin and fails closed on anything missing, changed or mismat
 - B5. The cleartext `sender_key` and `device_id` of a Megolm event MUST NOT be used to
   identify the sender or to look up a session.
 - B6. An event that fails B1 to B5 is discarded before anything in sections 5 to 8 runs:
-  no rule lookup, no reply.
+  no rule lookup, no reply. There is one exception, for an event of which nothing can be
+  judged yet. The relay delivers a room key apart from the event it is for, and may give
+  the event first. If the pairing is active, the event claims the pinned account as its
+  sender, and the one thing that fails is that its room key is missing, the agent MAY
+  keep it, encrypted, and judge it again later:
+  - Until then it counts as not accepted: nothing is looked up, answered or decided
+    because of it, no key is asked for, and the order is not taken from anything it says
+    of itself. Every rule holds when it is judged again, as for an event that comes then.
+    Any other failure is final, at the first try and at each later one.
+  - It is written in the same write as the sync position that is past it, and leaves
+    in the write that has its replay mark. Kept are the ciphertext and the few clear
+    fields beside it that the library is given with it: the event's type, claimed sender,
+    ID and time, and the algorithm, session ID, `sender_key` and `device_id` of its
+    content. The clear fields are the relay's word. As on time (B5), `sender_key` and
+    `device_id` decide nothing about who sent it, which session it is in or its order.
+  - What is kept is tried again, in the order in which it came, at every answer of the
+    relay and before anything newer is read, so that no newer event of its session raises
+    the mark above it first (T4).
+  - It is not tried once it has been kept for one hour, also if its key is there by
+    then, and it goes with its pairing: at a revocation, a suspension or a changed
+    binding. A restart does not begin the hour again. The agent deletes what is over the
+    next time it starts, looks at an answer of the relay or takes a turn of its loop,
+    also while the relay cannot be reached; an agent that is not running deletes nothing.
+  - The hour ends the kept copy. It adds nothing to how long the message is valid: its
+    own `expiresAt` is judged when it is read. If the relay gives the event again while
+    its key is there, that is an event that comes then, judged as any other. If it gives
+    it again without a key, the hour does not begin again as long as the agent remembers
+    it: it remembers the last 16 of a pairing whose hour ended, not those that found no
+    room. So a relay that repeats events can have one kept again after 16 others.
+  - At most 16 events and 512 KiB are kept for one pairing, and 64 events and 2 MiB in
+    the store; one more is given up at once. The bytes are those of the kept event as
+    compact JSON; the record around each comes on top. These bounds and the hour are
+    provisional ceilings, not a promise that a message is kept that long. Measured once
+    on the project's Linux build machine, one answer of the relay takes the agent 22 ms
+    with none kept, and up to 0.26 s with 64 and 2 MiB kept, 100 more arriving in it.
+  - The owner is told that messages were given up, several as one, without whom they
+    claim to be from. What is still to be told is stored with what gave it up; a stop
+    in the moment between taking it up and showing it loses the notice.
 - B7. **Recipients.** Before sending, the agent re-checks B1 against the relay's current
   answer and halts on any difference (P5). It asks the library to share the room key
   with verified devices only, and then inspects what the library actually prepared:

@@ -1218,3 +1218,46 @@ pub fn leaving(of: &Party, from: usize) -> usize {
     let leaves = |c: &&Call| c.method != Method::Get && !own.iter().any(|o| c.path.contains(o));
     calls.iter().filter(leaves).count()
 }
+
+/// Keeps the messages that carry room keys away from this inbox, as a relay may that gives a
+/// room's message first.
+#[derive(Clone, Default)]
+#[allow(dead_code)]
+pub struct Keys(Arc<Mutex<(bool, Vec<Value>)>>);
+
+#[allow(dead_code)]
+impl Keys {
+    pub fn held_from(party: &Party) -> Self {
+        let keys = Self(Arc::new(Mutex::new((true, Vec::new()))));
+        let of = keys.clone();
+        party.tap.rewrite(move |path, answer| {
+            if path.contains("/sync") {
+                of.pass(answer);
+            }
+        });
+        keys
+    }
+    pub fn pass(&self, answer: &mut Value) {
+        let (holding, held) = &mut *self.0.lock().unwrap();
+        if let Some(events) = answer["to_device"]["events"].as_array() {
+            held.extend(events.iter().cloned());
+        }
+        let now = if *holding {
+            Vec::new()
+        } else {
+            std::mem::take(held)
+        };
+        answer["to_device"] = serde_json::json!({ "events": now });
+    }
+    /// The next answer has them.
+    pub fn let_go(&self) {
+        self.0.lock().unwrap().0 = false;
+    }
+    pub fn hold(&self) {
+        self.0.lock().unwrap().0 = true;
+    }
+    /// How many are held now.
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap().1.len()
+    }
+}
