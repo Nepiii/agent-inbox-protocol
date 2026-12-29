@@ -290,6 +290,15 @@ class Installs(unittest.TestCase):
         self.assert_clean(c)
 
 
+def unread(path):
+    """All that lstat says of it but when it was last read, which looking at it may change; and
+    where a link points."""
+    s = path.lstat()
+    kept = {n: getattr(s, n) for n in ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid",
+                                       "st_size", "st_mtime_ns", "st_ctime_ns")}
+    return kept, os.readlink(path) if path.is_symlink() else None
+
+
 class Refuses(unittest.TestCase):
     def refused(self, c, check, *args, ran=False, downloaded=True, **kw):
         r = c.run(*args, **kw)
@@ -362,12 +371,14 @@ class Refuses(unittest.TestCase):
                     c.dest.write_text("keep")
                 else:
                     os.mkfifo(c.dest)
-                before = (c.dest.lstat(), there.exists())
+                # Read long ago: if this file system keeps access times, looking at it moves that one.
+                os.utime(c.dest, (1, c.dest.lstat().st_mtime), follow_symlinks=False)
+                before = (unread(c.dest), there.exists())
                 r = c.run()
                 self.assertEqual(r.returncode, 1)
                 self.assertEqual(r.stderr, f"agent-inbox install: {c.dest} already exists. Nothing in it was changed. "
                                            "Nothing was installed. [destination-exists]\n")
-                self.assertEqual((c.dest.lstat(), there.exists()), before)
+                self.assertEqual((unread(c.dest), there.exists()), before)
                 self.assertFalse(c.log.exists(), "something was downloaded")
                 self.assertFalse(c.ran_program())
 
