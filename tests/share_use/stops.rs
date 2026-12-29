@@ -514,3 +514,158 @@ async fn at_the_end_nothing_is_asked_about_a_room_to_leave() {
     look(&mut sam).await;
     assert_eq!((leaves(&sam) - before, owed(&sam).await), (0, 0));
 }
+
+/// Two who are connected. Without a word of the relay the end stands at once, on Sam's side the
+/// connection is over before anything is asked, and the leaving goes on after a restart: once,
+/// from that room, with his other project for her left as it is. Then she is told.
+async fn connected_leaves_later(how: &str) {
+    let (mut sam, mut ana, first) = matched(&format!("stop-connected-{how}")).await;
+    let other = share(&sam, "design-notes", "ana-m").await;
+    let second = use_link(&mut ana, &other).await.unwrap();
+    look(&mut sam).await;
+    digits(&mut sam, "design-notes", &ana, &second).await;
+    for _ in 0..2 {
+        look(&mut ana).await;
+        look(&mut sam).await;
+    }
+    let old = room(&sam).await;
+    assert!(sam.agent.shares().await.unwrap().all()[0]
+        .setup()
+        .unwrap()
+        .ready());
+    match how {
+        "cut" => sam.tap.interrupt(Some(STOP)),
+        _ => sam.tap.refuse(Some((STOP, 403, "M_FORBIDDEN"))),
+    }
+    let Done::Stopped { row, .. } = stopped(&mut sam).await else {
+        panic!()
+    };
+    assert!(row.leaves, "{how}");
+    look(&mut sam).await;
+    assert_eq!((leaves(&sam), owed(&sam).await), (0, 1), "{how}");
+    look(&mut ana).await;
+    assert!(ends(&mut ana).is_empty(), "{how}");
+    sam.tap.interrupt(None);
+    sam.tap.refuse(None);
+
+    let mut sam = restart(sam).await;
+    assert_eq!(leaves(&sam), 0, "not before the first answer");
+    for _ in 0..3 {
+        look(&mut sam).await;
+    }
+    assert_eq!((leaves(&sam), owed(&sam).await), (1, 0), "{how}");
+    let now = rooms(&sam).await;
+    assert!(!now.contains(&old) && now.len() == 1, "{how}: {now:?}");
+    // With the very news of it, not with the next.
+    look(&mut ana).await;
+    let mut told = ends(&mut ana);
+    assert_eq!(told, [("payments-api".to_owned(), Over::Left)], "{how}");
+    for _ in 0..2 {
+        look(&mut ana).await;
+        told.extend(ends(&mut ana));
+    }
+    assert_eq!(told.len(), 1, "{how}");
+    let is = state(&ana, &first).await;
+    assert!(matches!(is, State::Over { .. }), "{how}: {is:?}");
+    let is = state(&ana, &second).await;
+    assert!(matches!(is, State::Connected { .. }), "{how}: {is:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_room_is_left_later_when_the_relay_is_away() {
+    connected_leaves_later("cut").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_room_is_left_later_when_the_relay_refuses() {
+    connected_leaves_later("refused").await;
+}
+
+/// At its own end a share of two who are connected leaves no room, and she is told nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_share_of_two_who_are_connected_leaves_no_room() {
+    let (mut sam, mut ana, first) = matched("stop-expired").await;
+    look(&mut ana).await;
+    look(&mut sam).await;
+    let until = sam.agent.shares().await.unwrap().all()[0].until();
+    let mut shares = sam.agent.shares().await.unwrap();
+    assert!(shares.expire(until));
+    sam.agent.set_shares(&shares).await.unwrap();
+    for _ in 0..2 {
+        look(&mut sam).await;
+    }
+    assert_eq!((leaves(&sam), owed(&sam).await), (0, 0));
+    assert_eq!(rooms(&sam).await.len(), 1);
+    look(&mut ana).await;
+    assert!(ends(&mut ana).is_empty());
+    let is = state(&ana, &first).await;
+    assert!(matches!(is, State::Connected { .. }), "{is:?}");
+}
+
+/// Sam's inbox with a stop of two who are connected, at the moment the leaving would be handed to
+/// the relay: `held`, or the time it is then, by the share's end. Its room is asked to be left
+/// `asks` times. Whatever it is, the stop stands on his side, also after a restart.
+async fn at_the_handoff(test: &str, held: bool, at: Option<Duration>, asks: usize) -> Party {
+    let (mut sam, mut ana, _) = matched(&format!("stop-handoff-{test}")).await;
+    look(&mut ana).await;
+    look(&mut sam).await;
+    let until = sam.agent.shares().await.unwrap().all()[0].until();
+    let hold = sam.agent.hold();
+    sam.agent
+        .set_link_clock(Some(Arc::new(move |work: &str| match (work, at) {
+            ("the handoff", _) if held => {
+                hold();
+                OffsetDateTime::now_utc()
+            }
+            ("the handoff", Some(at)) => until + at,
+            _ => OffsetDateTime::now_utc(),
+        })));
+    stopped(&mut sam).await;
+    look(&mut sam).await;
+    assert_eq!((leaves(&sam), owed(&sam).await), (asks, 1 - asks), "{test}");
+    let sam = restart(sam).await;
+    let shares = sam.agent.shares().await.unwrap();
+    assert!(shares.all()[0].ended().is_some(), "{test}");
+    let over = Some(&PairingState::Revoked);
+    assert_eq!(sam.agent.pairing_state("pairing-0001"), over, "{test}");
+    sam
+}
+
+/// A hold that comes during the work before the handoff: not asked then, and once when it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_during_the_local_end_keeps_the_leaving_for_later() {
+    let mut sam = at_the_handoff("held", true, None, 0).await;
+    let before = leaves(&sam);
+    for _ in 0..2 {
+        look(&mut sam).await;
+    }
+    assert_eq!((leaves(&sam) - before, owed(&sam).await), (1, 0));
+}
+
+/// The same, but the share's own end has come when the hold is over: given up, and never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_leaving_is_given_up_at_the_end_of_its_share() {
+    let mut sam = at_the_handoff("held-end", true, None, 0).await;
+    let until = sam.agent.shares().await.unwrap().leaves()[0].until;
+    sam.agent
+        .set_link_clock(Some(Arc::new(move |work: &str| match work {
+            "the leaves" => until,
+            _ => OffsetDateTime::now_utc(),
+        })));
+    let before = leaves(&sam);
+    for _ in 0..2 {
+        look(&mut sam).await;
+    }
+    assert_eq!((leaves(&sam) - before, owed(&sam).await), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_end_of_the_share_the_leaving_is_not_handed_over() {
+    at_the_handoff("end", false, Some(Duration::ZERO), 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn just_before_the_end_of_the_share_the_leaving_is_handed_over() {
+    let before = Duration::nanoseconds(-1);
+    at_the_handoff("before-end", false, Some(before), 1).await;
+}

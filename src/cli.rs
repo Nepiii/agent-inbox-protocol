@@ -10437,6 +10437,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn waits_for_leaving(&mut self, pairing_id: &str, project: &str) {
+        let who = self.who(pairing_id);
+        self.say(format!("* {}", crate::share::using::missing(project, &who)));
+    }
+
     fn waits_no_more(&mut self) {
         self.say("* Your inbox sends and receives again.");
     }
@@ -17229,6 +17235,7 @@ approve 1
             question_until: None,
             unsent: false,
             unreached: false,
+            leaving: None,
             until: None,
             open: 0,
             today: 0,

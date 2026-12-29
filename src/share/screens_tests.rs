@@ -52,6 +52,7 @@ fn line() -> Line {
         question_until: None,
         unsent: false,
         unreached: false,
+        leaving: None,
         until: None,
         open: 0,
         today: 0,

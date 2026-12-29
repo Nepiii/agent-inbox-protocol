@@ -1160,8 +1160,8 @@ fn a_room_in_time_and_one_too_late() {
     }
 }
 
-/// Only a room that is known, of two who are not connected yet, is left, and it is written down
-/// with the end itself. At the end the other side's time is over too.
+/// Only a room that is known is left, and it is written down with the end itself. Of two who are
+/// connected, only at the owner's own stop. At the end the other side's time is over too.
 #[test]
 fn an_end_while_connecting_writes_down_the_room_to_leave() {
     let (_p, mut shares) = matched("leaves");
@@ -1180,9 +1180,10 @@ fn an_end_while_connecting_writes_down_the_room_to_leave() {
         (Step::Created { room: room() }, true),
         (Step::Invited { room: room() }, true),
         (Step::Announced { room: room() }, true),
-        (Step::Ready { room: room() }, false),
+        (Step::Ready { room: room() }, true),
     ];
     for (step, leaves) in steps {
+        let ready = matches!(step, Step::Ready { .. });
         assert!(shares.step(&id, &operation, step.clone(), now()));
         let mut stopped = shares.clone();
         stopped.stop(&project, &whom).unwrap();
@@ -1194,7 +1195,7 @@ fn an_end_while_connecting_writes_down_the_room_to_leave() {
             how: How::Linked,
         };
         assert_eq!(revoked.end_contact(&contact, End::Revoked).len(), 1);
-        for ended in [stopped, revoked] {
+        for (ended, leaves) in [(stopped, leaves), (revoked, leaves && !ready)] {
             let mut ended = restarted(&ended);
             assert_eq!(ended.all()[0].leaves_room(), leaves, "{step:?}");
             let owed = ended.leaves().to_vec();

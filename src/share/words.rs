@@ -218,8 +218,12 @@ pub(super) fn cut_short(row: &Row) -> String {
     let mut text = cut_count(row);
     if row.leaves {
         let until = crate::cli::local_end(row.until);
+        let what = match row.link {
+            LinkState::Connected => "connection",
+            _ => "unfinished connection",
+        };
         text.push_str(&super::digits::fit(&format!(
-            "\nYour inbox now tries to leave the unfinished connection. If it can't at once, it \
+            "\nYour inbox now tries to leave the {what}. If it can't at once, it \
              keeps trying while it runs, until {until}.\n\
              If that works, {whom} and the relay can see it, \
              and when. {whom} isn't told why: tell them yourself."
@@ -601,6 +605,7 @@ mod tests {
             question_until: None,
             unsent: false,
             unreached: false,
+            leaving: None,
             until: None,
             open: 0,
             today: 0,

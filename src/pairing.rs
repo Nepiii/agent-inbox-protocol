@@ -107,9 +107,21 @@ pub struct Pairing {
     /// from before this was recorded: its room is read once before it is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered: Option<Covered>,
+    /// The other side's account left this room by itself: the ID of the event that says so. Only
+    /// for a connection through a link this inbox used. Written before anything of that answer of
+    /// the relay is taken in, and never taken back: from then on nothing goes out through this
+    /// room. What was said there before that event is still taken in; then the pairing halts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub departed: Option<String>,
 }
 
 impl Pairing {
+    /// Whether the other side's leaving is judged after what was said before it, and not at once.
+    pub(crate) fn hears_out(&self) -> bool {
+        let mine = self.linked.as_ref().is_some_and(|l| l.mine);
+        mine && self.state == PairingState::Active && self.is_covered()
+    }
+
     /// Whether the history of this very room, with this very pin, is known.
     pub fn is_covered(&self) -> bool {
         let same = |c: &Covered| self.room_id.as_ref() == Some(&c.room_id) && c.pin == self.pin;

@@ -540,6 +540,9 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     fn waits_for(&self) -> Option<String> {
         self.history.waits()
     }
+    fn waits_left(&self) -> Option<String> {
+        self.history.waits_left()
+    }
     fn next_deadline(&self) -> Option<OffsetDateTime> {
         let staged = lock(&self.staged).next_deadline();
         [self.queue.next_deadline(), staged]
@@ -2430,6 +2433,7 @@ impl<T: Transport> Agent<T> {
                 paired_on: Some(today()),
                 linked: None,
                 covered,
+                departed: None,
             },
         );
         self.save()?;
@@ -2811,10 +2815,13 @@ impl<T: Transport> Agent<T> {
             return Err(AgentError::PairingNotActive);
         };
         let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
-        // Not even a room key leaves before it is known who was in the room meanwhile.
-        if !pairing.is_covered() {
+        // Not even a room key leaves before it is known who was in the room meanwhile, nor after
+        // the other side left.
+        if !pairing.is_covered() || pairing.departed.is_some() {
             return Err(AgentError::HistoryOpen);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let hears_out = pairing.hears_out();
         self.not_held()?;
         let pin = pairing.pin.clone();
         let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::State("user ID".into()))?;
@@ -2828,7 +2835,13 @@ impl<T: Transport> Agent<T> {
         // Without a clear answer about both it waits.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.is_linked(pairing_id) {
-            let wrong = match self.together(room.as_str(), &user).await? {
+            let (together, left) = self.together(room.as_str(), &user).await?;
+            // What was said before that is on its way here, and comes first.
+            if let Some(event) = left.filter(|_| hears_out) {
+                self.depart(pairing_id, &event)?;
+                return Err(AgentError::HistoryOpen);
+            }
+            let wrong = match together {
                 links::Together::Both => None,
                 links::Together::Left => Some(history::LEFT),
                 links::Together::Third => Some(history::THIRD),
@@ -3411,6 +3424,7 @@ impl<T: Transport> Agent<T> {
                 peers_joined.push(pairing_id.clone());
             }
         }
+        self.departures_named(&paired, &joined)?;
 
         #[allow(unused_mut)]
         let mut to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
@@ -3517,7 +3531,14 @@ impl<T: Transport> Agent<T> {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(request) = self.answers_for(pairing_id) {
-                for event in timeline.and_then(Value::as_array).into_iter().flatten() {
+                let events = timeline.and_then(Value::as_array).map_or(&[][..], |e| e);
+                // Nothing that stands after the other side's leaving is read. Without its place
+                // it does not come this far.
+                let most = match self.departed(pairing_id) {
+                    Some(_) => self.leaving_at(pairing_id, events).unwrap_or(0),
+                    None => events.len(),
+                };
+                for event in &events[..most] {
                     self.keep_answer(pairing_id, room_id, &request, event)
                         .await?;
                 }
@@ -3553,6 +3574,8 @@ impl<T: Transport> Agent<T> {
         }
 
         self.state.since = Some(next_batch.clone());
+        // With the position, in one write: what was said before the leaving is taken in.
+        let gone = self.halt_departed();
         // Once: what is not known after this answer waits for the relay's next news.
         self.soon.store(false, Ordering::Relaxed);
         for pairing_id in peers_joined {
@@ -3562,6 +3585,9 @@ impl<T: Transport> Agent<T> {
             }
         }
         self.save()?;
+        for pairing_id in &gone {
+            self.outgoing.mark_gone(pairing_id);
+        }
         *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_batch);
         // A pairing that is active by now and not read yet keeps everything waiting.
         let open = |p: &Pairing| p.state == PairingState::Active && !p.is_covered();
@@ -3576,6 +3602,9 @@ impl<T: Transport> Agent<T> {
         if held && self.history.settled() {
             let _ = self.links_put_off().await;
         }
+        // Now, not after the relay's next news. What fails is gone on with then.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.owners_left(&gone).await;
         Ok(received)
     }
 
@@ -3594,13 +3623,29 @@ impl<T: Transport> Agent<T> {
             if !same || !used {
                 continue;
             }
+            // What was said before the other side's leaving is not lost for a page that is missing.
+            if pairing.departed.is_some() && matches!(found.verdict, Verdict::NotWhole(_)) {
+                let project = pairing.linked.as_ref().map_or("", |l| &l.project);
+                self.history.wait_for_leaving(&found.pairing_id, project);
+                return Err(AgentError::HistoryOpen);
+            }
             match found.verdict {
                 Verdict::Clean(covered) => {
                     pairing.covered = Some(covered);
                     self.save()?;
                 }
                 Verdict::Third => self.suspend(&found.pairing_id, history::THIRD)?,
-                Verdict::Left => self.suspend(&found.pairing_id, history::LEFT)?,
+                // As for a room that was read before: the answer of the relay has that event.
+                Verdict::Departed(covered, event)
+                    if pairing.linked.as_ref().is_some_and(|l| l.mine) =>
+                {
+                    pairing.covered = Some(covered);
+                    pairing.departed.get_or_insert(event);
+                    self.save()?;
+                }
+                Verdict::Left | Verdict::Departed(..) => {
+                    self.suspend(&found.pairing_id, history::LEFT)?
+                }
                 Verdict::NotWhole(why) => {
                     self.suspend(&found.pairing_id, &history::not_whole(why))?
                 }
@@ -3643,9 +3688,18 @@ impl<T: Transport> Agent<T> {
             own: known.is_some(),
             peer: known.as_ref().is_some_and(|c| c.peer_joined),
         };
+        let peer = pairing.hears_out().then(|| pairing.pin.user_id.clone());
         let events = |key: &str| room.pointer(key).and_then(Value::as_array);
         // Without an order: each on its own.
         for event in events("/state/events").into_iter().flatten() {
+            // The other side's leaving has its place in the order below, or everything waits.
+            if peer
+                .as_deref()
+                .is_some_and(|p| history::leaves_itself(event, p))
+            {
+                self.depart(pairing_id, event)?;
+                continue;
+            }
             self.check_membership(pairing_id, event, &mut Members::default())?;
         }
         let timeline = events("/timeline/events").map_or(&[][..], Vec::as_slice);
@@ -3656,11 +3710,92 @@ impl<T: Transport> Agent<T> {
             at.map_or(0, |at| at + 1)
         });
         for (i, event) in timeline.iter().enumerate() {
+            let going = |p: &str| i >= read && members.departs(event, p);
+            if peer.as_deref().is_some_and(going) {
+                self.depart(pairing_id, event)?;
+                // What comes after it is not judged, nor read.
+                break;
+            }
             let mut alone = Members::default();
             let members = if i < read { &mut alone } else { &mut members };
             self.check_membership(pairing_id, event, members)?;
         }
         Ok(members.peer)
+    }
+
+    /// Writes down that the other side's account left by itself, and which event says so, before
+    /// anything of this answer is taken in. Another event than before: the relay contradicts
+    /// itself, and everything waits.
+    fn depart(&mut self, pairing_id: &str, event: &Value) -> Result<(), AgentError> {
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Ok(());
+        };
+        let id = event["event_id"].as_str().unwrap_or_default();
+        match &pairing.departed {
+            None => {
+                pairing.departed = Some(id.to_owned());
+                self.save()
+            }
+            Some(before) if before == id => Ok(()),
+            Some(_) => {
+                let project = pairing.linked.as_ref().map_or("", |l| &l.project);
+                self.history.wait_for_leaving(pairing_id, project);
+                Err(AgentError::HistoryOpen)
+            }
+        }
+    }
+
+    /// The event that says the other side left, while what was said before it is taken in.
+    fn departed(&self, pairing_id: &str) -> Option<String> {
+        let pairing = self.state.pairings.get(pairing_id)?;
+        let open = pairing.state == PairingState::Active;
+        pairing.departed.clone().filter(|_| open)
+    }
+
+    /// Of every pairing whose other side left, this answer has that very event in its place. If
+    /// not, nothing of the answer is used and the position stays: the relay is asked again.
+    fn departures_named(
+        &self,
+        paired: &[(String, String)],
+        joined: &serde_json::Map<String, Value>,
+    ) -> Result<(), AgentError> {
+        for pairing in self.state.pairings.values() {
+            if self.departed(&pairing.id).is_none() {
+                continue;
+            }
+            // That very event, once, and it says there what was written down of it.
+            let named = paired.iter().any(|(room, of)| {
+                let events = joined[room].pointer("/timeline/events");
+                let events = events.and_then(Value::as_array);
+                *of == pairing.id && events.is_some_and(|e| self.leaving_at(of, e).is_some())
+            });
+            if !named {
+                let project = pairing.linked.as_ref().map_or("", |l| &l.project);
+                self.history.wait_for_leaving(&pairing.id, project);
+                return Err(AgentError::HistoryOpen);
+            }
+        }
+        Ok(())
+    }
+
+    /// Where among these events the leaving stands that was written down for this pairing.
+    fn leaving_at(&self, pairing_id: &str, events: &[Value]) -> Option<usize> {
+        let who = &self.state.pairings.get(pairing_id)?.pin.user_id;
+        history::leaving_at(events, &self.departed(pairing_id)?, who)
+    }
+
+    /// Halts the pairings whose other side left, in memory: the caller writes them. Which ones.
+    fn halt_departed(&mut self) -> Vec<String> {
+        let mut gone = Vec::new();
+        for pairing in self.state.pairings.values_mut() {
+            if pairing.departed.is_some() && pairing.state == PairingState::Active {
+                pairing.state = PairingState::Suspended(history::LEFT.to_owned());
+                self.suspensions
+                    .push((pairing.id.clone(), history::LEFT.to_owned()));
+                gone.push(pairing.id.clone());
+            }
+        }
+        gone
     }
 
     /// The pairing everything waits for, while the history of its room cannot be read.
@@ -3717,7 +3852,9 @@ impl<T: Transport> Agent<T> {
                     self.save()?;
                 }
                 Verdict::Third => self.suspend(&pairing_id, history::THIRD)?,
-                Verdict::Left => self.suspend(&pairing_id, history::LEFT)?,
+                Verdict::Left | Verdict::Departed(..) => {
+                    self.suspend(&pairing_id, history::LEFT)?
+                }
                 Verdict::NotWhole(why) => self.suspend(&pairing_id, &history::not_whole(why))?,
             }
         }
@@ -4351,7 +4488,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
-        std::mem::take(&mut self.link_news)
+        let mut news = std::mem::take(&mut self.link_news);
+        // What came through a connection is said before that it ended.
+        news.sort_by_key(|n| matches!(n, crate::share::acts::LinkNews::NotConnected(_)));
+        news
     }
 
     fn line(&self) -> RelayLine<T> {

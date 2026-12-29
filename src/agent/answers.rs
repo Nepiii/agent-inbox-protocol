@@ -647,7 +647,7 @@ impl<T: Transport> Agent<T> {
         if !stands {
             return Judged::Failed;
         }
-        if !pairing.is_covered() {
+        if !pairing.is_covered() || pairing.departed.is_some() {
             return Judged::Later;
         }
         Judged::Good(Good {

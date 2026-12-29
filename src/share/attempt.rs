@@ -148,6 +148,8 @@ pub struct Line {
     /// To send to the owner, until the owner's inbox has answered.
     pub digits: Option<String>,
     pub connected: bool,
+    /// The relay showed that the owner's account left, and the end of it is not done yet.
+    pub leaving: Option<Leaving>,
     /// The relay has not taken the request yet, as far as is known.
     pub unsent: bool,
     /// No complete reply came when the request was last sent.
@@ -163,6 +165,15 @@ pub struct Line {
     /// The questions that wait for its owner, and how many were asked today (UTC).
     pub open: usize,
     pub today: usize,
+}
+
+/// How far a connection is whose owner's account left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaving {
+    /// What was said before is taken in, and then it ends.
+    Ending,
+    /// The room's history does not confirm the leaving now: everything waits.
+    Missing,
 }
 
 /// What this inbox's person does with a link they were sent.
@@ -253,7 +264,10 @@ impl Attempt {
             project: self.project().to_owned(),
             from: self.from.clone(),
             why,
-            asks: self.asks,
+            asks: match self.asking.is_empty() {
+                true => self.asks,
+                false => self.asking.ended_open(OffsetDateTime::now_utc()),
+            },
         })
     }
 
@@ -276,6 +290,7 @@ impl Attempt {
             unsent: matches!(self.state, State::Saved {}),
             // Known only to the session that tried.
             unreached: false,
+            leaving: None,
             until: self.until(),
             open,
             today,

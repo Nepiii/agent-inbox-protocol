@@ -101,6 +101,8 @@ pub enum NotAsked {
     Ended,
     /// It is known here already.
     Known,
+    /// The relay shows that the owner's account left the connection.
+    Left,
 }
 
 /// What an arrived message did.
@@ -299,6 +301,20 @@ impl Asking {
                 how, told: false, ..
             } => Some((a.id.as_str(), how, a.until()?)),
             _ => None,
+        })
+    }
+
+    /// Whether a question ended here before its time and without an answer: with the connection.
+    pub fn ended_open(&self, now: OffsetDateTime) -> bool {
+        self.asked.iter().any(|a| {
+            let open = matches!(
+                a.fate,
+                Fate::Over {
+                    how: How::NotSent | How::Sent | How::Unknown,
+                    ..
+                }
+            );
+            open && a.until().is_some_and(|until| until > now)
         })
     }
 

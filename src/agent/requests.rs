@@ -244,6 +244,10 @@ impl<T: Transport> Agent<T> {
                 }
                 let attempts = self.attempts().await?;
                 let may = attempts.get(&line.id).map(|a| a.asking().may_ask(now));
+                let may = match self.owner_departed(&line.id) {
+                    true => Some(Err(crate::share::asking::NotAsked::Left)),
+                    false => may,
+                };
                 Ok(match may {
                     Some(Err(why)) => Done::Not {
                         line,
@@ -258,10 +262,15 @@ impl<T: Transport> Agent<T> {
                     return Ok(Done::Gone);
                 };
                 let mut attempts = self.attempts().await?;
+                let left = self.owner_departed(&id);
                 let Some(asking) = attempts.asking_of(&id) else {
                     return Ok(Done::Waits(line));
                 };
-                if let Err(why) = asking.ask(&question, now) {
+                let asked = match left {
+                    true => Err(crate::share::asking::NotAsked::Left),
+                    false => asking.ask(&question, now),
+                };
+                if let Err(why) = asked {
                     let typed = true;
                     return Ok(Done::Not { line, why, typed });
                 }
@@ -292,6 +301,30 @@ impl<T: Transport> Agent<T> {
                 Ok(Done::Told)
             }
         }
+    }
+
+    /// Whether the relay showed that the owner's account left this connection.
+    fn leaving(&self, line: &Line) -> Option<attempt::Leaving> {
+        let of = |p: &&Pairing| {
+            let link = p.linked.as_ref();
+            link.is_some_and(|l| l.mine && l.share == line.id)
+        };
+        let id = self.state.pairings.values().find(of).map(|p| &p.id);
+        let missing = self.history.waits_left().is_some() && self.history.waits().as_ref() == id;
+        let leaves = line.connected && self.owner_departed(&line.id);
+        leaves.then_some(match missing {
+            true => attempt::Leaving::Missing,
+            false => attempt::Leaving::Ending,
+        })
+    }
+
+    fn owner_departed(&self, request: &str) -> bool {
+        let of = |p: &&Pairing| {
+            let link = p.linked.as_ref();
+            link.is_some_and(|l| l.mine && l.share == request)
+        };
+        let mut all = self.state.pairings.values().filter(of);
+        all.any(|p| p.departed.is_some())
     }
 
     /// How this question stands, while something of it is here.
@@ -517,6 +550,7 @@ impl<T: Transport> Agent<T> {
             let linked = known.iter().any(|c| c.how == How::Linked && same(&c));
             let mut line = asked.line(name, linked);
             line.unreached = line.unsent && self.unreached.contains(&line.id);
+            line.leaving = self.leaving(&line);
             lines.push(line);
         }
         lines.sort_by(|a, b| (&a.name, &a.owner).cmp(&(&b.name, &b.owner)));

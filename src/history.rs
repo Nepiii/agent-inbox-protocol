@@ -208,6 +208,11 @@ pub(crate) struct Members {
 }
 
 impl Members {
+    /// Whether this event says that the other side's own account, which had joined, left by itself.
+    pub(crate) fn departs(&self, event: &Value, peer: &str) -> bool {
+        self.peer && leaves_itself(event, peer)
+    }
+
     /// The only course a pairing's room takes: one makes it and joins, the other is invited
     /// and joins. The program never leaves a pairing's room, and never invites twice. (The room of
     /// a share that ends before its owner's inbox has a pairing for it is left.)
@@ -237,6 +242,24 @@ impl Members {
     }
 }
 
+/// An account's leaving by its own hand, with an ID to find it by again.
+pub(crate) fn leaves_itself(event: &Value, who: &str) -> bool {
+    event["type"] == "m.room.member"
+        && event["state_key"] == who
+        && event["sender"] == who
+        && event["content"]["membership"] == "leave"
+        && !id(event).is_empty()
+}
+
+/// Where in these events the leaving with this ID stands. Only one event there has the ID, and it
+/// says that `who` left: pages are read without repeats, but one answer of the relay may hold an ID
+/// twice, and then its place is not known.
+pub(crate) fn leaving_at(events: &[Value], named: &str, who: &str) -> Option<usize> {
+    let mut at = events.iter().enumerate().filter(|(_, e)| id(e) == named);
+    let (place, event) = at.next()?;
+    (at.next().is_none() && leaves_itself(event, who)).then_some(place)
+}
+
 /// What the reading of a pairing's room came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -244,6 +267,9 @@ pub(crate) enum Verdict {
     Clean(Covered),
     Third,
     Left,
+    /// Nobody but the two, until the other side's own account left by itself: until where it was
+    /// read, and the ID of the event that says so.
+    Departed(Covered, String),
     /// And why.
     NotWhole(&'static str),
 }
@@ -363,8 +389,18 @@ async fn whole<T: Transport>(
         Err(Stop::Later(e)) => return Err(e),
         Err(Stop::Never(why)) => return Ok(Verdict::NotWhole(why)),
     };
+    let covered = |boundary: &str, peer_joined| Covered {
+        room_id: room.to_owned(),
+        pin: pin.clone(),
+        boundary: boundary.to_owned(),
+        peer_joined,
+    };
     let mut members = Members::default();
-    for event in &events {
+    for (i, event) in events.iter().enumerate() {
+        if members.own && members.departs(event, &pin.user_id) {
+            let until = covered(id(&events[i - 1]), true);
+            return Ok(Verdict::Departed(until, id(event).to_owned()));
+        }
         match members.see(event, own, &pin.user_id) {
             None => {}
             Some(Breach::Third) => return Ok(Verdict::Third),
@@ -375,13 +411,8 @@ async fn whole<T: Transport>(
     if !members.own {
         return Ok(Verdict::NotWhole("your own joining is not there"));
     }
-    let boundary = events.last().map(id).unwrap_or_default().to_owned();
-    Ok(Verdict::Clean(Covered {
-        room_id: room.to_owned(),
-        pin: pin.clone(),
-        boundary,
-        peer_joined: members.peer,
-    }))
+    let boundary = events.last().map(id).unwrap_or_default();
+    Ok(Verdict::Clean(covered(boundary, members.peer)))
 }
 
 /// A room of a pairing that may be used.
@@ -410,6 +441,8 @@ struct Known {
     settled: bool,
     /// The pairing whose history could not be read just now.
     waits: Option<String>,
+    /// The project it is for, if the other side's leaving was shown and is missing now.
+    left: Option<String>,
 }
 
 /// Shared by the agent and its line to the relay.
@@ -434,7 +467,7 @@ impl History {
     pub(crate) fn settle(&self) {
         let mut known = self.known();
         known.settled = true;
-        known.waits = None;
+        (known.waits, known.left) = (None, None);
     }
 
     pub(crate) fn hold(&self) {
@@ -474,6 +507,18 @@ impl History {
         let mut known = self.known();
         known.settled = false;
         known.waits = Some(pairing_id.to_owned());
+        known.left = None;
+    }
+
+    /// The same, because a leaving that the relay showed is not in its history now.
+    pub(crate) fn wait_for_leaving(&self, pairing_id: &str, project: &str) {
+        self.wait_for(pairing_id);
+        self.known().left = Some(project.to_owned());
+    }
+
+    /// The project of the connection whose leaving is missing.
+    pub(crate) fn waits_left(&self) -> Option<String> {
+        self.known().left.clone()
     }
 
     /// Reads the rooms not known to be whole, each from its start.

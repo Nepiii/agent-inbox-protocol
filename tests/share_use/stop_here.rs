@@ -1,7 +1,8 @@
 //! `stop`, typed while the window asks something else. Two real inboxes and a real relay.
 
-use super::answers::{ask, sends, two, typed};
+use super::answers::{answered, ask, became, sends, two, typed, SENT};
 use super::*;
+use agent_inbox::share::{decided::Became, opened};
 
 /// The shares that have not ended, as project and person.
 async fn live(sam: &Party) -> Vec<(String, String)> {
@@ -247,4 +248,48 @@ async fn a_stop_before_the_yes_to_save_saves_nothing() {
     assert!(live(&sam).await.is_empty());
     let kept = String::from_utf8(sam.agent.shares().await.unwrap().bytes()).unwrap();
     assert!(!kept.contains("Only by hand"), "{kept}");
+}
+
+/// A yes, and the stop right after it. If the answer had not been handed to the relay it is taken
+/// back, and that it was not sent is said. If it may have been, nothing says so, now or later.
+async fn a_yes_then_a_stop(handed: bool) {
+    let t = two(&format!("stop-here-handed-{handed}")).await;
+    let mut sam = if handed {
+        t.sam.tap.interrupt(Some(SENT));
+        t.sam
+    } else {
+        // Nothing may leave before its first look: the answer is ready and stays here.
+        restart(t.sam).await
+    };
+    let lines = "questions\nopen 1\nx\ny\nstop payments-api ana\n";
+    let (_, mut screen) = typed(&mut sam, lines).await;
+    assert!(live(&sam).await.is_empty(), "{screen}");
+    let shares = sam.agent.shares().await.unwrap();
+    let of = shares.all().iter().find(|s| s.id() == t.share).unwrap();
+    let id = of.waiting().decided().next().unwrap().0.id().to_owned();
+    let now = OffsetDateTime::now_utc();
+    for _ in 0..2 {
+        for said in answered(&mut sam).await {
+            screen.push_str(&opened::news(&said, "14:32", now));
+        }
+        sam.tap.interrupt(None);
+        look(&mut sam).await;
+    }
+    let is = became(&sam, &t.share, &id).await;
+    let unsent = flat(&screen).contains("was not sent");
+    assert_eq!(sends(&sam), 0);
+    match handed {
+        true => assert!(is == Became::Unknown && !unsent, "{is:?}: {screen}"),
+        false => assert!(is == Became::Withdrawn && unsent, "{is:?}: {screen}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_takes_back_an_answer_that_had_not_left() {
+    a_yes_then_a_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_never_says_that_an_uncertain_answer_was_not_sent() {
+    a_yes_then_a_stop(true).await;
 }
