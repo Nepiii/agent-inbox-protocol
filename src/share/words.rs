@@ -40,16 +40,28 @@ pub fn done(done: &Done) -> String {
         Done::Stopped { row, still } => {
             let (project, whom) = (&row.project, &row.whom);
             let mut text = match row.link {
-                LinkState::Unused(_) | LinkState::Claimed(_) | LinkState::Connecting => format!(
-                    "The link for {whom} no longer works. {whom} can't ask {project} with it."
-                ),
+                LinkState::Unused(_) | LinkState::Claimed(_) | LinkState::Connecting => {
+                    super::digits::fit(&format!(
+                        "The link for {whom} no longer works. {whom} can't ask {project} with it."
+                    ))
+                }
                 LinkState::None => format!("You no longer share {project} with {whom}."),
-                LinkState::Connected => format!(
-                    "{whom} can't ask {project} any more. What {whom} already received stays with\n\
-                     {whom}."
-                ),
+                LinkState::Connected => super::digits::fit(&format!(
+                    "Your inbox no longer takes questions from {whom} about {project}. What {whom} \
+                     already received stays with {whom}."
+                )),
             };
-            text.push_str(&cut_short(row));
+            // Somebody is there who may go on asking, and hears nothing of the end.
+            let used = matches!(row.link, LinkState::Connected | LinkState::Claimed(_));
+            if used && !row.leaves {
+                text.push_str(&cut_count(row));
+                text.push_str(&super::digits::fit(&format!(
+                    "\nYour inbox does not tell {whom} about this. If {whom} should know, tell \
+                     them yourself."
+                )));
+            } else {
+                text.push_str(&cut_short(row));
+            }
             if !still.is_empty() {
                 text.push_str(&format!("\nYou still share it with {}.", still.join(", ")));
             }
@@ -203,14 +215,26 @@ pub fn fits_no_share(
 /// What ended with a share without a word of the owner. Starts a line, if there is anything.
 pub(super) fn cut_short(row: &Row) -> String {
     let whom = &row.whom;
+    let mut text = cut_count(row);
+    if row.leaves {
+        text.push_str(&super::digits::fit(&format!(
+            "\nYour inbox now tries to leave the unfinished connection. If it can't at once, it \
+             keeps trying while it runs, until the day and time this share would have ended.\n\
+             If that works, {whom} and the relay can see it, \
+             and when. {whom} isn't told why: tell them yourself."
+        )));
+    } else if row.cut > 0 {
+        text.push_str(&format!(" {whom} isn't told: tell them yourself."));
+    }
+    text
+}
+
+/// How many questions ended with it. Starts a line, if any did.
+fn cut_count(row: &Row) -> String {
     match row.cut {
         0 => String::new(),
-        1 => format!(
-            "\n1 question that waited has ended with it. {whom} isn't told: tell them yourself."
-        ),
-        n => format!(
-            "\n{n} questions that waited have ended with it. {whom} isn't told: tell them yourself."
-        ),
+        1 => "\n1 question that waited has ended with it.".to_owned(),
+        n => format!("\n{n} questions that waited have ended with it."),
     }
 }
 
@@ -443,6 +467,7 @@ mod tests {
             link_id: None,
             waiting: 0,
             cut: 0,
+            leaves: false,
             saved: 0,
         }
     }
@@ -611,14 +636,36 @@ mod tests {
                     row: row("ana", true),
                     still: vec!["bo".into()],
                 },
-                "still share it with bo",
+                "Your inbox no longer takes questions from ana about payments-api. What ana\nalready received stays with ana.\nYour inbox does not tell ana about this. If ana should know, tell them yourself.\nYou still share it with bo.",
             ),
             (
                 Done::Stopped {
                     row: row("bo", false),
                     still: vec![],
                 },
-                "The link for bo no longer works.",
+                "The link for bo no longer works. bo can't ask payments-api with it.",
+            ),
+            (
+                Done::Stopped {
+                    row: Row {
+                        link: LinkState::Claimed(None),
+                        cut: 1,
+                        ..row("bo", false)
+                    },
+                    still: vec![],
+                },
+                "with it.\n1 question that waited has ended with it.\nYour inbox does not tell bo about this. If bo should know, tell them yourself.",
+            ),
+            (
+                Done::Stopped {
+                    row: Row {
+                        cut: 1,
+                        leaves: true,
+                        ..row("ana", false)
+                    },
+                    still: vec![],
+                },
+                "1 question that waited has ended with it.\nYour inbox now tries to leave the unfinished connection.",
             ),
             (Done::Refused(Refused::NoInvitation), "Nothing was changed."),
             (
@@ -637,6 +684,10 @@ mod tests {
         ] {
             let text = done(&what);
             assert!(text.contains(says), "{says}: {text}");
+            // Nobody hears of an unused link's end who could be told.
+            let nobody = text.starts_with("The link for bo") && !text.contains("question");
+            assert!(!nobody || !text.contains("does not tell"), "{text}");
+            assert!(text.matches("tell them yourself").count() <= 1, "{text}");
             assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
         }
     }

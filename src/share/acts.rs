@@ -107,6 +107,8 @@ pub struct Row {
     /// it.
     pub waiting: usize,
     pub cut: usize,
+    /// It ended while it was still connecting: its room is left, which the other person can see.
+    pub leaves: bool,
     /// Answers that are saved until the two are connected.
     pub saved: usize,
 }
@@ -197,6 +199,7 @@ impl Row {
             link_id: share.link_id().map(str::to_owned),
             waiting: share.waiting().questions().count(),
             saved: share.waiting().saved(),
+            leaves: share.leaves_room(),
             cut: match share.ended() {
                 Some(_) => share.waiting().cut_short(OffsetDateTime::now_utc()),
                 None => 0,
@@ -572,8 +575,9 @@ fn rows(shares: &Shares, which: impl Fn(&Share) -> bool) -> Vec<Row> {
 /// questions that ended with it.
 pub(super) fn after(shares: &Shares, row: Row) -> Row {
     let now = rows(shares, |s| s.revision() == row.revision).pop();
-    let cut = now.map_or(0, |now| now.cut);
-    Row { cut, ..row }
+    let cut = now.as_ref().map_or(0, |now| now.cut);
+    let leaves = now.is_some_and(|now| now.leaves);
+    Row { cut, leaves, ..row }
 }
 
 fn one(shares: &Shares, project: &str, whom: Option<&str>, link: bool) -> Result<Row, Box<Done>> {

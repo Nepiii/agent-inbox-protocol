@@ -57,6 +57,8 @@ pub enum Over {
     Unfinished,
     /// The room is not one for these two alone, made by the owner and encrypted.
     Room,
+    /// The relay shows that the owner's account left the room for the two.
+    Left,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -32,6 +32,7 @@ fn row(ended: Option<End>) -> Row {
         link_id: None,
         waiting: 0,
         cut: 0,
+        leaves: false,
         saved: 0,
     }
 }

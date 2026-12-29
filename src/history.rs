@@ -209,7 +209,8 @@ pub(crate) struct Members {
 
 impl Members {
     /// The only course a pairing's room takes: one makes it and joins, the other is invited
-    /// and joins. The program never leaves a room, and never invites twice.
+    /// and joins. The program never leaves a pairing's room, and never invites twice. (The room of
+    /// a share that ends before its owner's inbox has a pairing for it is left.)
     pub(crate) fn see(&mut self, event: &Value, own: &str, peer: &str) -> Option<Breach> {
         if event["type"] != "m.room.member" {
             return None;

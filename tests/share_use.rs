@@ -6,6 +6,8 @@ mod answers;
 mod common;
 #[path = "share_use/stop_here.rs"]
 mod stop_here;
+#[path = "share_use/stops.rs"]
+mod stops;
 #[path = "share_use/take_back.rs"]
 mod take_back;
 

@@ -624,6 +624,12 @@ impl<T: Transport> Agent<T> {
                 self.end_request(asked.id(), Over::Room).await?;
                 return Ok(true);
             }
+            // The owner's account was here and left, by the relay's clear word: nothing comes
+            // of it any more. Anything less is waited for.
+            Members::Alone if links::alone(&state, self.user_id.as_str(), owner.as_str()) => {
+                self.end_request(asked.id(), Over::Left).await?;
+                return Ok(true);
+            }
             Members::Alone | Members::Invited => return Ok(false),
             Members::Joined => {}
         }
@@ -727,7 +733,7 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
-    async fn end_request(&mut self, id: &str, why: Over) -> Result<(), AgentError> {
+    pub(super) async fn end_request(&mut self, id: &str, why: Over) -> Result<(), AgentError> {
         let mut attempts = self.attempts().await?;
         if attempts.stop(id, why) {
             self.set_attempts(&attempts).await?;

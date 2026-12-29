@@ -282,6 +282,7 @@ fn each_line_of_which_one_is_a_command_that_means_one() {
         link_id: None,
         waiting: 0,
         cut: 0,
+        leaves: false,
         saved: 0,
     };
     let mine = [line("payments-api", "sam", None, true)];
