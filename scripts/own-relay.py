@@ -2315,7 +2315,8 @@ def cmd_invite_batch(host: Host, count: int, days: int, confirm=input) -> None:
     if why := invitations_blocked():
         raise Stop(why)
     name = name_of()
-    print(f"This makes {count} invitations for new accounts on {name}.\n"
+    print(f"This makes {count} invitations for new accounts on {name}, in one block.\n"
+          "The block needs Agent Inbox 0.3 or later. Version 0.2.x can't take it.\n"
           "The relay stops while they are made, usually for less than a minute.", flush=True)
     try:
         yes = confirm(f"Each works once, until {day(time.gmtime(time.time() + days * 86400))}. "
