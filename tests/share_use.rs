@@ -3,6 +3,8 @@
 
 #[path = "share_use/answers.rs"]
 mod answers;
+#[path = "share_use/bells.rs"]
+mod bells;
 mod common;
 #[path = "share_use/stop_here.rs"]
 mod stop_here;

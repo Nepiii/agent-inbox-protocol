@@ -148,7 +148,7 @@ pub fn done(done: &Done) -> String {
         // Asked and said in the window.
         Done::Mine(_) | Done::Question(_) => String::new(),
         Done::WhichWay { rows, mine } => super::using::which(rows, mine),
-        Done::Ready | Done::Told => String::new(),
+        Done::Ready | Done::Told | Done::Still(_) => String::new(),
         Done::Refused(why) => refused(why),
     }
 }
@@ -339,7 +339,7 @@ pub fn ended_lines(ended: &[Row]) -> String {
 /// other side gets no refusal for one that has no place in the record.
 pub fn closed(row: &Row) -> String {
     let (project, whom) = (&row.project, &row.whom);
-    super::digits::fit(&format!(
+    super::digits::fit_news(&format!(
         "{project} takes no new questions from {whom} any more: more came than this inbox can \
          keep track of.\nQuestions that already wait stay until they end.\n\
          {whom} isn't told about this: tell them yourself.\n\

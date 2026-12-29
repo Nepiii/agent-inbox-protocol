@@ -559,10 +559,10 @@ pub fn some_wait(n: usize) -> String {
 
 /// One came while the window is open.
 pub fn arrived(waits: &Waits, number: usize) -> String {
-    format!(
+    super::digits::fit_news(&format!(
         "{} asks something about {}.\n  To read and answer it:  open {number}",
         waits.whom, waits.project
-    )
+    ))
 }
 
 /// `answered`: the owner did it.
@@ -699,22 +699,19 @@ pub fn never_known(u: &Unsettled, clock: impl Fn(OffsetDateTime) -> String) -> S
         format!(", {day} at {}", clock(at))
     });
     let text = format!(
-        "* Your inbox couldn't find out whether this answer reached the relay:\n   to {}, about {}{}\n\
+        "Your inbox couldn't find out whether this answer reached the relay:\n   to {}, about {}{}\n\
          It is not sent again. If it matters, ask {} in your chat.",
         u.whom,
         u.project,
         at.unwrap_or_default(),
         u.whom
     );
-    // The window puts a mark of two characters before it.
-    super::digits::fit(&text)[2..].to_owned()
+    super::digits::fit_news(&text)
 }
 
 /// What became of an answer after the turn of its yes.
 pub fn news(said: &Said, clock: &str, now: OffsetDateTime) -> String {
-    // The window puts a mark of two characters before it.
-    let text = super::digits::fit(&format!("* {}", news_text(said, clock, now)));
-    text[2..].to_owned()
+    super::digits::fit_news(&news_text(said, clock, now))
 }
 
 fn news_text(said: &Said, clock: &str, now: OffsetDateTime) -> String {

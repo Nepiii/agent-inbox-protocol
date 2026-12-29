@@ -272,6 +272,66 @@ fn a_connection_with_and_without_a_question_is_said_in_full() {
     assert!(text.contains(&format!("If {NAME} answers")), "{text}");
 }
 
+/// The window puts `* ` before its news. With every length of the names, so that each place where
+/// a line can break comes to the edge once.
+#[test]
+fn news_fits_the_window_with_the_mark_before_it() {
+    use super::attempt::{self, Over};
+    use super::{digits, joining, using, words};
+    for long in 1..=PROJECT.len() {
+        let project = &PROJECT[..long];
+        for name in [&NAME[..3], &NAME[..11], NAME] {
+            let mut row = row(None);
+            (row.project, row.whom) = (project.into(), name.into());
+            let about = || digits::About {
+                project,
+                typed: name,
+                folder: "/synthetic/project",
+                until: now(),
+            };
+            let several = [project.to_owned(), PROJECT.to_owned()];
+            let mut asked = waits(1, name, 30);
+            asked.project = project.into();
+            let mut all = vec![
+                digits::used(about()),
+                digits::unmade(about()),
+                digits::late(about()),
+                digits::changed(name, &several),
+                digits::connected(project, name, true, None),
+                digits::connected(project, name, false, Some(3)),
+                joining::accepted(project, name),
+                using::waiting(project, name, "4821", Some("30 Dec at 14:32")),
+                words::closed(&row),
+                opened::arrived(&asked, 12),
+            ];
+            for (known, asks) in [(true, true), (true, false), (false, true), (false, false)] {
+                all.push(joining::joined(project, name, known, asks));
+            }
+            for why in [
+                Over::Refused,
+                Over::Late,
+                Over::Stopped,
+                Over::Changed,
+                Over::Unfinished,
+                Over::Room,
+                Over::Left,
+            ] {
+                all.push(joining::not_connected(&attempt::Row {
+                    id: "0".repeat(32),
+                    project: project.into(),
+                    from: name.into(),
+                    why,
+                    asks: true,
+                }));
+            }
+            for text in all {
+                assert!(!text.starts_with("* "), "{text}");
+                fits(&format!("* {text}"));
+            }
+        }
+    }
+}
+
 fn waits(n: usize, whom: &str, hours: i64) -> opened::Waits {
     opened::Waits {
         key: opened::Key {

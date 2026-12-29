@@ -483,6 +483,12 @@ impl<T: Transport> Agent<T> {
         Ok(crate::share::using::list(&lines))
     }
 
+    /// Whether this inbox is connected to somebody's project.
+    pub async fn connected_by_a_link(&self) -> bool {
+        let lines = self.lines().await;
+        lines.is_ok_and(|all| all.iter().any(|l| l.connected))
+    }
+
     /// Every request and connection that is not over, those of one person together.
     pub(super) async fn lines(&self) -> Result<Vec<Line>, AgentError> {
         let attempts = self.attempts().await?;

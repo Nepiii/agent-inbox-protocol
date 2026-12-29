@@ -62,6 +62,11 @@ pub(super) fn fit_in(text: &str, wide: usize) -> String {
     out
 }
 
+/// A text that the window says as news: it puts `* ` before it, which counts for the width.
+pub(super) fn fit_news(text: &str) -> String {
+    fit(&format!("* {text}"))[2..].to_owned()
+}
+
 /// Where the share goes if the digits match. `has`: what that contact has already.
 fn place(shown: &Shown, has: &[String], will: &str) -> String {
     let (name, project) = (&shown.place.name, &shown.project);
@@ -163,7 +168,7 @@ fn stop(about: About<'_>) -> String {
 }
 
 fn over(why: &str, about: About<'_>) -> String {
-    fit(&format!(
+    fit_news(&format!(
         "{why} This link has ended. Nobody was connected.\n{}{}{}",
         ready(about),
         again(about),
@@ -237,13 +242,13 @@ pub fn connected(project: &str, name: &str, known: bool, waits: Option<usize>) -
             )
         }
     };
-    fit(&format!("{what}: linked, not verified.\n{next}"))
+    fit_news(&format!("{what}: linked, not verified.\n{next}"))
 }
 
 /// Somebody used a link just now. A question over what the owner may be typing would take
 /// that away, so this only says how to answer.
 pub fn used(about: About<'_>) -> String {
-    fit(&format!(
+    fit_news(&format!(
         "Someone used the link to {} you made for {}.\nTo type the digits:\n  digits {} {}",
         about.project, about.typed, about.project, about.typed
     ))
@@ -264,7 +269,7 @@ pub fn revoked(name: &str, projects: &[String]) -> String {
 
 /// The contact's device or key is another now, so all with this contact has ended.
 pub fn changed(name: &str, projects: &[String]) -> String {
-    fit(&format!(
+    fit_news(&format!(
         "{name}'s device or key is not the one you connected. Ended with it: {}.\nWhat {name} \
          already received stays with {name}.\nCall {name} on a number you already had, even if \
          {name} wrote to you about it.\nThis version can't move a contact to a new device or key.",
@@ -274,7 +279,7 @@ pub fn changed(name: &str, projects: &[String]) -> String {
 
 /// The relay never said whether it made the room.
 pub fn unmade(about: About<'_>) -> String {
-    fit(&format!(
+    fit_news(&format!(
         "The relay did not confirm this connection within 24 hours. This link has ended, and \
          {} can't ask {} with it.\n{}{}{}",
         about.typed,

@@ -79,6 +79,8 @@ pub enum Act {
     Mine(super::attempt::Act),
     /// About the questions that wait for the owner.
     Question(super::opened::Act),
+    /// Is any of this still there, before the window rings for it? Changes nothing.
+    Still(Vec<super::bell::Arrival>),
 }
 
 impl Act {
@@ -219,6 +221,8 @@ impl Row {
 /// What an act did.
 #[derive(Debug)]
 pub enum Done {
+    /// Whether any of what was asked about is still there.
+    Still(bool),
     List {
         live: Vec<Row>,
         /// Ended without the owner, and not told yet.
@@ -522,7 +526,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             Done::Entered(asked(shares, row, &look), entered)
         }
         // Of the other record; the agent has done it.
-        Act::Heard(_) | Act::Mine(_) => Done::Told,
+        Act::Heard(_) | Act::Mine(_) | Act::Still(_) => Done::Told,
         Act::Question(act) => Done::Question(super::opened::act(shares, me, act, now)),
         Act::Told(shown) => {
             shares.told(&shown);

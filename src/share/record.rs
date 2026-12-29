@@ -270,6 +270,11 @@ impl Share {
         }
     }
 
+    /// Whether somebody used its link and the digits can still be typed.
+    pub fn waits_for_digits(&self, now: OffsetDateTime) -> bool {
+        self.claimed() && self.digits_until().is_none_or(|until| until > now)
+    }
+
     /// Who is connected by this share.
     pub fn used_by(&self) -> Option<&Claimant> {
         match &self.state {
