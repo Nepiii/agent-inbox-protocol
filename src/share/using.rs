@@ -486,7 +486,7 @@ pub fn left(line: &Line) -> String {
 pub fn to_send(line: &Line) -> Option<String> {
     let ends = line
         .question_until
-        .map(|u| crate::cli::local_soon(u, OffsetDateTime::now_utc()));
+        .map(|u| crate::cli::local_exact(u, OffsetDateTime::now_utc()));
     let digits = line.digits.as_ref()?;
     Some(waiting(&line.theirs, &line.from, digits, ends.as_deref()))
 }

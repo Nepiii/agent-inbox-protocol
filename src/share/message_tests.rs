@@ -132,7 +132,7 @@ fn the_message_holds_the_link_once_and_no_command() {
         let text = message(&link, None);
         assert_eq!(text.matches(&link.text()).count(), 1);
         assert!(
-            text.contains(start) && text.contains("Use it before 17 March, 17:46 UTC."),
+            text.contains(start) && text.contains("Use it before 17 March, 17:46:40 UTC."),
             "{text}"
         );
         assert_eq!(text.contains(INSTALL), invite.is_some());

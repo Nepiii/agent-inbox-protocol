@@ -6,7 +6,7 @@ use super::acts::{Done, LinkState, Row};
 use super::attempt::Line;
 use super::record::{same_project, End, Refused, Unused, MOST};
 use crate::cli::inert_text;
-use crate::cli::{local_end, local_end_at};
+use crate::cli::{local_end, local_end_at, local_exact};
 
 /// The lines for what was done. For a link this is the message to send, without an example.
 pub fn done(done: &Done) -> String {
@@ -242,10 +242,7 @@ fn cut_count(row: &Row) -> String {
 fn state(row: &Row) -> String {
     match row.link {
         LinkState::Unused(_) => "link not used yet".into(),
-        LinkState::Claimed(Some(until)) => format!(
-            "someone used the link; type the digits by {}",
-            crate::cli::local_soon(until, OffsetDateTime::now_utc())
-        ),
+        LinkState::Claimed(Some(_)) => "someone used the link".into(),
         LinkState::Claimed(None) => "someone used the link; the digits are not typed yet".into(),
         LinkState::Connecting => {
             let more = match (row.saved, row.waiting) {
@@ -307,7 +304,7 @@ fn unread(row: &Row, what: &str, again: &str, command: &str) -> String {
 
 /// The same after the digits, which are asked for until `ends`.
 pub fn unread_digits(row: &Row, ends: OffsetDateTime, now: OffsetDateTime) -> String {
-    let ends = crate::cli::local_soon(ends, now);
+    let ends = local_exact(ends, now);
     let what = format!("Nobody was connected, and this used no try. The digits work until {ends}.");
     unread(row, &what, "To try again:", "digits")
 }
@@ -366,6 +363,10 @@ fn list(live: &[Row], unused: Unused, mine: &[Line]) -> String {
         text.push_str(&format!("{whom}\n"));
         for row in live.iter().filter(|r| r.whom == whom) {
             text.push_str(&format!("  {}    {}\n", row.project, state(row)));
+            if let LinkState::Claimed(Some(until)) = row.link {
+                let until = local_exact(until, OffsetDateTime::now_utc());
+                text.push_str(&format!("    type the digits by {until}\n"));
+            }
             text.push_str(&format!("    {}\n", ends(row)));
             let next = match row.link {
                 LinkState::None => "For a new one:  new link",
@@ -402,7 +403,7 @@ fn unused_line(unused: Unused) -> String {
                 .into()
         }
         (1, Some(end), _) => format!(
-            "1 unused invitation in this inbox. It expires {}.",
+            "1 unused invitation in this inbox.\nIt expires {}.",
             local_end(end)
         ),
         (n, Some(end), same) => format!(
@@ -506,7 +507,7 @@ mod tests {
         ];
         rows[0].waiting = 12;
         let text = list(&rows, (2, Some(until), false), &[]);
-        let end = "2 January, 18:12 (UTC-08:00)";
+        let end = "2 January, 18:12:45 (UTC-08:00)";
         for says in [
             format!("connected, 12 questions wait\n    ends {end}\n"),
             format!("link not used yet\n    the link ends {end}\n"),
@@ -520,8 +521,28 @@ mod tests {
             ended: Some(End::Expired),
             ..of(LinkState::None, "one")
         };
-        let says = "one for ana has ended by itself, on 2 January at 18:12 (UTC-08:00).\n";
+        let says = "one for ana has ended by itself, on 2 January at 18:12:45 (UTC-08:00).\n";
         assert_eq!(ended_lines(&[over]), says);
+        // The digits work for a shorter time than the share: both ends stand there, each as such.
+        let soon = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let digits = local_exact(soon, OffsetDateTime::now_utc());
+        let text = list(
+            &[of(LinkState::Claimed(Some(soon)), &long)],
+            (1, Some(until), true),
+            &[],
+        );
+        let says = format!(
+            "  {long}    someone used the link\n    type the digits by {digits}\n    ends {end}\n    \
+             To type them:  digits {long} ana\n"
+        );
+        assert!(text.contains(&says), "{text}");
+        assert!(
+            text.contains(&format!("inbox.\nIt expires {end}.")),
+            "{text}"
+        );
+        assert!(digits.ends_with(" (UTC-08:00)") || digits.ends_with(" (UTC-07:00)"));
+        let unread = unread_digits(&of(LinkState::None, "one"), until, until);
+        assert!(unread.contains("work until today, 18:12:45"), "{unread}");
     }
 
     #[test]
@@ -547,13 +568,14 @@ mod tests {
             ),
             (
                 LinkState::Claimed(Some(soon)),
-                "someone used the link; type the digits by to",
+                "someone used the link\n    type the digits by to",
                 "    To type them:  digits payments-api ana",
             ),
         ] {
             let text = with(link);
             let at = text.find(state).unwrap_or_else(|| panic!("{text}"));
-            assert_eq!(text[at..].lines().nth(2), Some(next));
+            let after = 2 + usize::from(matches!(link, LinkState::Claimed(Some(_))));
+            assert_eq!(text[at..].lines().nth(after), Some(next));
             assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
         }
         assert!(!with(LinkState::Connected).contains("For a new one"));
@@ -730,7 +752,7 @@ mod tests {
             ),
             (
                 Done::Guests { new: 0, known: 2, unused: (1, Some(OffsetDateTime::UNIX_EPOCH), true) },
-                "Nothing new was added.\n1 unused invitation in this inbox. It expires",
+                "Nothing new was added.\n1 unused invitation in this inbox.\nIt expires",
             ),
             (Done::Name("Sam R".into()), "new links say:  Sam R"),
         ] {

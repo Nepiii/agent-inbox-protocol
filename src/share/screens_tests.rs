@@ -303,7 +303,10 @@ fn the_list_of_what_waits_shows_how_each_begins() {
         ),
         "{text}"
     );
-    assert_eq!(text.matches("(ends ").count(), 1, "{text}");
+    // Only what ends within a day says so, on a line of its own.
+    let end = crate::cli::local_exact(now() + time::Duration::hours(2), now());
+    assert_eq!(text.matches("ends ").count(), 1, "{text}");
+    assert!(text.contains(&format!("\n        ends {end}\n")), "{text}");
     assert_eq!(text.matches("payments-api, from ana:").count(), 1, "{text}");
     assert_eq!(text.matches("Is it number").count(), 10, "{text}");
     assert!(

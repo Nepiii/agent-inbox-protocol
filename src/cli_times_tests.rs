@@ -27,7 +27,6 @@ fn a_day_east_of_utc_is_the_one_there() {
     ) {
         let (at, now) = (utc("2027-01-03T21:30:10Z"), utc("2026-12-27T12:00:00Z"));
         assert_eq!(local_exact(at, now), "4 January, 06:30:10 (UTC+09:00)");
-        assert_eq!(local_soon(at, now), "4 January, 06:30");
         let unsettled = crate::share::opened::Unsettled {
             share: "one".into(),
             answer: "one".into(),
@@ -38,8 +37,9 @@ fn a_day_east_of_utc_is_the_one_there() {
         let text = crate::share::opened::never_known(&unsettled, local_hh_mm);
         assert!(text.contains(", 4 January at 06:30"), "{text}");
         let now = utc("2027-01-03T14:59:59Z");
-        assert_eq!(local_soon(at, now), "tomorrow, 06:30");
-        assert_eq!(local_soon(at, utc("2027-01-03T15:00:00Z")), "today, 06:30");
+        assert_eq!(local_exact(at, now), "tomorrow, 06:30:10 (UTC+09:00)");
+        let now = utc("2027-01-03T15:00:00Z");
+        assert_eq!(local_exact(at, now), "today, 06:30:10 (UTC+09:00)");
     }
 }
 
@@ -54,7 +54,6 @@ fn a_day_west_of_utc_is_the_one_there() {
     ) {
         let (at, now) = (utc("2027-01-03T02:12:45Z"), utc("2026-12-27T12:00:00Z"));
         assert_eq!(local_exact(at, now), "2 January, 18:12:45 (UTC-08:00)");
-        assert_eq!(local_soon(at, now), "2 January, 18:12");
     }
 }
 
@@ -70,24 +69,33 @@ fn a_change_of_the_clock_moves_no_day() {
         let before = utc("2027-03-14T09:59:59Z");
         assert_eq!(local_exact(before, now), "tomorrow, 01:59:59 (UTC-08:00)");
         let after = utc("2027-03-14T10:00:00Z");
-        assert_eq!(local_exact(after, now), "tomorrow, 03:00:00 (UTC-07:00)");
+        assert_eq!(local_exact(after, now), "tomorrow, 03:00 (UTC-07:00)");
         // 23:30 before the short day: a day of 24 hours later is already the day after next.
         let now = utc("2027-03-14T07:30:00Z");
         assert_eq!(
-            local_soon(utc("2027-03-15T06:00:00Z"), now),
-            "tomorrow, 23:00"
+            local_exact(utc("2027-03-15T06:00:00Z"), now),
+            "tomorrow, 23:00 (UTC-07:00)"
         );
         assert_eq!(
-            local_soon(utc("2027-03-15T07:10:00Z"), now),
-            "15 March, 00:10"
+            local_exact(utc("2027-03-15T07:10:00Z"), now),
+            "15 March, 00:10 (UTC-07:00)"
         );
         // 00:30 on the long day: 24 hours later it is still that day.
         let now = utc("2027-11-07T07:30:00Z");
-        assert_eq!(local_soon(utc("2027-11-08T07:30:00Z"), now), "today, 23:30");
         assert_eq!(
-            local_soon(utc("2027-11-08T08:30:00Z"), now),
-            "tomorrow, 00:30"
+            local_exact(utc("2027-11-08T07:30:00Z"), now),
+            "today, 23:30 (UTC-08:00)"
         );
+        assert_eq!(
+            local_exact(utc("2027-11-08T08:30:00Z"), now),
+            "tomorrow, 00:30 (UTC-08:00)"
+        );
+        // That day has 01:30 twice.
+        for (at, zone) in [("08:30:05", "07"), ("09:30:05", "08")] {
+            let at = utc(&format!("2027-11-07T{at}Z"));
+            let want = format!("today, 01:30:05 (UTC-{zone}:00)");
+            assert_eq!(local_exact(at, now), want);
+        }
     }
 }
 
@@ -123,10 +131,10 @@ fn an_end_is_said_for_the_one_who_reads_it_in_tokyo() {
         TOKYO,
     ) {
         let own = [
-            "4 January, 00:30 (UTC+09:00)",
-            "4 January at 00:30 (UTC+09:00)",
+            "4 January, 00:30:10 (UTC+09:00)",
+            "4 January at 00:30:10 (UTC+09:00)",
         ];
-        let (sent, copied) = ("3 January, 15:30 UTC", "3 January (UTC)");
+        let (sent, copied) = ("3 January, 15:30:10 UTC", "3 January (UTC)");
         an_end_near_midnight("2027-01-03T15:30:10Z", own, sent, copied);
         let own = [
             "4 January, 09:10 (UTC+09:00)",
@@ -150,10 +158,10 @@ fn an_end_is_said_for_the_one_who_reads_it_in_the_west() {
         let (sent, copied) = ("4 January, 00:10 UTC", "4 January (UTC)");
         an_end_near_midnight("2027-01-04T00:10:00Z", own, sent, copied);
         let own = [
-            "3 January, 23:59 (UTC-08:00)",
-            "3 January at 23:59 (UTC-08:00)",
+            "3 January, 23:59:59 (UTC-08:00)",
+            "3 January at 23:59:59 (UTC-08:00)",
         ];
-        let (sent, copied) = ("4 January, 07:59 UTC", "4 January (UTC)");
+        let (sent, copied) = ("4 January, 07:59:59 UTC", "4 January (UTC)");
         an_end_near_midnight("2027-01-04T07:59:59Z", own, sent, copied);
     }
 }

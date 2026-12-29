@@ -5833,31 +5833,29 @@ fn day_soon(at: OffsetDateTime, now: OffsetDateTime) -> String {
     }
 }
 
-/// A moment within about a day, on this computer's clock: `today, 14:05`,
-/// `tomorrow, 14:05`; further away with its day.
-pub(crate) fn local_soon(at: OffsetDateTime, now: OffsetDateTime) -> String {
-    format!("{}, {}", day_soon(local(at), local(now)), local_hh_mm(at))
-}
-
-/// The same to the second and with the offset of that moment, for a time that a yes is bound
-/// to: `4 January, 06:30:10 (UTC+09:00)`.
+/// An end that is near, on this computer's clock and with the offset of that moment:
+/// `today, 14:05:10 (UTC+01:00)`; further away with its day.
 pub(crate) fn local_exact(at: OffsetDateTime, now: OffsetDateTime) -> String {
     let at = local(at);
-    let (h, m, s) = at.to_hms();
     let zone = zone(at.offset().whole_minutes().into());
-    format!(
-        "{}, {h:02}:{m:02}:{s:02} ({zone})",
-        day_soon(at, local(now))
-    )
+    format!("{}, {} ({zone})", day_soon(at, local(now)), clock(at))
 }
 
-/// When something ends by itself, with its day always: `26 January, 14:07 (UTC+01:00)`. At that
-/// minute it is over, or it is within it.
+/// The seconds stand there unless they are 0: cut to the minute, an end would be said to be over
+/// while it is not.
+fn clock(at: OffsetDateTime) -> String {
+    match at.to_hms() {
+        (h, m, 0) => format!("{h:02}:{m:02}"),
+        (h, m, s) => format!("{h:02}:{m:02}:{s:02}"),
+    }
+}
+
+/// When something ends by itself, with its day always: `26 January, 14:07:31 (UTC+01:00)`.
 pub(crate) fn local_end(at: OffsetDateTime) -> String {
     end_on(at, ", ")
 }
 
-/// The same within a sentence: `26 January at 14:07 (UTC+01:00)`.
+/// The same within a sentence: `26 January at 14:07:31 (UTC+01:00)`.
 pub(crate) fn local_end_at(at: OffsetDateTime) -> String {
     end_on(at, " at ")
 }
@@ -5865,15 +5863,14 @@ pub(crate) fn local_end_at(at: OffsetDateTime) -> String {
 fn end_on(at: OffsetDateTime, between: &str) -> String {
     let at = local(at);
     let zone = zone(at.offset().whole_minutes().into());
-    let (day, h, m) = (crate::share::talk::day(at), at.hour(), at.minute());
-    format!("{day}{between}{h:02}:{m:02} ({zone})")
+    let (day, clock) = (crate::share::talk::day(at), clock(at));
+    format!("{day}{between}{clock} ({zone})")
 }
 
-/// For somebody whose clock is not known: `3 January, 13:07 UTC`.
+/// For somebody whose clock is not known: `3 January, 13:07:31 UTC`.
 pub(crate) fn utc_end(at: OffsetDateTime) -> String {
     let at = at.to_offset(time::UtcOffset::UTC);
-    let (day, h, m) = (crate::share::talk::day(at), at.hour(), at.minute());
-    format!("{day}, {h:02}:{m:02} UTC")
+    format!("{}, {} UTC", crate::share::talk::day(at), clock(at))
 }
 
 fn zone(minutes: i64) -> String {
@@ -8319,7 +8316,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let text = if moved {
                     digits::moved(&shown, &asked.has)
                 } else {
-                    let soon = local_soon(shown.ends, OffsetDateTime::now_utc());
+                    let soon = local_exact(shown.ends, OffsetDateTime::now_utc());
                     digits::question(&shown, &asked.has, &soon)
                 };
                 self.sharing = Some(Sharing::Digits(Box::new(shown), asked));

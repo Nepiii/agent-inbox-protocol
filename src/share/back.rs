@@ -10,7 +10,7 @@ use super::digits::fit;
 use super::opened::Key;
 use super::record::{same_project, Share, Shares};
 use super::reply::{marked, quoted};
-use crate::cli::{inert_text, local_soon};
+use crate::cli::{inert_text, local_exact};
 
 /// An answer that can still be taken back.
 #[derive(Clone, PartialEq, Eq)]
@@ -235,7 +235,7 @@ pub fn taken(back: &Back, number: usize, now: OffsetDateTime) -> String {
     fit(&format!(
         "Your answer is deleted. Nothing was sent. The question waits for you again, until {}.\n\
          To open it:  open {number}",
-        local_soon(back.ends, now)
+        local_exact(back.ends, now)
     ))
 }
 
