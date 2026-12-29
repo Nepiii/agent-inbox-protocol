@@ -7,12 +7,13 @@ App, nothing else:
 
     aip-gh-review pr <number>                    a pull request's live head, author and state
     aip-gh-review checks <sha>                   the statuses and check runs of a commit
-    aip-gh-review post <pr> <sha> <state> <review-row>
+    aip-gh-review post <pr> <sha> <state> <review-row> [--base release/0.2]
                                                  the "independent-review" status on <sha>, only
                                                  while <sha> is the live head of open, non-draft
-                                                 pull request <pr> into main (state: success,
-                                                 failure or pending; the description names the
-                                                 review row, a queue ID)
+                                                 pull request <pr> into main, or, with --base,
+                                                 into the 0.2 maintenance branch and not into
+                                                 main (state: success, failure or pending; the
+                                                 description names the review row, a queue ID)
 
 It gets the review App's token by calling the broker (scripts/github-app-token.py) through its
 sudo rule, keeps it in memory, and never prints, logs or hands it on. Everything else is fixed:
@@ -51,7 +52,8 @@ BROKER = ["/usr/bin/sudo", "-n", "-u", "aip-github", "/usr/local/bin/aip-gh-toke
 API = "https://api.github.com"
 CONTEXT = "independent-review"
 REVIEW_BOT_ID = 365565307  # agent-inbox-review[bot]: a posted status must be created by it
-BASE_BRANCH = "main"
+BASE_BRANCH = "main"  # without --base
+MAINTENANCE_BRANCHES = ("release/0.2",)  # only when named with --base; compared exactly
 ROW_RE = re.compile(r"qitem-[A-Za-z0-9][A-Za-z0-9-]{0,79}")
 PYTHON = "/usr/bin/python3"
 SUDO = "/usr/bin/sudo"
@@ -65,7 +67,7 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 STATES = ("success", "failure", "pending")
 MAX_ANSWER = 1 << 20
 USAGE = ("usage: aip-gh-review pr <number> | aip-gh-review checks <sha> | "
-         "aip-gh-review post <number> <sha> success|failure|pending <review-row>")
+         "aip-gh-review post <number> <sha> success|failure|pending <review-row> [--base release/0.2]")
 
 
 class Refused(Exception):
@@ -251,20 +253,29 @@ def op_pr(base, number, token, open_url):
 
 
 def op_checks(base, sha, token, open_url):
-    combined = call(open_url, "GET", f"{base}/commits/{sha}/status", token)
+    # Not the combined /status: its statuses do not say who posted them.
+    posted = call(open_url, "GET", f"{base}/commits/{sha}/statuses?per_page=100", token)
     # No token: the review App has no checks permission, and the repository's check runs are public.
     runs = call(open_url, "GET", f"{base}/commits/{sha}/check-runs?per_page=100", None)
-    if not isinstance(combined, dict) or not isinstance(combined.get("statuses"), list):
+    if not isinstance(posted, list):
         raise Refused("GitHub's answer has no statuses")
+    if len(posted) >= 100:
+        raise Refused("GitHub's answer may not have all the statuses on one page")
     if not isinstance(runs, dict) or not isinstance(runs.get("check_runs"), list) \
             or runs.get("total_count") != len(runs["check_runs"]):
         raise Refused("GitHub's answer has not all the check runs on one page")
-    statuses = []
-    for s in combined["statuses"]:
+    # Newest first, every status ever posted: the first of a context is the one that counts.
+    # GitHub does not tell contexts apart by upper and lower case.
+    statuses, contexts = [], set()
+    for s in posted:
         creator = s.get("creator") if isinstance(s, dict) else None
         if not isinstance(creator, dict):
             raise Refused("a status in GitHub's answer has no creator")
-        statuses.append({"context": field(s.get("context"), str, "status context"),
+        context = field(s.get("context"), str, "status context")
+        if context.lower() in contexts:
+            continue
+        contexts.add(context.lower())
+        statuses.append({"context": context,
                          "state": field(s.get("state"), str, "status state"),
                          "creator_login": field(creator.get("login"), str, "status creator"),
                          "creator_id": field(creator.get("id"), int, "status creator ID")})
@@ -279,18 +290,20 @@ def op_checks(base, sha, token, open_url):
     return {"sha": sha, "statuses": statuses, "check_runs": check_runs}
 
 
-def op_post(base, repo, number, sha, state, row, token, open_url):
-    """The status, only on the live head of an open, non-draft pull request into main of this
+def op_post(base, repo, number, sha, state, row, branch, token, open_url):
+    """The status, only on the live head of an open, non-draft pull request into `branch` of this
     repository, re-read just before writing. The read and the write are not atomic: a push in
-    between leaves the status on the old commit, never on the new one."""
+    between leaves the status on the old commit, never on the new one. A status belongs to the
+    commit, not to the base: a pull request that is given another base afterwards keeps it, so
+    whoever merges reads the base again."""
     pr = read_pr(base, number, token, open_url)
     problems = []
     if pr["state"] != "open":
         problems.append(f"it is {pr['state']}")
     if pr["draft"]:
         problems.append("it is a draft")
-    if pr["base_ref"] != BASE_BRANCH or pr["base_repo_id"] != repo:
-        problems.append(f"it targets {pr['base_ref']!r} of repository {pr['base_repo_id']}, not {BASE_BRANCH!r} of {repo}")
+    if pr["base_ref"] != branch or pr["base_repo_id"] != repo:
+        problems.append(f"it targets {pr['base_ref']!r} of repository {pr['base_repo_id']}, not {branch!r} of {repo}")
     if pr["head_sha"] != sha:
         problems.append(f"its head is {pr['head_sha']}, not {sha}")
     if problems:
@@ -304,7 +317,7 @@ def op_post(base, repo, number, sha, state, row, token, open_url):
     if creator.get("id") != REVIEW_BOT_ID:
         raise Refused(f"the status was posted, but by {creator.get('login')!r} (ID {creator.get('id')}), "
                       f"not the review App's bot (ID {REVIEW_BOT_ID})")
-    return {"pr": int(number), "sha": sha, "state": state, "context": CONTEXT, "description": description,
+    return {"pr": int(number), "sha": sha, "base_ref": branch, "state": state, "context": CONTEXT, "description": description,
             "creator_login": field(creator.get("login"), str, "status creator"), "creator_id": REVIEW_BOT_ID}
 
 
@@ -315,9 +328,12 @@ def parse(argv):
         return "pr", args[1:]
     if len(args) == 2 and args[0] == "checks" and SHA_RE.fullmatch(args[1]):
         return "checks", args[1:]
-    if len(args) == 5 and args[0] == "post" and PR_RE.fullmatch(args[1]) and SHA_RE.fullmatch(args[2]) \
+    if len(args) in (5, 7) and args[0] == "post" and PR_RE.fullmatch(args[1]) and SHA_RE.fullmatch(args[2]) \
             and args[3] in STATES and ROW_RE.fullmatch(args[4]):
-        return "post", args[1:]
+        if len(args) == 5:
+            return "post", [*args[1:], BASE_BRANCH]
+        if args[5] == "--base" and args[6] in MAINTENANCE_BRANCHES:
+            return "post", [*args[1:5], args[6]]
     raise Usage()
 
 
@@ -341,7 +357,7 @@ def run(argv, *, config=None, broker=BROKER, open_url=None, trust=True):
         elif op == "checks":
             out = op_checks(base, args[0], token, open_url)
         else:
-            out = op_post(base, repo, args[0], args[1], args[2], args[3], token, open_url)
+            out = op_post(base, repo, *args, token, open_url)
     except Refused as exc:
         print(f"aip-gh-review: refused: {exc}", file=sys.stderr)
         return 1
