@@ -50,6 +50,8 @@ fn line() -> Line {
         linked: true,
         asks: false,
         question_until: None,
+        unsent: false,
+        unreached: false,
         until: None,
         open: 0,
         today: 0,
@@ -327,7 +329,10 @@ fn both_sides_see_in_their_lists_what_is_open() {
     };
     let text = super::using::list(&[asked(1, 3)]);
     let part = format!("connected, 1 question waits for {NAME}, 3 of 20 asked today");
-    assert!(text.contains(&part), "{text}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains(&part), "{text}");
+    let wide = text.lines().filter(|l| !l.starts_with("From "));
+    assert!(wide.clone().all(|l| l.chars().count() <= 80), "{text}");
     assert!(super::using::list(&[asked(0, 0)]).contains("    connected\n"));
 }
 

@@ -229,7 +229,11 @@ impl Reply {
                 _ => match numbers(typed) {
                     Some(picked) => self.pick(&picked),
                     None => {
-                        let places = self.search(typed);
+                        let mut places = self.search(typed);
+                        // Said as well when there are places: a command may have been meant.
+                        if is_command(typed) {
+                            places.push_str(&only_searched(typed));
+                        }
                         self.menu(&places)
                     }
                 },
@@ -392,6 +396,34 @@ impl Reply {
     pub fn question(&self) -> &Question {
         &self.question
     }
+}
+
+/// One of the window's commands, alone on its line, or `open` with a number.
+fn is_command(typed: &str) -> bool {
+    let words: Vec<&str> = typed.split_whitespace().collect();
+    match *words {
+        ["open", n] if numbers(n).is_some() => true,
+        _ => {
+            let line = words.join(" ");
+            crate::cli::RUN_COMMANDS.iter().any(|c| c.name == line)
+        }
+    }
+}
+
+fn only_searched(typed: &str) -> String {
+    let said = format!(
+        "\"{typed}\" was searched for, not carried out. \
+         To leave this question, press Return: it keeps waiting."
+    );
+    let said = super::digits::fit_in(&said, 80);
+    let then = format!("Then type  {typed}");
+    // The command stays whole.
+    let last = said.lines().last().unwrap_or_default().chars().count();
+    let between = match last + 1 + then.chars().count() > 80 {
+        true => "\n",
+        false => " ",
+    };
+    format!("{said}{between}{then}\n")
 }
 
 /// The numbers typed, if there is nothing else.

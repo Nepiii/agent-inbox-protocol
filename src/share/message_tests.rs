@@ -55,6 +55,11 @@ fn link(invite: Option<&str>) -> Link {
     Link::make(making, false).unwrap()
 }
 
+/// The end of the share, ten days after the link's.
+fn ends() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_900_000_000 + 10 * 86_400).unwrap()
+}
+
 fn asked(next: Next) -> String {
     match next {
         Next::Ask(text) | Next::Confirm(text) => text,
@@ -84,7 +89,7 @@ fn only_a_fresh_y_below_the_whole_example_includes_it() {
             panic!("not decided");
         };
         assert_eq!(example.is_some(), included, "{last}");
-        let text = message(&link(Some("synthetic")), example.as_ref());
+        let text = message(&link(Some("synthetic")), ends(), example.as_ref());
         assert_eq!(text.contains("cents"), included);
         assert_eq!(text.contains("refunds.md"), included);
     }
@@ -119,7 +124,7 @@ fn an_example_is_what_the_copy_holds_and_shown_as_plain_text() {
     let there = String::from_utf8(bytes).unwrap();
     let there: Vec<String> = there.lines().map(inert_text).collect();
     assert_eq!(example.lines, there);
-    assert!(!message(&link(None), Some(&example)).contains('\u{1b}'));
+    assert!(!message(&link(None), ends(), Some(&example)).contains('\u{1b}'));
 }
 
 #[test]
@@ -129,10 +134,10 @@ fn the_message_holds_the_link_once_and_no_command() {
         (None, "Open the inbox you used before"),
     ] {
         let link = link(invite);
-        let text = message(&link, None);
+        let text = message(&link, ends(), None);
         assert_eq!(text.matches(&link.text()).count(), 1);
         assert!(
-            text.contains(start) && text.contains("Use it before 17 March, 17:46:40 UTC."),
+            text.contains(start) && text.contains("It works once, until 17 March, 17:46:40 UTC."),
             "{text}"
         );
         assert_eq!(text.contains(INSTALL), invite.is_some());
@@ -145,6 +150,36 @@ fn the_message_holds_the_link_once_and_no_command() {
             let free = line.starts_with("AIP1-LINK-") || line.starts_with("https://");
             assert!(free || line.chars().count() <= 80, "{line}");
         }
+    }
+}
+
+/// The link's end and the share's are two things, unless they are the same moment.
+#[test]
+fn the_message_names_the_end_of_the_link_and_of_the_share() {
+    for invite in [Some("synthetic"), None] {
+        let link = link(invite);
+        let flat = |ends| {
+            let text = message(&link, ends, None);
+            assert!(
+                !text.contains("The share")
+                    || text
+                        .lines()
+                        .all(|l| l.starts_with("AIP1-LINK-") || l.chars().count() <= 80),
+                "{text}"
+            );
+            text.replace('\n', " ")
+        };
+        let two =
+            "It works once, until 17 March, 17:46:40 UTC. When you see the 4 digits, send them \
+                   to me here. Once connected, you can ask more questions. The share ends by \
+                   27 March, 17:46:40 UTC. It may end sooner. ";
+        assert!(flat(ends()).ends_with(two), "{}", flat(ends()));
+        let one =
+            "This link works once. The link and the share both end by 17 March, 17:46:40 UTC. \
+                   They may end sooner. When you see the 4 digits, send them to me here. Once \
+                   connected, you can ask more questions. ";
+        let same = flat(link.until().unwrap());
+        assert!(same.ends_with(one), "{same}");
     }
 }
 

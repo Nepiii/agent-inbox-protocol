@@ -230,19 +230,20 @@ fn cut(question: &str, passage: &Passage, path: &str, bytes: Vec<u8>) -> Option<
 }
 
 /// The message, as the owner pastes it. It holds the link, so it is as secret as that.
-/// No line of it is a command.
-pub fn message(link: &Link, example: Option<&Example>) -> String {
+/// No line of it is a command. `ends`: the end of the share itself.
+pub fn message(link: &Link, ends: time::OffsetDateTime, example: Option<&Example>) -> String {
     let project = inert_text(link.project());
     // Her clock is not known here, and may be another.
     let until = link.until().map(crate::cli::utc_end).unwrap_or_default();
     // A link without an invitation is for a person who has the program already.
     let again = link.invite().is_none();
-    let mut text = format!(
-        "You can ask my {project} project questions. I read each answer\n\
-         before it is sent."
-    );
+    let example_follows = example.map_or("", |_| " For example:");
+    let mut text = filled(&format!(
+        "You can ask my {project} project questions. I read each answer before it is sent.\
+         {example_follows}"
+    ));
     if let Some(example) = example {
-        text.push_str(&format!(" For example:\n\n  {}\n", example.question));
+        text.push_str(&format!("\n\n  {}\n", example.question));
         for line in &example.lines {
             text.push_str(&format!("  > {line}\n"));
         }
@@ -263,10 +264,33 @@ pub fn message(link: &Link, example: Option<&Example>) -> String {
         ));
     }
     text.push_str(&format!(
-        "\n\n{}\n\nIt works once. Use it before {until}. When you're in, send me\nthe 4 digits you see.\n",
-        link.text()
+        "\n\n{}\n\n{}\n",
+        link.text(),
+        filled(&until_when(&until, &crate::cli::utc_end(ends)))
     ));
     text
+}
+
+/// One paragraph of the message, as wide as the rest of it.
+fn filled(text: &str) -> String {
+    super::digits::fit_in(text, 70)
+}
+
+/// Until when the link works, and until when it can be asked after that. The digits connect
+/// nobody by themselves, and a share can end sooner in more ways than one.
+fn until_when(link: &str, share: &str) -> String {
+    let digits = "When you see the 4 digits, send them to me here.";
+    let then = "Once connected, you can ask more questions.";
+    if link == share {
+        return format!(
+            "This link works once. The link and the share both end by {share}. They may end \
+             sooner. {digits} {then}"
+        );
+    }
+    format!(
+        "It works once, until {link}. {digits} {then} The share ends by {share}. It may end \
+         sooner."
+    )
 }
 
 #[cfg(test)]

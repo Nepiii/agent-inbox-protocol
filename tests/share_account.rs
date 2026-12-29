@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Mutex;
 
-use agent_inbox::share::account::{settle, Invite, State, Wanted};
+use agent_inbox::share::account::{settle, Heard, Invite, State, Wanted};
 use agent_inbox::transport::{HttpTransport, Method, Transport, TransportError};
 use common::*;
 use serde_json::Value;
@@ -201,7 +201,18 @@ async fn an_unreachable_relay_settles_nothing() {
         let state = settle_as(&way, &me, PASSWORD, Some(TOKEN), true).await;
         assert_eq!(state, State::Unknown, "{step}");
     }
+    // Whether a complete reply came, by the last thing it was asked.
+    let heard = Heard::by(&way);
+    way.lose(Some(("/login", false)));
+    let versions = "/_matrix/client/versions";
+    for (path, away) in [("/_matrix/client/v3/login", true), (versions, false)] {
+        let _ = heard.call(Method::Get, path, None).await;
+        assert_eq!(heard.away(), away, "{path}");
+    }
     way.lose(None);
+    // An answer that refuses is one.
+    let nothing = heard.call(Method::Get, "/_matrix/client/v3/no-such", None);
+    assert!(nothing.await.is_err() && !heard.away());
     let made = settled(&way, &me, Some(TOKEN)).await;
     assert_eq!(made, State::Made);
 }

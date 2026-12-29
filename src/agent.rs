@@ -1038,6 +1038,8 @@ pub struct Agent<T: Transport> {
     /// When rooms that are being made for a link are gone on with.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pauses: links::Pauses,
+    /// The requests that got no complete reply from the relay when they were last sent.
+    unreached: std::collections::BTreeSet<String>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     clock: links::Clock,
     /// When it is looked again for what may have been sent, and how long after that.
@@ -1385,6 +1387,7 @@ impl<T: Transport> Agent<T> {
             arrivals: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             pauses: Default::default(),
+            unreached: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             clock: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]

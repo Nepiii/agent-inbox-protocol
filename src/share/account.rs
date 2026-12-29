@@ -173,6 +173,39 @@ impl<T: Transport> Transport for WhileLive<'_, T> {
     }
 }
 
+/// The relay, and whether a complete reply came the last time it was asked anything.
+pub struct Heard<'a, T> {
+    relay: &'a T,
+    away: AtomicBool,
+}
+
+impl<'a, T: Transport> Heard<'a, T> {
+    pub fn by(relay: &'a T) -> Heard<'a, T> {
+        let away = AtomicBool::new(false);
+        Heard { relay, away }
+    }
+
+    /// None did: no answer, one that was cut off, or one that took too long. A complete reply
+    /// that settles nothing is another thing.
+    pub fn away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+}
+
+impl<T: Transport> Transport for Heard<'_, T> {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, TransportError> {
+        let answer = self.relay.call(method, path, body).await;
+        let away = matches!(answer, Err(TransportError::Unreachable(_)));
+        self.away.store(away, Ordering::Relaxed);
+        answer
+    }
+}
+
 /// Gives the invitation, and nothing else, when the relay asks for one.
 struct Invitation<'a>(Option<&'a str>);
 

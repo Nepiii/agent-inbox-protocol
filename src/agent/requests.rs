@@ -124,8 +124,9 @@ impl<T: Transport> Agent<T> {
         let (link, question) = (&joining.link, joining.question());
         // Nothing leaves before the first answer of the relay was taken in: at once, so that the
         // digits can be shown here. If it does not come, the request is saved and goes later.
+        let mut away = false;
         if !self.open_for_links() {
-            let _ = self.sync_once(0).await;
+            away = super::answers::is_unreached(&self.sync_once(0).await);
         }
         let relay = crate::share::link::written(relay);
         let now = OffsetDateTime::now_utc();
@@ -140,7 +141,10 @@ impl<T: Transport> Agent<T> {
         };
         let line = self.asked_line(&id).await?;
         Ok(match line {
-            Some(line) => using::to_send(&line).unwrap_or_else(|| using::unsent(link.from())),
+            Some(mut line) => {
+                line.unreached |= line.unsent && away;
+                using::to_send(&line).unwrap_or_else(|| using::unsent(&line))
+            }
             // It came to nothing at once: its news says why.
             None => String::new(),
         })
@@ -166,11 +170,13 @@ impl<T: Transport> Agent<T> {
                 };
                 let (person, taken) = self.names_of(&link).await?;
                 let contact = contact.or(person);
+                let ends = self.ends_exactly(&link, &taken).await?;
                 Ok(Done::Fits {
                     link,
                     account: self.user_id.to_string(),
                     contact,
                     taken,
+                    ends,
                 })
             }
             Act::Use {
@@ -378,11 +384,12 @@ impl<T: Transport> Agent<T> {
     /// What this link's owner is called here, as a contact or as who is waited for, and the
     /// names of the projects there are with them, those that wait as well.
     async fn names_of(&self, link: &Link) -> Result<(Option<String>, Vec<String>), AgentError> {
-        let lines = self.lines().await?;
-        let theirs = || lines.iter().filter(|l| l.owner == link.owner());
+        let lines = self.lines_of(link).await?;
+        let theirs = || lines.iter();
         let contacts = self.contacts();
         let mut linked = contacts.iter().filter(|c| c.how == How::Linked);
-        let contact = linked.find(|c| c.who.user == link.owner());
+        let contact =
+            linked.find(|c| c.relay == link.relay() && c.who == crate::share::attempt::owner(link));
         let person = contact.map(|c| c.name.clone());
         let person = person.or_else(|| theirs().next().map(|l| l.name.clone()));
         let mut names: Vec<String> = theirs().map(|l| l.project.clone()).collect();
@@ -392,6 +399,46 @@ impl<T: Transport> Agent<T> {
             }
         }
         Ok((person, names))
+    }
+
+    /// The requests and connections whose link named exactly what this one names.
+    async fn lines_of(&self, link: &Link) -> Result<Vec<Line>, AgentError> {
+        let attempts = self.attempts().await?;
+        let same = |l: &Line| attempts.get(&l.id).is_some_and(|a| a.is_by_owner_of(link));
+        let mut lines = self.lines().await?;
+        lines.retain(same);
+        Ok(lines)
+    }
+
+    /// The command that ends each of these, where one ends exactly what this very owner shares
+    /// under that name: `stop <project>`, or with the person where that alone would not say which.
+    async fn ends_exactly(
+        &self,
+        link: &Link,
+        names: &[String],
+    ) -> Result<Vec<(String, String)>, AgentError> {
+        let (lines, theirs) = (self.lines().await?, self.lines_of(link).await?);
+        let mut ends = Vec::new();
+        for name in names {
+            let Some(line) = theirs.iter().find(|l| same_project(&l.project, name)) else {
+                continue;
+            };
+            let called = |l: &&Line| same_project(&l.project, name) && l.name == line.name;
+            if lines.iter().filter(called).count() != 1 {
+                continue;
+            }
+            let alone = matches!(
+                self.stop_means(name, None).await?,
+                Some(acts::Done::Mine(done))
+                    if matches!(&*done, attempt::Done::Leaving(l) if l.id == line.id)
+            );
+            let stop = match alone {
+                true => format!("stop {}", line.project),
+                false => format!("stop {} from {}", line.project, line.name),
+            };
+            ends.push((line.project.clone(), stop));
+        }
+        Ok(ends)
     }
 
     /// `stop <project> [<person>]` may mean a project of this inbox's, or one that is shared
@@ -462,7 +509,9 @@ impl<T: Transport> Agent<T> {
                 }
             };
             let linked = known.iter().any(|c| c.how == How::Linked && same(&c));
-            lines.push(asked.line(name, linked));
+            let mut line = asked.line(name, linked);
+            line.unreached = line.unsent && self.unreached.contains(&line.id);
+            lines.push(line);
         }
         lines.sort_by(|a, b| (&a.name, &a.owner).cmp(&(&b.name, &b.owner)));
         Ok(lines)
@@ -517,6 +566,12 @@ impl<T: Transport> Agent<T> {
                 Some(room) => self.enter_room(&asked, room).await,
                 None => self.send_connect(&asked).await.map(|()| false),
             };
+            // For the screens only. A request that is not there any more is not asked about.
+            if super::answers::is_unreached(&went) {
+                self.unreached.insert(id.clone());
+            } else {
+                self.unreached.remove(id);
+            }
             match went {
                 Ok(_) if !self.open_for_links() => self.pauses.forget(id),
                 Ok(true) => self.pauses.forget(id),

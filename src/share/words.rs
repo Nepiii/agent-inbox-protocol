@@ -599,6 +599,8 @@ mod tests {
             linked: true,
             asks: false,
             question_until: None,
+            unsent: false,
+            unreached: false,
             until: None,
             open: 0,
             today: 0,

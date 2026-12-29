@@ -36,6 +36,11 @@ pub(super) const WIDE: usize = 80;
 /// Breaks each line at its spaces so that it fits the window. A line that begins with two
 /// spaces is a command or a name to copy, and stays whole.
 pub(super) fn fit(text: &str) -> String {
+    fit_in(text, WIDE)
+}
+
+/// The same for a text that is pasted elsewhere, and so narrower.
+pub(super) fn fit_in(text: &str, wide: usize) -> String {
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
         if line.starts_with("  ") {
@@ -45,7 +50,7 @@ pub(super) fn fit(text: &str) -> String {
         let mut width = 0;
         for word in line.split_inclusive(' ') {
             let long = word.trim_end().chars().count();
-            if width > 0 && width + long > WIDE {
+            if width > 0 && width + long > wide {
                 out.truncate(out.trim_end_matches(' ').len());
                 out.push('\n');
                 width = 0;

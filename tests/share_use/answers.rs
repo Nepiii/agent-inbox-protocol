@@ -496,6 +496,77 @@ async fn an_answer_through_another_room_is_none() {
     assert_eq!(stands(&t.ana, &second).await, [Stands::Sent]);
 }
 
+/// Kinds of message that this version doesn't know, and known kinds in a form it doesn't know,
+/// are passed over by both inboxes: nothing is shown or taken, the connection goes on, and what
+/// comes after them arrives, also after a restart. So a later version can
+/// say more through the same room.
+#[tokio::test(flavor = "multi_thread")]
+async fn kinds_this_version_does_not_know_are_passed_over_by_both_inboxes() {
+    let mut t = two("answers-kinds").await;
+    let real = Answer::new(t.question.id(), line("Not this one."))
+        .unwrap()
+        .object();
+    let more = real.replacen('{', "{\"later\":true,", 1);
+    let asked = Question::ask("Not this one either?", OffsetDateTime::now_utc());
+    let asked = asked.unwrap().object();
+    let later = r#"{"until":"2027-01-27T14:38:00Z","v":1}"#;
+    // The object of a real answer or question under another kind is none of either.
+    let kinds = [
+        ("aip1/share-ends", later),
+        ("aip1/share-ends", "{}"),
+        ("aip2/answer", &real),
+        ("aip1/answer", &more),
+        ("aip1/not-taken", later),
+        ("aip1/later", &asked),
+        ("aip1/question", later),
+        (
+            "m.room.message",
+            r#"{"body":"Synthetic.","msgtype":"m.text"}"#,
+        ),
+    ];
+    let waits = waiting(&mut t.sam).await.len();
+    // What was said of the way here.
+    for of in [&mut t.ana, &mut t.sam] {
+        Channel::link_news(&mut of.agent);
+    }
+    for (kind, object) in kinds {
+        t.sam
+            .agent
+            .send_any_kind(&t.share, kind, object)
+            .await
+            .unwrap();
+        t.ana
+            .agent
+            .send_any_kind(&t.id, kind, object)
+            .await
+            .unwrap();
+    }
+    look(&mut t.ana).await;
+    look(&mut t.sam).await;
+    assert_eq!(stands(&t.ana, &t.id).await, [Stands::Sent]);
+    assert_eq!(waiting(&mut t.sam).await.len(), waits);
+    for of in [&mut t.ana, &mut t.sam] {
+        let news = Channel::link_news(&mut of.agent);
+        assert!(news.is_empty(), "{news:?}");
+    }
+    let (mut sam, mut ana) = (restart(t.sam).await, restart(t.ana).await);
+    look(&mut sam).await;
+    look(&mut ana).await;
+    let second = ask(&ana, &t.id, "And after those?").await;
+    ana.agent.send_for_shares().await.unwrap();
+    look(&mut sam).await;
+    assert_eq!(waiting(&mut sam).await.len(), waits + 1);
+    for question in [&t.question, &second] {
+        say(&sam, &t.share, question, line("Only by hand.")).await;
+    }
+    sam.agent.send_for_shares().await.unwrap();
+    look(&mut ana).await;
+    for question in [&t.question, &second] {
+        let came = answer(&ana, &t.id, question).await;
+        assert_eq!(came, Some(line("Only by hand.")));
+    }
+}
+
 /// The largest answer there can be, to the byte, fits one event of the relay, encrypted, and
 /// arrives. One byte more is no answer.
 #[tokio::test(flavor = "multi_thread")]
