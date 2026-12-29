@@ -68,9 +68,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         base = f"/repositories/{REPO}"
         if self.path == f"{base}/pulls/147":
             return self.reply(200, Stub.pr)
-        if self.path == f"{base}/commits/{SHA}/status":
-            return self.reply(200, {"statuses": [{"context": "ci", "state": "success",
-                                                  "creator": {"login": "github-actions[bot]", "id": 41898282}}]})
+        if self.path == f"{base}/commits/{SHA}/statuses?per_page=100":
+            return self.reply(200, Stub.statuses)
         if self.path == f"{base}/commits/{SHA}/check-runs?per_page=100":
             runs = [{"name": "ci", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
             return self.reply(200, {"total_count": 2 if Stub.mode == "partial" else 1, "check_runs": runs})
@@ -92,6 +91,15 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 API = f"http://127.0.0.1:{server.server_address[1]}"
 
 
+def status(context, state, login="agent-inbox-review[bot]", ident=review.REVIEW_BOT_ID):
+    return {"context": context, "state": state, "creator": {"login": login, "id": ident}}
+
+
+# As GitHub gives them: newest first, the replaced ones included.
+STATUSES = [status("independent-review", "success"), status("ci", "success", "github-actions[bot]", 41898282),
+            status("independent-review", "failure", "someone", 42)]
+
+
 def good_pr(**changes):
     pr = {"number": 147, "state": "open", "draft": False, "head": {"sha": SHA},
           "base": {"ref": "main", "repo": {"id": REPO}}, "user": {"login": "agent-inbox-agents[bot]", "id": 365564007}}
@@ -107,11 +115,12 @@ def good_pr(**changes):
     return pr
 
 
-def go(*args, broker=BROKER, mode="ok", pr=None):
+def go(*args, broker=BROKER, mode="ok", pr=None, statuses=None):
     """Runs the launcher on argv; returns (exit, stdout, stderr)."""
     Stub.seen.clear()
     Stub.mode = mode
     Stub.pr = pr or good_pr()
+    Stub.statuses = STATUSES if statuses is None else statuses
     BROKER_LOG.unlink(missing_ok=True)
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -135,13 +144,68 @@ class Operations(unittest.TestCase):
         code, out, err = go("checks", SHA)
         self.assertEqual(code, 0, err)
         got = json.loads(out)
-        self.assertEqual(got["statuses"][0]["creator_id"], 41898282)
+        # One for each context, the newest, with who posted it: an App's status too.
+        self.assertEqual(got["statuses"], [
+            {"context": "independent-review", "state": "success", "creator_login": "agent-inbox-review[bot]",
+             "creator_id": review.REVIEW_BOT_ID},
+            {"context": "ci", "state": "success", "creator_login": "github-actions[bot]", "creator_id": 41898282}])
         self.assertEqual(got["check_runs"][0]["app_slug"], "github-actions")
         self.assertNotIn(TOKEN, out + err)
         # The statuses with the review token; the check runs with none (no checks permission).
         auth = {s["path"].split("/")[-1].split("?")[0]: s["auth"] for s in Stub.seen}
-        self.assertEqual(auth["status"], f"Bearer {TOKEN}")
+        self.assertEqual(auth["statuses"], f"Bearer {TOKEN}")
         self.assertIsNone(auth["check-runs"])
+
+    def test_checks_gives_the_newest_whatever_the_case_of_its_context(self):
+        """GitHub compares contexts without regard to case: an older success is never shown
+        beside a newer failure. The newest one's own spelling and poster are given."""
+        for new, old in (("independent-review", "Independent-Review"), ("INDEPENDENT-REVIEW", "independent-review")):
+            with self.subTest(new=new):
+                code, out, err = go("checks", SHA, statuses=[status(new, "failure"), status(old, "success", "someone", 42)])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["statuses"], [{
+                    "context": new, "state": "failure", "creator_login": "agent-inbox-review[bot]",
+                    "creator_id": review.REVIEW_BOT_ID}])
+
+    def test_checks_refuses_statuses_it_cannot_judge(self):
+        nobody = [{"context": "independent-review", "state": "success"}]
+        cases = {"no creator": (nobody, "no creator"), "not a list": ({"statuses": STATUSES}, "no statuses"),
+                 "a full page": ([status(f"c{n}", "success") for n in range(100)], "one page")}
+        for name, (statuses, words) in cases.items():
+            with self.subTest(name):
+                code, out, err = go("checks", SHA, statuses=statuses)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(words, err)
+
+    def test_post_for_the_maintenance_branch(self):
+        """Only when it is named, and only while the pull request has that very base: the same
+        head with the other allowed base is refused, both ways."""
+        maintenance = ["post", "147", SHA, "success", ROW, "--base", "release/0.2"]
+        code, out, err = go(*maintenance, pr=good_pr(base_ref="release/0.2"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["base_ref"], "release/0.2")
+        self.assertEqual([s["method"] for s in Stub.seen], ["GET", "POST"])
+        near = ["release", "release/0.2.3", "release/0.20", "release/0.3", "Release/0.2", "refs/heads/release/0.2",
+                "x/release/0.2", "release/0.2 ", "release/0", ""]
+        for argv, bases in ((maintenance, ["main", *near]), (maintenance[:5], ["release/0.2", *near, "Main", "refs/heads/main"])):
+            for base in bases:
+                with self.subTest(argv=argv[5:], base=base):
+                    code, out, err = go(*argv, pr=good_pr(base_ref=base))
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn("nothing was posted", err)
+                    self.assertEqual([s["method"] for s in Stub.seen], ["GET"], "a status was posted")
+
+    def test_post_for_the_maintenance_branch_keeps_every_other_check(self):
+        cases = {"moved head": good_pr(base_ref="release/0.2", head_sha=OTHER),
+                 "closed": good_pr(base_ref="release/0.2", state="closed"),
+                 "draft": good_pr(base_ref="release/0.2", draft=True),
+                 "other base repository": good_pr(base_ref="release/0.2", base_repo=42)}
+        for name, pr in cases.items():
+            with self.subTest(name):
+                code, out, err = go("post", "147", SHA, "success", ROW, "--base", "release/0.2", pr=pr)
+                self.assertEqual(code, 1)
+                self.assertIn("nothing was posted", err)
+                self.assertEqual([s["method"] for s in Stub.seen], ["GET"], "a status was posted")
 
     def test_post_on_the_live_head(self):
         code, out, err = go("post", "147", SHA, "success", ROW)
@@ -152,6 +216,7 @@ class Operations(unittest.TestCase):
         self.assertEqual(post["body"], {"state": "success", "context": "independent-review",
                                         "description": f"Independent review, row {ROW}"})
         self.assertEqual(json.loads(out)["creator_id"], review.REVIEW_BOT_ID)
+        self.assertEqual(json.loads(out)["base_ref"], "main")
         self.assertNotIn(TOKEN, out + err)
 
     def test_post_refused_before_writing(self):
@@ -177,6 +242,12 @@ class Refusals(unittest.TestCase):
                ["post", "147", SHA, "approved", ROW], ["post", "147", SHA, "success", "qitem-a b"],
                ["post", "147", SHA, "success", "https://x"], ["post", "147", SHA, "success", "row"],
                ["post", SHA, "success", ROW], ["post", "147", SHA, "success", ROW, "extra"], ["merge", "147"],
+               *(["post", "147", SHA, "success", ROW, *more] for more in (
+                   ["--base"], ["--base", "main"], ["--base", "release/0.3"], ["--base", "release/0.2 "],
+                   ["--base", "refs/heads/release/0.2"], ["--base", "Release/0.2"], ["--base", ""],
+                   ["--base=release/0.2"], ["release/0.2"], ["release/0.2", "--base"],
+                   ["--base", "release/0.2", "x"], ["--base", "release/0.2", "--base", "release/0.2"])),
+               ["pr", "147", "--base", "release/0.2"], ["checks", SHA, "--base", "release/0.2"],
                ["api", "repos/x"], ["credential", "get"]]
         for argv in bad:
             with self.subTest(argv=argv):

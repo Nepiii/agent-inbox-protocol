@@ -63,8 +63,8 @@ class GitHub(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {"number": 147, "state": "open", "draft": False, "head": {"sha": SHA},
                                     "base": {"ref": "main", "repo": {"id": REPO}},
                                     "user": {"login": "agent-inbox-agents[bot]", "id": 365564007}})
-        if self.path == f"{base}/commits/{SHA}/status":
-            return self.reply(200, {"statuses": []})
+        if self.path == f"{base}/commits/{SHA}/statuses?per_page=100":
+            return self.reply(200, [])
         if self.path == f"{base}/commits/{SHA}/check-runs?per_page=100":
             return self.reply(200, {"total_count": 0, "check_runs": []})
         return self.reply(404, {"message": "Not Found"})
@@ -176,11 +176,12 @@ class Writes(unittest.TestCase):
     def test_post_is_never_supported(self):
         """End to end: a well-formed post, from the caller's own UID (as any seat would be), is
         refused, and nothing is written to GitHub."""
-        GitHub.seen.clear()
-        with Service() as s:
-            got = s.ask(req("post", "147", SHA, "success", ROW))
-        self.assertIn("not supported", got.get("refused", ""))
-        self.assertEqual(GitHub.seen, [])
+        for more in ([], ["--base", "release/0.2"]):
+            GitHub.seen.clear()
+            with self.subTest(more=more), Service() as s:
+                got = s.ask(req("post", "147", SHA, "success", ROW, *more))
+                self.assertIn("not supported", got.get("refused", ""))
+                self.assertEqual(GitHub.seen, [])
 
 
 class Framing(unittest.TestCase):
