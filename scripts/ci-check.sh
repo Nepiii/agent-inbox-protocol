@@ -53,6 +53,8 @@ quiet install-release-test.py python3 -I "$here/install-release-test.py"
 quiet install-sh-test.py python3 -I "$here/install-sh-test.py"
 # Your own relay in one command (Decision 008): rendering, faults, the real front and relay.
 quiet own-relay-test.py python3 -I "$here/own-relay-test.py"
+# The disposable test relay on Google Cloud: against a stand-in for Google; nothing is contacted.
+quiet own-relay-gcloud-test.py python3 -I "$here/own-relay-gcloud-test.py"
 # The retry of a macOS job that got no runner (Decision 012): its decision, and the one call it may make.
 quiet macos-no-runner-test.py python3 -I "$here/macos-no-runner-test.py"
 # The draft's Mac program on a hosted Mac: the read-back from the draft, and the check there.
