@@ -138,14 +138,15 @@ enum State {
     Ended {
         why: End,
         told: bool,
-        /// It was still connecting, and its room is left: the other person can see that.
+        /// Its room is left: the other person can see that.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         left: bool,
     },
 }
 
-/// The room of a share that ended while the two were still being connected. This account leaves
-/// exactly this one, and makes, joins or looks for none to do so. Written with the end itself.
+/// The room of a share that ended while the two were still being connected, or that its owner
+/// stopped later. This account leaves exactly this one, and makes, joins or looks for none to do
+/// so. Written with the end itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Leave {
@@ -317,7 +318,7 @@ impl Share {
         &self.waiting
     }
 
-    /// It ended while it was still connecting, and its room is left.
+    /// It ended while it was still connecting, or its owner stopped it, and its room is left.
     pub fn leaves_room(&self) -> bool {
         matches!(self.state, State::Ended { left: true, .. })
     }
@@ -802,9 +803,11 @@ impl Shares {
         let told = why == End::Stopped;
         let share = &mut self.shares[at];
         share.waiting.end();
-        // At its end the other side's own time is over as well.
+        // At its end the other side's own time is over as well. Of two who are connected, only
+        // the owner's own stop is shown to the other one: no other end says so to them.
+        let leaves = |ready: bool| why == End::Stopped || (!ready && why != End::Expired);
         let leave = match &share.state {
-            State::Used { link, setup, .. } if !setup.ready() && why != End::Expired => {
+            State::Used { link, setup, .. } if leaves(setup.ready()) => {
                 setup.step().room().map(|room| Leave {
                     user: link.owner().to_owned(),
                     share: share.id.clone(),

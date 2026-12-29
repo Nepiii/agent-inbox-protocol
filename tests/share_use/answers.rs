@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::*;
 
-const SENT: &str = "/send/m.room.encrypted/";
+pub(super) const SENT: &str = "/send/m.room.encrypted/";
 
 /// Two connected inboxes and Ana's first question at Sam's. The first `usize` calls that send
 /// into a room are over by then: `sends` counts from there.
@@ -101,7 +101,7 @@ pub(super) fn line(text: &str) -> Says {
     Says::Line { text: text.into() }
 }
 
-async fn became(sam: &Party, share: &str, answer: &str) -> Became {
+pub(super) async fn became(sam: &Party, share: &str, answer: &str) -> Became {
     let shares = sam.agent.shares().await.unwrap();
     let mut all = shares.questions();
     let (.., waiting) = all.find(|(id, ..)| *id == share).unwrap();
@@ -783,7 +783,20 @@ async fn who_is_in_the_room_is_asked_before_a_key_is_given_out() {
     assert_eq!((claims(&t.sam), claims(&t.ana)), before);
     assert_eq!((sends(&t.sam), sends(&t.ana)), (0, 0));
     assert_eq!(became(&t.sam, &t.share, &id).await, Became::Withdrawn);
-    assert_eq!(stands(&t.ana, &t.id).await[1], Stands::Withdrawn);
+    // On her side it was his own leaving, by the relay's word there: held, and nothing leaves,
+    // also when the relay says otherwise, after a restart, and beside that event as it really is.
+    let mut ana = t.ana;
+    for again in [false, true] {
+        if again {
+            ana = restart(ana).await;
+        }
+        assert!(ana.agent.sync_once(0).await.is_err());
+        let _ = ana.agent.send_for_shares().await;
+        assert!(pairing(&ana)["departed"].is_string());
+        assert_eq!(pairing(&ana)["state"], "active");
+        assert_eq!((claims(&ana), sends(&ana)), (before.1, 0));
+        assert_eq!(stands(&ana, &t.id).await[1], Stands::Ready);
+    }
 }
 
 /// This inbox's own account is out of the room: definite, so the pairing is suspended. With both
@@ -1032,7 +1045,7 @@ async fn last(ana: &mut Party) -> Vec<asked::Tells> {
 }
 
 /// What this inbox tells now of the answers its owner said yes to.
-async fn answered(sam: &mut Party) -> Vec<opened::Said> {
+pub(super) async fn answered(sam: &mut Party) -> Vec<opened::Said> {
     Channel::end_due(&mut sam.agent, OffsetDateTime::now_utc()).await;
     let news = Channel::link_news(&mut sam.agent).into_iter();
     let said = news.filter_map(|n| match n {
@@ -1794,7 +1807,7 @@ async fn what_ended_with_a_share_is_counted_on_the_screen() {
         // Only a stop of the owner's has the longer words.
         let says = match changed {
             true => "2 questions that waited have ended with it. ana isn't told",
-            false => "have ended with it. Your inbox does not tell ana about this.",
+            false => "have ended with it. Your inbox now tries to leave the connection. If it",
         };
         assert!(flat.contains(says), "{changed}: {screen}");
         if !changed {
@@ -1966,4 +1979,605 @@ async fn a_look_for_the_room_that_ends_too_late_finds_nothing() {
         let room = shares.all()[0].setup().unwrap().step().room().is_some();
         assert_eq!(room, goes);
     }
+}
+
+/// Sam's answer is taken by the relay, then he stops the share at once, and his inbox leaves the
+/// room, or does not get through to the relay with that (`leaves`). `between`: so many other
+/// events lie between the two. The answered question is `t.question`; Ana's inbox did not look.
+async fn answered_then_stopped(test: &str, between: usize, leaves: bool) -> (Two, String) {
+    let mut t = two(test).await;
+    let shares = t.sam.agent.shares().await.unwrap();
+    let room = shares.all()[0].setup().unwrap().step().room();
+    let room = room.unwrap().to_owned();
+    let id = say(&t.sam, &t.share, &t.question, line("Only by hand.")).await;
+    t.sam.agent.send_for_shares().await.unwrap();
+    assert_eq!(became(&t.sam, &t.share, &id).await, Became::Confirmed);
+    let at = format!("/_matrix/client/v3/rooms/{}", room.replace(':', "%3A"));
+    for i in 0..between {
+        let path = format!("{at}/send/org.example.synthetic/{i}");
+        let body = Some(serde_json::json!({}));
+        t.sam.tap.raw(Method::Put, &path, body).await.unwrap();
+    }
+    let stop = Act::Stop {
+        project: "payments-api".into(),
+        whom: None,
+    };
+    let left = |t: &Two| count(&t.sam, Method::Post, "/leave");
+    if !leaves {
+        t.sam.tap.interrupt(Some("/leave"));
+    }
+    act(&mut t.sam, stop).await;
+    look(&mut t.sam).await;
+    assert_eq!(left(&t), usize::from(leaves));
+    (t, room)
+}
+
+/// The answer is there, once, and after a restart as well; the connection is over.
+async fn arrived_and_over(ana: Party, id: &str, question: &Question) -> Party {
+    let mut ana = ana;
+    look(&mut ana).await;
+    look(&mut ana).await;
+    let mut ana = restart(ana).await;
+    look(&mut ana).await;
+    assert_eq!(
+        answer(&ana, id, question).await,
+        Some(line("Only by hand."))
+    );
+    let over = State::Over {
+        why: Over::Left,
+        told: false,
+    };
+    assert_eq!(state(&ana, id).await, over);
+    ana
+}
+
+/// Ana's record on disk, changed while her inbox is closed.
+async fn rewritten(ana: Party, change: impl Fn(&mut Value)) -> Party {
+    let file = ana.dir.join("state.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    change(&mut kept);
+    std::fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+    restart(ana).await
+}
+
+fn pairing(ana: &Party) -> Value {
+    let kept = std::fs::read(ana.dir.join("state.json")).unwrap();
+    let kept: Value = serde_json::from_slice(&kept).unwrap();
+    let pairings = kept["pairings"].as_object().unwrap();
+    pairings.values().next().unwrap().clone()
+}
+
+/// What the relay says of the room in each answer, changed before Ana's inbox has it.
+fn told_of(ana: &Party, room: &str, change: impl Fn(&mut Vec<Value>) + Send + 'static) {
+    let room = room.to_owned();
+    ana.tap.rewrite(move |path, answer| {
+        if path.contains("/sync") {
+            if let Some(room) = answer["rooms"]["join"].get_mut(&room) {
+                change(room["timeline"]["events"].as_array_mut().unwrap());
+            }
+        }
+    });
+}
+
+fn is_leave(e: &Value) -> bool {
+    e["type"] == "m.room.member" && e["content"]["membership"] == "leave"
+}
+
+/// The relay can't be reached for the leaving: his account stays in the room, and the answer
+/// arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_sent_before_a_stop_arrives() {
+    let (t, _) = answered_then_stopped("stop-stays", 0, false).await;
+    let mut ana = restart(t.ana).await;
+    look(&mut ana).await;
+    let mut ana = restart(ana).await;
+    look(&mut ana).await;
+    let said = answer(&ana, &t.id, &t.question).await;
+    assert_eq!(said, Some(line("Only by hand.")));
+}
+
+/// His account leaves right after it: in the same answer of the relay, and with more between
+/// than one answer holds, where a page fails first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_sent_before_a_stop_that_leaves_arrives() {
+    let (t, _) = answered_then_stopped("stop-leaves", 0, true).await;
+    let ana = restart(t.ana).await;
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_pages_before_a_leaving_arrives_once_every_page_is_there() {
+    let (t, _) = answered_then_stopped("stop-pages", 70, true).await;
+    let mut ana = restart(t.ana).await;
+    ana.tap.interrupt(Some("/messages"));
+    assert!(ana.agent.sync_once(0).await.is_err());
+    assert!(!ana.tap.cut_off.lock().unwrap().is_empty(), "it is paged");
+    assert_eq!(answer(&ana, &t.id, &t.question).await, None);
+    assert_eq!(pairing(&ana)["state"], "active");
+    ana.tap.interrupt(None);
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// The program stops after each of its writes: the hold, the answer, its mark, the halt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaving_is_gone_on_with_wherever_the_program_stopped() {
+    let (t, _) = answered_then_stopped("stop-cuts", 0, true).await;
+    let position = |ana: &Party| {
+        let kept = std::fs::read(ana.dir.join("state.json")).unwrap();
+        serde_json::from_slice::<Value>(&kept).unwrap()["since"].clone()
+    };
+    let mut ana = restart(t.ana).await;
+    let before = (position(&ana), pairing(&ana)["replay_marks"].clone());
+    // After the hold alone.
+    ana.tap.rewrite(|path, answer| {
+        if path.contains("/sync") {
+            answer["device_lists"] = "synthetic".into();
+        }
+    });
+    assert!(ana.agent.sync_once(0).await.is_err());
+    assert_eq!(answer(&ana, &t.id, &t.question).await, None);
+    let held = pairing(&ana);
+    assert_eq!(
+        (held["state"].as_str(), position(&ana)),
+        (Some("active"), before.0.clone())
+    );
+    assert!(held["departed"].is_string());
+    ana.tap.clear_rewrite();
+    // After the halt, before the relay is asked who is there.
+    let mut ana = restart(ana).await;
+    ana.tap.interrupt(Some("/state"));
+    let _ = ana.agent.sync_once(0).await;
+    let halted = pairing(&ana);
+    assert_eq!(halted["state"], "suspended");
+    assert_ne!(halted["replay_marks"], before.1);
+    assert_ne!(position(&ana), before.0);
+    let there = Some(line("Only by hand."));
+    assert_eq!(answer(&ana, &t.id, &t.question).await, there);
+    // After the answer and its mark; and after the answer alone.
+    for marks in [halted["replay_marks"].clone(), before.1.clone()] {
+        let (held, since) = (held.clone(), before.0.clone());
+        ana = rewritten(ana, move |kept| {
+            kept["since"] = since.clone();
+            for pairing in kept["pairings"].as_object_mut().unwrap().values_mut() {
+                *pairing = held.clone();
+                pairing["replay_marks"] = marks.clone();
+            }
+        })
+        .await;
+        let _ = ana.agent.sync_once(0).await;
+        assert_eq!(pairing(&ana)["state"], "suspended");
+        assert_eq!(pairing(&ana)["replay_marks"], halted["replay_marks"]);
+        assert_eq!(answer(&ana, &t.id, &t.question).await, there);
+    }
+    ana.tap.interrupt(None);
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// Once the leaving is written down, a relay that leaves it out, says it with another ID or lets
+/// him join again changes nothing: nothing goes out and nothing is taken in or passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaving_that_is_not_told_again_holds_the_room() {
+    let (t, room) = answered_then_stopped("stop-untold", 0, true).await;
+    let mut ana = restart(t.ana).await;
+    ana.tap.rewrite(|path, answer| {
+        if path.contains("/sync") {
+            answer["device_lists"] = "synthetic".into();
+        }
+    });
+    assert!(ana.agent.sync_once(0).await.is_err());
+    let held = pairing(&ana);
+    assert!(held["departed"].is_string());
+    let ending = attempt::Leaving::Ending;
+    assert_eq!(leaving(&mut ana, &t.id).await, Some(ending));
+    let changes: [Change; 4] = [
+        // That very event, and it says something else now.
+        |events| {
+            for event in events.iter_mut().filter(|e| is_leave(e)) {
+                event["content"]["membership"] = "join".into();
+            }
+        },
+        |events| events.retain(|e| !is_leave(e)),
+        |events| {
+            for event in events.iter_mut().filter(|e| is_leave(e)) {
+                event["event_id"] = "$synthetic".into();
+            }
+        },
+        |events| {
+            for event in events.iter_mut().filter(|e| is_leave(e)) {
+                event["content"]["membership"] = "join".into();
+                event["event_id"] = "$synthetic".into();
+            }
+        },
+    ];
+    let held_by = held_over(ana, (&t.id, &t.question), &room, &held, changes);
+    arrived_and_over(held_by.await, &t.id, &t.question).await;
+}
+
+type Change = fn(&mut Vec<Value>);
+
+/// Each of these in the relay's answers holds the connection as it is: nothing is taken in, asked
+/// or sent, also after a restart. Then the relay tells it as it was.
+async fn held_over(
+    ana: Party,
+    (id, question): (&str, &Question),
+    room: &str,
+    held: &Value,
+    changes: impl IntoIterator<Item = Change>,
+) -> Party {
+    let mut ana = ana;
+    for change in changes {
+        told_of(&ana, room, change);
+        ana = restart(ana).await;
+        assert!(refused(&mut ana, id).await);
+        assert!(ana.agent.sync_once(0).await.is_err());
+        let missing = attempt::Leaving::Missing;
+        assert_eq!(leaving(&mut ana, id).await, Some(missing));
+        let _ = ana.agent.send_for_shares().await;
+        assert_eq!((pairing(&ana), sends(&ana)), (held.clone(), 0));
+        assert_eq!(answer(&ana, id, question).await, None);
+    }
+    ana.tap.clear_rewrite();
+    assert_eq!(sends(&ana), 0);
+    ana
+}
+
+/// What `links` says of this connection's owner.
+async fn leaving(ana: &mut Party, id: &str) -> Option<attempt::Leaving> {
+    let Done::List { mine, .. } = act(ana, Act::List).await else {
+        panic!("no list");
+    };
+    let line = mine.into_iter().find(|l| l.id == id);
+    line.unwrap().leaving
+}
+
+/// Whether a new question through this connection is refused because its owner left.
+async fn refused(ana: &mut Party, id: &str) -> bool {
+    use agent_inbox::share::asking::NotAsked;
+    let now = OffsetDateTime::now_utc();
+    let send = asked::Act::Send {
+        id: id.into(),
+        question: Question::ask("Synthetic more?", now).unwrap(),
+    };
+    let done = act(ana, Act::Mine(attempt::Act::Ask(send))).await;
+    let Done::Mine(done) = done else {
+        panic!("{done:?}");
+    };
+    let attempt::Done::Ask(done) = *done else {
+        panic!("{done:?}");
+    };
+    matches!(
+        done,
+        asked::Done::Not {
+            why: NotAsked::Left,
+            ..
+        }
+    )
+}
+
+/// Two projects of one person, and he stops one. While the relay contradicts itself about that
+/// one, nothing of the other is taken in either. It arrives once the relay tells the leaving
+/// again, or once she ends that one connection, also without the relay and over a restart. The
+/// other connection stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_leaving_ends_no_other_connection_and_what_waited_there_arrives() {
+    for stops in [false, true] {
+        let test = format!("stop-two-{stops}");
+        let (mut t, room) = answered_then_stopped(&test, 0, false).await;
+        let link = super::share(&t.sam, "design-notes", "ana-m").await;
+        let other = use_link(&mut t.ana, &link).await.unwrap();
+        look(&mut t.sam).await;
+        digits(&mut t.sam, "design-notes", &t.ana, &other).await;
+        for _ in 0..2 {
+            look(&mut t.ana).await;
+            look(&mut t.sam).await;
+        }
+        let shares = t.sam.agent.shares().await.unwrap();
+        let share = shares.all().iter().find(|s| s.project() == "design-notes");
+        let share = share.unwrap();
+        let question = share.waiting().questions().next().unwrap();
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/leave",
+            room.replace(':', "%3A")
+        );
+        let body = Some(serde_json::json!({}));
+        t.sam.tap.raw(Method::Post, &path, body).await.unwrap();
+        // Written down by her asking; then the relay leaves it out.
+        ask(&t.ana, &t.id, "Synthetic second?").await;
+        t.ana.agent.send_for_shares().await.unwrap();
+        say(&t.sam, share.id(), &question, line("Over there.")).await;
+        t.sam.agent.send_for_shares().await.unwrap();
+        told_of(&t.ana, &room, |events| events.retain(|e| !is_leave(e)));
+        let mut ana = restart(t.ana).await;
+        assert!(ana.agent.sync_once(0).await.is_err());
+        assert_eq!(answer(&ana, &other, &question).await, None);
+        if stops {
+            ana.tap.interrupt(Some("/"));
+            assert!(ana.agent.leave_link(&t.id).await.unwrap());
+            // Opened again while the relay still leaves it out.
+            ana.tap.interrupt(None);
+            ana = restart(ana).await;
+        } else {
+            ana.tap.clear_rewrite();
+        }
+        look(&mut ana).await;
+        look(&mut ana).await;
+        let mut ana = restart(ana).await;
+        look(&mut ana).await;
+        assert_eq!(
+            answer(&ana, &other, &question).await,
+            Some(line("Over there."))
+        );
+        assert!(matches!(state(&ana, &other).await, State::Connected { .. }));
+        let State::Over { why, .. } = state(&ana, &t.id).await else {
+            panic!("it goes on");
+        };
+        assert_eq!(why, if stops { Over::Stopped } else { Over::Left });
+    }
+}
+
+/// While it is held, a question's own end comes as always, without the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_ends_while_a_leaving_is_held() {
+    let (t, room) = answered_then_stopped("stop-expires", 0, true).await;
+    let mut ana = t.ana;
+    let asked_at = OffsetDateTime::now_utc() - Duration::days(7) + Duration::seconds(6);
+    let soon = Question::ask("Synthetic soon over?", asked_at).unwrap();
+    let mut attempts = ana.agent.attempts().await.unwrap();
+    let asking = attempts.asking_of(&t.id).unwrap();
+    asking.ask(&soon, OffsetDateTime::now_utc()).unwrap();
+    ana.agent.set_attempts_bytes(&attempts.bytes()).await;
+    ana.agent.send_for_shares().await.unwrap();
+    assert!(pairing(&ana)["departed"].is_string());
+    told_of(&ana, &room, |events| events.retain(|e| !is_leave(e)));
+    assert!(ana.agent.sync_once(0).await.is_err());
+    let left = soon.until() - OffsetDateTime::now_utc();
+    tokio::time::sleep(std::time::Duration::try_from(left).unwrap_or_default()).await;
+    // The relay still leaves it out, and nothing of its answers is taken in.
+    let mut ana = restart(ana).await;
+    assert!(ana.agent.sync_once(0).await.is_err());
+    let attempts = ana.agent.attempts().await.unwrap();
+    let asking = attempts.get(&t.id).unwrap().asking();
+    let still = |(stands, q): (Stands, Question)| stands == Stands::Ready && q.id() == soon.id();
+    assert!(!asking.questions().any(still));
+    assert_eq!(sends(&ana), 0);
+}
+
+/// A page that never comes: held for good, and nothing is passed over, until she ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_never_comes_holds_a_leaving_until_she_ends_it() {
+    let (t, _) = answered_then_stopped("stop-nopage", 70, true).await;
+    let ana = t.ana;
+    ask(&ana, &t.id, "Synthetic second?").await;
+    let mut ana = ana;
+    ana.agent.send_for_shares().await.unwrap();
+    let held = pairing(&ana);
+    assert!(held["departed"].is_string());
+    ana.tap.refuse(Some(("/messages", 403, "M_FORBIDDEN")));
+    for _ in 0..3 {
+        ana = restart(ana).await;
+        assert!(ana.agent.sync_once(0).await.is_err());
+        assert_eq!(pairing(&ana), held);
+        assert_eq!(
+            ana.agent.waits_for_history().as_deref(),
+            Some("pairing-0001")
+        );
+    }
+    assert!(ana.agent.leave_link(&t.id).await.unwrap());
+    look(&mut ana).await;
+    assert_eq!(sends(&ana), 0);
+}
+
+/// Only what stands before it counts, and only his own leaving is waited for: a message after
+/// it, a third member before it and a removal by somebody else end it as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_was_said_before_ones_own_leaving_is_taken_in() {
+    type Change = fn(&mut Vec<Value>);
+    let after: Change = |events| {
+        let at = events.iter().position(is_leave).unwrap();
+        let leave = events.remove(at);
+        events.insert(0, leave);
+    };
+    let third: Change = |events| {
+        let mut other = events.iter().find(|e| is_leave(e)).unwrap().clone();
+        other["state_key"] = "@other:relay.example.org".into();
+        other["content"]["membership"] = "join".into();
+        events.insert(0, other);
+    };
+    let removed: Change = |events| {
+        for event in events.iter_mut().filter(|e| is_leave(e)) {
+            event["sender"] = "@other:relay.example.org".into();
+        }
+    };
+    let cases = [("after", after), ("third", third), ("removed", removed)];
+    for (name, change) in cases {
+        let (t, room) = answered_then_stopped(&format!("stop-{name}"), 0, true).await;
+        let mut ana = restart(t.ana).await;
+        told_of(&ana, &room, change);
+        let _ = ana.agent.sync_once(0).await;
+        ana.tap.clear_rewrite();
+        look(&mut ana).await;
+        assert_eq!(answer(&ana, &t.id, &t.question).await, None, "{name}");
+        assert!(
+            matches!(state(&ana, &t.id).await, State::Over { .. }),
+            "{name}"
+        );
+        assert_ne!(pairing(&ana)["state"], "active", "{name}");
+    }
+}
+
+/// She asks just as he left: nothing leaves, no key either, and the answer on its way arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_beside_a_leaving_stays_and_the_answer_arrives() {
+    let (t, _) = answered_then_stopped("stop-asks", 0, true).await;
+    let ana = t.ana;
+    let given = |of: &Party| {
+        count(of, Method::Post, "/keys/claim") + count(of, Method::Put, "/sendToDevice/")
+    };
+    let before = given(&ana);
+    ask(&ana, &t.id, "Synthetic second?").await;
+    let mut ana = ana;
+    ana.agent.send_for_shares().await.unwrap();
+    assert!(pairing(&ana)["departed"].is_string());
+    assert_eq!((given(&ana), sends(&ana)), (before, 0));
+    // Only with that event in its place is her question over.
+    assert_eq!(stands(&ana, &t.id).await[1], Stands::Ready);
+    ana.tap.interrupt(Some("/state"));
+    let _ = ana.agent.sync_once(0).await;
+    assert_eq!(pairing(&ana)["state"], "suspended");
+    let _ = ana.agent.send_for_shares().await;
+    assert_eq!(stands(&ana, &t.id).await[1], Stands::Withdrawn);
+    ana.tap.interrupt(None);
+    let ana = arrived_and_over(ana, &t.id, &t.question).await;
+    assert_eq!((given(&ana), sends(&ana)), (before, 0));
+}
+
+/// Her inbox had not read the room's past yet when he left.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_in_a_room_that_was_never_read_arrives() {
+    let (t, _) = answered_then_stopped("stop-unread", 0, true).await;
+    let ana = rewritten(t.ana, |kept| {
+        for pairing in kept["pairings"].as_object_mut().unwrap().values_mut() {
+            pairing.as_object_mut().unwrap().remove("covered").unwrap();
+        }
+    })
+    .await;
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// The relay gives the answer twice before the leaving, and again later: it is taken once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_repeated_before_a_leaving_is_taken_once() {
+    let (t, room) = answered_then_stopped("stop-twice-told", 0, true).await;
+    let mut ana = restart(t.ana).await;
+    told_of(&ana, &room, |events| {
+        let of = |e: &&Value| e["type"] == "m.room.encrypted";
+        if let Some(answer) = events.iter().find(of).cloned() {
+            events.insert(0, answer);
+        }
+    });
+    look(&mut ana).await;
+    ana.tap.clear_rewrite();
+    let told = last(&mut ana).await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].question, t.question.id());
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// That a question was not taken is said before the leaving, and arrives like an answer. What
+/// may have been sent stays so and is not sent again, whatever is done after the leaving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_before_a_leaving_arrives_and_nothing_uncertain_is_sent_again() {
+    let mut t = two("stop-uncertain").await;
+    let now = OffsetDateTime::now_utc();
+    let mut shares = t.sam.agent.shares().await.unwrap();
+    let waiting = shares.waiting_of(&t.share).unwrap();
+    for _ in 1..A_DAY {
+        let other = Question::ask("Synthetic other?", now).unwrap();
+        assert_eq!(waiting.take(Some(&other), None, now), Took::Waiting);
+    }
+    keep(&t.sam, &shares).await;
+    let over = ask(&t.ana, &t.id, "Synthetic twenty-first?").await;
+    t.ana.agent.send_for_shares().await.unwrap();
+    look(&mut t.sam).await;
+    t.sam.agent.send_for_shares().await.unwrap();
+    assert_eq!(sends(&t.sam), 1);
+    let unsure = ask(&t.ana, &t.id, "Synthetic unsure?").await;
+    t.ana.tap.interrupt(Some(SENT));
+    t.ana.agent.send_for_shares().await.unwrap();
+    t.ana.tap.interrupt(None);
+    let was = [Stands::Sent, Stands::Sent, Stands::Unknown];
+    assert_eq!(stands(&t.ana, &t.id).await, was);
+    let stop = Act::Stop {
+        project: "payments-api".into(),
+        whom: None,
+    };
+    act(&mut t.sam, stop).await;
+    assert_eq!(count(&t.sam, Method::Post, "/leave"), 1);
+
+    let mut ana = t.ana;
+    // The one that was not taken; the uncertain one did not get through.
+    assert_eq!(sends(&ana), 1);
+    for _ in 0..3 {
+        ana = restart(ana).await;
+        look(&mut ana).await;
+        ana.agent.send_for_shares().await.unwrap();
+        assert_eq!(sends(&ana), 1);
+    }
+    // The texts are gone with the connection. How each ended is still to be told.
+    assert!(stands(&ana, &t.id).await.is_empty());
+    let attempts = ana.agent.attempts().await.unwrap();
+    let untold = attempts.get(&t.id).unwrap().asking().untold();
+    let untold: Vec<(String, How)> = untold.map(|(id, how, _)| (id.to_owned(), how)).collect();
+    let is = [
+        (t.question.id().to_owned(), How::Sent),
+        (over.id().to_owned(), How::NotTaken),
+        (unsure.id().to_owned(), How::Unknown),
+    ];
+    assert_eq!(untold, is);
+}
+
+/// The answer is told before the end of the connection, and that a question ended with it only
+/// if one was still open.
+async fn told_before_the_end(open: bool) {
+    let (t, _) = answered_then_stopped(&format!("stop-order-{open}"), 0, true).await;
+    let mut ana = restart(t.ana).await;
+    if open {
+        // Approved before anything is taken in: it never leaves.
+        ask(&ana, &t.id, "Synthetic open?").await;
+    }
+    look(&mut ana).await;
+    Channel::end_due(&mut ana.agent, OffsetDateTime::now_utc()).await;
+    let news = Channel::link_news(&mut ana.agent);
+    let answer = news
+        .iter()
+        .position(|n| matches!(n, LinkNews::Tells(t) if t.what == Stands::Answered));
+    let ends = |n: &LinkNews| matches!(n, LinkNews::NotConnected(row) if row.asks == open);
+    let end = news.iter().position(ends);
+    assert!(answer.unwrap() < end.unwrap(), "{open}: {news:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_is_told_before_the_leaving_that_came_after_it() {
+    told_before_the_end(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_is_told_before_the_end_of_another_question() {
+    told_before_the_end(true).await;
+}
+
+/// Its ID stands there twice: with something else before it or after it, or as a repeat. Where the
+/// leaving is, is then not known, so nothing is taken in and the position stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaving_whose_place_is_not_certain_holds_the_room() {
+    let (t, room) = answered_then_stopped("stop-place", 0, true).await;
+    let mut ana = restart(t.ana).await;
+    ana.tap.rewrite(|path, answer| {
+        if path.contains("/sync") {
+            answer["device_lists"] = "synthetic".into();
+        }
+    });
+    assert!(ana.agent.sync_once(0).await.is_err());
+    let held = pairing(&ana);
+    assert!(held["departed"].is_string());
+    fn other(events: &[Value]) -> Option<Value> {
+        let mut other = events.iter().find(|e| is_leave(e))?.clone();
+        other["type"] = "org.example.synthetic".into();
+        Some(other)
+    }
+    let changes: [Change; 3] = [
+        |events| {
+            if let Some(other) = other(events) {
+                events.insert(0, other);
+            }
+        },
+        |events| events.extend(other(events)),
+        |events| {
+            if let Some(leave) = events.iter().find(|e| is_leave(e)).cloned() {
+                events.insert(0, leave);
+            }
+        },
+    ];
+    let ana = held_over(ana, (&t.id, &t.question), &room, &held, changes).await;
+    arrived_and_over(ana, &t.id, &t.question).await;
 }

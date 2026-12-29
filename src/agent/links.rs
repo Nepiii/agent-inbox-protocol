@@ -343,7 +343,8 @@ impl<T: Transport> Agent<T> {
         }))
     }
 
-    /// Leaves the rooms of shares that ended before their two people were connected: exactly those
+    /// Leaves the rooms of shares that ended before their two people were connected, or that were
+    /// stopped by their owner: exactly those
     /// written down with the end, as this account, and only while something may leave. What gets
     /// no clear answer stays written down and is tried again later, also after a restart, until
     /// the share's end. One pass waits [`LEAVING`] at most for the relay, for all of them, and
@@ -384,11 +385,25 @@ impl<T: Transport> Agent<T> {
             if self.nothing_to_leave(&shares, &leave) {
                 continue;
             }
+            // Over here first: its own leaving would look like a connection that broke.
+            let open = self.pairing_left(&leave);
+            let open = open.filter(|p| p.state != PairingState::Revoked);
+            if let Some(id) = open.map(|p| p.id.clone()) {
+                self.stop_pairing(&id).await?;
+            }
             // The store may have taken what was left of this pass. A call with no time left would
             // still be started once. Its turn stays as it was.
             let now = Instant::now();
             if now >= end {
                 break;
+            }
+            // The work above took time, and a hold may have come meanwhile. Nothing is waited for
+            // between this and the asking.
+            if self.clock.after("the handoff") >= leave.until {
+                continue;
+            }
+            if !self.open_for_links() {
+                return Ok(());
             }
             // Before it is asked: a relay that never answers is not asked at each turn.
             self.pauses.wait(&pause(&leave), now);
@@ -413,7 +428,16 @@ impl<T: Transport> Agent<T> {
             || leave.user != self.user_id.as_str()
             || RoomId::parse(&leave.room).is_err()
             || shares.has_room(&leave.room)
-            || self.room_was_used(&leave.room)
+            || (self.room_was_used(&leave.room) && self.pairing_left(leave).is_none())
+    }
+
+    /// The pairing of the very share whose room is to be left, in that room.
+    fn pairing_left(&self, leave: &Leave) -> Option<&Pairing> {
+        self.state.pairings.values().find(|p| {
+            let link = p.linked.as_ref();
+            link.is_some_and(|l| !l.mine && l.share == leave.share)
+                && p.room_id.as_deref() == Some(&*leave.room)
+        })
     }
 
     /// Leaves this room. True once this account is not in it, by the relay's clear word.
@@ -623,10 +647,19 @@ impl<T: Transport> Agent<T> {
     }
 
     /// Whether exactly these two are in a share's room, by what the relay says of it now. Only a
-    /// clear answer about both counts, and not what is left out or said twice.
-    pub(super) async fn together(&self, room: &str, peer: &UserId) -> Result<Together, AgentError> {
+    /// clear answer about both counts, and not what is left out or said twice. With the event
+    /// that says that the other one left by itself, if it is that.
+    pub(super) async fn together(
+        &self,
+        room: &str,
+        peer: &UserId,
+    ) -> Result<(Together, Option<Value>), AgentError> {
         let state = self.room_state(room).await?;
-        Ok(together_in(&state, self.user_id.as_str(), peer.as_str()))
+        let (own, peer) = (self.user_id.as_str(), peer.as_str());
+        let together = together_in(&state, own, peer);
+        let gone = |e: &Value| history::leaves_itself(e, peer);
+        let left = alone(&state, own, peer).then(|| state.into_iter().find(gone));
+        Ok((together, left.flatten()))
     }
 
     pub(super) fn members_in(&self, state: &[Value], peer: &UserId) -> Members {
@@ -881,6 +914,16 @@ impl<T: Transport> Agent<T> {
         })
     }
 
+    /// Ends the connections that were halted just now.
+    pub(super) async fn owners_left(&mut self, gone: &[String]) {
+        let end = Instant::now() + CHECKING;
+        for id in gone {
+            if self.open_for_links() && self.left_mine(id) {
+                let _ = self.owner_left(id, end).await;
+            }
+        }
+    }
+
     /// Ends such a connection, and only it, once the relay clearly says that its owner is not in
     /// the room any more. Until then it stays halted: nothing goes through it, and it is looked
     /// at again after a pause. No look of this pass waits for the relay beyond `end`.
@@ -1079,6 +1122,7 @@ impl<T: Transport> Agent<T> {
                 linked: Some(linked),
                 // Its room is read from its creation before it is used (T2).
                 covered: None,
+                departed: None,
             },
         );
         self.soon.store(true, Ordering::Relaxed);

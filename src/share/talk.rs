@@ -524,6 +524,15 @@ impl Talk {
         let until = crate::cli::local_end_at(self.until);
         let from = &self.from;
         let stop = stop_command(project, whom, self.both);
+        // Indented like the lines above, which a line that begins so is not broken for.
+        let shows = super::digits::fit_in(
+            &format!(
+                "If you stop sharing, {whom} and the relay may see that your account left this \
+                 connection, and when. Your inbox sends no reason."
+            ),
+            super::digits::WIDE - 2,
+        );
+        let shows = format!("  {}", shows.replace('\n', "\n  "));
         self.at = At::Yes;
         Next::Confirm(format!(
             "{page}\n\
@@ -532,7 +541,7 @@ impl Talk {
              {whom} will see: {project}, shared by {from}\n\
              Who decides\n  you: nothing is sent until you have read it and said yes\n\
              Which version\n  a copy made now. Your later edits are not in it\n\
-             Until when\n  It ends by itself on {until}, or when you type:\n  {stop}\n\n\
+             Until when\n  It ends by itself on {until}, or when you type:\n  {stop}\n{shows}\n\n\
              Share only material you have permission to publish. Nothing confidential yet.\n\
              Share it? [y = yes / Return = no] "
         ))

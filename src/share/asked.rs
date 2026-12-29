@@ -256,6 +256,11 @@ pub fn not(line: &Line, why: NotAsked, typed: bool, now: OffsetDateTime) -> Stri
              are answered or have ended, you can try again."
         ),
         NotAsked::Ended | NotAsked::Known => format!("That took too long. {one}"),
+        NotAsked::Left => format!(
+            "Not sent: the relay shows that {name}'s account is no longer part of the connection \
+             for {project}. This question isn't kept. Ask {name} another way whether they ended it.",
+            name = line.name
+        ),
     })
 }
 

@@ -5,7 +5,7 @@
 use time::OffsetDateTime;
 
 use super::acts::Row;
-use super::attempt::{Line, Unfit};
+use super::attempt::{Leaving, Line, Unfit};
 use super::connect::{text_fits, Question, MAX_TEXT};
 use super::digits::{fit, fit_news};
 use super::link::{name_fits, Link, PREFIX};
@@ -404,6 +404,20 @@ fn in_row(parts: impl Iterator<Item = String>) -> String {
     text
 }
 
+/// The relay showed that this contact's account left the connection, and does not show it now.
+/// Told after a mark.
+pub fn missing(project: &str, name: &str) -> String {
+    let project = inert_text(project);
+    fit(&format!(
+        "Nothing is sent or received for any contact right now.\n\
+         The relay showed that {name}'s account left the connection for {project}. Your \
+         inbox can't confirm that in this connection's history yet. It waits until this is clear, and \
+         keeps trying. What waits can expire.\n\
+         To go on without this connection:\n  stop {project} from {name}\n\
+         Answers still on the way there may then be lost. Your other connections stay."
+    ))
+}
+
 /// What others share with this inbox, for the list.
 pub fn list(mine: &[Line]) -> String {
     let mut text = String::new();
@@ -423,6 +437,12 @@ pub fn list(mine: &[Line]) -> String {
             last = Some(&line.owner);
         }
         let state = match (&line.digits, line.connected) {
+            _ if line.leaving == Some(Leaving::Missing) => {
+                "waits until the relay's history is clear".to_owned()
+            }
+            _ if line.leaving == Some(Leaving::Ending) => {
+                format!("ending: the relay shows that {name}'s account has left")
+            }
             (_, true) => {
                 let waits = match line.open {
                     0 => None,

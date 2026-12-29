@@ -263,6 +263,7 @@ fn line(project: &str, name: &str, digits: Option<&str>, connected: bool) -> Lin
         question_until: None,
         unsent: false,
         unreached: false,
+        leaving: None,
         until: None,
         open: 0,
         today: 0,
@@ -413,4 +414,42 @@ fn a_project_whose_name_no_command_can_take_gets_one_that_can() {
     assert!(matches!(using.answer("notes", now()), Next::Known));
     let (all, _) = asked(using.answer("", now()));
     assert!(all.contains("my notes, called notes here"), "{all}");
+}
+
+/// Held because its owner's leaving is missing: said in the list, and once with the one command
+/// that ends exactly that connection, whole on a line of its own.
+#[test]
+fn a_connection_whose_leaving_is_missing_says_so() {
+    let mut held = line("payments-api", "sam", None, true);
+    held.leaving = Some(Leaving::Missing);
+    held.open = 1;
+    for (leaving, says) in [
+        (Leaving::Missing, "waits until the relay's history is clear"),
+        (
+            Leaving::Ending,
+            "ending: the relay shows that sam's account has left",
+        ),
+    ] {
+        held.leaving = Some(leaving);
+        let text = list(std::slice::from_ref(&held));
+        assert!(
+            text.contains(&format!("payments-api    {says}\n")),
+            "{text}"
+        );
+    }
+    let long = "p".repeat(60);
+    for project in ["payments-api", &*long] {
+        let text = missing(project, "sam");
+        assert!(
+            text.contains(&format!("\n  stop {project} from sam\n")),
+            "{text}"
+        );
+        assert!(text.contains("Nothing is sent or received for any contact right now."));
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with("  ") && !l.contains(&long))
+        {
+            assert!(line.chars().count() <= 80, "{line}");
+        }
+    }
 }

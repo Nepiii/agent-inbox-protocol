@@ -146,6 +146,9 @@ struct Wire {
     /// If set: taking in stages this `unsupported` answer, with this deadline, before
     /// it does anything else (as the agent does when it sees such a request).
     take_in_stages: Option<(String, OffsetDateTime)>,
+    /// While set: a leaving that the relay showed is missing. When it was asked then.
+    leaving_missing: bool,
+    asked_missing_at: Vec<OffsetDateTime>,
     /// News that the relay has only from a certain time on.
     later: VecDeque<(OffsetDateTime, Vec<Value>, bool)>,
     /// While set: delivering stored ciphertext does not finish. Listening still works.
@@ -370,7 +373,19 @@ struct Kept {
 impl Line for Kept {
     type News = (Vec<Value>, bool);
 
+    fn waits_for(&self) -> Option<String> {
+        self.wire.borrow().leaving_missing.then(|| PEER.to_owned())
+    }
+    fn waits_left(&self) -> Option<String> {
+        let missing = self.wire.borrow().leaving_missing;
+        missing.then(|| PROJECT.to_owned())
+    }
     async fn wait(&self) -> Result<Self::News, String> {
+        if self.wire.borrow().leaving_missing {
+            let now = self.clock.now();
+            self.wire.borrow_mut().asked_missing_at.push(now);
+            return Err("the leaving is missing".into());
+        }
         loop {
             {
                 let mut wire = self.wire.borrow_mut();
@@ -540,6 +555,27 @@ impl Console for Script {
     }
 }
 
+/// One that has nothing to do and was told nothing.
+fn script(clock: Clock) -> Script {
+    Script {
+        todo: VecDeque::new(),
+        answers: Vec::new(),
+        arrived: Vec::new(),
+        settled: Vec::new(),
+        refused: Vec::new(),
+        events: Vec::new(),
+        committed: Vec::new(),
+        unsent: Vec::new(),
+        uncertain: Vec::new(),
+        closed: Vec::new(),
+        order: Vec::new(),
+        unasked: Vec::new(),
+        bound: Vec::new(),
+        may_ask: Vec::new(),
+        clock,
+    }
+}
+
 struct Bench {
     owner: Owner<Alerts, Recorder>,
     wire: Rc<RefCell<Wire>>,
@@ -653,23 +689,8 @@ impl Bench {
     /// Runs the owner's loop with these commands until it stops by itself.
     async fn run(&mut self, commands: Vec<(&str, Command)>) -> Vec<(OffsetDateTime, Outcome)> {
         let clock = self.clock;
-        let mut script = Script {
-            todo: commands.into_iter().map(|(t, c)| (at(t), c)).collect(),
-            answers: Vec::new(),
-            arrived: Vec::new(),
-            settled: Vec::new(),
-            refused: Vec::new(),
-            events: Vec::new(),
-            committed: Vec::new(),
-            unsent: Vec::new(),
-            uncertain: Vec::new(),
-            closed: Vec::new(),
-            order: Vec::new(),
-            unasked: Vec::new(),
-            bound: Vec::new(),
-            may_ask: Vec::new(),
-            clock,
-        };
+        let mut script = script(clock);
+        script.todo = commands.into_iter().map(|(t, c)| (at(t), c)).collect();
         self.owner
             .run(&mut script, |when| clock.sleep_until(when))
             .await;
@@ -765,6 +786,28 @@ async fn a_state_change_settles_held_replies_by_itself() {
     b.approved_and_waiting("req-b1").await;
     b.owner.set_fact_reviewed("fact-0001", false).await.unwrap();
     assert_eq!(b.out(), [Out::Reply("req-b1".into())]);
+}
+
+/// A leaving that the relay never shows again is asked for ever more rarely, at least every
+/// five minutes; a command, which may have ended that very connection, brings the next try near.
+#[tokio::test(start_paused = true)]
+async fn a_leaving_that_stays_missing_does_not_keep_the_relay_busy() {
+    let mut b = bench("leaving-missing");
+    b.wire.borrow_mut().leaving_missing = true;
+    let start = b.clock.now();
+    let after = |s| start + time::Duration::seconds(s);
+    let clock = b.clock;
+    let mut script = script(clock);
+    script.todo = [(after(2000), Command::Held), (after(2100), Command::Stop)].into();
+    b.owner
+        .run(&mut script, |when| clock.sleep_until(when))
+        .await;
+    let wire = b.wire.borrow();
+    let asked = wire.asked_missing_at.iter();
+    let asked: Vec<i64> = asked.map(|t| (*t - start).whole_seconds()).collect();
+    let rare = [0, 5, 15, 35, 75, 155, 315, 615, 915, 1215, 1515, 1815];
+    assert_eq!(asked[..12], rare, "{asked:?}");
+    assert_eq!(asked[12..], [2005, 2010, 2020, 2040, 2080], "{asked:?}");
 }
 
 /// One running owner, two held replies. The owner looks at one and approves it: it goes

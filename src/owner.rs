@@ -246,6 +246,11 @@ pub trait Line: Clone {
     fn waits_for(&self) -> Option<String> {
         None
     }
+    /// If it waits because the relay showed that the other side left, and does not show it in its
+    /// place now: the project that connection is for.
+    fn waits_left(&self) -> Option<String> {
+        None
+    }
     /// The earliest time at which something stored is due for deletion (at once, if
     /// its pairing is gone), or at which a staged `unsupported` answer expires.
     fn next_deadline(&self) -> Option<OffsetDateTime>;
@@ -762,17 +767,29 @@ fn tell_refused(
     }
 }
 
+/// The pairing everything waits for, and the project if its other side's leaving is missing.
+type Waits = (String, Option<String>);
+
 /// Tells once for which pairing everything waits, and once when that is over.
-fn tell_waits(line: &impl Line, told: &mut Option<String>, console: &mut impl Console) {
-    let now = line.waits_for();
+fn tell_waits(line: &impl Line, told: &mut Option<Waits>, console: &mut impl Console) {
+    let now = line.waits_for().map(|id| (id, line.waits_left()));
     if now == *told {
         return;
     }
     match &now {
-        Some(pairing_id) => console.waits_for(pairing_id),
+        Some((pairing_id, None)) => console.waits_for(pairing_id),
+        Some((pairing_id, Some(project))) => console.waits_for_leaving(pairing_id, project),
         None => console.waits_no_more(),
     }
     *told = now;
+}
+
+/// One more time in a row that a leaving is missing, or none.
+fn missed_again(line: &impl Line, missed: u32) -> u32 {
+    match line.waits_left() {
+        Some(_) => missed.saturating_add(1),
+        None => 0,
+    }
 }
 
 /// Where the owner's commands come from and where the answers go.
@@ -830,6 +847,11 @@ pub trait Console {
     /// Nothing is sent to anybody or taken in, because the relay does not give the history of
     /// this pairing's room now. Told once; it is tried again by itself.
     fn waits_for(&mut self, _pairing_id: &str) {}
+    /// The same, because the relay showed that the other side of this connection left, and does
+    /// not show it in its place now.
+    fn waits_for_leaving(&mut self, pairing_id: &str, _project: &str) {
+        self.waits_for(pairing_id);
+    }
     /// What [`Console::waits_for`] told is over.
     fn waits_no_more(&mut self) {}
     /// A reply was sent without asking the owner, under a binding of the facts it carries
@@ -863,6 +885,16 @@ pub const MAX_QUESTIONS: usize = 64;
 
 /// How long the loop leaves the relay alone after it failed to answer.
 const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
+
+/// The longest it is left alone while a leaving that it showed is missing from its history.
+const LEAVING_PAUSE: time::Duration = time::Duration::minutes(5);
+
+/// How long the loop leaves the relay alone now. `missed`: how often in a row a leaving was
+/// missing. It may stay so for good, so these tries grow ever rarer.
+fn relay_pause(missed: u32) -> time::Duration {
+    let doubled = 2_i32.saturating_pow(missed.saturating_sub(1).min(16));
+    (RELAY_PAUSE * doubled).min(LEAVING_PAUSE)
+}
 
 pub struct Owner<A: AlertSurface, C: Channel> {
     rules: RuleTable,
@@ -1506,7 +1538,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         // The relay is left alone until these times after it failed to answer.
         let mut listen_after: Option<OffsetDateTime> = None;
         // The pairing the owner was told that everything waits for.
-        let mut waits: Option<String> = None;
+        let mut waits: Option<Waits> = None;
+        // How often in a row it waited because a leaving is missing.
+        let mut missed: u32 = 0;
         let mut deliver_after: Option<OffsetDateTime> = None;
         loop {
             // The queue's version is read before anything below asks the queue about a
@@ -1694,12 +1728,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     tell_settled(&mut self.desk, console);
                     self.tell_asks(console);
                     let outcome = self.execute(command).await;
+                    // It may have ended just what everything waits for.
+                    if missed > 0 {
+                        missed = 0;
+                        let soon = (self.clock)() + RELAY_PAUSE;
+                        listen_after = listen_after.map(|at| at.min(soon));
+                    }
                     console.names(&self.channel.peers());
                     console.without_asking(&self.bound_without_asking());
                     console.answer(outcome);
                 }
                 Woke::News(Err(_)) => {
-                    listen_after = Some((self.clock)() + RELAY_PAUSE);
+                    missed = missed_again(&line, missed);
+                    listen_after = Some((self.clock)() + relay_pause(missed));
                     tell_waits(&line, &mut waits, console);
                 }
                 Woke::News(Ok(news)) => {
@@ -1824,8 +1865,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // are owed now, with the deadline fixed when they were seen.
                     self.owe_unsupported();
                     tell_waits(&line, &mut waits, console);
+                    missed = missed_again(&line, missed);
                     let Ok(requests) = taken else {
-                        listen_after = Some((self.clock)() + RELAY_PAUSE);
+                        listen_after = Some((self.clock)() + relay_pause(missed));
                         continue;
                     };
                     // Admitting is local: rules, facts, the desk. What has to be sent
@@ -2503,8 +2545,14 @@ fn askers(rules: &[crate::inbox::Rule]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answering_of, askers, Answering};
+    use super::{answering_of, askers, relay_pause, Answering};
     use crate::inbox::{Decision, Rule};
+
+    #[test]
+    fn a_missing_leaving_is_asked_for_ever_more_rarely() {
+        let pauses = [0, 1, 2, 3, 6, 7, u32::MAX].map(|n| relay_pause(n).whole_seconds());
+        assert_eq!(pauses, [5, 5, 10, 20, 160, 300, 300]);
+    }
 
     fn rule(peer: &str, project: &str, decision: Decision) -> Rule {
         Rule {

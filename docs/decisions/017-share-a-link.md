@@ -323,6 +323,16 @@ does not, her screen says not connected yet, and then that the link has ended. B
   - **On Ana's side** a clear word of the relay that Sam's account left ends that one connection, also if her inbox read "connected" already; other projects of Sam's go on, and nothing is asked again by itself. Anything less than a clear word is waited for, halted: a refused or incomplete answer about the room says nothing about his account, device or keys, and ends no other project. She reads that his account is no longer in
     the room, not when, why or whether he wanted it. If the relay can't be reached by one of them, or he left before she joined, she can wait until her own time to connect is over.
   - **"Connected" on her screen** means that both accounts and the pinned device are in the room. It does not show that Sam takes questions now, and the screen says so.
+- **Stop after they were connected.** The owner's own `stop` of a connected share leaves its room by the same rules: written in one commit with the end, exactly that room, as that account, only while something may leave, with the same pauses, and given up at the moment the
+  share would have ended. Before it leaves, the owner's inbox ends that one connection for itself. The time and any hold are looked at again after that, right before the relay is asked. Any other end, by its time, by a revoke, by a changed copy or device, leaves no room of two who are connected: the other side then learns nothing of it. The owner reads before the yes to share, and
+  again at the stop, that the other person and the relay may see that the account left, and when. No reason is sent.
+  - **What was said before is read before it ends.** The asking side writes the event ID of the leaving down before anything else, and from then on asks nothing, sends nothing and gives no keys there, also after a restart, and also if that account comes back. What the relay's ordered history has before
+    that very event is taken in with every check of any day; nothing after it is. The connection is halted in the same commit as that position in the history. Right after, when the relay's state of the room shows that account gone, its end is recorded and told; if that can't be read or written then, it is tried again later and the connection stays halted meanwhile. This holds only for the guest of a connected share, and only for the owner's account that left by itself: the event names it as sender and as the
+    one who left. A removal by somebody else, another account in the room, or a connection by codes ends at once as before.
+  - **The history has to show it.** The event must stand in the ordered history, once, and be such a leaving there: its ID alone settles nothing, and an ID that stands there twice has no certain place. If the relay showed it and then leaves it out, says something else under its ID, or doesn't give a page before it, that inbox does not go past this point, and so
+    **takes in nothing from anybody** until the relay gives it. Nothing is skipped or given up by itself. The tries grow from 5 seconds to 5 minutes apart. The screen says that everything waits, names the person and the project, and gives the command that ends exactly that connection, also without the relay;
+    what was still on the way there may then be lost. The other connections go on where they were, also other projects of the same person. Questions end at their time meanwhile.
+  - **What the relay can do here:** hold up the whole inbox, as it can by not answering at all. The order is its word: what it puts before the leaving is taken as said before. Who may answer, and under which keys, does not change by any of this.
 - **Answered while still connecting.** This holds for one question of a share: the first, which came in the authenticated envelope, and only once the digits matched. Sam sees that Ana is still connecting, the
   question, the whole answer, the time to connect by and the time it can be sent until, and how to take it back, and says a yes of its own. In one commit the answer is `saved`, bound to that time to connect by, the share, the copy, the question and its end, Ana's account and keys, the
   exact payload, a send ID and the operation that makes the room. Only the room of that operation, once connected, makes it `ready`, in the same commit, and never another room. From there every check before a send runs as for any answer.
@@ -857,7 +867,9 @@ inbox has 24 hours to finish, written once with that answer. They run also past 
 Within them it joins, signs and connects; the time is read again just before each. Once they have
 passed, the attempt has ended for good: nothing is joined, signed or shown as connected any more, the
 person is told, and a new link is needed. (The requester's inbox does not know when the share ends, so
-that is no limit here. The owner's inbox may show the person as connected; its owner can end that.)
+that is no limit here. The owner's inbox may show the person as connected; its owner can end that.
+After a stop of a connected share it can see that the owner's account left: amendment 1, "Stop after
+they were connected". After a share's own end it still sees nothing.)
 
 **The question's own time.** The requester's inbox keeps its question until its answer was shown, its
 own end, or the end of the attempt, whichever is first, connected or not. It is deleted at its end

@@ -754,7 +754,7 @@ async fn a_contact_whose_only_share_was_stopped_gets_the_next_project() {
     look(&mut sam).await;
     let text = window(&sam, "stop payments-api\n", |_| {}).await;
     assert!(
-        text.contains("Your inbox does not tell ana about this."),
+        text.contains("Your inbox now tries to leave the connection."),
         "{text}"
     );
     look(&mut sam).await;
