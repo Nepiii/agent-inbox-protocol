@@ -222,12 +222,17 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    jobs' SHA-256 values, and decide with review-security. Do not use "Re-run failed jobs" then.
 
    **Immediately before publishing**, read the draft afresh, whatever was checked before: its
-   release ID, that it is still a draft, its tag and the tag's commit, and the five files with
-   their asset IDs. Compare the four tars' SHA-256 values with `SHA256SUMS` and with the build
-   jobs' logs, `SHA256SUMS` itself with the one the release job printed, and the notes with
+   release ID, that it is still a draft, its tag and the tag's commit, whether it is marked as a
+   pre-release, and the five files with their asset IDs. The mark must be there for a candidate
+   (`vX.Y.Z-rc.N`) and must not be there for any other tag. For a candidate, also note the ID and
+   the tag of the release that is the latest now.
+   Compare the four tars' SHA-256 values with `SHA256SUMS` and with the build jobs' logs, `SHA256SUMS` itself with the one the release job printed, and the notes with
    `docs/releases/<tag>.md` at the tagged commit. Verify the attestations. review-security does this independently. Any difference holds the release.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
-   release public.
+   release public. The workflow set the pre-release mark, and its read-back checked it, but the
+   workflow does not see a later change; that is why it is read again in step 7. Leave it as it
+   is. After publishing a candidate, read back that it is a pre-release and that the latest
+   release still has the ID and the tag noted in step 7.
 
 ## The site at release
 

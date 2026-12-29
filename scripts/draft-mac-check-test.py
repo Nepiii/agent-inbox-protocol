@@ -115,7 +115,7 @@ class ReadBack(unittest.TestCase):
         (self.at / "dist/SHA256SUMS").write_bytes(self.sums)
         assets = [{"id": 50 + i, "name": n, "state": "uploaded", "size": 5, "updated_at": "t"} for i, n in enumerate(names + ["SHA256SUMS"])]
         assets[3]["size"], assets[4]["size"] = len(self.tar), len(self.sums)
-        self.draft = {"id": 77, "tag_name": TAG, "draft": True, "published_at": None, "html_url": URL, "assets": assets}
+        self.draft = {"id": 77, "tag_name": TAG, "draft": True, "prerelease": False, "published_at": None, "html_url": URL, "assets": assets}
         self.answers = {
             "releases?per_page=100": [[{"id": 5, "tag_name": "v1.2.2"}, self.draft]],
             "releases/77": self.draft,
@@ -188,6 +188,36 @@ class ReadBack(unittest.TestCase):
         self.refused("2 releases for the tag")
         self.answers["releases?per_page=100"] = [[]]
         self.refused("0 releases for the tag")
+
+    def test_a_candidate_is_a_pre_release_and_nothing_else_is(self):
+        make = "Draft release (not public until published by hand)"
+        for tag, said in ((TAG, "false"), (TAG + "-rc.4", "true")):
+            done = self.do(make, TAG=tag)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            [asked] = [json.loads(line) for line in (self.at / "asked").read_text().splitlines()]
+            self.assertEqual(asked[:3], ["release", "create", tag])
+            self.assertEqual([w for w in asked if "prerelease" in w], [f"--prerelease={said}"])
+            self.assertIn("--draft", asked)
+        why = "a candidate must be marked"
+        for value in (True, None, "false"):
+            self.draft["prerelease"] = value
+            self.refused(why)
+        # The same draft for a candidate's tag: refused until it is marked, then handed on.
+        tag = TAG + "-rc.4"
+        self.draft["tag_name"] = tag
+        for asset in self.draft["assets"]:
+            asset["name"] = asset["name"].replace(TAG, tag)
+        sums = self.sums.replace(TAG.encode(), tag.encode())
+        (self.at / "dist/SHA256SUMS").write_bytes(sums)
+        self.draft["assets"][4]["size"] = len(sums)
+        self.answers["releases/assets/54"] = sums.hex()
+        self.answers[f"git/ref/tags/{tag}"] = {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": TAG_OBJECT}}
+        self.draft["prerelease"] = False
+        self.refused(why, TAG=tag)
+        self.draft["prerelease"] = True
+        done = self.back(TAG=tag)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.at / "output").read_text(), "draft=77\nasset=53\n")
 
     def test_a_file_not_fully_uploaded(self):
         self.draft["assets"][3]["state"] = "starter"

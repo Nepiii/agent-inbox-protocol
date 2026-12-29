@@ -472,7 +472,9 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          url="$(gh release create "$TAG" --draft --verify-tag --title "agent-inbox $TAG" \
+          # A candidate (vX.Y.Z-rc.N) is a pre-release: GitHub then never calls it the latest one.
+          case "$TAG" in *-rc.*) candidate=true ;; *) candidate=false ;; esac
+          url="$(gh release create "$TAG" --draft --prerelease="$candidate" --verify-tag --title "agent-inbox $TAG" \
             --notes-file "docs/releases/$TAG.md" dist/agent-inbox-*.tar dist/SHA256SUMS)"
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "draft release $TAG created; it stays a draft until it is published by hand"
@@ -511,6 +513,7 @@ jobs:
           def draft(record):
               need(record.get("draft") is True and record.get("published_at") is None, "it is not a draft")
               need(record.get("tag_name") == TAG, "it is for another tag")
+              need(record.get("prerelease") is ("-rc." in TAG), "a candidate must be marked as a pre-release, and only a candidate")
               need(record.get("html_url") == os.environ["DRAFT_URL"], "it is not the one this job made")
               assets = record.get("assets")
               need(isinstance(assets, list) and sorted(str(a.get("name")) for a in assets) == NAMES, "its files are not the five expected")
