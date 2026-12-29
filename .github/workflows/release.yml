@@ -130,7 +130,7 @@ jobs:
     name: linux x86_64 (tests, release build, checks, tar)
     needs: plan
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       tar_sha256: ${{ steps.tar.outputs.sha256 }}
     steps:
@@ -194,7 +194,7 @@ jobs:
     name: linux x86_64 static musl (tests, release build, checks, tar)
     needs: plan
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       tar_sha256: ${{ steps.tar.outputs.sha256 }}
     steps:
@@ -264,7 +264,7 @@ jobs:
     name: linux aarch64 (tests, release build, checks, tar)
     needs: plan
     runs-on: ubuntu-22.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       tar_sha256: ${{ steps.tar.outputs.sha256 }}
     steps:
