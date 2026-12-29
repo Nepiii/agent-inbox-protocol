@@ -211,54 +211,109 @@ async fn a_failed_write_neither_loses_nor_doubles_it() {
     assert!(t.kept().is_empty());
 }
 
-/// Bob's program starts again with a message that was kept for so many seconds.
-async fn aged(t: Late, seconds: i64) -> Late {
+/// Bob's program starts again with a message that was kept for so many seconds. When its hour ends.
+async fn aged(t: Late, seconds: i64) -> (Late, OffsetDateTime) {
     let pb = t.pb.clone();
     let since = OffsetDateTime::now_utc().unix_timestamp() - seconds;
-    t.restart_with(|state| {
+    let change = |state: &mut Value| {
         for one in state["pairings"][&pb]["unread"].as_array_mut().unwrap() {
             one["since"] = json!(since);
         }
-    })
-    .await
+    };
+    let ends = OffsetDateTime::from_unix_timestamp(since + 3600).unwrap();
+    (t.restart_with(change).await, ends)
+}
+
+/// The same, shortly before its hour ends, with the message seen to be kept still. How long a start
+/// takes is not known here: when it took too long, once more, as it was on disk, with more time.
+/// `asks`: one round is made as well, which has to fail, and nothing is given up by it.
+async fn about_to_end(mut t: Late, asks: bool) -> (Late, OffsetDateTime) {
+    let waiting = t.state();
+    for lead in [15, 45, 135, 405] {
+        let before = waiting.clone();
+        t = t.restart_with(|state| *state = before.clone()).await;
+        let (mut again, ends) = aged(t, 3600 - lead).await;
+        let failed = !asks || again.bob.agent.sync_once(0).await.is_err();
+        assert!(failed, "the relay was away, or the room was held");
+        let seen = (again.kept().len(), asks && again.bob.agent.given_up() > 0);
+        if OffsetDateTime::now_utc() < ends {
+            assert_eq!(seen, (1, false), "kept, and not given up, within its hour");
+            return (again, ends);
+        }
+        t = again;
+    }
+    panic!("no start of the program within several minutes");
+}
+
+/// Until this moment has come.
+async fn until(moment: OffsetDateTime) {
+    while OffsetDateTime::now_utc() < moment {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// Within the hour the key is in time. After it the message is not tried any more, also if the
 /// first answer after a start has the key: it is gone from the disk before the relay is asked.
+/// The exact second is tested beside the rule, in `unread.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn it_is_not_read_after_the_hour() {
-    let one = |seconds: i64, read: bool| async move {
-        let mut t = late(&format!("late-hour-{seconds}")).await;
+    let kept = |name: String| async move {
+        let mut t = late(&name).await;
         t.send(&["r1"]).await;
         t.bob.agent.sync_once(0).await.unwrap();
-        let mut t = aged(t, seconds).await;
-        assert_eq!(t.kept().len(), usize::from(read), "{seconds}");
+        assert_eq!(t.kept().len(), 1);
+        t
+    };
+    // The key comes, and one answer of the relay: how many were read, and how many given up.
+    let key_comes = |mut t: Late| async move {
         t.keys.let_go();
         let got = ids(&t.bob.agent.sync_once(0).await.unwrap());
-        assert_eq!(got.len(), usize::from(read), "{seconds}");
-        assert_eq!(t.bob.agent.given_up(), usize::from(!read), "{seconds}");
         assert!(t.kept().is_empty());
+        (got.len(), t.bob.agent.given_up())
     };
-    tokio::join!(one(3590, true), one(3600, false), one(7200, false));
+    let one = |seconds: i64, want: (usize, usize)| async move {
+        let (t, _) = aged(kept(format!("late-hour-{seconds}")).await, seconds).await;
+        assert_eq!(t.kept().len(), want.0, "{seconds}");
+        assert_eq!(key_comes(t).await, want, "{seconds}");
+    };
+    // The hour ends while the program runs, and only then the key comes.
+    let ends_first = async {
+        let (t, ends) = about_to_end(kept("late-hour-ends".into()).await, false).await;
+        until(ends).await;
+        assert_eq!(key_comes(t).await, (0, 1));
+    };
+    // The key comes near the end. The two times are around the whole round, not at the try itself: if
+    // the end lies between them, either is right. Outside, only one is.
+    let near = async {
+        let (t, ends) = aged(kept("late-hour-near".into()).await, 3590).await;
+        let before = OffsetDateTime::now_utc();
+        let got = key_comes(t).await;
+        let after = OffsetDateTime::now_utc();
+        match got {
+            (1, 0) => assert!(before < ends, "read after its hour"),
+            (0, 1) => assert!(after >= ends, "given up within its hour"),
+            _ => panic!("{got:?}"),
+        }
+    };
+    let far = async { tokio::join!(one(1800, (1, 0)), one(3600, (0, 1)), one(7200, (0, 1))) };
+    tokio::join!(far, ends_first, near);
 }
 
 /// The hour ends while the relay cannot be reached, or while everything waits for a room's
-/// history: the message goes then, at the loop's next turn, and the owner is told.
+/// history: the message goes then, at the loop's next turn, and the owner is told. Not before.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hour_ends_without_the_relay_too() {
     let one = |held: bool| async move {
         let mut t = late(&format!("late-away-{held}")).await;
         t.send(&["r1"]).await;
         t.bob.agent.sync_once(0).await.unwrap();
-        let mut t = aged(t, 3592).await;
         if held {
             hold_back(&mut t).await;
         } else {
             t.bob.tap.interrupt(Some("/sync"));
         }
-        assert!(t.bob.agent.sync_once(0).await.is_err());
-        assert_eq!((t.bob.agent.given_up(), t.kept().len()), (0, 1));
-        tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        let (mut t, ends) = about_to_end(t, true).await;
+        until(ends).await;
         assert!(t.bob.agent.sync_once(0).await.is_err());
         assert_eq!((t.bob.agent.given_up(), t.kept().len()), (1, 0));
     };
@@ -319,7 +374,7 @@ async fn a_repeated_message_does_not_begin_its_hour_again() {
     t.bob.agent.sync_once(0).await.unwrap();
     assert_eq!(t.kept().len(), 1, "kept twice");
     assert_eq!(t.kept()[0]["since"], since);
-    let mut t = aged(t, 3600).await;
+    let (mut t, _) = aged(t, 3600).await;
     for again in [false, true] {
         if again {
             t = t.restart().await;
