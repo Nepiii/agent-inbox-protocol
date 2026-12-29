@@ -97,7 +97,7 @@ async fn quote(sam: &Party, share: &str, path: &str, first: u32, last: u32) -> S
     }
 }
 
-fn line(text: &str) -> Says {
+pub(super) fn line(text: &str) -> Says {
     Says::Line { text: text.into() }
 }
 
@@ -972,7 +972,7 @@ async fn answered(sam: &mut Party) -> Vec<opened::Said> {
 }
 
 /// Sam's window: opens the question that ends first, and says yes to one line of his own.
-async fn yes(sam: &mut Party, key: opened::Key, says: Says) -> opened::Done {
+pub(super) async fn yes(sam: &mut Party, key: opened::Key, says: Says) -> opened::Done {
     let open = Act::Question(opened::Act::Open(key));
     let Done::Question(opened::Done::Opened(opened)) = channel(sam, open).await else {
         panic!("it does not open")
@@ -995,7 +995,7 @@ async fn channel(of: &mut Party, act: Act) -> Done {
     Channel::share(&mut of.agent, act, now).await.unwrap()
 }
 
-async fn waiting(sam: &mut Party) -> Vec<opened::Waits> {
+pub(super) async fn waiting(sam: &mut Party) -> Vec<opened::Waits> {
     let list = Act::Question(opened::Act::List {
         opening: false,
         all: false,
@@ -1546,14 +1546,14 @@ async fn connect(sam: &mut Party, ana: &mut Party) {
     look(ana).await;
 }
 
-async fn back(sam: &mut Party, act: opened::Act) -> opened::Done {
+pub(super) async fn back(sam: &mut Party, act: opened::Act) -> opened::Done {
     let Done::Question(done) = channel(sam, Act::Question(act)).await else {
         panic!()
     };
     done
 }
 
-fn payments(whom: Option<&str>) -> opened::Act {
+pub(super) fn payments(whom: Option<&str>) -> opened::Act {
     opened::Act::Back {
         project: "payments-api".into(),
         whom: whom.map(str::to_owned),
@@ -1782,9 +1782,9 @@ async fn the_window_saves_an_answer_while_connecting_and_takes_it_back() {
         "Save it? [y = yes / Return = back]",
         "Answer saved. Nothing sent yet.",
         "1 answer saved, not sent",
-        "Take back this saved answer? [y = yes / Return = keep]",
-        "Kept. Nothing was changed.",
-        "Take back this saved answer?",
+        "Take back this answer? [y = yes / Return = keep]",
+        "Kept. The answer still waits to be sent.",
+        "Your answer: | Only by hand.",
         "Your answer is deleted. Nothing was sent. The question waits for you again,",
         "1 question waits for you.",
         "No answer about payments-api waits to be sent. Nothing was changed.",

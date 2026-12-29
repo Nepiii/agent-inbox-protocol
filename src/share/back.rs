@@ -4,11 +4,12 @@
 
 use time::OffsetDateTime;
 
+use super::answer::Says;
 use super::decided::Became;
 use super::digits::fit;
 use super::opened::Key;
 use super::record::{same_project, Share, Shares};
-use super::reply::marked;
+use super::reply::{marked, quoted};
 use crate::cli::{inert_text, local_soon};
 
 /// An answer that can still be taken back.
@@ -19,6 +20,10 @@ pub struct Back {
     pub project: String,
     pub whom: String,
     pub question: String,
+    /// What it says. `None` if the record does not hold what the yes was for: that never leaves.
+    pub says: Option<Says>,
+    /// The name the owner gave.
+    pub from: String,
     pub ends: OffsetDateTime,
 }
 
@@ -44,9 +49,10 @@ fn live(share: &Share, now: OffsetDateTime) -> bool {
 }
 
 /// The answers that wait to leave for this project and person, the newest first; or else what
-/// became of the last one.
+/// became of the last one. `from`: the owner's name where none was given yet.
 pub fn find(
     shares: &Shares,
+    from: &str,
     project: &str,
     whom: Option<&str>,
     now: OffsetDateTime,
@@ -71,6 +77,8 @@ pub fn find(
                 project: share.project().to_owned(),
                 whom: share.whom().to_owned(),
                 question: question.text().to_owned(),
+                says: decided.waits().map(|a| a.says().clone()),
+                from: shares.from().unwrap_or(from).to_owned(),
                 ends: question.until().min(share.until()),
             };
             all.push((decided.at(), back));
@@ -91,6 +99,20 @@ fn kept(became: Became) -> Kept {
     }
 }
 
+/// Whether this very answer can still be taken back. Nothing is changed.
+pub fn stays(shares: &Shares, back: &Back, now: OffsetDateTime) -> Result<(), Kept> {
+    let of = |s: &&Share| s.id() == back.key.share && live(s, now);
+    let share = shares.all().iter().find(of).ok_or(Kept::None)?;
+    let mut decided = share.waiting().decided();
+    let its = decided.find(|(d, _)| d.id() == back.answer);
+    let (decided, question) = its.ok_or(Kept::None)?;
+    let lasts = question.is_some_and(|q| q.until() > now);
+    match decided.became() {
+        Became::Saved | Became::Ready if lasts => Ok(()),
+        became => Err(kept(became)),
+    }
+}
+
 /// The owner's yes to exactly this one. It is told only after the change is written.
 pub fn take(shares: &mut Shares, back: &Back, now: OffsetDateTime) -> Result<(), Kept> {
     let of = |s: &&Share| s.id() == back.key.share && live(s, now);
@@ -106,28 +128,106 @@ pub fn take(shares: &mut Shares, back: &Back, now: OffsetDateTime) -> Result<(),
     }
 }
 
-/// The one that is meant, before the yes.
+/// The answer in the form it had before the yes to it.
+fn answer(back: &Back) -> String {
+    let from = inert_text(&back.from);
+    match &back.says {
+        Some(Says::Quote { copied, passages }) => quoted(
+            passages,
+            super::link::read_moment(copied).unwrap_or(back.ends),
+        ),
+        Some(Says::Line { text }) => format!(
+            "{}   Written by you, outside the shared files.\n",
+            marked(text)
+        ),
+        Some(Says::NothingShared {}) => {
+            format!("   Nothing in what {from} shared answers this.\n")
+        }
+        Some(Says::NoAnswer {}) => format!("   {from} sent no answer to this one.\n"),
+        None => "   (Its text can't be read any more, so it will not be sent.)\n".to_owned(),
+    }
+}
+
+/// What the answer is headed by. One that speaks of the owner is not said to have arrived.
+fn heads(back: &Back) -> String {
+    match back.says {
+        Some(Says::NothingShared {} | Says::NoAnswer {}) => {
+            format!("Your answer. If it is sent, {} sees:", back.whom)
+        }
+        _ => "Your answer:".to_owned(),
+    }
+}
+
+/// The one that is meant, whole, before the yes.
 pub fn ask(back: &Back) -> String {
-    let head = format!(
-        "Your answer to {}, about {}, waits to be sent:",
-        back.whom, back.project
-    );
+    let (whom, project) = (&back.whom, &back.project);
+    let head = format!("Your answer to {whom}, about {project}, waits to be sent.");
     format!(
-        "{}\n{}Take back this saved answer? [y = yes / Return = keep] ",
+        "{}\n{whom} asked:\n{}{}\n{}{}\nTake back this answer? [y = yes / Return = keep] ",
         fit(&head),
-        marked(&back.question)
+        marked(&back.question),
+        heads(back),
+        answer(back),
+        fit("If you take it back, it is deleted here, and the question waits for you again.")
     )
 }
 
-/// Several wait: which one, by a number of its own.
+/// How much of a line of an answer the list shows.
+const WIDE: usize = 70;
+
+/// Several wait: which one, by a number of its own. The words of a question do not tell them
+/// apart, so each has a line of its answer; the number shows it whole.
 pub fn which(all: &[Back]) -> String {
-    let mut text = "Several answers wait to be sent:\n".to_owned();
+    let mut text = format!("{} answers wait to be sent:\n", all.len());
     for (n, back) in all.iter().enumerate() {
-        let head = format!("  {}  to {}, about {}:\n", n + 1, back.whom, back.project);
-        text.push_str(&head);
-        text.push_str(&marked(&back.question));
+        let answer = answer(back);
+        let shown = |l: &&str| {
+            let said = l.trim_start().trim_start_matches('|').trim();
+            !said.is_empty() && !said.starts_with('#')
+        };
+        let line = answer.lines().find(shown).or(answer.lines().next());
+        let line = line.unwrap_or_default();
+        let part: String = line.chars().take(WIDE).collect();
+        text.push_str(&format!(
+            "  {}  to {}, about {}\n     {} asked:\n{}     {}\n  {}\n",
+            n + 1,
+            back.whom,
+            back.project,
+            back.whom,
+            indented(&marked(&back.question)),
+            heads(back),
+            part.trim_end()
+        ));
+        let cut = part.len() < line.len();
+        let more = match answer.lines().count().saturating_sub(1) {
+            0 => String::new(),
+            1 => "1 more line".to_owned(),
+            n => format!("{n} more lines"),
+        };
+        match (cut, more.is_empty()) {
+            (false, true) => {}
+            (true, true) => text.push_str("     (cut)\n"),
+            (true, false) => text.push_str(&format!("     (cut; {more})\n")),
+            (false, false) => text.push_str(&format!("     ({more})\n")),
+        }
     }
-    text + "Which one do you want to take back? [number / Return = keep all] "
+    text + "Which one do you want to look at? [number / Return = keep all] "
+}
+
+fn indented(text: &str) -> String {
+    text.lines().map(|l| format!("  {l}\n")).collect()
+}
+
+/// The owner kept the one that was shown, and it still waits.
+pub const STILL: &str = "Kept. The answer still waits to be sent.";
+
+/// After a `stop` that was typed where this one was asked about: it waits all the same.
+pub fn still(back: &Back) -> String {
+    let (project, whom) = (&back.project, &back.whom);
+    format!(
+        "The answer to {whom} still waits to be sent. To take it back:\n  \
+         take back {project} {whom}"
+    )
 }
 
 /// `number`: how the window calls its question.
@@ -164,3 +264,7 @@ pub fn not(why: Kept, project: &str, whom: Option<&str>) -> String {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "back_tests.rs"]
+mod tests;

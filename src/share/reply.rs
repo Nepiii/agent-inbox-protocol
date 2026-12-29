@@ -102,6 +102,16 @@ pub fn marked(text: &str) -> String {
     lines.map(line).collect()
 }
 
+/// The passages of an answer, each with where it is from.
+pub(super) fn quoted(passages: &[Quote], made: OffsetDateTime) -> String {
+    let one = |q: &Quote| {
+        let (path, place) = (inert_text(&q.path), lines(q.first, q.last));
+        let text = marked(&q.text);
+        format!("{text}   from {path}, {place}, copied {}\n", day(made))
+    };
+    passages.iter().map(one).collect()
+}
+
 pub(super) fn lines(first: u32, last: u32) -> String {
     match first == last {
         true => format!("line {first}"),
@@ -286,14 +296,7 @@ impl Reply {
         let from = inert_text(from);
         let only = "this and nothing else";
         let (head, body, end) = match &says {
-            Says::Quote { passages, .. } => {
-                let one = |q: &Quote| {
-                    let (path, place) = (inert_text(&q.path), lines(q.first, q.last));
-                    let text = marked(&q.text);
-                    format!("{text}   from {path}, {place}, copied {}\n", day(*made))
-                };
-                (only, passages.iter().map(one).collect::<String>(), "")
-            }
+            Says::Quote { passages, .. } => (only, quoted(passages, *made), ""),
             Says::Line { text } => (
                 "",
                 match text.split_whitespace().next() {

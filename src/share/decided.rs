@@ -269,15 +269,24 @@ impl Decided {
         }
     }
 
-    /// Only the very bytes of the yes, for this decision.
-    pub(super) fn ready(&self) -> Option<Ready> {
-        let Delivery::Ready { answer, .. } = &self.delivery else {
+    /// The answer of the yes while nothing was handed over: only its very bytes.
+    pub(super) fn waits(&self) -> Option<Answer> {
+        let (Delivery::Saved { answer, .. } | Delivery::Ready { answer, .. }) = &self.delivery
+        else {
             return None;
         };
         let same = digest(answer) == self.payload;
         let answer = Answer::read(answer).ok().filter(|a| a.id() == self.id);
+        answer.filter(|_| same)
+    }
+
+    /// The same for one that may leave, for this decision.
+    pub(super) fn ready(&self) -> Option<Ready> {
+        if !matches!(self.delivery, Delivery::Ready { .. }) {
+            return None;
+        }
         Some(Ready {
-            answer: answer.filter(|_| same)?,
+            answer: self.waits()?,
             bound: self.bound.clone(),
         })
     }

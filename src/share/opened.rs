@@ -60,6 +60,8 @@ pub enum Act {
         project: String,
         whom: Option<String>,
     },
+    /// Can this one still be taken back? Nothing is changed.
+    Stays(Box<Back>),
     /// The yes to taking back this one.
     TakeBack(Box<Back>),
     /// While the owner picked, a file of this very copy was found changed.
@@ -164,6 +166,8 @@ pub enum Done {
     /// What can be taken back, or why nothing can.
     Back(Vec<Back>),
     NotBack(Kept, String, Option<String>),
+    /// Whether that very one still waits.
+    Stays(Result<(), Kept>),
     /// The very one that was shown.
     NotThis(Kept),
     TakenBack(Box<Back>),
@@ -277,11 +281,12 @@ pub(super) fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTim
             }
         }
         Act::Back { project, whom } => {
-            match super::back::find(shares, &project, whom.as_deref(), now) {
+            match super::back::find(shares, me.from, &project, whom.as_deref(), now) {
                 Ok(all) => Done::Back(all),
                 Err(why) => Done::NotBack(why, project, whom),
             }
         }
+        Act::Stays(back) => Done::Stays(super::back::stays(shares, &back, now)),
         Act::TakeBack(back) => match super::back::take(shares, &back, now) {
             Ok(()) => Done::TakenBack(back),
             Err(why) => Done::NotThis(why),

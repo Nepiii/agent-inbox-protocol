@@ -5977,6 +5977,8 @@ struct PutBack {
     searches: bool,
     /// The yes that was asked for would have saved an answer.
     saves: bool,
+    /// The answer that was to be taken back.
+    answer: Option<Box<crate::share::back::Back>>,
     /// What was typed: the project, and the person if one was named.
     typed: (String, Option<String>),
     /// What the stop asks next, once it was said that the other thing waits.
@@ -8004,6 +8006,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.sharing = None;
                 self.say(back::not(why, &project, whom.as_deref()));
             }
+            Done::Stays(Ok(())) => self.say(back::STILL),
+            Done::Stays(Err(why)) => self.say(back::not_this(why)),
             Done::NotThis(why) => {
                 self.sharing = None;
                 self.say(back::not_this(why));
@@ -8511,6 +8515,24 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let (number, now) = (self.number(&key), OffsetDateTime::now_utc());
                 self.say(crate::share::opened::later(number, ends, now));
             }
+            // None was looked at yet: the stop says what it did, and nothing is said of any.
+            Some(Sharing::BackWhich(_)) if line.split_whitespace().next() == Some("stop") => {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                return self.share_command(line.trim(), &words);
+            }
+            Some(Sharing::Back(back)) if line.split_whitespace().next() == Some("stop") => {
+                let back = PutBack {
+                    project: back.project.clone(),
+                    whom: back.whom.clone(),
+                    question: None,
+                    searches: false,
+                    saves: false,
+                    answer: Some(back),
+                    typed: Default::default(),
+                    then: None,
+                };
+                return self.stop_instead(line, back);
+            }
             Some(Sharing::BackWhich(mut all)) => {
                 let at = line.trim().parse::<usize>().ok();
                 match at.filter(|n| (1..=all.len()).contains(n)) {
@@ -8524,7 +8546,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let take = crate::share::acts::Act::Question(take);
                     return Some(Command::Share(Box::new(take)));
                 }
-                self.say("Kept. Nothing was changed.");
+                let stay = crate::share::opened::Act::Stays(back);
+                let stay = crate::share::acts::Act::Question(stay);
+                return Some(Command::Share(Box::new(stay)));
             }
             Some(Sharing::Asking(mut asks)) => {
                 let next = asks.answer(line, OffsetDateTime::now_utc());
@@ -8538,6 +8562,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     searches: replying.reply.searches(),
                     saves: replying.reply.saves(),
                     question: Some(replying.key.clone()),
+                    answer: None,
                     typed: Default::default(),
                     then: None,
                 };
@@ -8551,6 +8576,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     searches: false,
                     saves: false,
                     question: None,
+                    answer: None,
                     typed: Default::default(),
                     then: None,
                 };
@@ -8767,12 +8793,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn still_waits(&mut self, back: PutBack) -> Command {
         use crate::share::{acts::Act, opened};
-        let act = match back.question {
-            Some(_) => Act::Question(opened::Act::List {
+        let act = match (&back.answer, &back.question) {
+            (Some(answer), _) => Act::Question(opened::Act::Stays(answer.clone())),
+            (_, Some(_)) => Act::Question(opened::Act::List {
                 opening: true,
                 all: true,
             }),
-            None => Act::List,
+            _ => Act::List,
         };
         self.put_back = Some(back);
         Command::Share(Box::new(act))
@@ -8791,6 +8818,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             {
                 let number = self.number(key);
                 self.say(opened::put_back(number));
+            }
+            (Done::Question(opened::Done::Stays(stays)), None) => {
+                if let (Ok(()), Some(answer)) = (stays, &back.answer) {
+                    self.say(crate::share::back::still(answer));
+                }
             }
             (Done::List { live, .. }, None)
                 if live.iter().any(|r| {
