@@ -238,8 +238,8 @@ pub fn message(link: &Link, example: Option<&Example>) -> String {
     // A link without an invitation is for a person who has the program already.
     let again = link.invite().is_none();
     let mut text = format!(
-        "You can ask my {project} project questions, and so can your\n\
-         coding agent if you allow it. I read each answer before it is sent."
+        "You can ask my {project} project questions. I read each answer\n\
+         before it is sent."
     );
     if let Some(example) = example {
         text.push_str(&format!(" For example:\n\n  {}\n", example.question));

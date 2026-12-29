@@ -222,3 +222,29 @@ async fn a_stop_that_is_not_saved_is_not_said_to_be_done() {
     assert!(!text.contains("already received stays"), "{screen}");
     assert_eq!(live(&t.sam).await.len(), 1);
 }
+
+/// Right after the match a yes would save the answer. A stop there closes it: nothing is saved,
+/// and that is said, whether the stop fits or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_yes_to_save_saves_nothing() {
+    let (mut sam, _ana, _) = matched("stop-here-save").await;
+    let unsaved = "This answer wasn't saved.";
+    let open = "questions\nopen 1\nw\nOnly by hand.\n";
+    let (_, screen) = typed(&mut sam, &format!("{open}stop payment-api ana\ny\n")).await;
+    let text = flat(&screen);
+    let waits = format!("{unsaved} {WAITS}");
+    assert!(
+        text.contains("Save it?") && text.contains(&waits),
+        "{screen}"
+    );
+    let kept = String::from_utf8(sam.agent.shares().await.unwrap().bytes()).unwrap();
+    assert!(!kept.contains("Only by hand"), "{kept}");
+    assert_eq!(live(&sam).await.len(), 1);
+
+    let (_, screen) = typed(&mut sam, &format!("{open}stop payments-api ana\ny\n")).await;
+    let text = flat(&screen);
+    assert!(text.contains(unsaved) && !text.contains(WAITS), "{screen}");
+    assert!(live(&sam).await.is_empty());
+    let kept = String::from_utf8(sam.agent.shares().await.unwrap().bytes()).unwrap();
+    assert!(!kept.contains("Only by hand"), "{kept}");
+}

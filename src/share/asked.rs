@@ -85,7 +85,7 @@ pub enum Done {
     /// The contact with this ID is meant, with these words.
     Person(String, Vec<String>),
     /// A contact and these projects have the name.
-    Both(Vec<Line>),
+    Both(String, Vec<Line>),
     Ask(Line, String),
     /// It can't be asked: nothing was sent. `typed`: a question was.
     Not {
@@ -121,7 +121,7 @@ pub struct Tells {
     pub until: Option<OffsetDateTime>,
     pub says: Option<Says>,
     /// The answer came just now, while this inbox was open.
-    pub now: bool,
+    pub came: Option<OffsetDateTime>,
     /// The relay could not be reached for it.
     pub unreached: bool,
     /// It goes within seconds, as far as is known. If not, that is said then.
@@ -247,7 +247,7 @@ pub fn not(line: &Line, why: NotAsked, typed: bool, now: OffsetDateTime) -> Stri
     };
     fit(&match why {
         NotAsked::Day => format!(
-            "You and your agent have used the {A_DAY} questions for this day on {project}.\n{one} \
+            "You have used the {A_DAY} questions for this day on {project}.\n{one} \
              A new count starts {}.",
             local_soon(next_day(now), now)
         ),
@@ -270,9 +270,10 @@ pub fn which(lines: &[Line]) -> String {
 }
 
 /// The name is a contact's and a project's: a complete command for each.
-pub fn both(lines: &[Line]) -> String {
-    let word = lines.first().map(|l| inert_text(&l.project));
-    let word = word.unwrap_or_default();
+/// `word`: as it was typed, which is how the contact is called. A project's name can differ
+/// from it in its capitals.
+pub fn both(word: &str, lines: &[Line]) -> String {
+    let word = inert_text(word);
     let mut text = fit(&format!(
         "{word} means a contact and a project here. {STOPPED}\nTo ask the contact:\n  ask {word} \
          --project general <question>\nTo ask the project:\n"
@@ -330,8 +331,8 @@ fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
                      longer has the question:"
                 )
                 }
-                (_, Some(asked)) if t.now => {
-                    let after = took(now - asked);
+                (_, Some(asked)) if t.came.is_some_and(|came| came >= asked) => {
+                    let after = took(t.came.unwrap_or(asked) - asked);
                     format!("You asked {project}:\n{text}Answered, {after} after you asked:")
                 }
                 _ => format!("You asked {project}:\n{text}The answer:"),
@@ -378,7 +379,7 @@ fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
             // Its words are gone: when it was asked tells which it was.
             let asked = t
                 .asked
-                .map(|at| format!(" of {}, {}", day(at), local_hh_mm(at)));
+                .map(|at| format!(" of {}, {}", day(crate::cli::local(at)), local_hh_mm(at)));
             let asked = asked.unwrap_or_default();
             let end = match t.what {
                 Stands::Over(How::NotSent | How::Withdrawn) => "It was not sent.",

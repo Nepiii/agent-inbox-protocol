@@ -35,12 +35,17 @@ fn project(name: &str) -> (Place, Staged) {
 }
 
 fn start(staged: Staged, text: &str) -> (Reply, String) {
+    start_with(staged, text, None)
+}
+
+fn start_with(staged: Staged, text: &str, connecting: Option<Times>) -> (Reply, String) {
     let made = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_798_200_000);
     let about = About {
         project: "payments-api".into(),
         whom: "ana".into(),
         from: "sam".into(),
         made,
+        connecting,
         place: (2, 3),
     };
     let question = Question::ask(text, made).unwrap();
@@ -171,4 +176,33 @@ fn a_copy_that_can_not_be_trusted_shows_no_text_to_say_yes_to() {
     fs::faults::while_failing(24, || {
         assert!(reply.line("1") == Next::Unread);
     });
+}
+
+/// Both times stand there to the second as they are bound, each once, and one if they are one.
+#[test]
+fn the_two_times_are_said_as_they_are_bound() {
+    let connect = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_930_000_010);
+    for later in [0, 1] {
+        let send = connect + time::Duration::seconds(later);
+        let (_place, staged) = project(&format!("times-{later}"));
+        let times = Some(Times { connect, send });
+        let (mut reply, _) = start_with(staged, "Can a refund be partial?", times);
+        let shown = confirm(reply.line("n"));
+        let flat = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        let now = OffsetDateTime::now_utc();
+        let [connect, send] = [connect, send].map(|t| crate::cli::local_exact(t, now));
+        let says = match later {
+            0 => format!(
+                "This works until {connect}, on this computer's clock. If ana is not connected by \
+                 then, or the answer not sent, it is deleted."
+            ),
+            _ => format!(
+                "ana has to be connected by {connect}, on this computer's clock. If still waiting \
+                 to connect then, the saved answer is deleted. Once connected in time, it can be \
+                 sent until {send}."
+            ),
+        };
+        assert!(flat.contains(&says), "{shown}");
+        assert!(shown.lines().all(|l| l.chars().count() <= 80), "{shown}");
+    }
 }

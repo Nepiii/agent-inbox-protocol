@@ -356,9 +356,17 @@ impl Shares {
     pub fn step(&mut self, share: &str, operation: &str, to: Step, now: OffsetDateTime) -> bool {
         self.shares.iter_mut().any(|s| match &mut s.state {
             State::Used { setup, .. }
-                if s.id == share && setup.operation() == operation && s.until > now =>
+                if s.id == share
+                    && setup.operation() == operation
+                    && s.until > now
+                    // A room that was found too late is nobody's, however long the look took.
+                    && !setup.given_up(now) =>
             {
-                setup.advance(to.clone())
+                let went = setup.advance(to.clone());
+                if let (true, Step::Ready { room }) = (went, &to) {
+                    s.waiting.bind(operation, room, now);
+                }
+                went
             }
             _ => false,
         })

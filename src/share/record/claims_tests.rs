@@ -1113,3 +1113,49 @@ fn a_question_ends_by_itself_and_its_text_goes() {
     assert_eq!(one.waiting().counts(), (1, 0, 0));
     assert!(!stored(&shares).contains("refund"));
 }
+
+/// A room found at the 24 hours is not taken, one tick before it is. Found in time but ready only
+/// after the time that belongs to a saved answer: connected, and that answer is withdrawn.
+#[test]
+fn a_room_in_time_and_one_too_late() {
+    use crate::share::{answer::Says, decided::Became, decided::Bound};
+    let (_p, mut shares) = matched("room-times");
+    let one = shares.connecting().next().unwrap();
+    let id = one.id().to_owned();
+    let operation = one.setup().unwrap().operation().to_owned();
+    let question = one.waiting().questions().next().unwrap();
+    let bound = Bound {
+        to: one.used_by().unwrap().who.clone(),
+        room: String::new(),
+        revision: one.revision().to_owned(),
+        copy: one.copy_digest().to_owned(),
+    };
+    let room = "!synthetic:relay.example".to_owned();
+    let (end, tick) = (now() + Duration::hours(24), Duration::nanoseconds(1));
+    assert!(shares.step(&id, &operation, Step::InFlight { since: now() }, now()));
+    let says = Says::Line {
+        text: "Partly.".into(),
+    };
+    let waiting = shares.waiting_of(&id).unwrap();
+    waiting
+        .save(question.id(), says, bound, &operation, end, now())
+        .unwrap();
+    let shares = restarted(&shares);
+    let mut late = shares.clone();
+    assert!(!late.step(&id, &operation, Step::Created { room: room.clone() }, end));
+    assert!(late == shares, "nothing changed");
+    for (at, became) in [(end - tick, Became::Ready), (end, Became::Withdrawn)] {
+        let mut shares = shares.clone();
+        for step in [
+            Step::Created { room: room.clone() },
+            Step::Invited { room: room.clone() },
+            Step::Announced { room: room.clone() },
+        ] {
+            assert!(shares.step(&id, &operation, step, end - tick));
+        }
+        let mut shares = restarted(&shares);
+        assert!(shares.step(&id, &operation, Step::Ready { room: room.clone() }, at));
+        let share = &shares.all()[0];
+        assert_eq!(share.waiting().decided().next().unwrap().0.became(), became);
+    }
+}

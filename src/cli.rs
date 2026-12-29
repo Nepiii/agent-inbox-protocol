@@ -5080,6 +5080,17 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             let _ = writeln!(output, "{}", text.trim_matches('\n'));
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Ok(shares) = agent.shares().await {
+        use crate::share::acts::{LinkState, Row};
+        let rows = shares.all().iter().filter(|s| s.ended().is_none());
+        for row in rows.map(Row::of) {
+            if row.link == LinkState::Connecting {
+                joins = true;
+                let _ = writeln!(output, "{}", crate::share::words::still_connecting(&row));
+            }
+        }
+    }
     if !extras.from_setup {
         let _ = writeln!(output, "Type help for all the commands.");
     }
@@ -5560,6 +5571,13 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     RunCommand {
+        name: "take back",
+        args: &["<project>", "[<person>]"],
+        machine: false,
+        about: "take back an answer that waits to be sent",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RunCommand {
         name: "add invitations",
         args: &[],
         machine: false,
@@ -5730,7 +5748,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         name: "quit",
         args: &[],
         machine: false,
-        about: "close the inbox (your contacts, facts and permissions stay; replies waiting for you are dropped)",
+        about: "close the inbox (your contacts, facts and permissions stay, and so do questions to your projects; replies waiting for you are dropped)",
     },
 ];
 
@@ -5787,40 +5805,69 @@ const AGENT_ASKED_KEPT: usize = 1024;
 /// Who an agent's question was asked of, when that is no longer known.
 const AGENT_ASKED_UNKNOWN: &str = "A contact";
 
+/// `at` on this computer's clock (the zone the C library has, from `TZ` or the system), with
+/// the offset it has at that moment. Everything said of one moment comes from this one
+/// conversion. In UTC if it can't be had.
+pub(crate) fn local(at: OffsetDateTime) -> OffsetDateTime {
+    let seconds = at.unix_timestamp() as libc::time_t;
+    // SAFETY: a `tm` is plain numbers and one pointer that is never read here.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
+    // for the call.
+    let read = unsafe { libc::localtime_r(&seconds, &mut tm) };
+    let offset = i32::try_from(tm.tm_gmtoff).ok().filter(|_| !read.is_null());
+    let offset = offset.and_then(|s| time::UtcOffset::from_whole_seconds(s).ok());
+    at.to_offset(offset.unwrap_or(time::UtcOffset::UTC))
+}
+
+/// `today`, `tomorrow`, or further away its day. Both on the same clock; the next day is that
+/// of the calendar, however many hours this one has.
+fn day_soon(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let today = now.date();
+    if at.date() == today {
+        "today".to_owned()
+    } else if today.next_day() == Some(at.date()) {
+        "tomorrow".to_owned()
+    } else {
+        crate::share::talk::day(at)
+    }
+}
+
 /// A moment within about a day, on this computer's clock: `today, 14:05`,
 /// `tomorrow, 14:05`; further away with its day.
 pub(crate) fn local_soon(at: OffsetDateTime, now: OffsetDateTime) -> String {
-    let day = |t: OffsetDateTime| {
-        // SAFETY: a `tm` is plain numbers and one pointer that is never read here.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let seconds: libc::time_t = t.unix_timestamp();
-        // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
-        // for the call.
-        let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
-        (!local.is_null()).then_some((tm.tm_year, tm.tm_yday))
-    };
-    let named = match (day(at), day(now), day(now + time::Duration::days(1))) {
-        (Some(d), Some(today), _) if d == today => "today".to_owned(),
-        (Some(d), _, Some(next)) if d == next => "tomorrow".to_owned(),
-        _ => crate::share::talk::day(at),
-    };
-    format!("{named}, {}", local_hh_mm(at))
+    format!("{}, {}", day_soon(local(at), local(now)), local_hh_mm(at))
 }
 
-/// `at` as the owner's clock shows it: hours and minutes in local time (the zone the
-/// C library has, from `TZ` or the system), or UTC when it cannot be had.
-pub(crate) fn local_hh_mm(at: OffsetDateTime) -> String {
-    let seconds = at.unix_timestamp() as libc::time_t;
-    // SAFETY: `localtime_r` writes only into `tm`, which is ours; both pointers are valid
-    // for the call.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
-    if local.is_null() {
-        format!("{:02}:{:02} UTC", at.hour(), at.minute())
-    } else {
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+/// The same to the second and with the offset of that moment, for a time that a yes is bound
+/// to: `4 January, 06:30:10 (UTC+09:00)`.
+pub(crate) fn local_exact(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let at = local(at);
+    let (h, m, s) = at.to_hms();
+    let zone = zone(at.offset().whole_minutes().into());
+    format!(
+        "{}, {h:02}:{m:02}:{s:02} ({zone})",
+        day_soon(at, local(now))
+    )
+}
+
+fn zone(minutes: i64) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    match minutes.unsigned_abs() {
+        0 => "UTC".to_owned(),
+        m => format!("UTC{sign}{:02}:{:02}", m / 60, m % 60),
     }
 }
+
+/// `at` as the owner's clock shows it: hours and minutes.
+pub(crate) fn local_hh_mm(at: OffsetDateTime) -> String {
+    let at = local(at);
+    format!("{:02}:{:02}", at.hour(), at.minute())
+}
+
+#[cfg(test)]
+#[path = "cli_times_tests.rs"]
+mod times_tests;
 
 /// Commands that work but are not listed by `help`: an older name kept working.
 const NOT_IN_HELP: &[&str] = &["peers"];
@@ -5863,6 +5910,12 @@ fn run_help() -> String {
         } else {
             text.push_str(&format!("\n  {usage}\n  {:<30}{}", "", help_about(c.about)));
         }
+        // The same command, for the other thing it asks: only this screen has a line of its own.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if c.name == "connect" {
+            let about = help_about("ask a project that someone shares with you");
+            text.push_str(&format!("\n  {:<30}{about}", "ask <project> [<question>]"));
+        }
     }
     text
 }
@@ -5875,7 +5928,10 @@ enum Sharing {
     /// The questions up to the yes.
     Talk(Box<crate::share::talk::Talk>, ShareKnown),
     /// The yes to exactly this copy is being recorded.
-    Commit { revision: String, digest: String },
+    Commit {
+        revision: String,
+        digest: String,
+    },
     /// It is shared; the example for the message is asked about.
     Example(
         Box<crate::share::message::Choosing>,
@@ -5895,6 +5951,11 @@ enum Sharing {
     Asking(Box<crate::share::asked::Asks>),
     /// A question of somebody who was given a link is being answered.
     Reply(Box<Replying>),
+    /// Whether to look at the question that came with a request, right after its digits.
+    First(crate::share::opened::Key, OffsetDateTime),
+    /// Which answer to take back, and then whether to.
+    BackWhich(Vec<crate::share::back::Back>),
+    Back(Box<crate::share::back::Back>),
     /// The message is ready; whether it may be shown is being asked.
     Message(Box<Message>),
 }
@@ -5914,6 +5975,8 @@ struct PutBack {
     /// The open question. Otherwise the digits were asked for.
     question: Option<crate::share::opened::Key>,
     searches: bool,
+    /// The yes that was asked for would have saved an answer.
+    saves: bool,
     /// What was typed: the project, and the person if one was named.
     typed: (String, Option<String>),
     /// What the stop asks next, once it was said that the other thing waits.
@@ -5923,6 +5986,8 @@ struct PutBack {
 /// An open question, and what an answer to it is bound to.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Replying {
+    /// The two were still being connected when it was opened.
+    connect_by: Option<OffsetDateTime>,
     reply: crate::share::reply::Reply,
     key: crate::share::opened::Key,
     bound: crate::share::decided::Bound,
@@ -6306,6 +6371,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            // A command typed there is no answer to whether to look at a question now: it is
+            // carried out, and the question waits.
+            Some(Waiting::Share)
+                if matches!(self.sharing, Some(Sharing::First(..))) && {
+                    let first = line.split_whitespace().next();
+                    first.is_some_and(|w| w.len() > 1 && !matches!(w, "yes" | "no" | "later"))
+                } =>
+            {
+                self.sharing = None;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Some(Waiting::Share) => return self.share_answer(line),
             Some(Waiting::QuitConfirm) => {
                 return (line.trim() == "y").then_some(Command::Stop);
@@ -6567,7 +6643,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             ["share" | "connect" | "links" | "stop" | "new" | "digits" | "add" | "my"
-            | "questions" | "open", ..] => self.share_command(line.trim(), &words),
+            | "questions" | "open" | "take", ..] => self.share_command(line.trim(), &words),
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
             ["peers"] | ["contacts"] => Some(Command::Peers),
@@ -7893,7 +7969,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// The questions that wait, one of them, or what became of an answer.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn question_done(&mut self, done: crate::share::opened::Done) {
-        use crate::share::{opened, opened::Done, record, reply::Reply};
+        use crate::share::{back, opened, opened::Done, record, reply::Reply};
         let now = OffsetDateTime::now_utc();
         match done {
             // Whatever is being asked goes on.
@@ -7915,7 +7991,34 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
             }
             Done::Told => {}
-            Done::Opened(opened) => {
+            Done::Back(mut all) => {
+                if all.len() == 1 {
+                    self.ask_back(all.remove(0));
+                } else {
+                    let text = back::which(&all);
+                    self.sharing = Some(Sharing::BackWhich(all));
+                    self.share_ask(text, false);
+                }
+            }
+            Done::NotBack(why, project, whom) => {
+                self.sharing = None;
+                self.say(back::not(why, &project, whom.as_deref()));
+            }
+            Done::NotThis(why) => {
+                self.sharing = None;
+                self.say(back::not_this(why));
+            }
+            Done::TakenBack(taken) => {
+                self.sharing = None;
+                let number = self.number(&taken.key);
+                self.say(back::taken(&taken, number, now));
+            }
+            Done::Opened(_) | Done::Again(..) => {
+                let (opened, again) = match done {
+                    Done::Opened(opened) => (opened, None),
+                    Done::Again(opened, says) => (opened, Some(says)),
+                    _ => return,
+                };
                 let files = opened.copy.len();
                 let opened::Opened {
                     key,
@@ -7925,8 +8028,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     bound,
                     ends,
                 } = *opened;
-                let (reply, next) = Reply::start(about, question, copy);
+                let connect_by = about.connecting.map(|times| times.connect);
+                let (reply, next) = match again {
+                    None => Reply::start(about, question, copy),
+                    Some(says) => {
+                        let whom = about.whom.clone();
+                        self.say(match connect_by {
+                            None => format!("{whom} is connected by now. Nothing was saved."),
+                            Some(_) => {
+                                "The time to connect is another by now. Nothing was saved.".into()
+                            }
+                        });
+                        Reply::again(about, question, copy, says)
+                    }
+                };
                 let replying = Replying {
+                    connect_by,
                     reply,
                     key,
                     bound,
@@ -7958,6 +8075,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.answer_said(&said, text);
             }
         }
+    }
+
+    /// Shows the one answer that would be taken back. Only what is typed after that is the yes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ask_back(&mut self, back: crate::share::back::Back) {
+        let text = crate::share::back::ask(&back);
+        self.sharing = Some(Sharing::Back(Box::new(back)));
+        self.share_ask(text, true);
     }
 
     /// Says what became of an answer. That it never left is recorded as seen only when it reached
@@ -8033,7 +8158,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Done::Not { line, why, typed } => self.say(asked::not(&line, why, typed, now)),
             Done::Which(lines) => self.say(asked::which(&lines)),
-            Done::Both(lines) => self.say(asked::both(&lines)),
+            Done::Both(word, lines) => self.say(asked::both(&word, &lines)),
             Done::Person(pairing_id, rest) => {
                 let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
                 let next = self.ask_person(pairing_id, &rest);
@@ -8101,6 +8226,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             },
             Next::Said(says) => opened::Act::Say(Box::new(opened::Yes {
                 key: replying.key,
+                connect_by: replying.connect_by,
                 says,
                 bound: replying.bound,
                 files: replying.files,
@@ -8192,7 +8318,26 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     ) {
         use crate::share::{acts::Done, digits, record::End, record::Entered};
         match entered {
-            Entered::Matched { .. } => self.say(digits::matched(&shown)),
+            Entered::Matched { question, .. } => {
+                self.say(digits::matched(&shown));
+                // The one that came with the request can be answered while they are connected.
+                if let Some(question) = question {
+                    let key = crate::share::opened::Key {
+                        share: shown.share.clone(),
+                        question: question.id().to_owned(),
+                    };
+                    self.number(&key);
+                    self.sharing = Some(Sharing::First(key, question.until()));
+                    let name = &shown.place.name;
+                    self.share_ask(
+                        format!(
+                            "{name} asked a question with the request. Look at it now?\n[Return = \
+                             yes / l = later]"
+                        ),
+                        true,
+                    );
+                }
+            }
             Entered::Wrong { left } => {
                 let text = digits::wrong(&shown, left);
                 self.sharing = Some(Sharing::Digits(shown, asked));
@@ -8357,6 +8502,30 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 self.say("Kept. Nothing was ended.");
             }
+            Some(Sharing::First(key, ends)) => {
+                if matches!(line.trim(), "" | "y" | "Y" | "yes") {
+                    let open = crate::share::opened::Act::Open(key);
+                    let open = crate::share::acts::Act::Question(open);
+                    return Some(Command::Share(Box::new(open)));
+                }
+                let (number, now) = (self.number(&key), OffsetDateTime::now_utc());
+                self.say(crate::share::opened::later(number, ends, now));
+            }
+            Some(Sharing::BackWhich(mut all)) => {
+                let at = line.trim().parse::<usize>().ok();
+                match at.filter(|n| (1..=all.len()).contains(n)) {
+                    Some(n) => self.ask_back(all.swap_remove(n - 1)),
+                    None => self.say("Kept. Nothing was changed."),
+                }
+            }
+            Some(Sharing::Back(back)) => {
+                if matches!(line.trim(), "y" | "Y") {
+                    let take = crate::share::opened::Act::TakeBack(back);
+                    let take = crate::share::acts::Act::Question(take);
+                    return Some(Command::Share(Box::new(take)));
+                }
+                self.say("Kept. Nothing was changed.");
+            }
             Some(Sharing::Asking(mut asks)) => {
                 let next = asks.answer(line, OffsetDateTime::now_utc());
                 return self.asks_next(asks, next);
@@ -8367,6 +8536,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     project: about.project.clone(),
                     whom: about.whom.clone(),
                     searches: replying.reply.searches(),
+                    saves: replying.reply.saves(),
                     question: Some(replying.key.clone()),
                     typed: Default::default(),
                     then: None,
@@ -8379,6 +8549,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     project: about.project.to_owned(),
                     whom: about.typed.to_owned(),
                     searches: false,
+                    saves: false,
                     question: None,
                     typed: Default::default(),
                     then: None,
@@ -8537,7 +8708,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 _ => {}
             },
             // How to type it was said.
-            _ => return Some(self.still_waits(back)),
+            _ => {
+                self.say_unsaved(&back);
+                return Some(self.still_waits(back));
+            }
         }
         self.instead = Some(back);
         command
@@ -8564,8 +8738,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             done => self.shared(done),
         }
+        self.say_unsaved(&back);
         let look = self.still_waits(back);
         self.pending.push_back(look);
+    }
+
+    /// The answer whose yes was asked for when `stop` came is gone, and was never kept.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn say_unsaved(&mut self, back: &PutBack) {
+        if back.saves {
+            self.say("This answer wasn't saved.");
+        }
     }
 
     /// The records could not be read or written: that is said. What was closed is looked for.
@@ -8662,6 +8845,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 }
+            }
+            ["take", "back", project, whom @ ..] if whom.len() <= 1 => {
+                Act::Question(opened::Act::Back {
+                    project: owned(project),
+                    whom: whom.first().map(owned),
+                })
+            }
+            ["take", ..] => {
+                self.say("To take back an answer that waits:  take back <project> [<person>]");
+                return None;
             }
             ["questions" | "open", ..] => {
                 self.say("To see what waits for you:  questions\nTo open one:  open <n>");
@@ -16768,6 +16961,7 @@ approve 1
             link_id: None,
             waiting: 0,
             cut: 0,
+            saved: 0,
         };
         let line = attempt::Line {
             id: "0".repeat(32),

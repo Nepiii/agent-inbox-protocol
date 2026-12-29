@@ -979,6 +979,7 @@ async fn yes(sam: &mut Party, key: opened::Key, says: Says) -> opened::Done {
     };
     let act = opened::Act::Say(Box::new(opened::Yes {
         key: opened.key,
+        connect_by: opened.about.connecting.map(|times| times.connect),
         says,
         bound: opened.bound,
         files: opened.copy.len(),
@@ -1056,7 +1057,7 @@ async fn an_open_question_is_answered_once_and_its_answer_told_until_it_was_show
             assert_eq!(told.what, Stands::Answered);
             assert_eq!(told.text.as_deref(), Some(t.question.text()));
             assert!(told.says == Some(line("Only by hand.")));
-            assert_eq!(told.now, round == 0);
+            assert_eq!(told.came.is_some(), round == 0);
             // Another one changes the record before this one was shown.
             let text = format!("Synthetic more {round}?");
             let more = Question::ask(&text, OffsetDateTime::now_utc()).unwrap();
@@ -1528,4 +1529,365 @@ async fn a_slow_look_hides_neither_a_hit_nor_a_miss() {
     }
     assert_eq!(told, [(other.clone(), miss.clone())]);
     assert_eq!(sends(&t.sam), 1);
+}
+
+/// The share and the key of the question that came with the request, right after the match.
+async fn first(sam: &mut Party) -> opened::Key {
+    let waits = waiting(sam).await;
+    assert_eq!(waits.len(), 1);
+    assert!(waits[0].connecting);
+    waits[0].key.clone()
+}
+
+/// The two connect. Nothing is asked of the relay for an answer before that.
+async fn connect(sam: &mut Party, ana: &mut Party) {
+    look(ana).await;
+    look(sam).await;
+    look(ana).await;
+}
+
+async fn back(sam: &mut Party, act: opened::Act) -> opened::Done {
+    let Done::Question(done) = channel(sam, Act::Question(act)).await else {
+        panic!()
+    };
+    done
+}
+
+fn payments(whom: Option<&str>) -> opened::Act {
+    opened::Act::Back {
+        project: "payments-api".into(),
+        whom: whom.map(str::to_owned),
+    }
+}
+
+/// Every kind of answer to the question that came with the request, given right after the
+/// match: it is saved, a restart changes nothing, nothing leaves for it before the two are
+/// connected, and then it goes once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_given_while_connecting_leaves_once_when_connected() {
+    for kind in 0..4 {
+        let (mut sam, mut ana, id) = matched(&format!("early-{kind}")).await;
+        let key = first(&mut sam).await;
+        let shares = sam.agent.shares().await.unwrap();
+        let question = shares.all()[0].waiting().questions().next().unwrap();
+        let says = match kind {
+            0 => quote(&sam, &key.share, "README.md", 1, 1).await,
+            1 => line("Only by hand."),
+            2 => Says::NothingShared {},
+            _ => Says::NoAnswer {},
+        };
+        let opened::Done::Said(said) = yes(&mut sam, key.clone(), says.clone()).await else {
+            panic!("{kind}: not saved")
+        };
+        assert_eq!(
+            (said.became, said.connect_by.is_some()),
+            (Became::Saved, true),
+            "{kind}"
+        );
+        let opened::Done::Back(all) = back(&mut sam, payments(None)).await else {
+            panic!("{kind}: not found")
+        };
+        let mut other = all[0].clone();
+        other.key.question = "another".into();
+        let other = back(&mut sam, opened::Act::TakeBack(Box::new(other))).await;
+        assert!(matches!(
+            other,
+            opened::Done::NotThis(agent_inbox::share::back::Kept::None)
+        ));
+        let mut sam = restart(sam).await;
+        look(&mut sam).await;
+        sam.agent.send_for_shares().await.unwrap();
+        assert_eq!(sends(&sam), 0, "{kind}");
+        assert_eq!(became(&sam, &key.share, &said.answer).await, Became::Saved);
+        connect(&mut sam, &mut ana).await;
+        for _ in 0..3 {
+            sam.agent.send_for_shares().await.unwrap();
+            look(&mut sam).await;
+        }
+        assert_eq!(sends(&sam), 1, "{kind}");
+        let is = became(&sam, &key.share, &said.answer).await;
+        assert_eq!(is, Became::Confirmed, "{kind}");
+        look(&mut ana).await;
+        assert!(answer(&ana, &id, &question).await == Some(says), "{kind}");
+        let stale = opened::Act::TakeBack(Box::new(all[0].clone()));
+        assert!(matches!(
+            back(&mut sam, stale).await,
+            opened::Done::NotThis(agent_inbox::share::back::Kept::Sent)
+        ));
+        assert!(matches!(
+            back(&mut sam, payments(None)).await,
+            opened::Done::NotBack(agent_inbox::share::back::Kept::Sent, ..)
+        ));
+    }
+}
+
+/// Taken back while it is saved: nothing leaves when the two connect, and the same question
+/// waits. The yes of a screen from before does nothing any more. They were connected before the
+/// yes to saving another: nothing is saved, and it is shown again as one to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_answer_is_taken_back_and_an_old_screen_changes_nothing() {
+    use agent_inbox::share::back::Kept;
+    let (mut sam, mut ana, _) = matched("early-back").await;
+    let key = first(&mut sam).await;
+    let none = back(&mut sam, payments(Some("ana"))).await;
+    assert!(matches!(none, opened::Done::NotBack(Kept::None, ..)));
+    yes(&mut sam, key.clone(), line("Only by hand.")).await;
+    let other = back(&mut sam, payments(Some("ben"))).await;
+    assert!(matches!(other, opened::Done::NotBack(Kept::None, ..)));
+    let opened::Done::Back(all) = back(&mut sam, payments(Some("ana"))).await else {
+        panic!("not found")
+    };
+    assert_eq!((all.len(), &all[0].key), (1, &key));
+    let take = || opened::Act::TakeBack(Box::new(all[0].clone()));
+    assert!(matches!(
+        back(&mut sam, take()).await,
+        opened::Done::TakenBack(_)
+    ));
+    let mut sam = restart(sam).await;
+    look(&mut sam).await;
+    assert!(matches!(
+        back(&mut sam, take()).await,
+        opened::Done::NotThis(Kept::None)
+    ));
+
+    let open = Act::Question(opened::Act::Open(first(&mut sam).await));
+    let Done::Question(opened::Done::Opened(opened)) = channel(&mut sam, open).await else {
+        panic!("it does not open")
+    };
+    assert!(opened.about.connecting.is_some());
+    connect(&mut sam, &mut ana).await;
+    let say = opened::Act::Say(Box::new(opened::Yes {
+        key: opened.key,
+        connect_by: opened.about.connecting.map(|times| times.connect),
+        says: line("Only by hand."),
+        bound: opened.bound,
+        files: opened.copy.len(),
+    }));
+    let opened::Done::Again(again, says) = back(&mut sam, say).await else {
+        panic!("saved though they are connected")
+    };
+    assert!(again.about.connecting.is_none() && says == line("Only by hand."));
+    sam.agent.send_for_shares().await.unwrap();
+    assert_eq!(sends(&sam), 0);
+    assert_eq!(waiting(&mut sam).await.len(), 1);
+}
+
+/// Stopped while an answer is saved: it is told as one that was never sent, its text is gone,
+/// and nothing leaves when the other side goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_connecting_deletes_the_saved_answer() {
+    let (mut sam, mut ana, _) = matched("early-stop").await;
+    let key = first(&mut sam).await;
+    let opened::Done::Said(said) = yes(&mut sam, key.clone(), line("Only by hand.")).await else {
+        panic!()
+    };
+    let stop = Act::Stop {
+        project: "payments-api".into(),
+        whom: None,
+    };
+    act(&mut sam, stop).await;
+    let told = answered(&mut sam).await;
+    assert_eq!(told.len(), 1);
+    assert!(told[0].connect_by.is_some() && told[0].became == Became::Withdrawn);
+    let text = opened::news(&told[0], "14:32", OffsetDateTime::now_utc());
+    assert!(text.contains("Your saved answer"), "{text}");
+    let kept = String::from_utf8(sam.agent.shares().await.unwrap().bytes()).unwrap();
+    assert!(!kept.contains("by hand"));
+    connect(&mut sam, &mut ana).await;
+    sam.agent.send_for_shares().await.unwrap();
+    assert_eq!(sends(&sam), 0);
+    let is = became(&sam, &key.share, &said.answer).await;
+    assert_eq!(is, Became::Withdrawn);
+}
+
+/// Two questions wait when the share ends, by a stop or by a changed copy: both screens say how
+/// many ended with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_ended_with_a_share_is_counted_on_the_screen() {
+    for changed in [false, true] {
+        let mut t = two(&format!("answers-cut-{changed}")).await;
+        ask(&t.ana, &t.id, "Synthetic second?").await;
+        t.ana.agent.send_for_shares().await.unwrap();
+        look(&mut t.sam).await;
+        assert_eq!(waiting(&mut t.sam).await.len(), 2);
+        let mut lines = "stop payments-api with ana\ny\n";
+        if changed {
+            let shares = t.sam.agent.shares().await.unwrap();
+            let file = find(&t.sam.dir, shares.all()[0].revision(), "README.md");
+            writable(&file);
+            std::fs::write(&file, "Changed.\n").unwrap();
+            lines = "questions\nopen 1\n";
+        }
+        let (_, screen) = typed(&mut t.sam, lines).await;
+        let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        let says = "2 questions that waited have ended with it. ana isn't told";
+        assert!(flat.contains(says), "{changed}: {screen}");
+        if !changed {
+            let was = "ana can't ask payments-api any more. What ana already received stays";
+            assert!(flat.contains(was), "{screen}");
+        }
+    }
+}
+
+/// Said to be on its way: ten seconds later it is told that it still waits, unless it went
+/// before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_on_its_way_is_told_again_only_if_it_still_waits() {
+    for goes in [false, true] {
+        let mut t = two(&format!("answers-soon-{goes}")).await;
+        let key = waiting(&mut t.sam).await[0].key.clone();
+        (t.sam.agent.hold())();
+        let opened::Done::Said(said) = yes(&mut t.sam, key, line("Only by hand.")).await else {
+            panic!()
+        };
+        assert_eq!((said.became, said.sending), (Became::Ready, true));
+        assert!(answered(&mut t.sam).await.is_empty());
+        if goes {
+            look(&mut t.sam).await;
+            t.sam.agent.send_for_shares().await.unwrap();
+            let told = answered(&mut t.sam).await;
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0].became, Became::Confirmed);
+        }
+        let later = OffsetDateTime::now_utc() + Duration::seconds(11);
+        Channel::end_due(&mut t.sam.agent, later).await;
+        let news = Channel::link_news(&mut t.sam.agent);
+        let waits = |n: &&LinkNews| matches!(n, LinkNews::Answered(s) if s.became == Became::Ready && !s.sending);
+        assert_eq!(
+            news.iter().filter(waits).count(),
+            usize::from(!goes),
+            "{goes}"
+        );
+    }
+}
+
+/// Sam's window right after the match: what he sees before the yes to saving an answer, in his
+/// lists after it, and when he takes it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_saves_an_answer_while_connecting_and_takes_it_back() {
+    let (mut sam, _ana, _) = matched("early-window").await;
+    let lines = "questions\nopen 1\nw\nOnly by hand.\ny\nlinks\ntake back payments-api\n\n\
+                 take back payments-api ana\ny\nquestions\ntake back payments-api\n";
+    let (_, screen) = typed(&mut sam, lines).await;
+    let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut from = 0;
+    for part in [
+        "payments-api, from ana, still connecting:",
+        "| Only by hand.",
+        "ana is still connecting. If you say yes, your inbox will try to send this automatically \
+         when the connection is ready, even after a restart.",
+        "take back payments-api ana",
+        "This works until ",
+        "on this computer's clock. If ana is not connected by then, or the answer not sent,",
+        "Save it? [y = yes / Return = back]",
+        "Answer saved. Nothing sent yet.",
+        "1 answer saved, not sent",
+        "Take back this saved answer? [y = yes / Return = keep]",
+        "Kept. Nothing was changed.",
+        "Take back this saved answer?",
+        "Your answer is deleted. Nothing was sent. The question waits for you again,",
+        "1 question waits for you.",
+        "No answer about payments-api waits to be sent. Nothing was changed.",
+    ] {
+        let at = flat[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("no {part:?} in {screen}")) + part.len();
+    }
+}
+
+/// Sam's record with the room asked for at `since`, and no word of the relay about it.
+async fn in_flight(sam: &Party, since: OffsetDateTime) {
+    let shares = sam.agent.shares().await.unwrap();
+    let was = String::from_utf8(shares.bytes()).unwrap();
+    let step = serde_json::to_string(shares.all()[0].setup().unwrap().step()).unwrap();
+    let asked = agent_inbox::share::setup::Step::InFlight { since };
+    let asked = serde_json::to_string(&asked).unwrap();
+    assert_eq!(was.matches(&step).count(), 1, "{step}");
+    let shares = Shares::read(Some(was.replace(&step, &asked).as_bytes())).unwrap();
+    keep(sam, &shares).await;
+}
+
+/// While Sam looks at the answer, the time to connect gets earlier: nothing is saved, and it is
+/// shown again with the new one. Saved with that, it is over at that moment, and told; and also
+/// if the inbox was closed then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_to_connect_by_is_the_one_that_was_shown() {
+    for closed in [false, true] {
+        let (mut sam, _ana, _) = matched(&format!("early-by-{closed}")).await;
+        let key = first(&mut sam).await;
+        let open = Act::Question(opened::Act::Open(key.clone()));
+        let Done::Question(opened::Done::Opened(shown)) = channel(&mut sam, open).await else {
+            panic!("it does not open")
+        };
+        let times = shown.about.connecting.unwrap();
+        assert_eq!((times.connect, times.send), (shown.ends, shown.ends));
+        let now = OffsetDateTime::now_utc();
+        let left = Duration::seconds(if closed { 4 } else { 3600 });
+        in_flight(&sam, now - Duration::hours(24) + left).await;
+        let act = |shown: &opened::Opened, says| {
+            opened::Act::Say(Box::new(opened::Yes {
+                key: key.clone(),
+                connect_by: shown.about.connecting.map(|times| times.connect),
+                says,
+                bound: shown.bound.clone(),
+                files: 3,
+            }))
+        };
+        let says = line("Only by hand.");
+        let opened::Done::Again(shown, says) = back(&mut sam, act(&shown, says)).await else {
+            panic!("saved with a time that is no longer so")
+        };
+        let times = shown.about.connecting.unwrap();
+        assert_eq!((times.connect, times.send), (now + left, shown.ends));
+        let opened::Done::Said(said) = back(&mut sam, act(&shown, says)).await else {
+            panic!("not saved")
+        };
+        let by = said.connect_by.unwrap();
+        assert!(by <= now + left && by > now + left - Duration::seconds(1));
+        let told = if closed {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            sam = restart(sam).await;
+            look(&mut sam).await;
+            answered(&mut sam).await
+        } else {
+            Channel::end_due(&mut sam.agent, by - Duration::seconds(1)).await;
+            let is = became(&sam, &key.share, &said.answer).await;
+            assert_eq!(is, Became::Saved);
+            Channel::end_due(&mut sam.agent, by).await;
+            answered(&mut sam).await
+        };
+        let is = became(&sam, &key.share, &said.answer).await;
+        assert_eq!(is, Became::Withdrawn, "{closed}");
+        assert_eq!(sends(&sam), 0);
+        assert_eq!(told.len(), 1, "{closed}");
+        let text = opened::news(&told[0], "14:32", by);
+        assert!(text.contains("Your saved answer"), "{text}");
+        let why = if closed {
+            "did not confirm the connection within 24"
+        } else {
+            "was not connected by"
+        };
+        assert!(text.contains(why), "{closed}: {text}");
+    }
+}
+
+/// The look for the room takes until its 24 hours are over: what it found is not taken. With one
+/// tick left it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_for_the_room_that_ends_too_late_finds_nothing() {
+    let (mut sam, _ana, _) = matched("early-look").await;
+    look(&mut sam).await;
+    let since = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let end = since + Duration::hours(24);
+    for (at, goes) in [(end, false), (end - Duration::nanoseconds(1), true)] {
+        in_flight(&sam, since).await;
+        sam = restart(sam).await;
+        clock(&mut sam, move |work| match work {
+            "the record of a step" => at,
+            _ => OffsetDateTime::now_utc(),
+        });
+        look(&mut sam).await;
+        let shares = sam.agent.shares().await.unwrap();
+        let room = shares.all()[0].setup().unwrap().step().room().is_some();
+        assert_eq!(room, goes);
+    }
 }

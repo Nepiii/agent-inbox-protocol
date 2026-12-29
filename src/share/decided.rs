@@ -3,10 +3,13 @@
 //! still be needed.
 //!
 //! ```text
-//! ready ──► handed ──► confirmed
-//!   │          └─────► unknown ──► confirmed
-//!   └─► withdrawn
+//! saved ──► ready ──► handed ──► confirmed
+//!   │         │          └─────► unknown ──► confirmed
+//!   └─────────┴─► withdrawn
 //! ```
+//!
+//! `saved` is a yes from before there was a room for the two: nothing sends it. It becomes
+//! `ready` once, for the room of the one operation that it names.
 //!
 //! `handed` is written before the relay is asked, and nothing leads back from it: a message
 //! that may have left is looked for, and never sent again.
@@ -25,6 +28,7 @@ use super::link;
 #[serde(deny_unknown_fields)]
 pub struct Bound {
     pub to: Device,
+    /// Empty for an answer that is saved until there is one.
     pub room: String,
     /// The copy's own ID and its digest.
     pub revision: String,
@@ -78,6 +82,7 @@ pub struct Handing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Became {
+    Saved,
     Ready,
     Handed,
     Confirmed,
@@ -88,6 +93,12 @@ pub enum Became {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum Delivery {
+    Saved {
+        /// The making of the room that this waits for.
+        operation: String,
+        question: String,
+        answer: String,
+    },
     Ready {
         /// The question's object and the answer's, as they were shown.
         question: String,
@@ -122,6 +133,10 @@ pub struct Decided {
     /// unknown. It is not looked for any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     given_up: bool,
+    /// The yes came before the two were connected, and holds only if they are by this moment:
+    /// the one that the owner was shown. It says nothing of how long the answer may leave then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connect_by: Option<String>,
 }
 
 /// An answer that may leave once everything about it is checked again.
@@ -152,7 +167,64 @@ impl Decided {
                 answer: answer.object(),
             },
             given_up: false,
+            connect_by: None,
         })
+    }
+
+    /// The same for an answer that waits until the two are connected by `operation`.
+    pub(super) fn saved(
+        question: String,
+        answer: &Answer,
+        bound: Bound,
+        operation: String,
+        connect_by: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Option<Decided> {
+        let mut decided = Decided::new(question.clone(), answer, bound, now)?;
+        decided.bound.room.clear();
+        decided.connect_by = Some(link::moment(connect_by)?);
+        decided.delivery = Delivery::Saved {
+            operation,
+            question,
+            answer: answer.object(),
+        };
+        Some(decided)
+    }
+
+    /// The two are connected in `room`, made by `operation`: what was saved for exactly that is
+    /// ready from here on, and checked like every other answer before it leaves. Not from the
+    /// moment on that the owner was shown: it is withdrawn then.
+    pub(super) fn bind(&mut self, operation: &str, room: &str, now: OffsetDateTime) -> bool {
+        if self.too_late(now) {
+            return false;
+        }
+        let Delivery::Saved {
+            operation: its,
+            question,
+            answer,
+        } = &self.delivery
+        else {
+            return false;
+        };
+        if its != operation || room.is_empty() {
+            return false;
+        }
+        self.bound.room = room.to_owned();
+        self.delivery = Delivery::Ready {
+            question: question.clone(),
+            answer: answer.clone(),
+        };
+        true
+    }
+
+    /// The question's object, if nothing was handed over: the owner takes this answer back.
+    pub(super) fn taken_back(&self) -> Option<String> {
+        match &self.delivery {
+            Delivery::Saved { question, .. } | Delivery::Ready { question, .. } => {
+                Some(question.clone())
+            }
+            _ => None,
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -177,6 +249,7 @@ impl Decided {
 
     pub fn became(&self) -> Became {
         match self.delivery {
+            Delivery::Saved { .. } => Became::Saved,
             Delivery::Ready { .. } => Became::Ready,
             Delivery::Handed { .. } => Became::Handed,
             Delivery::Confirmed {} => Became::Confirmed,
@@ -188,7 +261,7 @@ impl Decided {
     /// The question's object, while it is kept.
     pub(super) fn question(&self) -> Option<&str> {
         match &self.delivery {
-            Delivery::Ready { question, .. } => Some(question),
+            Delivery::Saved { question, .. } | Delivery::Ready { question, .. } => Some(question),
             Delivery::Handed { question, .. } | Delivery::Unknown { question, .. } => {
                 question.as_deref()
             }
@@ -250,6 +323,17 @@ impl Decided {
         true
     }
 
+    /// Until when the two had to be connected, if the yes came before they were.
+    pub fn connect_by(&self) -> Option<OffsetDateTime> {
+        self.connect_by.as_deref().and_then(link::read_moment)
+    }
+
+    /// Withdraws what still waits for the connection when its time for that is over.
+    pub(super) fn too_late(&mut self, now: OffsetDateTime) -> bool {
+        let late = self.became() == Became::Saved && self.connect_by().is_none_or(|by| by <= now);
+        late && self.withdraw()
+    }
+
     /// It was not sent, and the owner does not know.
     pub fn untold(&self) -> bool {
         self.became() == Became::Withdrawn && !self.given_up
@@ -264,7 +348,7 @@ impl Decided {
 
     /// It has not left and never will.
     pub(super) fn withdraw(&mut self) -> bool {
-        let may = self.became() == Became::Ready;
+        let may = matches!(self.became(), Became::Saved | Became::Ready);
         if may {
             self.delivery = Delivery::Withdrawn {};
         }
@@ -276,7 +360,7 @@ impl Decided {
     pub(super) fn end(&mut self) -> bool {
         let unsure = self.unsure();
         let ended = match &mut self.delivery {
-            Delivery::Ready { .. } => self.withdraw(),
+            Delivery::Saved { .. } | Delivery::Ready { .. } => self.withdraw(),
             Delivery::Handed { question, .. } | Delivery::Unknown { question, .. } => {
                 question.take().is_some()
             }

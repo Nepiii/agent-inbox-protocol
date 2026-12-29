@@ -1063,7 +1063,7 @@ pub struct Agent<T: Transport> {
     shares_changed: AtomicBool,
     /// The questions whose answer came since the last telling.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    just_came: Vec<String>,
+    just_came: Vec<(String, OffsetDateTime)>,
     /// What happened to links since the owner was last told.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     link_news: Vec<crate::share::acts::LinkNews>,

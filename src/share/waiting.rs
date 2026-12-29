@@ -209,7 +209,9 @@ impl Waiting {
     pub fn unresolved(&self) -> usize {
         let open = |k: &&Known| match &k.fate {
             Fate::Waiting(_) => true,
-            Fate::Decided(d) => matches!(d.became(), Became::Ready | Became::Handed),
+            Fate::Decided(d) => {
+                matches!(d.became(), Became::Saved | Became::Ready | Became::Handed)
+            }
             Fate::Ended | Fate::Over(_) => false,
         };
         self.known.iter().filter(open).count()
@@ -224,15 +226,78 @@ impl Waiting {
         bound: Bound,
         now: OffsetDateTime,
     ) -> Result<String, NotDecided> {
+        self.decide_for(question, says, bound, None, now)
+    }
+
+    /// The same before there is a room for the two: it waits for the one that `operation`
+    /// makes, until `connect_by`, and nothing sends it until [`Waiting::bind`].
+    pub fn save(
+        &mut self,
+        question: &str,
+        says: Says,
+        bound: Bound,
+        operation: &str,
+        connect_by: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<String, NotDecided> {
+        if connect_by <= now {
+            return Err(NotDecided::Gone);
+        }
+        self.decide_for(question, says, bound, Some((operation, connect_by)), now)
+    }
+
+    fn decide_for(
+        &mut self,
+        question: &str,
+        says: Says,
+        bound: Bound,
+        operation: Option<(&str, OffsetDateTime)>,
+        now: OffsetDateTime,
+    ) -> Result<String, NotDecided> {
         let waits = |k: &&mut Known| k.id == question && k.until().is_some_and(|u| u > now);
         let known = self.known.iter_mut().find(waits).ok_or(NotDecided::Gone)?;
         let Fate::Waiting(object) = &known.fate else {
             return Err(NotDecided::Gone);
         };
         let answer = Answer::new(question, says).map_err(|_| NotDecided::Form)?;
-        let decided = Decided::new(object.clone(), &answer, bound, now).ok_or(NotDecided::Form)?;
+        let object = object.clone();
+        let decided = match operation {
+            None => Decided::new(object, &answer, bound, now),
+            Some((its, by)) => Decided::saved(object, &answer, bound, its.to_owned(), by, now),
+        };
+        let decided = decided.ok_or(NotDecided::Form)?;
         known.fate = Fate::Decided(Box::new(decided));
         Ok(answer.id().to_owned())
+    }
+
+    /// The two are connected in `room`: in the same commit, what was saved for that is ready.
+    pub(super) fn bind(&mut self, operation: &str, room: &str, now: OffsetDateTime) {
+        for known in &mut self.known {
+            if let Fate::Decided(d) = &mut known.fate {
+                d.bind(operation, room, now);
+            }
+        }
+    }
+
+    /// The owner takes back exactly this answer. Only before anything was handed over, and
+    /// before the question's end: the same question waits again, with its end, and the answer
+    /// and its ID are gone for good.
+    pub fn take_back(&mut self, question: &str, answer: &str, now: OffsetDateTime) -> bool {
+        for known in &mut self.known {
+            let lasts = known.until().is_some_and(|u| u > now);
+            let Fate::Decided(d) = &known.fate else {
+                continue;
+            };
+            if known.id == question && d.id() == answer {
+                let question = d.taken_back().filter(|_| lasts);
+                let Some(question) = question else {
+                    return false;
+                };
+                known.fate = Fate::Waiting(question);
+                return true;
+            }
+        }
+        false
     }
 
     /// Every decision that is still known, with its question while that is kept.
@@ -254,6 +319,20 @@ impl Waiting {
                 Fate::Decided(d) if d.looked_for().is_some() => Some(&**d),
                 _ => None,
             })
+    }
+
+    /// What became of exactly this answer to exactly this question.
+    pub fn became(&self, question: &str, answer: &str) -> Option<super::decided::Became> {
+        self.known.iter().find_map(|k| match &k.fate {
+            Fate::Decided(d) if k.id == question && d.id() == answer => Some(d.became()),
+            _ => None,
+        })
+    }
+
+    /// The answers that wait until the two are connected.
+    pub fn saved(&self) -> usize {
+        let saved = |k: &&Known| matches!(&k.fate, Fate::Decided(d) if d.became() == Became::Saved);
+        self.known.iter().filter(saved).count()
     }
 
     /// Those that ended undecided before their own time: with the share.
@@ -385,6 +464,9 @@ impl Waiting {
         for known in &mut self.known {
             let over = known.until().is_none_or(|until| until <= now);
             changed |= over && known.end(&mut self.ended);
+            if let Fate::Decided(d) = &mut known.fate {
+                changed |= d.too_late(now);
+            }
         }
         self.known
             .retain(|k| k.until().is_some_and(|until| until + KNOWN_AFTER > now));
@@ -409,16 +491,13 @@ impl Waiting {
 
     /// When the first text that is kept here ends.
     pub fn next_end(&self) -> Option<OffsetDateTime> {
-        let waits = |k: &&Known| match &k.fate {
-            Fate::Waiting(_) => true,
-            Fate::Decided(d) => d.question().is_some(),
-            Fate::Ended | Fate::Over(_) => false,
+        let ends = |k: &Known| match &k.fate {
+            Fate::Waiting(_) => k.until(),
+            Fate::Decided(d) if d.became() == Became::Saved => d.connect_by().min(k.until()),
+            Fate::Decided(d) => d.question().and_then(|_| k.until()),
+            Fate::Ended | Fate::Over(_) => None,
         };
-        self.known
-            .iter()
-            .filter(waits)
-            .filter_map(Known::until)
-            .min()
+        self.known.iter().filter_map(ends).min()
     }
 
     /// Ended before a decision, beyond a limit, and no questions at all.

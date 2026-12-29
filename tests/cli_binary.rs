@@ -2982,6 +2982,25 @@ fn somebody_new_connects_with_nothing_but_the_link() {
     let digits = shown.unwrap().trim().rsplit(' ').next().unwrap();
     assert_eq!(digits.len(), 4, "{screen}");
 
+    // Her inbox is closed now. He types the digits, closes his too, and at its next opening he
+    // is told whom it still connects.
+    sat = s.wait_for(sat, "used the link").1;
+    s.type_line("digits payments-api");
+    sat = s.wait_for(sat, "(Return = later)").1;
+    s.type_line(digits);
+    sat = s.wait_for(sat, "The digits match.").1;
+    sat = s.wait_for(sat, "[Return = yes / l = later]").1;
+    s.type_line("l");
+    sat = s.wait_for(sat, "To open it again:  open 1").1;
+    s.type_line("quit");
+    s.wait_for(sat, "Your inbox is closed.");
+    drop(s);
+    let mut s = sam.run();
+    sat = s.wait_for(0, "ana is still connecting to payments-api.").1;
+    sat = s.wait_for(sat, "To see it:  links").1;
+    sat = s.wait_for(sat, "1 question waits for you.").1;
+    assert!(!s.text().contains("No contacts yet"), "{}", s.text());
+
     let mut ana = Command::new(program());
     ana.arg("--dir")
         .arg(home.join("agent-inbox"))
@@ -2993,11 +3012,6 @@ fn somebody_new_connects_with_nothing_but_the_link() {
     let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
     let again = format!("payments-api    waits for sam. Your 4 digits: {digits}");
     at = a.wait_for(at, &again).1;
-    sat = s.wait_for(sat, "used the link").1;
-    s.type_line("digits payments-api");
-    sat = s.wait_for(sat, "(Return = later)").1;
-    s.type_line(digits);
-    sat = s.wait_for(sat, "The digits match.").1;
     at = a.wait_for(at, "You are connected to payments-api").1;
     a.type_line("links");
     at = a.wait_for(at, "payments-api    connected").1;
@@ -3267,6 +3281,8 @@ fn two_open_sessions_connect_through_a_link() {
     sat = s.wait_for(sat, "(Return = later)").1;
     s.type_line(&digits);
     sat = s.wait_for(sat, "The digits match.").1;
+    // A command is typed where he is asked whether to look now: it is carried out.
+    sat = s.wait_for(sat, "[Return = yes / l = later]").1;
     at = a.wait_for(at, "You are connected to payments-api").1;
     sat = s.wait_for(sat, "linked, not verified").1;
     a.type_line("links");
