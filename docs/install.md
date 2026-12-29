@@ -4,6 +4,14 @@
 > not for real data. To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
+> **Known issues in v0.2.2 and v0.3.0-rc.1. For anything important, check with the other person separately.**
+> - **An inbox can silently miss a question or answer** ([#350](https://github.com/Nepiii/agent-inbox-protocol/issues/350)). A relay confirmation does not mean the other
+>   inbox received the message. Do not count on an update to recover a missed message.
+> - **An approved reply can be interrupted before it is sent** ([#351](https://github.com/Nepiii/agent-inbox-protocol/issues/351)). A warning that delivery is uncertain does
+>   not tell you whether the reply went out. Check with the other person before deciding whether to send again.
+>
+> Both issues stay open until releases have a fix.
+
 A release holds the `agent-inbox` program for Linux (x86_64 and 64-bit Arm) and macOS, a checksum file, and a build
 provenance attestation for each program. It does not hold the local relay: the relay is
 set up from the repository, as in the quickstart's second step.
@@ -110,6 +118,8 @@ If the message names a folder that was left behind, leave that folder as it is.
 
 **The same steps are for every earlier version, v0.2.0 and v0.2.1 too.** They are the steps of the
 [notes of v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2). **Upgrade before you open your inbox again. Keep your inbox's folder.**
+v0.2.2 has two known issues: an inbox can silently miss a message ([#350](https://github.com/Nepiii/agent-inbox-protocol/issues/350)), and an approved reply can be
+interrupted before it is sent ([#351](https://github.com/Nepiii/agent-inbox-protocol/issues/351)). For anything important, check with the other person separately.
 
 Keep your inbox folder where it is. The installer puts the new program in `~/aip`, and changes
 nothing that is already there. With a `~/aip` in place it stops with `[destination-exists]`. So the
