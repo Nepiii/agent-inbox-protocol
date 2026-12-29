@@ -2094,6 +2094,13 @@ class Faults(unittest.TestCase):
             self.assertEqual(named, [("aip-relay.service", "aip-relay-guard.service", "aip-relay-front.service")])
             self.assertEqual(set(named[0]), set(r.SERVICES))
 
+    def test_a_batch_says_which_inboxes_can_take_it_before_it_asks(self):
+        b = self.batch(answer="")
+        self.assertIn("The block needs Agent Inbox 0.3 or later. Version 0.2.x can't take it.\n", b.shown)
+        self.assertEqual(len(self.asked), 1)
+        self.assertLess(b.shown.index("0.2.x"), b.shown.index(r.NONE_MADE))
+        self.assertEqual(b.ran, [], "nothing was made, the relay was not asked")
+
     def test_a_batch_is_refused_while_registration_is_fenced(self):
         b = self.batch(blocked=lambda: "registration is fenced: nothing was issued")
         self.assertIsInstance(b.end, r.Stop)
