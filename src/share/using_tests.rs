@@ -114,6 +114,7 @@ fn an_account_that_exists_is_kept_and_nobody_is_told_of_a_new_one() {
     let beside = Beside {
         name: "sam".into(),
         projects: vec!["payments-api".into()],
+        ends: vec![("payments-api".into(), "stop payments-api".into())],
     };
     for beside in [None, Some(beside)] {
         let known = beside.is_some();
@@ -157,7 +158,12 @@ fn every_line_fits_and_no_screen_has_the_invitation() {
             Some("on 1 January"),
         ));
         all.push(waiting(link.project(), link.from(), "0482", None));
-        all.push(unsent(link.from()));
+        for unreached in [false, true] {
+            all.push(unsent(&Line {
+                unreached,
+                ..line(link.project(), link.from(), None, false)
+            }));
+        }
         let (mut using, first) = Using::start(link, new(), None);
         all.push(first);
         using.answer("y", now());
@@ -177,11 +183,31 @@ fn a_name_that_is_taken_with_this_person_is_asked_for_again() {
     let kept = Account::Kept("@ana:relay.example.org".into());
     let beside = Beside {
         name: "sam".into(),
-        projects: vec!["payments-api".into(), "notes".into()],
+        projects: vec!["payments-api".into(), "notes".into(), "other".into()],
+        ends: vec![
+            ("payments-api".into(), "stop payments-api".into()),
+            ("other".into(), "stop other from sam".into()),
+        ],
     };
     let (mut using, _) = Using::start(link("Payments-API", "sam"), kept, Some(beside));
     let (text, _) = asked(using.answer("y", now()));
-    assert!(flat(&text).starts_with("You already have a Payments-API with sam. Type another name"));
+    // The command has the name as it is called here.
+    let how = "You already have a Payments-API with sam. If you know sam ended that one: press \
+               Return, then type  stop payments-api  After that type  connect  and paste the \
+               link again. \
+               Type another name for this one, or press Return to stop:";
+    assert_eq!(flat(&text), flat(how));
+    assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+    let (text, _) = asked(using.answer("other", now()));
+    assert!(
+        text.contains("press Return, then type\n  stop other from sam\nAfter that type"),
+        "{text}"
+    );
+    // What this inbox shares with them itself.
+    let (text, _) = asked(using.answer("notes", now()));
+    let plain = "You already have a notes with sam. Type another name for this one, or press \
+                 Return to stop:";
+    assert_eq!(flat(&text), plain);
     for (bad, says) in [
         ("PAYMENTS-api", "You already have a PAYMENTS-api with sam."),
         ("notes", "You already have a notes with sam."),
@@ -235,6 +261,8 @@ fn line(project: &str, name: &str, digits: Option<&str>, connected: bool) -> Lin
         linked: connected,
         asks: false,
         question_until: None,
+        unsent: false,
+        unreached: false,
         until: None,
         open: 0,
         today: 0,
@@ -257,15 +285,92 @@ fn the_list_shows_the_digits_only_while_they_are_waited_for() {
     ]);
     assert_eq!(text.matches("From sam").count(), 1);
     for part in [
-        "notes    waits for sam. Your 4 digits: 0482",
+        "notes    waits for sam\n    Your 4 digits: 0482\n",
         "payments-api    connected",
         "From sam (@sam:relay.example.org), linked, not verified\n",
-        "kims-api    waits for kim. Send kim:  payments-api: 4821",
+        "kims-api    waits for kim\n    Send kim:  payments-api: 4821\n",
     ] {
         assert!(text.contains(part), "{text}");
     }
     assert!(text.contains("From zoe (@zoe:relay.example.org), not connected yet\n"));
     assert!(text.contains("other    not connected yet") && list(&[]).is_empty());
+}
+
+#[test]
+fn a_request_shows_when_its_link_ends_and_whether_the_relay_has_it() {
+    if !crate::cli::times_tests::on_clock(
+        "share::using::tests::a_request_shows_when_its_link_ends_and_whether_the_relay_has_it",
+        "UTC",
+    ) {
+        return;
+    }
+    let until = OffsetDateTime::from_unix_timestamp(1_900_000_000).ok();
+    let of = |project: &str| Line {
+        until,
+        ..line(project, "sam", Some("1741"), false)
+    };
+    let ends = "until 17 March, 17:46:40 (UTC)";
+    let text = list(&[of("payments-api")]);
+    let row = format!("  payments-api    waits for sam, {ends}\n    Your 4 digits: 1741\n");
+    assert!(text.ends_with(&row), "{text}");
+    // Where the project's name takes the room, it stands alone.
+    let long = "p".repeat(64);
+    let text = list(&[of(&long)]);
+    let row = format!("  {long}\n    waits for sam, {ends}\n    Your 4 digits: 1741\n");
+    assert!(text.ends_with(&row), "{text}");
+    // What is sent stays whole: the owner's name for it and the digits, on one line.
+    let other = Line {
+        theirs: long.clone(),
+        ..of("other")
+    };
+    let text = list(&[other]);
+    let row = format!("    Send sam:\n      {long}: 1741\n");
+    assert!(text.ends_with(&row), "{text}");
+    for (project, name) in [(&*long, "bartholomew-of-synthetic"), ("other", &*long)] {
+        for connected in [false, true] {
+            let text = list(&[Line {
+                until,
+                theirs: long.clone(),
+                open: 12,
+                today: 20,
+                ..line(project, name, Some("0031"), connected)
+            }]);
+            let wide = text
+                .lines()
+                .filter(|l| !l.starts_with("From ") && !l.contains(&long));
+            assert!(wide.clone().all(|l| l.chars().count() <= 80), "{text}");
+            assert!(
+                connected || text.lines().any(|l| l.ends_with(": 0031")),
+                "{text}"
+            );
+        }
+    }
+    // Not sent, as far as is known: said once, and not "not connected yet" again.
+    let saved = Line {
+        digits: None,
+        unsent: true,
+        ..of("payments-api")
+    };
+    let text = list(std::slice::from_ref(&saved));
+    assert!(text.contains("payments-api    the relay may not have your request yet\n"));
+    assert_eq!(text.matches("not connected yet").count(), 1);
+    let away = Line {
+        unreached: true,
+        ..saved.clone()
+    };
+    let (unclear, away) = (unsent(&saved), unsent(&away));
+    assert!(unclear.starts_with("I don't know yet whether the relay has your request"));
+    let says = "I couldn't get a complete reply from the relay, so I don't know yet whether it has your \
+                request to connect to payments-api, shared by sam. Keep this inbox running. It tries again by \
+                itself. If the relay accepts the request in time, you will see the 4 digits.";
+    assert_eq!(flat(&away), says);
+    assert!(not_known(false).starts_with("I don't know yet whether your account was made."));
+    let says = "I couldn't get a complete reply from the relay, so I don't know yet whether your \
+                account was made. Keep this inbox running. It checks again by itself.";
+    assert_eq!(flat(&not_known(true)), says);
+    for text in [unclear, away, not_known(true), not_known(false)] {
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+    }
 }
 
 #[test]

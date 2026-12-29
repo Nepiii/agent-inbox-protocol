@@ -21,7 +21,11 @@ fn project(name: &str) -> (Place, Staged) {
     let (docs, inbox) = (at.join("project/docs"), at.join("inbox"));
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::create_dir_all(&inbox).unwrap();
-    std::fs::write(at.join("project/README.md"), "# Payments\n\nSynthetic.\n").unwrap();
+    std::fs::write(
+        at.join("project/README.md"),
+        "# Payments\n\nSynthetic invite.\n",
+    )
+    .unwrap();
     std::fs::write(docs.join("refunds.md"), REFUNDS).unwrap();
     let long = format!("# Ledger\n\n{}", "ledger\u{1b}[31m row\n".repeat(20));
     std::fs::write(docs.join("ledger.md"), long).unwrap();
@@ -110,6 +114,52 @@ fn nothing_found_changes_no_choice_and_says_nothing_by_itself() {
     let shown = confirm(reply.line("x"));
     assert!(shown.contains(":\n   sam sent no answer to this one.\nSend it?"));
     assert!(reply.line("y") == Next::Said(Says::NoAnswer {}));
+    assert!(reply.line("") == Next::Later);
+}
+
+/// A command typed at the menu is searched for like any words, and that is said, found or not.
+#[test]
+fn a_command_at_the_menu_is_said_to_be_only_searched_for() {
+    let (_place, staged) = project("command");
+    let (mut reply, _) = start(staged, "Synonymless zebra?");
+    let text = asked(reply.line(" quit "));
+    let want = "No passage found in the 5 files.\n\"quit\" was searched for, not carried out. \
+                To leave this question, press Return:\nit keeps waiting. Then type  quit\n";
+    assert_eq!(text, format!("{want}{MENU}"));
+    let more = [
+        "links",
+        "questions",
+        "open",
+        "open 3",
+        "take back",
+        "add invitations",
+    ];
+    for typed in more {
+        let text = asked(reply.line(typed));
+        assert!(
+            text.contains(&format!("\"{typed}\" was searched for, not")),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!("Then type  {typed}\n{MENU}")),
+            "{text}"
+        );
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+    }
+    for words in ["quit now", "open refund", "refund", "y"] {
+        let text = asked(reply.line(words));
+        assert!(!text.contains("not carried out"), "{text}");
+    }
+    // Also when a file has that word.
+    let text = asked(reply.line("invite"));
+    assert!(
+        text.starts_with("Places that may answer it (1 of 1 shown):"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!("Then type  invite\n{MENU}")),
+        "{text}"
+    );
     assert!(reply.line("") == Next::Later);
 }
 

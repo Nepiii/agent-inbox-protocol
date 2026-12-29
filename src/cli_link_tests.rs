@@ -236,7 +236,10 @@ async fn an_ended_question_is_gone_after_an_opening_without_the_relay() {
     assert!(waits.is_err(), "it goes on asking");
     drop(local);
     let said = String::from_utf8(said).unwrap();
-    assert!(said.contains("whether your account was made"), "{said}");
+    let flat = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    let away = "I couldn't get a complete reply from the relay, so I don't know yet whether your \
+                account was made.";
+    assert!(flat.contains(away), "{said}");
 
     let (local, ..) = home.open().await;
     let account = local.loaded.new_account().await.unwrap().unwrap();

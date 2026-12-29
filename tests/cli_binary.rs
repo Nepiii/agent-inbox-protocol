@@ -3010,7 +3010,8 @@ fn somebody_new_connects_with_nothing_but_the_link() {
         .env("AGENT_INBOX_STORE_PASSPHRASE", passphrase);
     let mut a = Running::start_on_terminal(ana);
     let mut at = a.wait_for(0, "Your inbox is open in this window.").1;
-    let again = format!("payments-api    waits for sam. Your 4 digits: {digits}");
+    at = a.wait_for(at, "payments-api    waits for sam, until ").1;
+    let again = format!("    Your 4 digits: {digits}");
     at = a.wait_for(at, &again).1;
     at = a.wait_for(at, "You are connected to payments-api").1;
     a.type_line("links");

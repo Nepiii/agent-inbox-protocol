@@ -27,6 +27,8 @@ pub enum Account {
 pub struct Beside {
     pub name: String,
     pub projects: Vec<String>,
+    /// Those of them that a command ends, and nothing else with it: the project and that command.
+    pub ends: Vec<(String, String)>,
 }
 
 enum Step {
@@ -272,9 +274,20 @@ impl Using {
             ));
         }
         let person = self.taken(name)?;
+        // As it is called here: the link may write it another way.
+        let ends = self.beside.iter().flat_map(|b| &b.ends);
+        let ended = ends.into_iter().find(|(p, _)| same_project(p, name));
+        let ended = ended.map(|(_, stop)| {
+            format!(
+                "\nIf you know {person} ended that one: press Return, then type\n  {}\nAfter \
+                 that type  connect  and paste the link again.",
+                inert_text(stop)
+            )
+        });
         Some(fit(&format!(
-            "You already have a {name} with {person}.\nType another name for this one, or press \
-             Return to stop:"
+            "You already have a {name} with {person}.{}\nType another name for this one, or \
+             press Return to stop:",
+            ended.unwrap_or_default()
         )))
     }
 
@@ -369,6 +382,28 @@ pub fn read(pasted: &[u8], development: bool) -> Option<Link> {
     }
 }
 
+/// How wide this is on a line below a project's name.
+fn below(text: &str) -> usize {
+    4 + text.chars().count()
+}
+
+/// The parts of what is said of a project, with commas between them. One that has no room goes
+/// whole to the next line.
+fn in_row(parts: impl Iterator<Item = String>) -> String {
+    let mut text = String::new();
+    for part in parts {
+        let last = text.lines().last().unwrap_or_default().trim_start();
+        text = match last {
+            "" => part,
+            last if below(&format!("{last}, {part}")) <= super::digits::WIDE => {
+                format!("{text}, {part}")
+            }
+            _ => format!("{text},\n    {part}"),
+        };
+    }
+    text
+}
+
 /// What others share with this inbox, for the list.
 pub fn list(mine: &[Line]) -> String {
     let mut text = String::new();
@@ -390,27 +425,49 @@ pub fn list(mine: &[Line]) -> String {
         let state = match (&line.digits, line.connected) {
             (_, true) => {
                 let waits = match line.open {
-                    0 => String::new(),
-                    1 => format!(", 1 question waits for {name}"),
-                    n => format!(", {n} questions wait for {name}"),
+                    0 => None,
+                    1 => Some(format!("1 question waits for {name}")),
+                    n => Some(format!("{n} questions wait for {name}")),
                 };
                 let today = match line.today {
-                    0 => String::new(),
-                    n => format!(", {n} of {} asked today", super::waiting::A_DAY),
+                    0 => None,
+                    n => Some(format!("{n} of {} asked today", super::waiting::A_DAY)),
                 };
-                format!("connected{waits}{today}")
+                in_row(
+                    ["connected".to_owned()]
+                        .into_iter()
+                        .chain(waits)
+                        .chain(today),
+                )
             }
-            (Some(digits), _) if line.theirs == line.project => {
-                format!("waits for {name}. Your 4 digits: {digits}")
+            (Some(digits), _) => {
+                // The link's own end.
+                let until = line.until.map(crate::cli::local_end);
+                let until = until.map(|at| format!("until {at}"));
+                let state = in_row([format!("waits for {name}")].into_iter().chain(until));
+                if line.theirs == line.project {
+                    format!("{state}\n    Your 4 digits: {digits}")
+                } else {
+                    // To be sent under the name its owner knows: whole, so that it can be copied.
+                    let send = format!("{}: {digits}", inert_text(&line.theirs));
+                    let whole = format!("Send {name}:  {send}");
+                    match below(&whole) <= super::digits::WIDE {
+                        true => format!("{state}\n    {whole}"),
+                        false => format!("{state}\n    Send {name}:\n      {send}"),
+                    }
+                }
             }
-            // To be sent under the name its owner knows.
-            (Some(digits), _) => format!(
-                "waits for {name}. Send {name}:  {}: {digits}",
-                inert_text(&line.theirs)
-            ),
+            (None, _) if line.unsent => "the relay may not have your request yet".to_owned(),
             (None, _) => "not connected yet".to_owned(),
         };
-        text.push_str(&format!("  {project}    {state}\n"));
+        // A name that leaves no room stands alone, and the rest below it.
+        let first = state.lines().next().unwrap_or_default();
+        let row = format!("  {project}    {first}");
+        let gap = match row.chars().count() <= super::digits::WIDE {
+            true => "    ",
+            false => "\n    ",
+        };
+        text.push_str(&format!("  {project}{gap}{state}\n"));
     }
     text
 }
@@ -514,9 +571,16 @@ pub const ASK_FIRST: &str =
 pub const ASK_NEW: &str =
     "If you have a new link, paste it here (it is not shown).\nNot yet: press Return.\n";
 
-/// No answer settled it yet.
-pub const NOT_KNOWN: &str = "I don't know yet whether your account was made. Keep this inbox\n\
-                             running. It can check again when the relay answers.";
+/// No answer settled it yet. `away`: no complete one came.
+pub fn not_known(away: bool) -> String {
+    fit(if away {
+        "I couldn't get a complete reply from the relay, so I don't know yet whether your account \
+         was made. Keep this inbox running. It checks again by itself."
+    } else {
+        "I don't know yet whether your account was made. Keep this inbox running. It can check \
+         again when the relay answers."
+    })
+}
 
 /// The relay does not take the invitation in the link, and the account is not there.
 pub const NO_ACCOUNT: &str =
@@ -537,11 +601,19 @@ pub fn made(dir: &std::path::Path) -> String {
 }
 
 /// The request is saved, and the relay may or may not have it.
-pub fn unsent(from: &str) -> String {
+pub fn unsent(line: &Line) -> String {
+    let (project, from) = (inert_text(&line.theirs), inert_text(&line.from));
+    if line.unreached {
+        return fit(&format!(
+            "I couldn't get a complete reply from the relay, so I don't know yet whether it has \
+             your request to connect to {project}, shared by {from}. Keep this inbox running. It tries again by \
+             itself. If the relay accepts the request in time, you will see the 4 digits."
+        ));
+    }
     fit(&format!(
         "I don't know yet whether the relay has your request to connect to {}. Keep this inbox \
          running. It tries again by itself, and shows the 4 digits when the relay has it.",
-        inert_text(from)
+        from
     ))
 }
 

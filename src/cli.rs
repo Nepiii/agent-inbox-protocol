@@ -2610,10 +2610,12 @@ async fn settle_account(
                     until: link.and_then(|l| l.until()),
                     now: &OffsetDateTime::now_utc,
                 };
-                let state = account::settle(&anonymous, &wanted, &invite, sent).await;
+                let relay_heard = account::Heard::by(&anonymous);
+                let state = account::settle(&relay_heard, &wanted, &invite, sent).await;
                 if state == State::Unknown {
                     if !said {
-                        let _ = writeln!(output, "{}", using::NOT_KNOWN);
+                        let text = using::not_known(relay_heard.away());
+                        let _ = writeln!(output, "{text}");
                         said = true;
                     }
                     wait = waits.next().unwrap_or(wait);
@@ -7955,7 +7957,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.pending.push_back(next);
             }
             (Some(Sharing::Message(message)), Done::Ready) => {
-                let text = crate::share::message::message(&message.link, message.example.as_ref());
+                let (link, ends) = (&message.link, message.row.until);
+                let text = crate::share::message::message(link, ends, message.example.as_ref());
                 let text = crate::share::words::to_send(&message.row, &text);
                 self.say(message.before + text.as_str());
             }
@@ -8272,10 +8275,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 account,
                 contact,
                 taken,
+                ends,
             } => {
                 let beside = contact.map(|name| Beside {
                     name,
                     projects: taken,
+                    ends,
                 });
                 let (using, text) = Using::start(*link, Account::Kept(account), beside);
                 self.sharing = Some(Sharing::Using(Box::new(using)));
@@ -8283,7 +8288,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Done::Unfit(link, why) => self.say(using::unfit(&link, &why)),
             Done::Used(line) => {
-                let text = using::to_send(&line).unwrap_or_else(|| using::unsent(&line.from));
+                let text = using::to_send(&line).unwrap_or_else(|| using::unsent(&line));
                 self.say(text);
             }
             // Its news says why, once.
@@ -17030,6 +17035,8 @@ approve 1
             linked: true,
             asks: false,
             question_until: None,
+            unsent: false,
+            unreached: false,
             until: None,
             open: 0,
             today: 0,

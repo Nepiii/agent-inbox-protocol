@@ -107,10 +107,11 @@ pub(super) fn content_digest(content: &Value) -> Option<String> {
     Some(crate::relay::hex(&Sha256::digest(one.as_bytes())))
 }
 
-pub(super) fn is_unreached(pass: &Result<(), AgentError>) -> bool {
-    let failed =
-        |e: &AgentError| matches!(e, AgentError::Transport(TransportError::Unreachable(_)));
-    pass.as_ref().is_err_and(failed)
+pub(super) fn is_unreached<T>(pass: &Result<T, AgentError>) -> bool {
+    matches!(
+        pass,
+        Err(AgentError::Transport(TransportError::Unreachable(_)))
+    )
 }
 
 /// The room of this share, once the two are connected in it.
@@ -420,6 +421,36 @@ impl<T: Transport> Agent<T> {
         // Only a success for this very transaction says that the relay has it.
         let has = sent.is_some_and(|v| v["event_id"].as_str().is_some_and(|id| !id.is_empty()));
         self.became(due, has).await
+    }
+
+    /// For tests only: a message of any kind through the room of this share or request, with no
+    /// yes and no record, as a later version may send one.
+    #[cfg(feature = "test-support")]
+    pub async fn send_any_kind(
+        &mut self,
+        link: &str,
+        kind: &str,
+        object: &str,
+    ) -> Result<(), AgentError> {
+        let mut pairings = self.state.pairings.values();
+        let of = |p: &&crate::pairing::Pairing| p.linked.as_ref().is_some_and(|l| l.share == link);
+        let pairing = pairings.find(of).map(|p| p.id.clone());
+        let pairing = pairing.ok_or(AgentError::PairingNotActive)?;
+        let (room, batch) = self.keyed(&pairing).await?;
+        let sealed = self
+            .sealed(&pairing, &room, batch, kind, object.to_owned())
+            .await?;
+        self.save()?;
+        let content: Value = serde_json::from_str(&sealed).map_err(state_err)?;
+        let path = format!(
+            "{CS}/rooms/{}/send/m.room.encrypted/{}",
+            enc(room.as_str()),
+            enc(TransactionId::new().as_str())
+        );
+        self.transport
+            .call(Method::Put, &path, Some(content))
+            .await?;
+        Ok(())
     }
 
     /// The pairing was halted on the way: the check that sees it writes it down.

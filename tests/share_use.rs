@@ -18,6 +18,7 @@ use agent_inbox::share::{
     acts::{Act, Done, LinkNews},
     attempt::{self, Over, State, Unfit},
     connect::{Kind, Question},
+    link::Making,
     record::{Entered, Look},
     talk::Agreed,
     Choice, Link,
@@ -298,6 +299,27 @@ async fn who_comes_second_is_refused_and_told() {
     assert_eq!(ana.agent.pairing_state("pairing-0001"), None);
 }
 
+async fn listed(ana: &mut Party) -> Vec<attempt::Line> {
+    match act(ana, Act::List).await {
+        Done::List { mine, .. } => mine,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An answer that refuses the request leaves it as unclear as before, but the relay is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_refuses_the_request_for_now_is_not_called_away() {
+    let sam = party("unclear", "sam").await;
+    let mut ana = party("unclear", "ana").await;
+    let link = share(&sam, "payments-api", "ana").await;
+    ana.tap
+        .refuse(Some(("/sendToDevice/", 429, "M_LIMIT_EXCEEDED")));
+    let id = use_link(&mut ana, &link).await.unwrap();
+    assert_eq!(state(&ana, &id).await, State::Saved {});
+    let line = listed(&mut ana).await.remove(0);
+    assert!(line.unsent && !line.unreached);
+}
+
 /// The relay does not take the request at first: no digits until it has, and the same request
 /// then. A sending whose answer was lost is only a repeat to Sam.
 #[tokio::test(flavor = "multi_thread")]
@@ -308,13 +330,21 @@ async fn digits_are_shown_only_when_the_relay_has_the_request() {
     ana.tap.interrupt(Some("/sendToDevice/"));
     let id = use_link(&mut ana, &link).await.unwrap();
     assert_eq!(state(&ana, &id).await, State::Saved {});
+    // No answer came. `links` says that the relay may not have it.
+    let line = listed(&mut ana).await.remove(0);
+    assert!(line.unsent && line.unreached && line.digits.is_none());
     let all = ana.agent.attempts().await.unwrap();
     let saved = all.get(&id).unwrap();
     assert!(saved.digits().is_none());
     let request = saved.request(OffsetDateTime::now_utc()).unwrap();
     ana.tap.interrupt(None);
     let mut ana = restart(ana).await;
+    // Another opening knows only that it is not known.
+    let line = listed(&mut ana).await.remove(0);
+    assert!(line.unsent && !line.unreached);
     look(&mut ana).await;
+    let line = listed(&mut ana).await.remove(0);
+    assert!(!line.unsent && !line.unreached && line.until == link.until());
     assert_eq!(state(&ana, &id).await, State::Sent {});
     let news = Channel::link_news(&mut ana.agent);
     assert!(matches!(&news[..], [LinkNews::Sent(line)] if line.digits.is_some()));
@@ -882,9 +912,57 @@ async fn two_waiting_links_never_have_one_name() {
     let Done::Mine(done) = act(&mut ana, fits(&again)).await else {
         panic!("no answer");
     };
-    let attempt::Done::Fits { contact, taken, .. } = *done else {
+    let attempt::Done::Fits {
+        contact,
+        taken,
+        ends,
+        ..
+    } = *done
+    else {
         panic!("{done:?}");
     };
+    // `stop payments-api` would mean that one, and only that one.
+    let stop = |project: &str, line: &str| (project.to_owned(), line.to_owned());
+    assert_eq!(ends, [stop("payments-api", "stop payments-api")]);
+    // While the first one waits, a link that names the same account with another device or key is
+    // not known to be the same person's: no name for them, and no way to end the one that waits.
+    let other = "I".repeat(43);
+    let made = |device: &str, key: &str, master: &str| {
+        let making = Making {
+            relay: &agent_inbox::relay::Origin::parse(again.relay()).unwrap(),
+            owner: again.owner(),
+            device,
+            key,
+            master,
+            invite: Some("synthetic"),
+            until: again.until().unwrap(),
+            project: again.project(),
+            from: again.from(),
+        };
+        Link::make(making, true).unwrap()
+    };
+    let (device, key, master) = (again.device(), again.key(), again.master());
+    for (link, known) in [
+        (made(device, key, master), true),
+        (made("OTHERDEVICE", key, master), false),
+        (made(device, &other, master), false),
+        (made(device, key, &other), false),
+    ] {
+        let Done::Mine(done) = act(&mut ana, fits(&link)).await else {
+            panic!("no answer");
+        };
+        let attempt::Done::Fits {
+            contact,
+            taken,
+            ends,
+            ..
+        } = *done
+        else {
+            panic!("{done:?}");
+        };
+        let all = [contact.is_some(), !taken.is_empty(), !ends.is_empty()];
+        assert_eq!(all, [known; 3], "{contact:?} {taken:?} {ends:?}");
+    }
     assert_eq!(
         (contact.as_deref(), &taken[..]),
         (Some("sam-r"), &["payments-api".to_owned()][..])
@@ -899,6 +977,17 @@ async fn two_waiting_links_never_have_one_name() {
     let two = used.await.unwrap().unwrap();
     // Somebody else's project may have the name: the person tells them apart.
     let three = use_link(&mut ana, &someone).await.unwrap();
+    // Now it would not say which, and the person has to be named.
+    let more = share(&sam, "payments-api", "ana-c").await;
+    let Done::Mine(done) = act(&mut ana, fits(&more)).await else {
+        panic!("no answer");
+    };
+    let attempt::Done::Fits { taken, ends, .. } = *done else {
+        panic!("{done:?}");
+    };
+    assert!(taken.contains(&"payments-api".to_owned()));
+    let from = stop("payments-api", "stop payments-api from sam-r");
+    assert_eq!(ends, [from, stop("second", "stop second")]);
 
     let mut ana = restart(ana).await;
     let Done::List { mine, .. } = act(&mut ana, Act::List).await else {

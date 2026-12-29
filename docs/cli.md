@@ -505,11 +505,13 @@ and you answer each question yourself.
   inbox deletes its text then, or the next time you open it. An answer that comes later is shown
   once, marked as late.
 - **The project's name here** is one word. If the owner's name for it isn't, or you have a project of
-  that name with them already, waiting or connected, you are asked for another. The line to send
-  with the 4 digits has the owner's name for it.
+  that name with them already, waiting or connected, you are asked for another. If you know that the owner ended
+  the old one, it also says how to end it here and use the link then. The line to send with the 4 digits has the owner's name for it.
 - **The 4 digits** are shown when the relay has your request, and not before. Send them to the
   person in the chat where you got the link. If the relay can't be reached, your inbox keeps the
-  request, tries again by itself, and shows the digits then. `links` shows them again.
+  request, tries again by itself, and shows the digits then; until then `links` says that the relay may not
+  have your request yet. While the digits are waited for, `links` shows them again, and when the link
+  ends. The owner can end it earlier.
 - **Connected** means that their inbox made a room for the two of you, and that your inbox saw both
   of you in it and nobody else, and exactly the account, device and keys the link names. The contact
   is linked, not verified, under a name made from theirs; `rename` changes it.
@@ -546,7 +548,7 @@ Return it goes on as described under `setup`, above. With a link:
 - **The inbox is written first, then the account is made.** So an answer of the relay that was lost,
   or a program that was stopped, leaves no account nobody can use: if a try may have reached the
   relay, the inbox first logs in to find out whether the account is there, and registers only if the
-  relay says clearly that it is not. Once the link has ended, it registers nothing more. While that is not known, it says `I don't know yet whether your account was made.`, and asks
+  relay says clearly that it is not. Once the link has ended, it registers nothing more. While that is not known, it says so (`I don't know yet whether your account was made.`; and, when the reply was incomplete or missing, that it got no complete reply from the relay), and asks
   again after 5 seconds, then less and less often, at least every 5 minutes. Until it is known, the
   other commands on that inbox stop and say so.
 - **A link whose invitation the relay does not take, or that has ended,** makes no account. The

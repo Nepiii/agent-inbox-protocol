@@ -148,6 +148,10 @@ pub struct Line {
     /// To send to the owner, until the owner's inbox has answered.
     pub digits: Option<String>,
     pub connected: bool,
+    /// The relay has not taken the request yet, as far as is known.
+    pub unsent: bool,
+    /// No complete reply came when the request was last sent.
+    pub unreached: bool,
     /// Its owner is a contact by a link already, through this project or another.
     pub linked: bool,
     /// A question went along.
@@ -191,6 +195,9 @@ pub enum Done {
         contact: Option<String>,
         /// What the projects of that contact are called here.
         taken: Vec<String>,
+        /// Those of them that a command ends, and nothing else with it: the project and that
+        /// command.
+        ends: Vec<(String, String)>,
     },
     /// Not for this inbox: nothing was used.
     Unfit(Box<Link>, Unfit),
@@ -266,6 +273,9 @@ impl Attempt {
             linked,
             asks: self.asks,
             question_until: self.first_until(),
+            unsent: matches!(self.state, State::Saved {}),
+            // Known only to the session that tried.
+            unreached: false,
             until: self.until(),
             open,
             today,
@@ -286,6 +296,12 @@ impl Attempt {
 
     pub fn owner(&self) -> &Device {
         &self.owner
+    }
+
+    /// Whether this link names the very same: relay, account, device and both keys. One account
+    /// with anything else is not known to be the same person's inbox.
+    pub fn is_by_owner_of(&self, link: &Link) -> bool {
+        self.relay == link.relay() && self.owner == owner(link)
     }
 
     /// What the project is called here.
@@ -418,7 +434,7 @@ pub fn fits(
     Ok(known.map(|c| c.name.clone()))
 }
 
-fn owner(link: &Link) -> Device {
+pub(crate) fn owner(link: &Link) -> Device {
     Device {
         user: link.owner().to_owned(),
         device: link.device().to_owned(),
