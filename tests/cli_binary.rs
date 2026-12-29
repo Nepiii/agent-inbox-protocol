@@ -1640,7 +1640,8 @@ fn setup_makes_an_inbox_by_asking() {
         "synthetic setup passphrase",
         // Decision 015: setup ends by opening the inbox in this terminal; a new account's
         // relay password is not asked (Decision 015, 1).
-        "if you were sent a block, type      accept",
+        // Typed when the prompt is there: before it, the answer would stand above it.
+        "inbox> ",
         "quit",
     ]);
     assert!(screen.contains("EXIT 0"), "{screen}");
@@ -1910,7 +1911,7 @@ fn setup_keeps_one_secret_for_a_new_account() {
             passphrase,
             "Again, to check",
             passphrase,
-            "if you were sent a block, type      accept",
+            "inbox> ",
             "quit",
         ],
     );
@@ -2173,7 +2174,7 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             "Password of that account",
             password,
             // Decision 015: setup ends by opening the inbox in this terminal.
-            "if you were sent a block, type      accept",
+            "inbox> ",
             "quit",
         ],
     );
