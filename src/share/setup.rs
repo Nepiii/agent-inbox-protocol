@@ -113,6 +113,14 @@ impl Setup {
         marked
     }
 
+    /// Until when the room is looked for, while the relay's answer is unknown.
+    pub fn looks_until(&self) -> Option<OffsetDateTime> {
+        match self.step {
+            Step::InFlight { since } => Some(since + SEARCH),
+            _ => None,
+        }
+    }
+
     /// The room was looked for long enough: the relay's answer stays unknown.
     pub fn given_up(&self, now: OffsetDateTime) -> bool {
         matches!(self.step, Step::InFlight { since } if now >= since + SEARCH)

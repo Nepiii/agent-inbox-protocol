@@ -220,7 +220,7 @@ impl<T: Transport> Agent<T> {
                 lines.retain(|l| same_project(&l.project, &word));
                 let (mut lines, text) = match asked::means(contact.as_ref(), lines, &rest) {
                     Means::Project(lines, text) => (lines, text),
-                    Means::Both(lines) => return Ok(Done::Both(lines)),
+                    Means::Both(lines) => return Ok(Done::Both(word, lines)),
                     Means::Nothing => return Ok(Done::Unknown(word)),
                     Means::Person => {
                         let id = contact.map(|c| c.pairing_id);
@@ -319,7 +319,11 @@ impl<T: Transport> Agent<T> {
                 why: self.halted_for(asked.id(), true),
                 unreached: false,
                 sending: false,
-                now: self.just_came.iter().any(|id| id == question),
+                came: self
+                    .just_came
+                    .iter()
+                    .find(|(id, _)| id == question)
+                    .map(|(_, at)| *at),
             };
             for (what, question) in asking.questions() {
                 all.push(Tells {

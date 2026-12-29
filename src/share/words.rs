@@ -165,6 +165,19 @@ pub fn to_send(row: &Row, message: &str) -> String {
     )
 }
 
+/// At an opening: who is still being connected, and what waits for that.
+pub fn still_connecting(row: &Row) -> String {
+    let saved = match row.saved {
+        0 => String::new(),
+        _ => " 1 saved answer waits to be sent.".to_owned(),
+    };
+    let text = super::digits::fit(&format!(
+        "{} is still connecting to {}.{saved}",
+        row.whom, row.project
+    ));
+    format!("{text}\nTo see it:  links")
+}
+
 /// A `stop` typed at another question that fits no share. `of`: a share there is. `searches`: a
 /// line is searched for at that question.
 pub fn fits_no_share(
@@ -209,7 +222,14 @@ fn state(row: &Row) -> String {
             crate::cli::local_soon(until, OffsetDateTime::now_utc())
         ),
         LinkState::Claimed(None) => "someone used the link; the digits are not typed yet".into(),
-        LinkState::Connecting => format!("connecting, waits for {}'s inbox", row.whom),
+        LinkState::Connecting => {
+            let more = match (row.saved, row.waiting) {
+                (0, 0) => String::new(),
+                (0, _) => "; 1 question waits".to_owned(),
+                _ => "; 1 answer saved, not sent".to_owned(),
+            };
+            format!("connecting, waits for {}'s inbox{more}", row.whom)
+        }
         LinkState::Connected => {
             let waits = match row.waiting {
                 0 => String::new(),
@@ -226,7 +246,7 @@ fn state(row: &Row) -> String {
 fn altered(row: &Row, made: bool) -> String {
     format!(
         "The copy of {} for {} has changed.\n\
-         That share has ended, and {}.\n\
+         That share has ended, and {}.{}\n\
          If you didn't change it, find out what did before you share it again:\n  \
          share {}",
         row.project,
@@ -236,6 +256,7 @@ fn altered(row: &Row, made: bool) -> String {
         } else {
             "no link was made"
         },
+        cut_short(row),
         inert_text(&row.folder)
     )
 }
@@ -422,6 +443,7 @@ mod tests {
             link_id: None,
             waiting: 0,
             cut: 0,
+            saved: 0,
         }
     }
 

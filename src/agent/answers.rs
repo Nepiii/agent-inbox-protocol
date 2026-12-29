@@ -37,6 +37,21 @@ const SOON: time::Duration = time::Duration::seconds(10);
 /// An answer older than this was fetched, and did not come just now.
 const LIVE: time::Duration = time::Duration::minutes(1);
 
+/// Whether an answer that the relay got at `sent` came just now. Not if that is in the future:
+/// one of the two clocks is wrong then.
+fn is_live(sent: OffsetDateTime, now: OffsetDateTime) -> bool {
+    (time::Duration::ZERO..LIVE).contains(&(now - sent))
+}
+
+#[test]
+fn only_what_the_relay_got_within_the_last_minute_came_just_now() {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let ms = time::Duration::milliseconds;
+    for (ago, live) in [(-1, false), (0, true), (59_999, true), (60_000, false)] {
+        assert_eq!(is_live(now - ms(ago), now), live, "{ago}");
+    }
+}
+
 /// The longest one look may keep this inbox from everything else.
 const LOOK_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -775,8 +790,10 @@ impl<T: Transport> Agent<T> {
                 let sent = sent.and_then(|ms| {
                     OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
                 });
-                let live = sent.is_some_and(|at| OffsetDateTime::now_utc() - at < LIVE);
-                let of = answer.filter(|_| live).map(|a| a.question().to_owned());
+                let now = OffsetDateTime::now_utc();
+                let live = sent.is_some_and(|at| is_live(at, now));
+                let of = answer.filter(|_| live);
+                let of = of.map(|a| (a.question().to_owned(), now));
                 self.just_came.extend(of);
             }
         }

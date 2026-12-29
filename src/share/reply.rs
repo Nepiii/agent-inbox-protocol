@@ -31,6 +31,17 @@ pub struct About {
     pub made: OffsetDateTime,
     /// Which of the questions that wait this is, and how many there are.
     pub place: (usize, usize),
+    /// The two are still being connected: an answer is saved, and until when that lasts.
+    pub connecting: Option<Times>,
+}
+
+/// The two times of an answer that is given before the two are connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    /// They have to be connected before this, or it is deleted.
+    pub connect: OffsetDateTime,
+    /// Connected in time, it can be sent before this.
+    pub send: OffsetDateTime,
 }
 
 /// What comes after a line.
@@ -91,6 +102,16 @@ pub fn marked(text: &str) -> String {
     lines.map(line).collect()
 }
 
+/// The passages of an answer, each with where it is from.
+pub(super) fn quoted(passages: &[Quote], made: OffsetDateTime) -> String {
+    let one = |q: &Quote| {
+        let (path, place) = (inert_text(&q.path), lines(q.first, q.last));
+        let text = marked(&q.text);
+        format!("{text}   from {path}, {place}, copied {}\n", day(made))
+    };
+    passages.iter().map(one).collect()
+}
+
 pub(super) fn lines(first: u32, last: u32) -> String {
     match first == last {
         true => format!("line {first}"),
@@ -123,6 +144,14 @@ impl Reply {
         let words = reply.question.text().to_owned();
         let places = reply.search(&words);
         (reply, Next::Ask(format!("{asks}{places}{MENU}")))
+    }
+
+    /// The same question and answer again, to be looked at once more: something changed that the
+    /// yes would have been about.
+    pub fn again(about: About, question: Question, copy: Snapshot, says: Says) -> (Reply, Next) {
+        let (mut reply, _) = Reply::start(about, question, copy);
+        let next = reply.confirm(says);
+        (reply, next)
     }
 
     fn search(&mut self, words: &str) -> String {
@@ -175,6 +204,7 @@ impl Reply {
         match std::mem::replace(&mut self.at, At::Menu) {
             At::Yes(says) => match typed {
                 "y" | "Y" => Next::Said(says),
+                _ if self.about.connecting.is_some() => self.menu("Nothing was saved.\n"),
                 _ => self.menu("Nothing was sent.\n"),
             },
             At::Line => self.own(typed),
@@ -260,19 +290,13 @@ impl Reply {
             whom,
             from,
             made,
+            connecting,
             ..
         } = &self.about;
         let from = inert_text(from);
         let only = "this and nothing else";
         let (head, body, end) = match &says {
-            Says::Quote { passages, .. } => {
-                let one = |q: &Quote| {
-                    let (path, place) = (inert_text(&q.path), lines(q.first, q.last));
-                    let text = marked(&q.text);
-                    format!("{text}   from {path}, {place}, copied {}\n", day(*made))
-                };
-                (only, passages.iter().map(one).collect::<String>(), "")
-            }
+            Says::Quote { passages, .. } => (only, quoted(passages, *made), ""),
             Says::Line { text } => (
                 "",
                 match text.split_whitespace().next() {
@@ -295,8 +319,36 @@ impl Reply {
             head => format!(", {head}"),
         };
         self.at = At::Yes(says);
+        let ask = match connecting {
+            None => "Send it? [y = send / Return = back] ".to_owned(),
+            Some(times) => {
+                let now = OffsetDateTime::now_utc();
+                let connect = crate::cli::local_exact(times.connect, now);
+                let send = crate::cli::local_exact(times.send, now);
+                let until = if connect == send {
+                    format!(
+                        "This works until {connect}, on this computer's clock. If {whom} is not \
+                         connected by then, or the answer not sent, it is deleted."
+                    )
+                } else {
+                    format!(
+                        "{whom} has to be connected by {connect}, on this computer's clock. If \
+                         still waiting to connect then, the saved answer is deleted. Once \
+                         connected in time, it can be sent until {send}."
+                    )
+                };
+                let still = super::digits::fit(&format!(
+                    "{whom} is still connecting. If you say yes, your inbox will try to send this \
+                     automatically when the connection is ready, even after a restart.\nUntil \
+                     sending starts, you can take it back with:\n  take back {project} {whom}\n\
+                     {until}\n"
+                ));
+                let question = marked(self.question.text());
+                format!("It answers:\n{question}\n{still}Save it? [y = yes / Return = back] ")
+            }
+        };
         Next::Confirm(format!(
-            "To {whom}, about {project}{head}:\n{body}{end}Send it? [y = send / Return = back] "
+            "To {whom}, about {project}{head}:\n{body}{end}{ask}"
         ))
     }
 
@@ -313,6 +365,11 @@ impl Reply {
             }
             _ => false,
         }
+    }
+
+    /// Whether a yes was asked for, to an answer that is saved until the two are connected.
+    pub fn saves(&self) -> bool {
+        matches!(self.at, At::Yes(_)) && self.about.connecting.is_some()
     }
 
     /// Whether a line is searched for here.

@@ -107,6 +107,8 @@ pub struct Row {
     /// it.
     pub waiting: usize,
     pub cut: usize,
+    /// Answers that are saved until the two are connected.
+    pub saved: usize,
 }
 
 /// How far the link of a share has come.
@@ -194,6 +196,7 @@ impl Row {
             lost: share.lost(),
             link_id: share.link_id().map(str::to_owned),
             waiting: share.waiting().questions().count(),
+            saved: share.waiting().saved(),
             cut: match share.ended() {
                 Some(_) => share.waiting().cut_short(OffsetDateTime::now_utc()),
                 None => 0,
@@ -403,6 +406,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
             if let Err(why) = shares.stop(&row.project, &row.whom) {
                 return Done::Refused(why);
             }
+            let row = after(shares, row);
             let still = |s: &Share| s.ended().is_none() && same_project(s.project(), &project);
             let still = rows(shares, still).into_iter().map(|r| r.whom).collect();
             Done::Stopped { row, still }
@@ -422,6 +426,7 @@ pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> Offse
                 .new_link_for(me.inbox, me.contacts, &owner, &row.project, &row.whom, now)
                 .map(Row::of);
             if matches!(made, Err(Refused::Altered)) {
+                let row = after(shares, row);
                 return Done::Altered { row, made: false };
             }
             if matches!(made, Err(Refused::Unread)) {
@@ -563,6 +568,14 @@ fn rows(shares: &Shares, which: impl Fn(&Share) -> bool) -> Vec<Row> {
 }
 
 /// The live share that is meant: by both names, or by the project alone if one person has it.
+/// The share as it was before its end, which is what the screen speaks of, with the number of
+/// questions that ended with it.
+pub(super) fn after(shares: &Shares, row: Row) -> Row {
+    let now = rows(shares, |s| s.revision() == row.revision).pop();
+    let cut = now.map_or(0, |now| now.cut);
+    Row { cut, ..row }
+}
+
 fn one(shares: &Shares, project: &str, whom: Option<&str>, link: bool) -> Result<Row, Box<Done>> {
     let mut found = rows(shares, |s| {
         s.ended().is_none()

@@ -19,7 +19,7 @@ What it defers stays below as the design for later, and no code of it is built o
 
 ### The outcome
 
-Sam shares a project folder with Ana by one private message. Ana's inbox and her coding agent ask it questions. Sam's inbox finds
+Sam shares a project folder with Ana by one private message. Ana asks it questions in her inbox. Sam's inbox finds
 passages by plain word search, Sam picks, sees exactly the text that leaves, and says yes. Ana gets the project's own words with
 the file and the lines. No model chooses or writes a live answer. (Sam's own agent can have prepared a page beforehand: `ANSWERS.md`, below.)
 
@@ -32,8 +32,7 @@ question waits up to 7 days. Every answer needs Sam's yes in the inbox window.
 **What may go through it.** This is a first trial of a draft protocol that nobody outside the project has reviewed. So:
 
 - Sam's screen, when sharing: "Share only material you have permission to publish. Nothing confidential yet."
-- Ana's screen, when connecting and again when she lets an agent ask: "Ask only what you could publish. Put nothing confidential in your questions, including
-  those your agent sends."
+- Ana's screen, when connecting: "Ask only what you could publish. Put nothing confidential in your questions."
 - It holds for names, paths, the example, a page an agent prepared, questions and Sam's own lines: no confidential, personal, credential or customer
   material. The link itself is a secret all the same.
 - **The limits, in the docs in these terms:** the relay sees accounts, times and sizes; whoever receives text can keep it or pass it on; agents and the companies that
@@ -208,7 +207,7 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
   - **A claim that does not fit ends only the link it came by.** That is not a change of the contact's pin: when Sam's inbox itself finds that the pinned device or key of a contact has changed, all shares of that contact stop.
   - **Ana's inbox** says that a link names the account of a contact only when the relay, account, device and key in it are the pinned ones, and checks that again when it connects. It never says that Sam made the link. The same account with
     another device or key: the link is not used.
-- **Ana's agent may ask only through the shares for which she turned that on;** a new share starts without.
+- (Not in the first 0.3.) **Ana's agent may ask only through the shares for which she turned that on;** a new share starts without.
 - **Ending one share ends only that one.** Ending the contact (`revoke`) ends all of its shares at once and names each; a changed key ends them all, too. In the same commit it ends every link made for that contact and not used
   yet, and every claim of the contact's that waits for its digits. When the ended contact is taken off the list (`retire`), its name is free for a new link; no link or claim from before comes back to life with the name.
 - **The connect states of layer 1 are per share,** never per contact: making the room, ready, connected and the end belong to one share. A contact can have one share connected and another connecting.
@@ -225,7 +224,7 @@ Decided by the Product Lead on 2026-12-26. Sam can share another project with so
 - **One text**, at most 2,000 characters. What Ana approved, what travels, what Sam reads and what the search uses are the same text. There is no second field for search words, and no
   program adds anything after her yes. It is data: matched against the snapshot's words, never read as anything else.
 - **Typed in the inbox:** Ana sees the final text and who gets it, then says yes. If words were added to help the search, they are part of that text.
-- **Sent by an agent:** off until Ana turns it on for this share, on a screen that says: the whole text is the agent's and leaves without her reading it; any program on this
+- **Sent by an agent** (not in the first 0.3, see "Order of the first 0.3"): off until Ana turns it on for this share, on a screen that says: the whole text is the agent's and leaves without her reading it; any program on this
   computer that reaches the inbox can ask, not only her agent; how many a day; how to stop it. The tool's description tells the agent to put common other words for the
   question's own terms into the question, and never to take words from the workspace. That is guidance to a model, not a control.
 - **It ends 7 days after it was asked**, by a time it carries. Both screens show that end.
@@ -310,8 +309,19 @@ does not, her screen says not connected yet, and then that the link has ended. B
 | Record | States |
 |---|---|
 | decision | waiting; decided (the kind, the exact payload and its digest, the copy's ID and digest, the recipient's account and device, the room, a send ID); ended without a decision |
-| delivery, once decided | ready (never handed over); handed (written and flushed before the send call); confirmed (the relay's success for this send ID); unknown (handed, no confirmation); withdrawn (proven never handed, and no longer allowed) |
+| delivery, once decided | saved (a yes before the two were connected: nothing sends it); ready (never handed over); handed (written and flushed before the send call); confirmed (the relay's success for this send ID); unknown (handed, no confirmation); withdrawn (proven never handed, and no longer allowed) |
 
+- **Answered while still connecting.** This holds for one question of a share: the first, which came in the authenticated envelope, and only once the digits matched. Sam sees that Ana is still connecting, the
+  question, the whole answer, the time to connect by and the time it can be sent until, and how to take it back, and says a yes of its own. In one commit the answer is `saved`, bound to that time to connect by, the share, the copy, the question and its end, Ana's account and keys, the
+  exact payload, a send ID and the operation that makes the room. Only the room of that operation, once connected, makes it `ready`, in the same commit, and never another room. From there every check before a send runs as for any answer.
+  Before that nothing is encrypted for it and no signal of it leaves. No time gets longer by a restart. The share's or question's end, a stop, a revoke, a changed copy or an operation that is given up withdraws it: the text is deleted, Sam is told, and
+  nothing brings it back. If the two are connected before the yes to saving, nothing is saved, and the same answer is shown again as one to send.
+- **The time to connect by belongs to that yes.** It is the first of the question's end, the share's end and, while the relay's answer to making the room is unknown, 24 hours after it was asked. It is kept in the record and never recomputed: from that moment on a
+  `saved` answer is withdrawn, at saving, at each tidying, at a start and at the step to connected itself, also when the room was found before it. If it became earlier between the screen and the yes, nothing is saved and the answer is shown again with the new time. It
+  is not the end for sending: connected in time, the answer is an ordinary `ready` one until the question's or the share's end. A room that is found 24 hours after it was asked for, or later, is not taken, however long the look itself took.
+- **Taken back by Sam, and only before a hand-over.** `take back` shows the person, the question and the whole answer, and Sam's yes is for that one answer ID. Two questions can have the same words, so where several answers wait, a list shows the start of each, marks what it leaves out, and a number only opens one. A `stop` typed at either prompt is the command. In one commit its text and send ID are deleted and the same question waits again: same ID, same
+  end, not counted again. A new answer needs a new preview, a new yes and a new send ID. A choice that is out of date changes nothing. Once handed over it can't be taken back: confirmed was sent, unknown may have been. This is
+  not the withdrawal by a failed check, a stop or an end, after which the question does not wait again.
 - **After a crash or a restart, every `handed` record without a confirmation becomes `unknown` first**, before anything is sent.
 - **A yes is not lost by a restart.** This replaces two rules of the "sent" record below, which were made for sending without asking: there, a restart withdraws what was prepared, and a retry needs that
   mode to be on. Here a record that is `ready` stays ready after a restart, and no mode is involved.
@@ -336,7 +346,7 @@ does not, her screen says not connected yet, and then that the link has ended. B
 | confirmed; withdrawn | at that moment | kind, file and lines, time, what became of it |
 | unknown | the answer when it is handed over, as it is never sent again; the question at its end | the same, as "may have been sent", with what finds the message |
 
-- **Everything unresolved counts against the 40:** waiting, ready and handed. Unknown does not: it is never sent again.
+- **Everything unresolved counts against the 40:** waiting, saved, ready and handed. Unknown does not: it is never sent again.
 - **The payload's digest stays when its text goes**, with the copy's ID and digest. A saved answer with another digest is never sent.
 - **This record belongs to the share it was made in.** If that share ended and the project is shared with the same person again, also by a link for another name, what became of the old answers stays under the old
   share's own ID for its 30 days, and the new share has nothing of it.
@@ -351,7 +361,7 @@ does not, her screen says not connected yet, and then that the link has ended. B
 - **It decides nothing.** It takes questions in, shows the notice, and finishes deliveries that have their yes, each rechecked. It cannot give a yes, change a share, or show a question.
 - **It has two local doors, both sockets in the inbox's own folder** (0700, the other side's user checked), and nothing else:
   - the **control** door knows two words, stop and hand over. It gives no text and no counts;
-  - the **agent** door is the one that exists today. On Ana's side it carries her agent's questions and answers, for the shares where she turned that on. It cannot decide or stop anything.
+  - the **agent** door is the one that exists today. For shares, not in the first 0.3: on Ana's side it carries her agent's questions and answers, for the shares where she turned that on. It cannot decide or stop anything.
   - The limit, said once: a program of the same user can stop the inbox, as it can end any process of that user. It gains no text and no yes by it.
 - **Opening the inbox while it runs without a window:**
   1. the new window asks for the hand-over. The running one takes nothing new in, finishes or records what is in hand, flushes, closes the store and gives up the lock. It keeps its key
@@ -445,7 +455,8 @@ Nothing of it merges before v0.2.1 is released.
 4. connecting, Ana's side, from the installer's first question;
 5. waiting questions kept in the store;
 6. questions and quotes;
-7. Ana's agent asks;
+7. Ana's agent asks: **not in the first 0.3** (decided by the Product Lead, 2026-12-27). An agent that runs as the same user may be used with made-up material only (`agent-requester.md`, section 3), so the first two people
+   could not use it. It comes back once an agent that is separated from the inbox has been shown (#48). What this amendment says of an agent's questions holds then;
 8. the inbox without a window.
 
 **Before the first invitation, all of these have been shown;** until then every test uses made-up material:
@@ -787,7 +798,10 @@ is usable. **Connected** means the room is usable: on the owner's side, step 4 i
 requester's side, her inbox has verified the room announcement, joined that room and seen the
 owner's pinned device in it. Until then both sides show "connecting", and no question is asked
 or answered: the requester's agent cannot ask through the link, and Sam's inbox admits no
-question from that contact.
+question from that contact. **One exception in the first 0.3** (amendment 1, "Waiting questions
+are kept"): the one question that came in the authenticated envelope and was committed at the
+match. Sam can decide about it before step 4, and the decision is only saved in Sam's inbox:
+nothing is encrypted, sent or signalled for it before step 4 is done.
 
 **The limit**, said on the screen already ("Send it only to ana"): single use means **first
 valid connection wins**, not "only Ana": whoever gets the link first is the contact, which Ana
@@ -866,7 +880,9 @@ of a contact, everything with that contact ends, in both directions.
   requester stopped after the acknowledgment. On restart, and on the same envelope again:
   exactly one contact and one room, the operation finishes, and neither side shows connected
   before ready;
-- before connected: a question from the requester and a reply from the owner are both refused;
+- before connected: a question from the requester and a reply from the owner are both refused, but
+  for a decision about the committed first question, which is saved locally and leaves nothing on
+  the wire (amendment 1);
 - a room announcement with a wrong MAC, another room's ID, or from a device other than the
   pinned one: no room joined;
 - an already-used link from another key, another device of the same account, and a new connect

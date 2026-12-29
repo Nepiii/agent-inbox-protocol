@@ -313,7 +313,7 @@ impl Using {
         if let Some(question) = question {
             text.push_str(&format!(
                 "\nYour question:\n{}\n\nAsk only what you could publish. Put nothing \
-                 confidential in your questions, including those your agent sends. This one \
+                 confidential in your questions. This one \
                  can reach {from}'s computer before the digits are compared.\n",
                 inert_text(question.text())
             ));
@@ -455,8 +455,8 @@ pub fn leaving(line: &Line) -> String {
     let (project, name) = (inert_text(&line.project), &line.name);
     fit(&if line.connected {
         format!(
-            "End your connection to {project}, shared by {name}? You and your agent can't ask it \
-             any more. You will not see answers to questions you already sent.\nTo connect again \
+            "End your connection to {project}, shared by {name}? You can't ask it any more. \
+             You will not see answers to questions you already sent.\nTo connect again \
              you need a new link from {name}.\n[y = yes / Return = keep]"
         )
     } else {

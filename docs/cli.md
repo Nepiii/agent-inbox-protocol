@@ -378,6 +378,7 @@ Inside `run`, type `help`. The commands are:
 | `digits <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** When somebody has used your link: asks for the 4 digits that person sent you. Three wrong entries, or 24 hours after it was first asked, end the link; the share stays, and `new link` makes another. The digits catch a mix-up; they do not prove who somebody is. |
 | `questions [all]` | **Coming in 0.3, not in 0.2.x.** Lists the questions to your projects that wait for you, with a number each and how each begins; at most ten, or `all`. |
 | `open <n>` | **Coming in 0.3, not in 0.2.x.** Shows one of those questions, with places in the shared copy that may answer it. You pick what to quote, or write one line yourself, see exactly what would be sent, and only `y` sends it ("Answering a question", below). |
+| `take back <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Shows the question and your whole answer that waits to be sent, and only `y` deletes it. If several wait, it lists them first with the start of each answer; a number opens one and deletes nothing. The question then waits for you again, with the same end. Not possible once sending has started. |
 | `add invitations` | **Coming in 0.3, not in 0.2.x.** Takes the block of relay invitations your relay's operator gave you, pasted at this terminal and not shown. Each lets one new person make an account on your relay; a share with someone new uses one. |
 | `my name <name>` | **Coming in 0.3, not in 0.2.x.** Changes the name people see in links you make from now on. |
 | `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
@@ -447,6 +448,20 @@ and you answer each question yourself.
   the question ends, with the same checks each time. If a check fails, the answer is not sent and is
   deleted, and you are told. That is also so if the copy can't be read at that moment. If the
   question or the share ends first, the same happens.
+- **While you are still being connected,** right after the digits matched, you can already answer the
+  question that came with the request. `y` saves the answer in the encrypted store, and nothing is
+  sent yet. When the connection is ready, also after a restart, your inbox makes the same checks and
+  tries to send it. The screen shows two times, or one if they are the same, on this computer's clock
+  and with its offset from UTC then. **To connect by:** the
+  first of the question's end, the share's end and, if the relay did not say whether it made the
+  room, 24 hours after your inbox asked the relay to make it. From that moment on this answer is not sent, also if you are
+  connected later. **To send by,** once you were connected in time: the question's or the share's
+  end. The answer is deleted, and you are told, if you are still connecting at the first time, if it
+  is not sent at the second, if a check fails or if you stop the share. If the first time gets earlier while you look at the answer, nothing is saved and you
+  see it again.
+- **Taking an answer back** works until sending starts, with `take back`. It deletes that answer; the
+  question waits again until its old end, and a new answer needs a new `y`. If several wait, you pick
+  one. If the relay has it, or that is not known, it can't be taken back.
 - **"Sent" means that the relay has it,** and no more: not that it arrived at the other person's inbox,
   and not that they read it. If the connection breaks just as it is sent, nobody may know whether
   the relay has it. Your inbox looks for it there and never sends it a second time. If a look that

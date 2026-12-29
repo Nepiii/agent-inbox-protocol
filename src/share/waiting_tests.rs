@@ -394,3 +394,127 @@ fn a_refusal_is_owed_once_for_what_is_kept_as_over_a_limit() {
     kept.take(Some(&over), None, NOON);
     assert_eq!(kept.refusals(NOON).count(), 0);
 }
+
+/// Saved before there is a room: nothing sends it, it takes a place, and only the room of its
+/// own operation makes it ready, once. The question's end or the share's deletes it.
+/// The time to connect by of an answer that is saved here.
+const BY: OffsetDateTime = NOON.saturating_add(Duration::days(2));
+
+#[test]
+fn a_saved_answer_waits_for_the_room_of_its_own_operation() {
+    let mut kept = Waiting::default();
+    let question = ask(NOON);
+    kept.take(Some(&question), None, NOON);
+    let id = kept.save(question.id(), line(), bound(), "one", BY, NOON);
+    let id = id.unwrap();
+    let mut kept = again(&kept);
+    assert_eq!((became(&kept), kept.unresolved()), (Became::Saved, 1));
+    assert_eq!(kept.ready(NOON).count(), 0);
+    assert!(!kept.hand(&id, handing(), NOON) && !kept.confirm(&id) && !kept.unsure(&id));
+    assert!(kept.decided().next().unwrap().0.bound().room.is_empty());
+    assert_eq!(kept.next_end(), Some(BY));
+    for (operation, room) in [("two", "!a:relay.example.org"), ("one", "")] {
+        kept.bind(operation, room, NOON);
+        assert_eq!(became(&kept), Became::Saved, "{operation} {room}");
+    }
+    let mut ended = again(&kept);
+    let mut stopped = again(&kept);
+    ended.tidy(question.until());
+    stopped.end();
+    for mut over in [ended, stopped] {
+        assert_eq!(became(&over), Became::Withdrawn);
+        assert!(!text(&over).contains(REFUND) && !text(&over).contains(PARTLY));
+        over.bind("one", "!a:relay.example.org", NOON);
+        assert_eq!(became(&over), Became::Withdrawn, "nothing revives it");
+        assert!(!over.take_back(question.id(), &id, NOON));
+    }
+    kept.bind("one", "!a:relay.example.org", NOON);
+    kept.bind("one", "!b:relay.example.org", NOON);
+    let ready: Vec<_> = kept.ready(NOON).collect();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].answer.id(), id);
+    assert_eq!(ready[0].bound.room, "!a:relay.example.org");
+}
+
+/// Taken back while it is saved or ready: the same question waits again with the same end, and
+/// is no new one for the limits. Not once it was handed over, not at the end, and not with
+/// another answer's ID.
+#[test]
+fn an_answer_is_taken_back_only_before_it_is_handed_over() {
+    for saved in [true, false] {
+        let mut kept = Waiting::default();
+        let question = ask(NOON);
+        kept.take(Some(&question), None, NOON);
+        let decide = |kept: &mut Waiting| match saved {
+            true => kept
+                .save(question.id(), line(), bound(), "one", BY, NOON)
+                .unwrap(),
+            false => kept.decide(question.id(), line(), bound(), NOON).unwrap(),
+        };
+        let first = decide(&mut kept);
+        assert!(!kept.take_back(question.id(), "another", NOON));
+        assert!(!kept.take_back("another", &first, NOON));
+        assert!(!kept.take_back(question.id(), &first, question.until()));
+        assert!(kept.take_back(
+            question.id(),
+            &first,
+            question.until() - Duration::nanoseconds(1)
+        ));
+        let mut kept = again(&kept);
+        assert!(!text(&kept).contains(PARTLY) && !text(&kept).contains(&first));
+        let waits: Vec<_> = kept.questions().collect();
+        assert_eq!((waits.len(), waits[0].id()), (1, question.id()));
+        assert_eq!(waits[0].until(), question.until());
+        assert_eq!(kept.take(Some(&question), None, NOON), Took::Again);
+        assert!(!kept.take_back(question.id(), &first, NOON), "once");
+        let second = decide(&mut kept);
+        assert_ne!(first, second);
+        assert!(
+            !kept.take_back(question.id(), &first, NOON),
+            "the first one's ID is gone"
+        );
+        kept.bind("one", "!synthetic:relay.example.org", NOON);
+        assert!(kept.hand(&second, handing(), NOON));
+        for _ in 0..2 {
+            assert!(!kept.take_back(question.id(), &second, NOON));
+            kept.unsure(&second);
+        }
+        kept.confirm(&second);
+        assert!(!kept.take_back(question.id(), &second, NOON));
+    }
+}
+
+/// The moment that the owner was shown: from then on it is not sent, whether the time is looked
+/// at by itself, after a restart, or as the two get connected. One tick before, it is ready, and
+/// then only the question's end counts.
+#[test]
+fn a_saved_answer_is_over_when_its_time_to_connect_is() {
+    let mut kept = Waiting::default();
+    let question = ask(NOON);
+    kept.take(Some(&question), None, NOON);
+    let none = kept
+        .clone()
+        .save(question.id(), line(), bound(), "one", NOON, NOON);
+    assert_eq!(none, Err(NotDecided::Gone), "its time is over");
+    let id = kept
+        .save(question.id(), line(), bound(), "one", BY, NOON)
+        .unwrap();
+    let tick = Duration::nanoseconds(1);
+    let room = "!a:relay.example.org";
+    let mut kept = again(&kept);
+    assert!(!kept.tidy(BY - tick));
+    let (mut late, mut tidied, mut just) = (kept.clone(), kept.clone(), kept);
+    late.bind("one", room, BY);
+    assert!(tidied.tidy(BY) && !tidied.tidy(BY));
+    tidied.bind("one", room, BY - tick);
+    for over in [late, tidied] {
+        assert_eq!(became(&over), Became::Withdrawn);
+        assert!(!text(&over).contains(PARTLY) && !text(&over).contains(REFUND));
+        assert_eq!((over.next_end(), over.ready(NOON).count()), (None, 0));
+    }
+    just.bind("one", room, BY - tick);
+    assert_eq!(just.next_end(), Some(question.until()));
+    assert!(!just.tidy(question.until() - tick));
+    assert_eq!(just.ready(question.until() - tick).count(), 1);
+    assert!(just.hand(&id, handing(), question.until() - tick));
+}

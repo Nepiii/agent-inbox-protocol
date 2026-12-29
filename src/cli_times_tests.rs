@@ -1,0 +1,97 @@
+//! What is said of a moment: its day, clock and offset from one conversion.
+
+use super::*;
+
+fn utc(text: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// Runs this very test again in a process of its own with that clock. True there.
+fn on_clock(test: &str, tz: &str) -> bool {
+    if std::env::var("TZ").as_deref() == Ok(tz) {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", &format!("cli::times_tests::{test}")]);
+    let out = child.env("TZ", tz).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    false
+}
+
+#[test]
+fn a_day_east_of_utc_is_the_one_there() {
+    if on_clock("a_day_east_of_utc_is_the_one_there", "JST-9") {
+        let (at, now) = (utc("2027-01-03T21:30:10Z"), utc("2026-12-27T12:00:00Z"));
+        assert_eq!(local_exact(at, now), "4 January, 06:30:10 (UTC+09:00)");
+        assert_eq!(local_soon(at, now), "4 January, 06:30");
+        let unsettled = crate::share::opened::Unsettled {
+            share: "one".into(),
+            answer: "one".into(),
+            project: "payments-api".into(),
+            whom: "ana".into(),
+            at: Some(at),
+        };
+        let text = crate::share::opened::never_known(&unsettled, local_hh_mm);
+        assert!(text.contains(", 4 January at 06:30"), "{text}");
+        let now = utc("2027-01-03T14:59:59Z");
+        assert_eq!(local_soon(at, now), "tomorrow, 06:30");
+        assert_eq!(local_soon(at, utc("2027-01-03T15:00:00Z")), "today, 06:30");
+    }
+}
+
+const PACIFIC: &str = "PST8PDT,M3.2.0,M11.1.0";
+
+#[test]
+fn a_day_west_of_utc_is_the_one_there() {
+    if on_clock("a_day_west_of_utc_is_the_one_there", PACIFIC) {
+        let (at, now) = (utc("2027-01-03T02:12:45Z"), utc("2026-12-27T12:00:00Z"));
+        assert_eq!(local_exact(at, now), "2 January, 18:12:45 (UTC-08:00)");
+        assert_eq!(local_soon(at, now), "2 January, 18:12");
+    }
+}
+
+/// Between the two the clock changes: each has the offset of its own moment, and the next day is
+/// the next one also when this one has 23 or 25 hours.
+#[test]
+fn a_change_of_the_clock_moves_no_day() {
+    if on_clock("a_change_of_the_clock_moves_no_day", PACIFIC) {
+        let now = utc("2027-03-13T20:00:00Z");
+        let before = utc("2027-03-14T09:59:59Z");
+        assert_eq!(local_exact(before, now), "tomorrow, 01:59:59 (UTC-08:00)");
+        let after = utc("2027-03-14T10:00:00Z");
+        assert_eq!(local_exact(after, now), "tomorrow, 03:00:00 (UTC-07:00)");
+        // 23:30 before the short day: a day of 24 hours later is already the day after next.
+        let now = utc("2027-03-14T07:30:00Z");
+        assert_eq!(
+            local_soon(utc("2027-03-15T06:00:00Z"), now),
+            "tomorrow, 23:00"
+        );
+        assert_eq!(
+            local_soon(utc("2027-03-15T07:10:00Z"), now),
+            "15 March, 00:10"
+        );
+        // 00:30 on the long day: 24 hours later it is still that day.
+        let now = utc("2027-11-07T07:30:00Z");
+        assert_eq!(local_soon(utc("2027-11-08T07:30:00Z"), now), "today, 23:30");
+        assert_eq!(
+            local_soon(utc("2027-11-08T08:30:00Z"), now),
+            "tomorrow, 00:30"
+        );
+    }
+}
+
+#[test]
+fn without_a_zone_it_is_utc() {
+    if on_clock("without_a_zone_it_is_utc", "UTC0") {
+        let at = utc("2027-01-03T21:30:10Z");
+        assert_eq!(local_exact(at, at), "today, 21:30:10 (UTC)");
+    }
+}
+
+#[test]
+fn an_offset_is_said_with_its_minutes() {
+    for (minutes, text) in [(0, "UTC"), (60, "UTC+01:00"), (-210, "UTC-03:30")] {
+        assert_eq!(zone(minutes), text);
+    }
+}

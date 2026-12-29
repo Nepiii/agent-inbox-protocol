@@ -32,6 +32,7 @@ fn row(ended: Option<End>) -> Row {
         link_id: None,
         waiting: 0,
         cut: 0,
+        saved: 0,
     }
 }
 
@@ -65,7 +66,7 @@ fn tells(what: Stands) -> Tells {
         asked: Some(now() - time::Duration::minutes(12)),
         until: Some(now() + time::Duration::days(5)),
         says: None,
-        now: true,
+        came: Some(now()),
         unreached: false,
         sending: false,
         why: None,
@@ -124,6 +125,8 @@ fn what_is_said_of_an_answer_fits_and_is_true() {
                         so_far: "So far: 1 answer.".into(),
                         unreached,
                         sending: false,
+                        connect_by: None,
+                        never: false,
                         found: false,
                         why,
                     };
@@ -235,7 +238,7 @@ fn each_kind_of_answer_names_where_it_comes_from() {
         );
         // When it came is not known after an opening, and the question is gone after its end.
         let later = Tells {
-            now: false,
+            came: None,
             ..told.clone()
         };
         assert!(asked::tells(&later, now()).contains("\nThe answer:\n"));
@@ -275,6 +278,7 @@ fn waits(n: usize, whom: &str, hours: i64) -> opened::Waits {
         project: "payments-api".into(),
         whom: whom.into(),
         ends: now() + time::Duration::hours(hours),
+        connecting: false,
         text: format!("Is it number {n}?\n\u{1b}[2J{}", "synthetic ".repeat(12)),
     }
 }
@@ -357,4 +361,45 @@ fn a_word_after_ask_means_one_thing_or_nothing_is_asked() {
             "{who:?} {named} {typed}"
         );
     }
+}
+
+/// A contact's name counts its capitals and a project's does not: each command has its own.
+#[test]
+fn each_command_after_a_shared_name_reaches_its_own() {
+    let bo = super::attempt::Line {
+        project: "Bo".into(),
+        ..line()
+    };
+    let text = super::asked::both("bo", &[bo]);
+    assert!(
+        text.contains("  ask bo --project general <question>"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("  ask Bo from {NAME}")), "{text}");
+}
+
+/// How long it took ends when it came, and not when it is shown. With a clock that was set
+/// back meanwhile nothing is said of it.
+#[test]
+fn the_time_of_an_answer_ends_when_it_came() {
+    for (came, says) in [(5, "Answered, 5 minutes after"), (-5, "The answer:")] {
+        let mut tells = tells(super::asking::Stands::Answered);
+        tells.says = Some(super::answer::Says::Line {
+            text: "Yes.".into(),
+        });
+        tells.asked = Some(now());
+        tells.came = Some(now() + time::Duration::minutes(came));
+        let text = super::asked::tells(&tells, now() + time::Duration::hours(3));
+        assert!(text.contains(says), "{text}");
+    }
+}
+
+#[test]
+fn an_opening_says_who_is_still_connecting() {
+    let mut row = row(None);
+    fits(&super::words::still_connecting(&row));
+    row.saved = 1;
+    let text = super::words::still_connecting(&row);
+    fits(&text);
+    assert!(text.contains("1 saved answer waits"), "{text}");
 }

@@ -393,7 +393,7 @@ impl<T: Transport> Agent<T> {
     /// Commits one step. False if the share is over by now.
     async fn step(&self, id: &str, operation: &str, to: Step) -> Result<bool, AgentError> {
         let mut shares = self.shares().await?;
-        let went = shares.step(id, operation, to, OffsetDateTime::now_utc());
+        let went = shares.step(id, operation, to, self.clock.after("the record of a step"));
         if went {
             self.set_shares(&shares).await?;
         }

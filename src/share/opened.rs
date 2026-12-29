@@ -6,10 +6,11 @@ use time::OffsetDateTime;
 
 use super::acts::{LinkState, Me, Row};
 use super::answer::Says;
+use super::back::{Back, Kept};
 use super::connect::Question;
 use super::decided::{Became, Bound, Sort};
-use super::record::{End, Refused, Share, Shares};
-use super::reply::About;
+use super::record::{End, Lost, Refused, Share, Shares};
+use super::reply::{About, Times};
 use super::snapshot::Snapshot;
 use super::waiting::Waiting;
 use crate::cli::{inert_text, local_soon};
@@ -31,6 +32,8 @@ pub struct Waits {
     pub ends: OffsetDateTime,
     /// What is asked.
     pub text: String,
+    /// They are still being connected.
+    pub connecting: bool,
 }
 
 impl std::fmt::Debug for Waits {
@@ -52,6 +55,15 @@ pub enum Act {
     },
     Open(Key),
     Say(Box<Yes>),
+    /// Which answers to this project and person can be taken back?
+    Back {
+        project: String,
+        whom: Option<String>,
+    },
+    /// Can this one still be taken back? Nothing is changed.
+    Stays(Box<Back>),
+    /// The yes to taking back this one.
+    TakeBack(Box<Back>),
     /// While the owner picked, a file of this very copy was found changed.
     Changed {
         share: String,
@@ -80,6 +92,9 @@ pub struct Unsettled {
 /// The owner's yes to exactly this.
 pub struct Yes {
     pub key: Key,
+    /// The two were still being connected when this was shown: the yes was to saving it, and to
+    /// its being sent only if they are by this moment.
+    pub connect_by: Option<OffsetDateTime>,
     pub says: Says,
     pub bound: Bound,
     /// How many files the copy has.
@@ -116,6 +131,10 @@ pub struct Said {
     pub unreached: bool,
     /// It goes within seconds, as far as is known. If not, that is said then.
     pub sending: bool,
+    /// The yes came before the two were connected: until when they had to be. `never`: they were
+    /// not when it was over.
+    pub connect_by: Option<OffsetDateTime>,
+    pub never: bool,
     /// It was found at the relay, later than it was sent.
     pub found: bool,
     /// Why the connection is no longer good, if that is known.
@@ -141,6 +160,17 @@ pub enum Done {
         all: bool,
     },
     Opened(Box<Opened>),
+    /// They were connected before the owner said yes to saving this, or the time for that is
+    /// another by now. Nothing was saved: the same answer is shown again, as it is now.
+    Again(Box<Opened>, Says),
+    /// What can be taken back, or why nothing can.
+    Back(Vec<Back>),
+    NotBack(Kept, String, Option<String>),
+    /// Whether that very one still waits.
+    Stays(Result<(), Kept>),
+    /// The very one that was shown.
+    NotThis(Kept),
+    TakenBack(Box<Back>),
     /// It does not wait any more: it ended, or its share is over; or it was `answered`.
     Gone {
         answered: bool,
@@ -179,15 +209,31 @@ fn ends(share: &Share, question: &Question) -> OffsetDateTime {
     question.until().min(share.until())
 }
 
+/// The digits matched. What came with the request can be answered from then on.
+fn connecting(share: &Share) -> bool {
+    share.ended().is_none() && Row::of(share).link == LinkState::Connecting
+}
+
 fn connected(share: &Share) -> bool {
     share.ended().is_none() && Row::of(share).link == LinkState::Connected
+}
+
+/// Until when the two have to be connected for an answer that is saved now. It is no later than
+/// the end of the question; after a connection in time, that end is what counts.
+fn connect_by(share: &Share, question: &Question) -> OffsetDateTime {
+    let looks = share.setup().and_then(|s| s.looks_until());
+    looks.map_or(ends(share, question), |at| at.min(ends(share, question)))
 }
 
 /// What waits at the shares whose person is connected, the one that ends first before the
 /// others.
 pub fn waits(shares: &Shares, now: OffsetDateTime) -> Vec<Waits> {
     let mut all = Vec::new();
-    for share in shares.all().iter().filter(|s| connected(s)) {
+    for share in shares
+        .all()
+        .iter()
+        .filter(|s| connected(s) || connecting(s))
+    {
         all.extend(share.waiting().questions().map(|question| Waits {
             key: Key {
                 share: share.id().to_owned(),
@@ -197,9 +243,16 @@ pub fn waits(shares: &Shares, now: OffsetDateTime) -> Vec<Waits> {
             whom: share.whom().to_owned(),
             ends: ends(share, &question),
             text: question.text().to_owned(),
+            connecting: connecting(share),
         }));
     }
     all.retain(|w| w.ends > now);
+    // The room is looked for no longer: the link ends at the next turn.
+    let lost = |w: &Waits| {
+        let share = shares.all().iter().find(|s| s.id() == w.key.share);
+        share.is_some_and(|s| s.setup().is_some_and(|setup| setup.given_up(now)))
+    };
+    all.retain(|w| !lost(w));
     all.sort_by_key(|w| w.ends);
     all
 }
@@ -218,7 +271,7 @@ pub(super) fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTim
                 return GONE;
             };
             shares.altered(&share);
-            Done::Altered(row)
+            Done::Altered(super::acts::after(shares, row))
         }
         Act::Unread(key) => {
             let share = shares.all().iter().find(|s| s.id() == key.share);
@@ -227,19 +280,55 @@ pub(super) fn act(shares: &mut Shares, me: &Me<'_>, act: Act, now: OffsetDateTim
                 None => GONE,
             }
         }
+        Act::Back { project, whom } => {
+            match super::back::find(shares, me.from, &project, whom.as_deref(), now) {
+                Ok(all) => Done::Back(all),
+                Err(why) => Done::NotBack(why, project, whom),
+            }
+        }
+        Act::Stays(back) => Done::Stays(super::back::stays(shares, &back, now)),
+        Act::TakeBack(back) => match super::back::take(shares, &back, now) {
+            Ok(()) => Done::TakenBack(back),
+            Err(why) => Done::NotThis(why),
+        },
         Act::GivenUp { share, answer } => {
             shares.answer_given_up(&share, &answer);
             Done::Told
         }
         Act::Say(yes) => {
+            let share = shares.all().iter().find(|s| s.id() == yes.key.share);
+            let setup = share.and_then(|s| s.setup()).cloned();
+            // Only what was shown is saved: with a time that still comes, and no later than the
+            // connection can take now.
+            let holds = |by: OffsetDateTime| {
+                let of = |q: &Question| q.id() == yes.key.question;
+                let question = share.and_then(|s| s.waiting().questions().find(of));
+                let last = share.zip(question).map(|(s, q)| connect_by(s, &q));
+                !setup.as_ref().is_some_and(|s| s.ready())
+                    && by > now
+                    && last.is_none_or(|last| by <= last)
+            };
+            if yes.connect_by.is_some_and(|by| !holds(by)) {
+                return match open(shares, me, yes.key, now) {
+                    Done::Opened(opened) => Done::Again(opened, yes.says),
+                    other => other,
+                };
+            }
             let Yes {
                 key,
+                connect_by,
                 says,
                 bound,
                 files,
             } = *yes;
             let waiting = shares.waiting_of(&key.share);
-            match waiting.map(|w| w.decide(&key.question, says, bound, now)) {
+            let operation = setup.map(|s| s.operation().to_owned());
+            let decided = waiting.map(|w| match (connect_by, &operation) {
+                (Some(by), Some(its)) => w.save(&key.question, says, bound, its, by, now),
+                (Some(_), None) => Err(super::waiting::NotDecided::Gone),
+                (None, _) => w.decide(&key.question, says, bound, now),
+            });
+            match decided {
                 Some(Ok(answer)) => Done::Taken {
                     share: key.share,
                     answer,
@@ -265,14 +354,17 @@ fn open(shares: &mut Shares, me: &Me<'_>, key: Key, now: OffsetDateTime) -> Done
         return GONE;
     };
     let question = share.waiting().questions().find(|q| q.id() == key.question);
+    // Before they are connected there is no room to be bound to yet.
+    let still = connecting(&share);
     let room = share.setup().and_then(|s| s.step().room());
+    let room = if still { Some("") } else { room };
     let (Some(question), Some(room), Some(used)) = (question, room, share.used_by()) else {
         return GONE;
     };
     let row = Row::of(&share);
     let copy = match shares.copy_of(me.inbox, &key.share) {
         Ok(copy) => copy,
-        Err(Refused::Altered) => return Done::Altered(row),
+        Err(Refused::Altered) => return Done::Altered(super::acts::after(shares, row)),
         Err(Refused::Unread) => return Done::Unread(row, key),
         Err(_) => return GONE,
     };
@@ -288,6 +380,10 @@ fn open(shares: &mut Shares, me: &Me<'_>, key: Key, now: OffsetDateTime) -> Done
         from,
         made: share.made(),
         place: (at + 1, all.len()),
+        connecting: still.then(|| Times {
+            connect: connect_by(&share, &question),
+            send: ends(&share, &question),
+        }),
     };
     Done::Opened(Box::new(Opened {
         key,
@@ -318,6 +414,7 @@ pub fn said(shares: &Shares, share: &str, answer: &str, files: usize) -> Option<
         link_id: None,
         waiting: 0,
         cut: 0,
+        saved: 0,
     };
     Some(Said {
         share: id.to_owned(),
@@ -328,6 +425,8 @@ pub fn said(shares: &Shares, share: &str, answer: &str, files: usize) -> Option<
         so_far: so_far(waiting, files),
         unreached: false,
         sending: false,
+        connect_by: decided.connect_by(),
+        never: decided.bound().room.is_empty(),
         found: false,
         why: here.is_none().then_some(Why::Replaced),
     })
@@ -411,7 +510,13 @@ pub fn list(
         let (these, others) = left.into_iter().partition(same);
         left = others;
         let these: Vec<&Waits> = these;
-        text.push_str(&format!("{}, from {}:\n", first.project, first.whom));
+        let still = if first.connecting {
+            ", still connecting"
+        } else {
+            ""
+        };
+        let head = format!("{}, from {}{still}:\n", first.project, first.whom);
+        text.push_str(&head);
         for w in these {
             let ends = match w.ends - now < time::Duration::days(1) {
                 true => format!("  (ends {})", local_soon(w.ends, now)),
@@ -511,6 +616,11 @@ pub fn after(said: &Said, clock: &str, now: OffsetDateTime) -> String {
 fn after_text(said: &Said, clock: &str, now: OffsetDateTime) -> String {
     let (project, whom) = (&said.row.project, &said.row.whom);
     let so_far = &said.so_far;
+    let yours = if said.connect_by.is_some() {
+        "Your saved answer"
+    } else {
+        "Your answer"
+    };
     match said.became {
         Became::Confirmed => format!(
             "Sent, {clock}: the relay has it. {whom} can get it once their inbox is running and \
@@ -520,9 +630,15 @@ fn after_text(said: &Said, clock: &str, now: OffsetDateTime) -> String {
             "This may have been sent to {whom}. Your inbox is checking, and tells you if it finds \
              out.\n{so_far}"
         ),
+        Became::Saved => format!(
+            "Answer saved. Nothing sent yet. If the connection is ready in time and the checks \
+             pass, your inbox will try to send it.\nUntil sending starts, you can take it back \
+             with:\n  take back {project} {whom}"
+        ),
         Became::Ready if said.sending => "Sending…".to_owned(),
         Became::Ready => {
             let ends = local_soon(said.ends, now);
+            let back = format!("\nTo take it back:\n  take back {project} {whom}");
             match said.unreached {
                 true => format!(
                     "Not sent yet: the relay can't be reached. Your inbox keeps trying until \
@@ -531,13 +647,12 @@ fn after_text(said: &Said, clock: &str, now: OffsetDateTime) -> String {
                 ),
                 false => format!(
                     "Not sent yet: your inbox can't send it now. It keeps trying until {ends}, \
-                     while it is open. Before each try it checks again that nothing has changed."
+                     while it is open. Before each try it checks again that nothing has changed.{back}"
                 ),
             }
         }
         Became::Withdrawn => {
-            let first =
-                format!("Your answer to {whom} about {project} was not sent, and is deleted.");
+            let first = format!("{yours} to {whom} about {project} was not sent, and is deleted.");
             format!("{first}\n{}", not_sent(said, now))
         }
     }
@@ -557,6 +672,15 @@ fn not_sent(said: &Said, now: OffsetDateTime) -> String {
         (Some(End::Expired), _) => format!("This share has ended. {tell}"),
         (None, Some(Why::Replaced)) => format!("The share it was for has ended. {tell}"),
         (None, Some(Why::Room)) => format!("The room for this connection changed. {tell}"),
+        (None, None) if said.never && said.row.lost == Some(Lost::Room) => format!(
+            "The relay did not confirm the connection within 24 hours.\nTo make a new link:\n  new \
+             link {} {whom}",
+            said.row.project
+        ),
+        (None, None) if said.never && said.connect_by.is_some_and(|by| by <= now) => format!(
+            "{whom} was not connected by {}. {tell}",
+            crate::cli::local_exact(said.connect_by.unwrap_or(now), now)
+        ),
         (None, None) if said.ends <= now => {
             format!("The question ended before your inbox could send it. {tell}")
         }
@@ -567,7 +691,7 @@ fn not_sent(said: &Said, now: OffsetDateTime) -> String {
 /// The inbox stops looking: said once.
 pub fn never_known(u: &Unsettled, clock: impl Fn(OffsetDateTime) -> String) -> String {
     let at = u.at.map(|at| {
-        let day = super::talk::day(at);
+        let day = super::talk::day(crate::cli::local(at));
         format!(", {day} at {}", clock(at))
     });
     let text = format!(
@@ -591,19 +715,24 @@ pub fn news(said: &Said, clock: &str, now: OffsetDateTime) -> String {
 
 fn news_text(said: &Said, clock: &str, now: OffsetDateTime) -> String {
     let (project, whom) = (&said.row.project, &said.row.whom);
+    let saved = if said.connect_by.is_some() {
+        "saved "
+    } else {
+        ""
+    };
     match said.became {
         Became::Confirmed if said.found => {
-            format!("Found: the relay has your answer to {whom} about {project}.")
+            format!("Found: the relay has your {saved}answer to {whom} about {project}.")
         }
         Became::Confirmed => {
-            format!("Sent, {clock}: the relay has your answer to {whom} about {project}.")
+            format!("Sent, {clock}: the relay has your {saved}answer to {whom} about {project}.")
         }
         Became::Handed | Became::Unknown => {
             format!(
-            "Your answer to {whom} about {project} may have been sent. Your inbox is checking, \
+            "Your {saved}answer to {whom} about {project} may have been sent. Your inbox is checking, \
              and tells you if it finds out."
         )
         }
-        Became::Ready | Became::Withdrawn => after(said, clock, now),
+        Became::Saved | Became::Ready | Became::Withdrawn => after(said, clock, now),
     }
 }
