@@ -23,8 +23,9 @@ const OPERATION: &str = "aip1.operation";
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
 
-/// How long one turn waits in all for the relay's word about rooms that are left, however many
-/// there are; and in all about who is still in the rooms of halted connections.
+/// How long one pass waits for the relay in all, about rooms that are left, however many there
+/// are; and in all about who is still in the rooms of halted connections. The work with the
+/// store comes on top.
 const LEAVING: Duration = Duration::from_secs(3);
 const CHECKING: Duration = Duration::from_secs(2);
 
@@ -306,35 +307,57 @@ impl<T: Transport> Agent<T> {
     /// Leaves the rooms of shares that ended before their two people were connected: exactly those
     /// written down with the end, as this account, and only while something may leave. What gets
     /// no clear answer stays written down and is tried again later, also after a restart, until
-    /// the share's end. One turn takes [`LEAVING`] at most for all of them, and the next one goes
-    /// on with those that waited longest.
+    /// the share's end. One pass waits [`LEAVING`] at most for the relay, for all of them, and
+    /// the next one goes on with those that waited longest.
     pub(super) async fn leave_rooms(&mut self) -> Result<(), AgentError> {
-        let end = Instant::now() + LEAVING;
-        let mut all = self.shares().await?.leaves().to_vec();
+        if !self.open_for_links() {
+            return Ok(());
+        }
         // Its own pause: the connecting may have been put off just before.
         let pause = |leave: &Leave| format!("leave {}", leave.operation);
+        // What needs no relay is forgotten first, all of it at once.
+        let mut shares = self.shares().await?;
+        let mut before = shares.leaves().to_vec();
+        before.retain(|leave| self.nothing_to_leave(&shares, leave));
+        for leave in &before {
+            self.pauses.forget(&pause(leave));
+            shares.left(leave);
+        }
+        if !before.is_empty() {
+            self.set_shares(&shares).await?;
+        }
+        let mut all = shares.leaves().to_vec();
         all.sort_by_key(|leave| self.pauses.turn(&pause(leave)));
+        let end = Instant::now() + LEAVING;
         for leave in all {
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            if !self.pauses.due(&pause(&leave), now) {
+                continue;
+            }
             let shares = self.shares().await?;
             // All of it is looked at after the store was: nothing is asked for at the very end.
             if !self.open_for_links() {
                 return Ok(());
             }
-            let over = self.clock.after("the leaves") >= leave.until;
-            let own = leave.user == self.user_id.as_str() && RoomId::parse(&leave.room).is_ok();
-            let used = shares.has_room(&leave.room) || self.room_was_used(&leave.room);
-            if !(over || !own || used) {
-                let now = Instant::now();
-                if now >= end || !self.pauses.due(&pause(&leave), now) {
-                    continue;
-                }
-                // Before it is asked: a relay that never answers is not asked at each turn.
-                self.pauses.wait(&pause(&leave), now);
-                // Cut off, it may have been done: the next try finds that out.
-                let gone = tokio::time::timeout(end - now, self.gone_from(&leave));
-                if !matches!(gone.await, Ok(true)) {
-                    continue;
-                }
+            if self.nothing_to_leave(&shares, &leave) {
+                continue;
+            }
+            // The store may have taken what was left of this pass. A call with no time left would
+            // still be started once. Its turn stays as it was.
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            // Before it is asked: a relay that never answers is not asked at each turn.
+            self.pauses.wait(&pause(&leave), now);
+            // Cut off, it may have been done: the next try finds that out.
+            let left = end.saturating_duration_since(now);
+            let gone = tokio::time::timeout(left, self.gone_from(&leave));
+            if !matches!(gone.await, Ok(true)) {
+                continue;
             }
             self.pauses.forget(&pause(&leave));
             let mut shares = self.shares().await?;
@@ -343,6 +366,15 @@ impl<T: Transport> Agent<T> {
             }
         }
         Ok(())
+    }
+
+    /// Its time is over, it is another account's, or the room is one that is used.
+    fn nothing_to_leave(&self, shares: &Shares, leave: &Leave) -> bool {
+        self.clock.after("the leaves") >= leave.until
+            || leave.user != self.user_id.as_str()
+            || RoomId::parse(&leave.room).is_err()
+            || shares.has_room(&leave.room)
+            || self.room_was_used(&leave.room)
     }
 
     /// Leaves this room. True once this account is not in it, by the relay's clear word.
@@ -769,9 +801,12 @@ impl<T: Transport> Agent<T> {
         let end = Instant::now() + CHECKING;
         for id in halted {
             // Somebody left the room of a link that was used here: that says nothing about the
-            // owner's account, device or keys, and ends no other connection.
+            // owner's account, device or keys, and ends no other connection. Looked at after the
+            // rooms' past was read, like the leaving: so once in a turn that reads it, too.
             if self.left_mine(&id) {
-                self.owner_left(&id, end).await?;
+                if self.open_for_links() {
+                    self.owner_left(&id, end).await?;
+                }
                 continue;
             }
             if let Some(contact) = self.linked_contact(&id) {
@@ -809,7 +844,7 @@ impl<T: Transport> Agent<T> {
 
     /// Ends such a connection, and only it, once the relay clearly says that its owner is not in
     /// the room any more. Until then it stays halted: nothing goes through it, and it is looked
-    /// at again after a pause. All the looks of one turn are over at `end`.
+    /// at again after a pause. No look of this pass waits for the relay beyond `end`.
     async fn owner_left(&mut self, pairing_id: &str, end: Instant) -> Result<(), AgentError> {
         let pairing = self.state.pairings.get(pairing_id);
         let Some((link, room)) = pairing.and_then(|p| p.linked.as_ref().zip(p.room_id.as_ref()))

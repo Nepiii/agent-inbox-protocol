@@ -78,7 +78,7 @@ fn a_passage_is_picked_seen_whole_and_sent_only_with_a_y() {
     let shown = confirm(reply.line("1"));
     let want = "To ana, about payments-api, this and nothing else:\n   | # Refunds\n   | \n   | A \
                 refund can be partial. Send `amount` in cents.\n   | The rest stays \
-                refundable.\n   from docs/refunds.md, lines 1-4, copied 25 December\nSend it? [y = \
+                refundable.\n   from docs/refunds.md, lines 1-4, copied 25 December (UTC)\nSend it? [y = \
                 send / Return = back] ";
     assert_eq!(shown, want);
     // Anything but a y goes back, and a y at the menu is a search.

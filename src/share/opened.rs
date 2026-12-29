@@ -13,7 +13,7 @@ use super::record::{End, Lost, Refused, Share, Shares};
 use super::reply::{About, Times};
 use super::snapshot::Snapshot;
 use super::waiting::Waiting;
-use crate::cli::{inert_text, local_soon};
+use crate::cli::{inert_text, local_exact};
 
 /// One question at one share. Not shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,12 +520,12 @@ pub fn list(
         text.push_str(&head);
         for w in these {
             let ends = match w.ends - now < time::Duration::days(1) {
-                true => format!("  (ends {})", local_soon(w.ends, now)),
+                true => format!("        ends {}\n", local_exact(w.ends, now)),
                 false => String::new(),
             };
             let before = format!("  {:>2}  | ", number(&w.key));
-            let room = super::digits::WIDE - before.chars().count() - ends.chars().count();
-            text.push_str(&format!("{before}{}{ends}\n", begins(&w.text, room)));
+            let room = super::digits::WIDE - before.chars().count();
+            text.push_str(&format!("{before}{}\n{ends}", begins(&w.text, room)));
         }
     }
     if waits.len() > most {
@@ -581,7 +581,7 @@ pub fn put_back(number: usize) -> String {
 }
 
 pub fn later(number: usize, ends: OffsetDateTime, now: OffsetDateTime) -> String {
-    let ends = local_soon(ends, now);
+    let ends = local_exact(ends, now);
     format!("Nothing was sent. It waits until {ends}.\nTo open it again:  open {number}")
 }
 
@@ -638,7 +638,7 @@ fn after_text(said: &Said, clock: &str, now: OffsetDateTime) -> String {
         ),
         Became::Ready if said.sending => "Sending…".to_owned(),
         Became::Ready => {
-            let ends = local_soon(said.ends, now);
+            let ends = local_exact(said.ends, now);
             let back = format!("\nTo take it back:\n  take back {project} {whom}");
             match said.unreached {
                 true => format!(
@@ -670,7 +670,10 @@ fn not_sent(said: &Said, now: OffsetDateTime) -> String {
              already had."
         ),
         (Some(End::Stopped | End::Revoked), _) => format!("You ended this share. {tell}"),
-        (Some(End::Expired), _) => format!("This share has ended. {tell}"),
+        (Some(End::Expired), _) => format!(
+            "This share ended on {}. {tell}",
+            crate::cli::local_end_at(said.row.until)
+        ),
         (None, Some(Why::Replaced)) => format!("The share it was for has ended. {tell}"),
         (None, Some(Why::Room)) => format!("The room for this connection changed. {tell}"),
         (None, None) if said.never && said.row.lost == Some(Lost::Room) => format!(
@@ -680,7 +683,7 @@ fn not_sent(said: &Said, now: OffsetDateTime) -> String {
         ),
         (None, None) if said.never && said.connect_by.is_some_and(|by| by <= now) => format!(
             "{whom} was not connected by {}. {tell}",
-            crate::cli::local_exact(said.connect_by.unwrap_or(now), now)
+            local_exact(said.connect_by.unwrap_or(now), now)
         ),
         (None, None) if said.ends <= now => {
             format!("The question ended before your inbox could send it. {tell}")

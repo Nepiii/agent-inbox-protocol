@@ -421,7 +421,7 @@ and you answer each question yourself.
   long as their computer sleeps. If the relay does not say within 24 hours whether it made the
   room, the link ends.
 - **A link that ends before anybody is connected** leaves the share as it is: the files stay ready
-  for that person until its last day, and `new link` makes another link. `stop` ends the share too.
+  for that person until the share ends, and `new link` makes another link. `stop` ends the share too.
 - **When a share with a contact ends,** the person stays a contact, and you can share another project
   with them without a new invitation, until you end the contact.
 - **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
@@ -494,7 +494,7 @@ and you answer each question yourself.
   a chat where you know them.
 - **The first question** goes along with the request, and can reach the other person's computer
   before the digits are compared: ask only what you could publish. It lasts 7 days, and the screen
-  names its last day. The answer appears in your inbox.
+  names the moment it ends. The answer appears in your inbox.
 - **More questions.** `ask payments-api` asks another one: at most 20 a day (UTC) for each project, and
   40 open at once. The other person can read every question, and no answer comes without their yes;
   they may not answer. If the relay can't be reached, your inbox sends the question when it can,
@@ -525,7 +525,7 @@ and you answer each question yourself.
   no message tells them. If they should know, tell them.
 - **Where it is kept.** The request, with the link's secret, the digits and the question, is in the
   inbox's encrypted store. The link's secret and the digits are deleted when the request is connected
-  or over. The question is deleted at its own last day, or when the request is over.
+  or over. The question is deleted when its own time ends, or when the request is over.
 
 **Setup with a link** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x.** `setup`
 asks first: `Were you sent a link? Paste it here (it is not shown). No link: press Return.` With

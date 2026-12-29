@@ -216,7 +216,7 @@ fn three_wrong_entries_end_the_link_and_not_the_share() {
     }
     assert_eq!(shares.all()[0].lost(), Some(Lost::Tries));
 
-    // The share waits for a new link, with its copy and its own last day.
+    // The share waits for a new link, with its copy and its own end.
     shares.tidy(&p.inbox()).unwrap();
     assert_eq!(p.copies(), 1);
     let relay = origin();
@@ -1161,7 +1161,7 @@ fn a_room_in_time_and_one_too_late() {
 }
 
 /// Only a room that is known, of two who are not connected yet, is left, and it is written down
-/// with the end itself. On the last day the other side's time is over too.
+/// with the end itself. At the end the other side's time is over too.
 #[test]
 fn an_end_while_connecting_writes_down_the_room_to_leave() {
     let (_p, mut shares) = matched("leaves");

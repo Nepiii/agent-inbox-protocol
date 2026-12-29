@@ -6,8 +6,8 @@
 use time::OffsetDateTime;
 
 use super::record::{Misfit, Shown};
-use super::talk::day;
 use crate::cli::inert_text;
+use crate::cli::local_end;
 
 /// Which share a screen is about, in the words the owner types.
 #[derive(Debug, Clone, Copy)]
@@ -17,7 +17,7 @@ pub struct About<'a> {
     pub typed: &'a str,
     /// Where the files came from: what `share` is typed with.
     pub folder: &'a str,
-    /// The share's own last day.
+    /// The share's own end.
     pub until: OffsetDateTime,
 }
 
@@ -137,9 +137,9 @@ pub fn wrong(shown: &Shown, left: u8) -> String {
 /// The files stay ready, for the person the link was for.
 fn ready(about: About<'_>) -> String {
     format!(
-        "Your files stay ready for {} until {}.\n",
+        "Your files stay ready for {}. The share ends {}.\n",
         about.typed,
-        day(about.until)
+        local_end(about.until)
     )
 }
 
@@ -347,8 +347,8 @@ pub fn none(project: &str, whom: &str, state: super::acts::LinkState) -> String 
     use super::acts::LinkState;
     fit(&match state {
         LinkState::Unused(until) => format!(
-            "No request for that link has reached your inbox yet. It works until {}.",
-            day(until)
+            "No request for that link has reached your inbox yet. The link ends {}.",
+            local_end(until)
         ),
         LinkState::Connecting => format!(
             "{whom} is being connected to {project}. There is nothing to type.\n\n{}",

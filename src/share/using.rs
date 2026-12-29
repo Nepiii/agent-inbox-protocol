@@ -248,10 +248,11 @@ impl Using {
     }
 
     fn stopped(&self) -> String {
-        fit(
+        fit(&format!(
             "Stopped. Nothing was made or sent, and this inbox hasn't used the link.\nYou can \
-             paste it again until its last day.",
-        )
+             paste it again before the time in {}'s message.",
+            inert_text(self.link.from())
+        ))
     }
 
     /// The contact who has a project of this name here already.
@@ -485,7 +486,7 @@ pub fn left(line: &Line) -> String {
 pub fn to_send(line: &Line) -> Option<String> {
     let ends = line
         .question_until
-        .map(|u| format!("on {}", super::talk::day(u)));
+        .map(|u| crate::cli::local_exact(u, OffsetDateTime::now_utc()));
     let digits = line.digits.as_ref()?;
     Some(waiting(&line.theirs, &line.from, digits, ends.as_deref()))
 }

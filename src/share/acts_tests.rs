@@ -244,8 +244,8 @@ fn a_yes_after_the_end_on_the_screen_shares_nothing_and_says_so() {
     let done = p.act(&mut shares, a, now() + Duration::days(30));
     assert_eq!(
         crate::share::words::done(&done),
-        "Nothing was shared: the last day on that screen has passed.\n\
-         To share it with a new last day:  share /synthetic/api"
+        "The share would have ended by now, so nothing was shared.\n\
+         To start again:  share /synthetic/api"
     );
     assert!(shares == before);
     assert_eq!(p.copies(), 0);

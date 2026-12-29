@@ -72,7 +72,7 @@ pub fn not_connected(row: &Row) -> String {
         Over::Left => {
             return fit(&format!(
                 "You are not connected to {project}. The relay shows that {from}'s account is no \
-                 longer part of it.{ended}\nThis ends only this one connection.\n\
+                 longer part of this connection.{ended}\nThis ends only this one connection.\n\
                  To connect, you need a new link from {from}. If you don't know why, ask \
                  them."
             ))

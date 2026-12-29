@@ -13,7 +13,7 @@ use super::reply::{lines, marked};
 use super::talk::day;
 use super::using::{yes, OTHER_WORDS};
 use super::waiting::{AT_ONCE, A_DAY};
-use crate::cli::{inert_text, local_hh_mm, local_soon};
+use crate::cli::{inert_text, local_exact, local_hh_mm};
 
 pub enum Act {
     /// `ask <word> …` was typed. What the word means is decided here, before the words after
@@ -249,7 +249,7 @@ pub fn not(line: &Line, why: NotAsked, typed: bool, now: OffsetDateTime) -> Stri
         NotAsked::Day => format!(
             "You have used the {A_DAY} questions for this day on {project}.\n{one} \
              A new count starts {}.",
-            local_soon(next_day(now), now)
+            local_exact(next_day(now), now)
         ),
         NotAsked::Open => format!(
             "{AT_ONCE} of your questions to {project} are still open. {one}\nWhen some of them \
@@ -321,7 +321,7 @@ pub fn tells(t: &Tells, now: OffsetDateTime) -> String {
 fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
     let (project, name) = (inert_text(&t.project), &t.name);
     let text = t.text.as_deref().map(marked).unwrap_or_default();
-    let until = t.until.map(|u| local_soon(u, now)).unwrap_or_default();
+    let until = t.until.map(|u| local_exact(u, now)).unwrap_or_default();
     match (t.what, &t.says) {
         (Stands::Answered | Stands::Late, Some(says)) => {
             let head = match (t.what, t.asked) {
@@ -413,7 +413,7 @@ fn said(says: &Says, name: &str) -> String {
     match says {
         Says::Quote { copied, passages } => {
             let copied = super::link::read_moment(copied)
-                .map(day)
+                .map(super::reply::copied_on)
                 .unwrap_or_default();
             let one = |q: &super::answer::Quote| {
                 let (path, place) = (inert_text(&q.path), lines(q.first, q.last));

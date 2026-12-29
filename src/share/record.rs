@@ -101,7 +101,7 @@ impl Bound {
 pub enum End {
     /// The owner stopped it.
     Stopped,
-    /// Its last day passed.
+    /// Its end has come.
     Expired,
     /// The copy on the disk was no longer the one the owner said yes to.
     Altered,
@@ -154,7 +154,7 @@ pub struct Leave {
     pub share: String,
     pub operation: String,
     pub room: String,
-    /// The share's last day. From then on nobody waits for it, and it is not tried any more.
+    /// The share's end. From then on nobody waits for it, and it is not tried any more.
     #[serde(with = "time::serde::rfc3339")]
     pub until: OffsetDateTime,
 }
@@ -360,7 +360,7 @@ pub enum Refused {
     Changed,
     #[error("the name does not mean the person it meant when that was asked")]
     Person,
-    #[error("the last day on the screen has passed")]
+    #[error("the end on the screen has passed")]
     Passed,
     #[error("the link is over, or is not the last one that was made")]
     Over,
@@ -602,7 +602,7 @@ impl Shares {
     }
 
     /// A new link for a share nobody is connected by yet: for the same person, the same copy
-    /// and the same last day, whatever became of the link before, which is dead from then on.
+    /// and the same end, whatever became of the link before, which is dead from then on.
     /// Everything the owner's yes was about is checked again. Uses one invitation, except for
     /// a contact who is connected already. A copy that was changed ends the share; one that
     /// can't be read now makes no link, and nothing ends.
@@ -797,7 +797,7 @@ impl Shares {
         let told = why == End::Stopped;
         let share = &mut self.shares[at];
         share.waiting.end();
-        // On its last day the other side's own time is over as well.
+        // At its end the other side's own time is over as well.
         let leave = match &share.state {
             State::Used { link, setup, .. } if !setup.ready() && why != End::Expired => {
                 setup.step().room().map(|room| Leave {
@@ -834,7 +834,7 @@ impl Shares {
         rooms.any(|r| r == room)
     }
 
-    /// Ends every share whose last day has passed, and every link and claim that is over.
+    /// Ends every share whose end has come, and every link and claim that is over.
     /// Says whether any did.
     pub fn expire(&mut self, now: OffsetDateTime) -> bool {
         let over: Vec<usize> = (0..self.shares.len())
@@ -867,7 +867,7 @@ impl Shares {
     }
 
     /// Ends what somebody connected asked and whose time is over: single questions, and those of
-    /// a share whose last day has passed. Links and claims stay as they are.
+    /// a share whose end has come. Links and claims stay as they are.
     pub fn end_questions(&mut self, now: OffsetDateTime) -> bool {
         let before = self.clone();
         for at in 0..self.shares.len() {
