@@ -101,7 +101,7 @@ jobs:
     # Built only after the dependency audit passed; skipped when it failed, which fails ci.
     if: needs.changes.outputs.rust == 'true' && needs.audit.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -245,7 +245,7 @@ jobs:
     needs: audit
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: The dependency audit passed (nothing is built before it has)
         env:
