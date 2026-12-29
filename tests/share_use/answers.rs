@@ -15,6 +15,11 @@ use agent_inbox::{
         asked, opened,
     },
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use serde_json::Value;
 
 use super::*;
@@ -2096,6 +2101,108 @@ async fn an_answer_pages_before_a_leaving_arrives_once_every_page_is_there() {
     assert_eq!(pairing(&ana)["state"], "active");
     ana.tap.interrupt(None);
     arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// The answer comes before its key. Before the leaving is known it waits like any other message,
+/// and it is read, once, in the very answer of the relay that has the leaving, if the key is
+/// there by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_before_its_key_is_read_until_the_leaving_is_taken_in() {
+    let (t, room) = answered_then_stopped("stop-late-key", 0, true).await;
+    let mut ana = restart(t.ana).await;
+    let keys = Keys::held_from(&ana);
+    let (of, hidden) = (keys.clone(), Arc::new(AtomicBool::new(true)));
+    let hides = hidden.clone();
+    let place = Mutex::new(None);
+    ana.tap.rewrite(move |path, answer| {
+        if !path.contains("/sync") {
+            return;
+        }
+        of.pass(answer);
+        // The relay tells of the leaving only later.
+        let mut place = place.lock().unwrap();
+        if let Some(room) = answer["rooms"]["join"].get_mut(&room) {
+            let events = room["timeline"]["events"].as_array_mut().unwrap();
+            let at = events.iter().position(is_leave);
+            if let Some(at) = at.filter(|_| hides.load(Ordering::Relaxed)) {
+                *place = Some(events.remove(at));
+            }
+        }
+        if !hides.load(Ordering::Relaxed) {
+            if let Some(leave) = place.take() {
+                answer["rooms"]["join"][&room] =
+                    serde_json::json!({"timeline": {"events": [leave], "limited": false}});
+            }
+        }
+    });
+    look(&mut ana).await;
+    assert_eq!(answer(&ana, &t.id, &t.question).await, None);
+    assert_eq!(pairing(&ana)["unread"].as_array().unwrap().len(), 1);
+    assert_eq!(pairing(&ana)["state"], "active");
+    keys.let_go();
+    hidden.store(false, Ordering::Relaxed);
+    let _ = ana.agent.sync_once(0).await;
+    assert_eq!(pairing(&ana)["state"], "suspended");
+    let there = Some(line("Only by hand."));
+    assert_eq!(answer(&ana, &t.id, &t.question).await, there);
+    assert!(pairing(&ana)["unread"].is_null());
+    ana.tap.clear_rewrite();
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// The program stops between the two writes of an answer whose key came late: its record is
+/// written, its mark is not, and the message is still among those kept. The mark is made good
+/// from the record at the start; then the message is found to be read already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_the_record_and_the_mark_of_a_late_answer() {
+    let (t, _) = answered_then_stopped("stop-late-mark", 0, false).await;
+    let mut ana = restart(t.ana).await;
+    let keys = Keys::held_from(&ana);
+    look(&mut ana).await;
+    let waiting = pairing(&ana);
+    assert_eq!(waiting["unread"].as_array().unwrap().len(), 1);
+    keys.let_go();
+    look(&mut ana).await;
+    let there = Some(line("Only by hand."));
+    assert_eq!(answer(&ana, &t.id, &t.question).await, there);
+    let read = pairing(&ana);
+    assert_ne!(read["replay_marks"], waiting["replay_marks"]);
+    let mut ana = rewritten(ana, |kept| {
+        for pairing in kept["pairings"].as_object_mut().unwrap().values_mut() {
+            *pairing = waiting.clone();
+        }
+    })
+    .await;
+    assert_eq!(pairing(&ana)["replay_marks"], read["replay_marks"]);
+    assert_eq!(pairing(&ana)["unread"].as_array().unwrap().len(), 1);
+    look(&mut ana).await;
+    assert!(pairing(&ana)["unread"].is_null());
+    assert_eq!(ana.agent.dropped(), [agent_inbox::DropReason::Replayed]);
+    assert_eq!(answer(&ana, &t.id, &t.question).await, there);
+}
+
+/// The key is not there when the leaving is taken in: the answer is given up with the
+/// connection, in one write, and nothing brings it back. The owner is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_without_its_key_ends_with_the_leaving() {
+    let (t, _) = answered_then_stopped("stop-no-key", 0, true).await;
+    let mut ana = restart(t.ana).await;
+    let keys = Keys::held_from(&ana);
+    let _ = ana.agent.sync_once(0).await;
+    assert!(keys.count() > 0, "positive control: the key was held back");
+    let halted = pairing(&ana);
+    assert_ne!(halted["state"], "active");
+    assert!(halted["unread"].is_null());
+    assert_eq!(ana.agent.given_up(), 1);
+    keys.let_go();
+    for again in [false, true] {
+        if again {
+            ana = restart(ana).await;
+        }
+        let _ = ana.agent.sync_once(0).await;
+        assert_eq!(answer(&ana, &t.id, &t.question).await, None);
+        assert_eq!(ana.agent.given_up(), 0);
+    }
 }
 
 /// The program stops after each of its writes: the hold, the answer, its mark, the halt.

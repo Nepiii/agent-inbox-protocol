@@ -12,6 +12,7 @@ mod answers;
 mod links;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod requests;
+mod unread;
 
 use std::{
     collections::BTreeMap,
@@ -60,7 +61,7 @@ use crate::{
     history::{self, History, Members, Verdict, Watched},
     pairing::{
         Acceptance, AcceptanceKind, Covered, Invite, InviteKind, IssuedInvite, Pairing,
-        PairingState, Pin,
+        PairingState, Pin, Unread,
     },
     queue::{Outgoing, Queue, QueueStore, Undelivered, MAX_QUEUED},
     transport::{Method, Transport, TransportError},
@@ -246,6 +247,13 @@ struct State {
     /// from before retiring existed, where it is empty.
     #[serde(default)]
     used_rooms: std::collections::BTreeSet<String>,
+    /// Messages given up because their key did not come (B6), that the owner is to be told of.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    given_up: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The name under which undelivered ciphertext is kept in the encrypted store.
@@ -1050,6 +1058,10 @@ pub struct Agent<T: Transport> {
     dir: PathBuf,
     state: State,
     dropped: DropLog,
+    /// The kept message that is tried again now ([`Agent::read_again`]).
+    trying: Option<unread::Trying>,
+    /// When the owner was last told of messages that were given up.
+    told_given_up: Option<std::time::Instant>,
     /// Held for the agent's lifetime: one writer per store.
     _lock: crate::forkguard::LockFile,
     /// Set when the state could not be written. Nothing is admitted or sent afterwards.
@@ -1426,6 +1438,8 @@ impl<T: Transport> Agent<T> {
             dir: dir.to_owned(),
             state,
             dropped: DropLog::default(),
+            trying: None,
+            told_given_up: None,
             _lock: lock,
             halted: Arc::new(AtomicBool::new(false)),
             outgoing,
@@ -1474,6 +1488,7 @@ impl<T: Transport> Agent<T> {
         // Before anything else, and before the relay is asked anything: ciphertext that
         // fell due, or whose pairing went, while no agent was running is deleted.
         agent.prune_outgoing().await?;
+        agent.end_unread(OffsetDateTime::now_utc());
         // The state file exists from the first moment the key store does.
         agent.save()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2281,6 +2296,8 @@ impl<T: Transport> Agent<T> {
             .get_mut(pairing_id)
             .ok_or(AgentError::PairingNotActive)?;
         pairing.state = PairingState::Revoked;
+        pairing.unread.clear();
+        pairing.given_up.clear();
         let room = pairing.room_id.clone();
         self.outgoing.mark_gone(pairing_id);
         self.save()?;
@@ -2483,6 +2500,8 @@ impl<T: Transport> Agent<T> {
                 linked: None,
                 covered,
                 departed: None,
+                unread: Vec::new(),
+                given_up: Vec::new(),
             },
         );
         self.save()?;
@@ -2493,6 +2512,8 @@ impl<T: Transport> Agent<T> {
         if let Some(p) = self.state.pairings.get_mut(pairing_id) {
             if matches!(p.state, PairingState::Active | PairingState::AwaitingRoom) {
                 p.state = PairingState::Suspended(reason.to_owned());
+                p.unread.clear();
+                p.given_up.clear();
                 self.suspensions
                     .push((pairing_id.to_owned(), reason.to_owned()));
             }
@@ -3462,6 +3483,10 @@ impl<T: Transport> Agent<T> {
             .ok_or(AgentError::Protocol("sync"))?
             .to_owned();
 
+        // Kept no longer, also if nothing of this answer can be used.
+        if self.end_unread(OffsetDateTime::now_utc()) {
+            self.save()?;
+        }
         // First of all what was found of the rooms' past, and who was in them since: nothing
         // of this answer is used, and no room is joined, before that.
         self.judge_history()?;
@@ -3587,60 +3612,20 @@ impl<T: Transport> Agent<T> {
         let mut received = Vec::new();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let held = !self.history.settled();
+        self.read_again(&mut received).await?;
         // Rooms that belong to no pairing are ignored entirely (P6).
         for (room_id, pairing_id) in &paired {
             let timeline = joined[room_id].pointer("/timeline/events");
-            // What comes through a share has rules of its own (Decision 017): no desk, and
-            // no answer of any kind here.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(share) = self.questions_for(pairing_id) {
-                for event in timeline.and_then(Value::as_array).into_iter().flatten() {
-                    self.keep_question(pairing_id, room_id, &share, event)
-                        .await?;
-                }
-                continue;
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(request) = self.answers_for(pairing_id) {
-                let events = timeline.and_then(Value::as_array).map_or(&[][..], |e| e);
-                // Nothing that stands after the other side's leaving is read. Without its place
-                // it does not come this far.
-                let most = match self.departed(pairing_id) {
-                    Some(_) => self.leaving_at(pairing_id, events).unwrap_or(0),
-                    None => events.len(),
-                };
-                for event in &events[..most] {
-                    self.keep_answer(pairing_id, room_id, &request, event)
-                        .await?;
-                }
-                continue;
-            }
-            if self.is_linked(pairing_id) {
-                continue;
-            }
-            for event in timeline.and_then(Value::as_array).into_iter().flatten() {
-                if let Some(parsed) = self.accept_event(pairing_id, room_id, event).await? {
-                    match parsed {
-                        // Owed an `unsupported` answer. Nothing is prepared or sent here:
-                        // that could wait for the relay and hold up what else arrived.
-                        Parsed::Unsupported { request_id } => {
-                            let staged = lock(&self.staged).push(
-                                pairing_id,
-                                &request_id,
-                                OffsetDateTime::now_utc(),
-                            );
-                            if staged {
-                                // Wakes an owner's timer to the new deadline.
-                                self.outgoing.touch();
-                            }
-                        }
-                        Parsed::Drop(why) => self.dropped.push(DropReason::Envelope(why)),
-                        parsed => received.push(Received {
-                            pairing_id: pairing_id.clone(),
-                            parsed,
-                        }),
-                    }
-                }
+            let events = timeline.and_then(Value::as_array).map_or(&[][..], |e| e);
+            // Nothing that stands after the other side's leaving is read. Without its place it
+            // does not come this far.
+            let most = match self.departed(pairing_id) {
+                Some(_) => self.leaving_at(pairing_id, events).unwrap_or(0),
+                None => events.len(),
+            };
+            for event in &events[..most] {
+                self.take_in(pairing_id, room_id, event, &mut received)
+                    .await?;
             }
         }
 
@@ -3677,6 +3662,47 @@ impl<T: Transport> Agent<T> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.owners_left(&gone).await;
         Ok(received)
+    }
+
+    /// Takes in one event of a pairing's room, by the rules of that pairing.
+    async fn take_in(
+        &mut self,
+        pairing_id: &str,
+        room_id: &str,
+        event: &Value,
+        received: &mut Vec<Received>,
+    ) -> Result<(), AgentError> {
+        // What comes through a share has rules of its own (Decision 017): no desk, and no
+        // answer of any kind here.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(share) = self.questions_for(pairing_id) {
+            return self.keep_question(pairing_id, room_id, &share, event).await;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(request) = self.answers_for(pairing_id) {
+            return self.keep_answer(pairing_id, room_id, &request, event).await;
+        }
+        if self.is_linked(pairing_id) {
+            return Ok(());
+        }
+        match self.accept_event(pairing_id, room_id, event).await? {
+            None => {}
+            // Owed an `unsupported` answer. Nothing is prepared or sent here: that could wait
+            // for the relay and hold up what else arrived.
+            Some(Parsed::Unsupported { request_id }) => {
+                let now = OffsetDateTime::now_utc();
+                if lock(&self.staged).push(pairing_id, &request_id, now) {
+                    // Wakes an owner's timer to the new deadline.
+                    self.outgoing.touch();
+                }
+            }
+            Some(Parsed::Drop(why)) => self.dropped.push(DropReason::Envelope(why)),
+            Some(parsed) => received.push(Received {
+                pairing_id: pairing_id.to_owned(),
+                parsed,
+            }),
+        }
+        Ok(())
     }
 
     /// Acts on what was read of the rooms' past, each for the very pairing, room and pin it
@@ -3858,14 +3884,18 @@ impl<T: Transport> Agent<T> {
     /// Halts the pairings whose other side left, in memory: the caller writes them. Which ones.
     fn halt_departed(&mut self) -> Vec<String> {
         let mut gone = Vec::new();
+        let mut unread = 0;
         for pairing in self.state.pairings.values_mut() {
             if pairing.departed.is_some() && pairing.state == PairingState::Active {
+                // Tried once more in this pass. Nothing is waited for past the leaving.
+                unread += std::mem::take(&mut pairing.unread).len();
                 pairing.state = PairingState::Suspended(history::LEFT.to_owned());
                 self.suspensions
                     .push((pairing.id.clone(), history::LEFT.to_owned()));
                 gone.push(pairing.id.clone());
             }
         }
+        self.give_up(unread);
         gone
     }
 
@@ -3994,6 +4024,7 @@ impl<T: Transport> Agent<T> {
         };
         let mark = pairing.replay_marks.entry(session).or_insert(index);
         *mark = index.max(*mark);
+        self.dealt_with(pairing_id);
         self.save()
     }
 
@@ -4048,6 +4079,11 @@ impl<T: Transport> Agent<T> {
             // The library refused the sender: its device is not cross-signed.
             Err(MegolmError::SenderIdentityNotTrusted(_)) => {
                 return self.drop_event(DropReason::UnverifiedSender)
+            }
+            // Not judged yet: the key may still come, also after word that it is withheld.
+            Err(MegolmError::MissingRoomKey(_)) => {
+                self.key_missing(pairing_id, event);
+                return Ok(None);
             }
             Err(_) => return self.drop_event(DropReason::Undecryptable),
         };
@@ -4727,6 +4763,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
 
     fn joined(&mut self) -> Vec<String> {
         std::mem::take(&mut self.joined)
+    }
+
+    fn given_up(&mut self) -> usize {
+        self.tell_given_up()
     }
 
     fn arrived(&mut self) -> Vec<crate::owner::Arrival> {

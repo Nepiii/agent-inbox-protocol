@@ -10335,6 +10335,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
+    fn given_up(&mut self, how_many: usize) {
+        self.say(given_up_text(how_many));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self, news: crate::share::acts::LinkNews) {
         if let Some(came) = crate::share::bell::arrival(&news) {
@@ -11521,6 +11525,14 @@ mod link_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "cli_bell_tests.rs"]
 mod bell_tests;
+
+/// Messages whose key did not come. Neither from whom nor when: nobody vouches for either.
+fn given_up_text(how_many: usize) -> &'static str {
+    match how_many {
+        1 => "* A message could not be read in time. Your inbox gave up on it.\n  If you are waiting for something, ask that person.",
+        _ => "* One or more messages could not be read in time. Your inbox gave up on them.\n  If you are waiting for something, ask that person.",
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -15006,6 +15018,24 @@ mod tests {
         assert_eq!(
             printed(&t),
             "* One or more refusals may not have gone out.\n  A saved refusal may still be delivered.\n"
+        );
+    }
+
+    #[test]
+    fn messages_given_up_are_told_without_whom_they_came_from() {
+        let told = |how_many| {
+            let mut t = named("", "ana");
+            Console::given_up(&mut t, how_many);
+            printed(&t)
+        };
+        let ask = "  If you are waiting for something, ask that person.\n";
+        assert_eq!(
+            told(1),
+            format!("* A message could not be read in time. Your inbox gave up on it.\n{ask}")
+        );
+        assert_eq!(
+            told(3),
+            format!("* One or more messages could not be read in time. Your inbox gave up on them.\n{ask}")
         );
     }
 

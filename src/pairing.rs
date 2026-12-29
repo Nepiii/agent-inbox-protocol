@@ -113,6 +113,27 @@ pub struct Pairing {
     /// room. What was said there before that event is still taken in; then the pairing halts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departed: Option<String>,
+    /// Encrypted messages of this room whose key is not here yet, in the order they came (B6).
+    /// They go with the pairing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
+    /// The digests of the latest of them whose time ran out: while one is here, the relay's
+    /// repeating it without a key does not begin its time again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given_up: Vec<String>,
+}
+
+/// One such message: of the event only what the library is given to decrypt it, and since when
+/// it is kept. Its routing fields and times are the relay's word, in the clear.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    /// Which message it is, by its session and ciphertext.
+    pub digest: String,
+    /// The event's length as compact JSON.
+    pub bytes: usize,
+    pub event: serde_json::Value,
+    #[serde(with = "time::serde::timestamp")]
+    pub since: time::OffsetDateTime,
 }
 
 impl Pairing {
