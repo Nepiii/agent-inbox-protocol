@@ -5194,3 +5194,197 @@ async fn a_running_inbox_says_what_it_waits_for_and_still_expires_and_stops() {
     assert_eq!(console.told, [format!("waits for {pb}"), "goes on".into()]);
     assert_eq!(alice.agent.sync_once(300).await.unwrap().len(), 0);
 }
+
+/// An owner that types commands, each so long after the loop began, and notes what is told.
+struct Typing {
+    began: std::time::Instant,
+    todo: std::collections::VecDeque<(Duration, agent_inbox::owner::Command)>,
+    settled: Vec<(String, agent_inbox::release::Released)>,
+}
+
+impl Typing {
+    fn new(todo: Vec<(u64, agent_inbox::owner::Command)>) -> Self {
+        let todo = todo.into_iter().map(|(s, c)| (Duration::from_secs(s), c));
+        Self {
+            began: std::time::Instant::now(),
+            todo: todo.collect(),
+            settled: Vec::new(),
+        }
+    }
+}
+
+impl agent_inbox::owner::Console for Typing {
+    async fn next(&mut self) -> Option<agent_inbox::owner::Command> {
+        let Some((after, _)) = self.todo.front() else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(after.saturating_sub(self.began.elapsed())).await;
+        self.todo.pop_front().map(|(_, command)| command)
+    }
+    fn answer(&mut self, _: agent_inbox::owner::Outcome) {}
+    fn settled(
+        &mut self,
+        key: &agent_inbox::release::ItemKey,
+        released: agent_inbox::release::Released,
+    ) {
+        self.settled.push((key.request_id.clone(), released));
+    }
+}
+
+/// Alice asks what waits for Bob's yes, valid for so long, and Bob's inbox holds the answer.
+/// Returns the command that approves it.
+async fn held_for_a_yes(
+    alice: &mut Party,
+    pa: &str,
+    pb: &str,
+    owner: &mut RelayOwner,
+    seconds: i64,
+) -> agent_inbox::owner::Command {
+    use agent_inbox::{owner::Answer, release::Released};
+    let mut billing = request_now(
+        "req-b1",
+        "billing.question",
+        time::Duration::seconds(seconds),
+    );
+    billing["parts"] = json!([{ "text": "What is the invoice amount for the seed order?" }]);
+    let held = ask(alice, pa, owner, billing).await;
+    assert_eq!(held, Answer::Composed(Released::Held));
+    let key = agent_inbox::release::ItemKey {
+        pairing_id: pb.into(),
+        request_id: "req-b1".into(),
+    };
+    let revision = owner.review(&key).unwrap().revision;
+    agent_inbox::owner::Command::Approve { key, revision }
+}
+
+/// The disk under the queue stops answering (or then fails). One entry of the queue falls due,
+/// and an approved reply is taken. Both writes wait behind the same task. The reply is given up
+/// ten seconds after the entry's deadline, the owner is told, and the `quit` typed meanwhile is
+/// served, although neither write is confirmed. The queue forgets nothing that the disk still
+/// has. A program that starts from that disk deletes what is due before it asks the relay. And
+/// when the disk answers again, what was due is not delivered; the reply's stored copy is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_does_not_answer_holds_up_neither_the_owner_nor_quit() {
+    use agent_inbox::{owner::Command, release::Released};
+    let one = |fails: bool| async move {
+        let name = format!("disk-{fails}");
+        let mut alice = party(&name, "alice").await;
+        let mut bob = party(&name, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let Desked {
+            mut owner,
+            tap,
+            account,
+            dir,
+        } = desked_live(bob, &pb);
+        let approve = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, 3600).await;
+        // A refusal that the relay does not take: in the store, due in a few seconds.
+        tap.interrupt(Some("/send/m.room.encrypted/"));
+        let refused = request_now("req-r1", "activity.query", time::Duration::seconds(6));
+        let due = agent_inbox::inbox::expiry_of(&refused).unwrap();
+        ask(&mut alice, &pa, &mut owner, refused).await;
+        assert_eq!(owner.channel().pending_outgoing(), 1);
+
+        let gate = owner.channel().store_gate();
+        gate.hold(true);
+        let mut typing = Typing::new(vec![(0, approve), (1, Command::Stop)]);
+        let running = owner.run(&mut typing, real_sleep);
+        let limit = due + time::Duration::seconds(10);
+        let ended = tokio::time::timeout(Duration::from_secs(25), running).await;
+        assert!(ended.is_ok(), "{name}: quit waited for the disk");
+        let late = time::OffsetDateTime::now_utc() - limit;
+        assert!(late >= time::Duration::ZERO, "{name}: {late}");
+        assert!(late < time::Duration::seconds(3), "{name}: {late}");
+        let uncertain = ("req-b1".to_owned(), Released::Uncertain);
+        assert_eq!(typing.settled, [uncertain], "{name}: told before the end");
+        assert_eq!(owner.held().count(), 0);
+        assert_eq!(
+            owner.channel().pending_outgoing(),
+            2,
+            "{name}: forgotten before the disk confirmed it"
+        );
+
+        // A program that starts from the disk as it is now.
+        let copy = dir.with_extension("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(dir.join("."))
+            .arg(&copy)
+            .status();
+        assert!(copied.unwrap().success());
+        assert_eq!(in_store(&copy).await, 1, "positive control: still there");
+        tap.interrupt(None);
+        let mut again = open(&account, &tap, &copy).await;
+        assert_eq!(
+            again.pending_outgoing(),
+            0,
+            "{name}: due, kept at the start"
+        );
+        again.flush_outgoing().await.unwrap();
+        drop(again);
+        assert_eq!(in_store(&copy).await, 0);
+
+        // The disk answers, or fails.
+        if fails {
+            gate.fail();
+        }
+        gate.hold(false);
+        let left = usize::from(!fails) + 2 * usize::from(fails);
+        for _ in 0..100 {
+            if owner.channel().pending_outgoing() == left {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(owner.channel().pending_outgoing(), left, "{name}");
+        let delivered = owner.deliver().await;
+        assert_eq!(delivered.is_err(), fails, "{name}");
+        drop(owner);
+        let got = alice.agent.sync_once(500).await.unwrap();
+        let got: Vec<_> = got.iter().map(|m| format!("{:?}", m.parsed)).collect();
+        assert_eq!(got.len(), usize::from(!fails), "{name}: {got:?}");
+        assert!(got.iter().all(|m| m.contains("req-b1")), "{name}: {got:?}");
+        if fails {
+            // The failed queue is still on the disk; the next start deletes what is due.
+            assert_eq!(in_store(&dir).await, 1);
+            let agent = open(&account, &tap, &dir).await;
+            assert_eq!(agent.pending_outgoing(), 0);
+        }
+    };
+    tokio::join!(one(false), one(true));
+}
+
+/// The disk is slow, and the reply's own deadline passes while its ciphertext is written. It is
+/// deleted, not delivered, and the owner is not told that it was sent. In time it is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_stored_after_its_own_deadline_is_not_called_sent() {
+    use agent_inbox::{owner::Command, release::Released};
+    let one = |in_time: bool| async move {
+        let name = format!("late-store-{in_time}");
+        let mut alice = party(&name, "alice").await;
+        let mut bob = party(&name, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let Desked { mut owner, .. } = desked_live(bob, &pb);
+        let valid_for = if in_time { 3600 } else { 12 };
+        let asked = time::OffsetDateTime::now_utc();
+        let approve = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, valid_for).await;
+        let gate = owner.channel().store_gate();
+        gate.hold(true);
+        let mut typing = Typing::new(vec![(0, approve), (20, Command::Stop)]);
+        let answers = async {
+            real_sleep(asked + time::Duration::seconds(15)).await;
+            gate.hold(false);
+        };
+        tokio::join!(owner.run(&mut typing, real_sleep), answers);
+        let outcome = match in_time {
+            true => Released::Sent,
+            false => Released::Uncertain,
+        };
+        assert_eq!(typing.settled, [("req-b1".to_owned(), outcome)], "{name}");
+        assert_eq!(owner.channel().pending_outgoing(), 0, "{name}");
+        let got = alice.agent.sync_once(500).await.unwrap();
+        assert_eq!(got.len(), usize::from(in_time), "{name}");
+    };
+    tokio::join!(one(true), one(false));
+}

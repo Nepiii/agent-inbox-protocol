@@ -269,12 +269,48 @@ const SHARES: &str = "agent-inbox.shares";
 const UNDELIVERED_GRACE: time::Duration = time::Duration::minutes(5);
 
 /// The encryption library's encrypted store as the place where the queue is kept.
-struct StoredQueue(matrix_sdk_crypto::store::Store);
+struct StoredQueue {
+    store: matrix_sdk_crypto::store::Store,
+    #[cfg(feature = "test-support")]
+    gate: StoreGate,
+}
+
+/// For tests: a disk under the queue of undelivered events that does not answer, or that
+/// fails. One switch for every write of that queue, as they all go through one task.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Default)]
+pub struct StoreGate {
+    held: Arc<tokio::sync::watch::Sender<bool>>,
+    fails: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "test-support")]
+impl StoreGate {
+    /// From now on no write is begun, until this is called with `false`.
+    pub fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+
+    /// From now on every write fails, those that are held now included.
+    pub fn fail(&self) {
+        self.fails.store(true, Ordering::SeqCst);
+    }
+
+    async fn pass(&self) -> Result<(), String> {
+        let _ = self.held.subscribe().wait_for(|held| !*held).await;
+        match self.fails.load(Ordering::SeqCst) {
+            true => Err("the disk failed (test)".into()),
+            false => Ok(()),
+        }
+    }
+}
 
 impl QueueStore for StoredQueue {
     async fn write(&self, entries: Vec<Outgoing>) -> Result<(), String> {
+        #[cfg(feature = "test-support")]
+        self.gate.pass().await?;
         let bytes = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
-        self.0
+        self.store
             .set_custom_value(OUTGOING, bytes)
             .await
             .map_err(|e| e.to_string())
@@ -555,6 +591,9 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     }
     fn take_unsupported(&self) -> Vec<(String, String, OffsetDateTime)> {
         lock(&self.staged).take(OffsetDateTime::now_utc())
+    }
+    fn begin_prune(&self) {
+        self.queue.begin_prune(OffsetDateTime::now_utc());
     }
     async fn prune(&self) {
         // A failure stops the queue and with it the agent; nothing is delivered then.
@@ -1017,6 +1056,8 @@ pub struct Agent<T: Transport> {
     halted: Arc<AtomicBool>,
     /// Encrypted events the relay has not accepted yet (see [`crate::queue`]).
     outgoing: Queue,
+    #[cfg(feature = "test-support")]
+    store_gate: StoreGate,
     /// The sync position, as the line to the relay reads it.
     since: Arc<Mutex<Option<String>>>,
     /// What is known of the rooms' past, shared with the line to the relay.
@@ -1355,9 +1396,15 @@ impl<T: Transport> Agent<T> {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
             None => Vec::new(),
         };
+        #[cfg(feature = "test-support")]
+        let store_gate = StoreGate::default();
         // The queue's writing task keeps the store lock until its last write is done.
         let outgoing = Queue::new(
-            StoredQueue(machine.store().clone()),
+            StoredQueue {
+                store: machine.store().clone(),
+                #[cfg(feature = "test-support")]
+                gate: store_gate.clone(),
+            },
             stored,
             lock.try_clone().map_err(state_err)?,
         );
@@ -1417,6 +1464,8 @@ impl<T: Transport> Agent<T> {
             next_end: Mutex::default(),
             next_asked: Mutex::default(),
             staged: Arc::default(),
+            #[cfg(feature = "test-support")]
+            store_gate,
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             soon: Arc::default(),
             refused_outgoing: AtomicUsize::new(0),
@@ -2653,6 +2702,24 @@ impl<T: Transport> Agent<T> {
     /// Deletes queued ciphertext whose deadline is reached or whose pairing is no longer
     /// active: from the encrypted store first, then from memory. Local only.
     pub async fn prune_outgoing(&mut self) -> Result<(), AgentError> {
+        let active = self.mark_gone_pairings();
+        // Also what belongs to no active pairing at all: a pairing this store does not
+        // know, or one that never became active.
+        self.outgoing
+            .prune_except(OffsetDateTime::now_utc(), &active)
+            .await
+            .map_err(AgentError::State)
+    }
+
+    /// The same without waiting for the store, for what an owner's loop waits for: what is due
+    /// or of an ended pairing is not delivered any more, and its deletion goes on by itself.
+    fn begin_prune_outgoing(&self) {
+        self.mark_gone_pairings();
+        self.outgoing.begin_prune(OffsetDateTime::now_utc());
+    }
+
+    /// Tells the queue which pairings have ended, and returns the active ones.
+    fn mark_gone_pairings(&self) -> std::collections::BTreeSet<String> {
         let mut active = std::collections::BTreeSet::new();
         for pairing in self.state.pairings.values() {
             match pairing.state {
@@ -2665,12 +2732,7 @@ impl<T: Transport> Agent<T> {
                 PairingState::AwaitingRoom => {}
             }
         }
-        // Also what belongs to no active pairing at all: a pairing this store does not
-        // know, or one that never became active.
-        self.outgoing
-            .prune_except(OffsetDateTime::now_utc(), &active)
-            .await
-            .map_err(AgentError::State)
+        active
     }
 
     /// Deletes what is due, then delivers queued ciphertext to the relay, oldest first,
@@ -2680,6 +2742,12 @@ impl<T: Transport> Agent<T> {
         self.ensure_running()?;
         self.prune_outgoing().await?;
         self.line().flush().await
+    }
+
+    /// For tests: the switch of the disk under the queue of undelivered events.
+    #[cfg(feature = "test-support")]
+    pub fn store_gate(&self) -> StoreGate {
+        self.store_gate.clone()
     }
 
     /// For tests: stages an `unsupported` answer as if its request had just been seen,
@@ -2797,7 +2865,10 @@ impl<T: Transport> Agent<T> {
             Ok(()) => self.save().map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
+        // Stored only after its own deadline: it is deleted, not delivered.
+        let late = not_after.is_some_and(|deadline| OffsetDateTime::now_utc() >= deadline);
         Ok(match stored {
+            Ok(()) if late => Queued::Uncertain("its deadline passed meanwhile".into()),
             Ok(()) => Queued::Stored(txn_id),
             Err(e) => Queued::Uncertain(e),
         })
@@ -4366,7 +4437,7 @@ impl<T: Transport> Agent<T> {
                 if self.pairing_state(pairing_id) != Some(&PairingState::Active) =>
             {
                 // Halted while preparing: what was stored for the pairing goes with it.
-                let _ = self.prune_outgoing().await;
+                self.begin_prune_outgoing();
                 Err(NotCommitted::PairingGone)
             }
             Err(NotQueued::Agent(e)) => Err(NotCommitted::Unavailable(e.to_string())),
@@ -4501,8 +4572,8 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     async fn take_in(&mut self, news: Value) -> Result<Vec<crate::owner::Incoming>, String> {
         let applied = self.sync_apply(news).await;
         // A pairing that was halted by this news loses its stored ciphertext now, in
-        // the same call, whatever else went wrong.
-        let _ = self.prune_outgoing().await;
+        // the same call, whatever else went wrong. The store finishes that by itself.
+        self.begin_prune_outgoing();
         // Joins seen in the batch, told only for pairings still active after all of it; a
         // batch that failed tells none.
         if applied.is_ok() {

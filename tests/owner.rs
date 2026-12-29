@@ -113,10 +113,12 @@ struct Wire {
     slow_for: Option<(String, std::time::Duration)>,
     /// Deadline of the one piece of stored ciphertext, while there is one.
     stored_until: Option<OffsetDateTime>,
-    /// While set: deleting stored ciphertext takes this long (a slow disk).
-    slow_disk: Option<std::time::Duration>,
+    /// Deadlines of what is stored next, each once the one before it was deleted.
+    stores_next: VecDeque<OffsetDateTime>,
     /// When stored ciphertext was deleted.
     pruned_at: Vec<OffsetDateTime>,
+    /// How many questions of agents had been taken by then.
+    takes_when_pruned: Vec<usize>,
     /// While set: the owner's own requests cannot be committed now.
     requests_down: bool,
     /// The owner's own requests: the commit's outcome is not known (past the queue).
@@ -193,7 +195,8 @@ impl Outbox for Recorder {
     async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<Handoff, NotCommitted> {
         let request_id = reply.request_id().to_owned();
         while_stalled(|| self.wire.borrow().stalled_for.as_deref() == Some(&request_id)).await;
-        self.check(reply.not_after()).await?;
+        let not_after = reply.not_after();
+        self.check(not_after).await?;
         let _bytes = reply.take();
         while_stalled(|| self.wire.borrow().stalled_after_reading).await;
         let slow = self.wire.borrow().slow_after_reading;
@@ -209,6 +212,9 @@ impl Outbox for Recorder {
         if let Some((_, slow)) = slow {
             tokio::time::sleep(slow).await;
         }
+        if self.clock.now() >= not_after {
+            return Ok(Handoff::Uncertain("its deadline passed meanwhile".into()));
+        }
         self.wire.borrow_mut().out.push(Out::Reply(request_id));
         Ok(Handoff::Committed)
     }
@@ -216,6 +222,10 @@ impl Outbox for Recorder {
         self.check(refusal.not_after()).await?;
         let unsupported = refusal.kind() == agent_inbox::release::Answer::Unsupported;
         let id: String = refusal.take().into();
+        let slow = self.wire.borrow().slow_for.clone();
+        if let Some((_, slow)) = slow.filter(|(of, _)| *of == id) {
+            tokio::time::sleep(slow).await;
+        }
         let sent = if unsupported {
             Out::Unsupported(id)
         } else {
@@ -427,23 +437,23 @@ impl Line for Kept {
         staged.retain(|(_, _, until)| now < *until);
         staged
     }
-    async fn prune(&self) {
-        let due = {
-            let wire = self.wire.borrow();
-            wire.stored_until
-                .is_some_and(|t| wire.revoked || self.clock.now() >= t)
-        };
-        if !due {
-            return;
-        }
-        let slow = self.wire.borrow().slow_disk;
-        if let Some(slow) = slow {
-            tokio::time::sleep(slow).await;
-        }
+    /// The deletion is begun at once; how the store then does it is the queue's own matter
+    /// (tested there, and at the real agent in `exchange.rs`).
+    fn begin_prune(&self) {
         let mut wire = self.wire.borrow_mut();
-        wire.stored_until = None;
-        wire.pruned_at.push(self.clock.now());
-        wire.version.send_modify(|v| *v += 1);
+        while wire
+            .stored_until
+            .is_some_and(|t| wire.revoked || self.clock.now() >= t)
+        {
+            wire.stored_until = wire.stores_next.pop_front();
+            wire.pruned_at.push(self.clock.now());
+            let takes = wire.takes;
+            wire.takes_when_pruned.push(takes);
+            wire.version.send_modify(|v| *v += 1);
+        }
+    }
+    async fn prune(&self) {
+        self.begin_prune();
     }
     fn version(&self) -> u64 {
         *self.wire.borrow().version.borrow()
@@ -518,6 +528,9 @@ impl Console for Script {
     }
     fn agent_event(&mut self, event: AgentEvent) {
         self.events.push((self.clock.now(), event));
+    }
+    fn refusals_uncertain(&mut self) {
+        self.order.push("refusals uncertain".into());
     }
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.order.push(format!("suspended:{pairing_id}:{reason}"));
@@ -957,8 +970,6 @@ async fn deadlines_are_kept_while_the_relay_stalls() {
         wire.take_in_stalled = true;
         wire.news.push_back((Vec::new(), false));
         wire.stored_until = Some(at("2030-02-12T12:00:00Z"));
-        // The deletion itself takes a minute, and the taking-in must go on meanwhile.
-        wire.slow_disk = Some(std::time::Duration::from_secs(60));
     }
     let clock = b.clock;
     let wait = (at("2030-02-13T10:00:01Z") - clock.now())
@@ -974,7 +985,7 @@ async fn deadlines_are_kept_while_the_relay_stalls() {
     assert!(b.out().is_empty());
     assert_eq!(
         b.wire.borrow().pruned_at,
-        [at("2030-02-12T12:01:00Z")],
+        [at("2030-02-12T12:00:00Z")],
         "stored ciphertext was not deleted by the timer while taking in was stuck"
     );
 }
@@ -1078,7 +1089,7 @@ async fn a_halt_found_while_taking_in_clears_the_desk_and_the_store_at_once() {
     }
 }
 
-/// A command that is cut off at a deadline is reported for what it is. Cut off before
+/// A command that is cut off for a deadline is reported for what it is. Cut off before
 /// the reply's bytes were read: "interrupted", the reply is still held (shown by
 /// `deadlines_are_kept_while_the_relay_stalls` and the test below). Cut off after: the
 /// reply has left the desk and may be on its way, and the owner is told exactly that,
@@ -1103,11 +1114,13 @@ async fn a_command_cut_off_after_the_hand_over_is_not_reported_as_nothing_sent()
         ])
         .await;
     assert!(matches!(answers[0].1, Outcome::Decided), "{answers:?}");
-    // The hand-over was cut off at the deadline after the transport had taken the
-    // reply. The console is told the outcome is uncertain, not that it was discarded.
+    // The transport had taken the reply and never finished: the hand-over was cut off ten
+    // seconds after the deadline (G12a). The console is told that the outcome is uncertain,
+    // not that it was discarded.
+    let when = at(DEADLINE) + Duration::seconds(10);
     assert!(
         b.settled
-            .contains(&(at(DEADLINE), key("req-b1"), Released::Uncertain)),
+            .contains(&(when, key("req-b1"), Released::Uncertain)),
         "{:?}",
         b.settled
     );
@@ -4035,4 +4048,402 @@ async fn going_back_in_one_project_leaves_general_alone() {
     assert_eq!(in_general.len(), 1, "{rules:?}");
     assert_eq!(in_general[0].decision, general.decision);
     assert_eq!(in_general[0].without_asking, None);
+}
+
+/// A request that the rules refuse.
+fn refused(id: &str) -> Value {
+    let mut message = billing(id);
+    message["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("activity.query");
+    message
+}
+
+/// Runs a loop in which the hand-over of a reply, or else of a refusal, takes its bytes at
+/// 10:30:00 and then needs this long.
+async fn taken_at_half_past(b: &mut Bench, reply: bool, seconds: u64) {
+    let slow = std::time::Duration::from_secs(seconds);
+    b.wire.borrow_mut().slow_for = Some(("req-x1".into(), slow));
+    let mut commands = Vec::new();
+    if reply {
+        let (key, revision) = (key("req-x1"), b.hold("req-x1").await);
+        commands.push(("2030-02-12T10:30:00Z", Command::Approve { key, revision }));
+    } else {
+        let news = (at("2030-02-12T10:30:00Z"), vec![refused("req-x1")], false);
+        b.wire.borrow_mut().later.push_back(news);
+    }
+    commands.push(("2030-02-12T11:00:00Z", Command::Stop));
+    b.run(commands).await;
+}
+
+fn sent_once(b: &Bench, reply: bool) {
+    let sent = match reply {
+        true => Out::Reply("req-x1".into()),
+        false => Out::Refusal("req-x1".into()),
+    };
+    assert_eq!(b.out(), [sent]);
+    assert!(!b.order.contains(&"refusals uncertain".to_owned()));
+    if reply {
+        let outcomes: Vec<_> = b.settled.iter().map(|(_, k, r)| (k.clone(), *r)).collect();
+        assert_eq!(outcomes, [(key("req-x1"), Released::Sent)]);
+    }
+}
+
+/// Other stored ciphertext falls due while the bytes of a reply, or of a refusal, are taken
+/// and being encrypted (#351). The hand-over goes on to its end and is made once; then
+/// everything that fell due is deleted.
+#[tokio::test(start_paused = true)]
+async fn what_is_stored_and_due_is_deleted_right_after_a_taken_hand_over() {
+    for reply in [true, false] {
+        let mut b = bench("due-beside");
+        let due = [
+            "2030-02-12T10:30:01Z",
+            "2030-02-12T10:30:02Z",
+            "2030-02-12T10:30:02Z",
+            "2030-02-12T10:30:03.500Z",
+        ];
+        {
+            let mut wire = b.wire.borrow_mut();
+            wire.stored_until = Some(at(due[0]));
+            wire.stores_next = due[1..].iter().map(|t| at(t)).collect();
+        }
+        taken_at_half_past(&mut b, reply, 4).await;
+        sent_once(&b, reply);
+        assert_eq!(b.wire.borrow().pruned_at, [at("2030-02-12T10:30:04Z"); 4]);
+    }
+}
+
+/// Whatever falls due while a hand-over is taken: a held reply, a question of the owner, a
+/// grant, a share, stored ciphertext, or a pairing that is gone. The hand-over has ten seconds
+/// from that deadline on (G12a). It ends in time and was made; or it does not, also if it would
+/// end at that very moment, is cut off, is not made again, and the owner is told. What fell due
+/// is gone right after, in both cases. A pairing that is gone gives no time at all.
+#[tokio::test(start_paused = true)]
+async fn whatever_falls_due_gives_a_taken_hand_over_ten_seconds() {
+    // Taken at 10:30:00; the other thing is due at 10:30:01.
+    let due = "2030-02-12T10:30:01Z";
+    for what in ["held", "question", "grant", "share", "stored", "gone"] {
+        for (needs, in_time) in [(10_999, true), (11_000, false), (60_000, false)] {
+            let in_time = in_time && what != "gone";
+            let (mut b, _tx) = agent_bench(&format!("due-{what}-{needs}"));
+            let mut commands = Vec::new();
+            match what {
+                "held" => {
+                    let mut other = billing("req-short");
+                    other["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!(due);
+                    let answer = b.owner.on_request(PEER, &other).await.unwrap();
+                    assert_eq!(answer, Answer::Composed(Released::Held));
+                }
+                "question" => commands.push((
+                    START,
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-q1", due),
+                    },
+                )),
+                // Granted at 10:01:01 for 29 minutes.
+                "grant" => {
+                    let granted = Command::Grant(spec(29, 1));
+                    commands.push(("2030-02-12T10:01:01Z", granted));
+                }
+                "share" => b.wire.borrow_mut().share_ends = Some(at(due)),
+                _ => b.wire.borrow_mut().stored_until = Some(at("2030-02-12T10:40:00Z")),
+            }
+            let revision = b.hold("req-x1").await;
+            {
+                let mut wire = b.wire.borrow_mut();
+                let needs = std::time::Duration::from_millis(needs);
+                wire.slow_for = Some(("req-x1".into(), needs));
+                if what == "stored" {
+                    wire.stored_until = Some(at(due));
+                }
+            }
+            let (key_of, then) = (key("req-x1"), "2030-02-12T10:30:00Z");
+            let approve = Command::Approve {
+                key: key_of.clone(),
+                revision,
+            };
+            commands.push((then, approve));
+            commands.push(("2030-02-12T10:31:00Z", Command::Stop));
+            let (wire, clock) = (b.wire.clone(), b.clock);
+            let goes = async {
+                if what == "gone" {
+                    clock.go_to(due).await;
+                    let mut wire = wire.borrow_mut();
+                    wire.revoked = true;
+                    wire.version.send_modify(|v| *v += 1);
+                }
+            };
+            tokio::join!(b.run(commands), goes);
+            let case = format!("{what} {needs}");
+            let ended = match (in_time, what) {
+                (true, _) => at("2030-02-12T10:30:10.999Z"),
+                (false, "gone") => at(due),
+                (false, _) => at("2030-02-12T10:30:11Z"),
+            };
+            let outcome = match in_time {
+                true => Released::Sent,
+                false => Released::Uncertain,
+            };
+            assert_eq!(b.settled[0], (ended, key_of, outcome), "{case}");
+            assert_eq!(b.settled.len(), 1 + usize::from(what == "held"), "{case}");
+            let replies = b
+                .out()
+                .iter()
+                .filter(|o| **o == Out::Reply("req-x1".into()))
+                .count();
+            assert_eq!(replies, usize::from(in_time), "{case}");
+            let wire = b.wire.borrow();
+            match what {
+                "held" => {
+                    let gone = (ended, key("req-short"), Released::Discarded);
+                    assert_eq!(b.settled[1], gone, "{case}");
+                }
+                "question" => assert_eq!(b.closed.len(), 1, "{case}: {:?}", b.closed),
+                // A grant nobody used ends without a word. That its end counted shows in the
+                // hand-over that was cut off.
+                "grant" => {}
+                "share" => assert_eq!(wire.share_ended_at, [ended], "{case}"),
+                _ => assert_eq!(wire.pruned_at, [ended], "{case}"),
+            }
+        }
+    }
+}
+
+/// Several things fall due at one time, or one after the other: the limit is that of the
+/// earliest, and nothing that falls due later begins it again.
+#[tokio::test(start_paused = true)]
+async fn the_limit_is_that_of_the_earliest_deadline() {
+    for (needs, in_time) in [(9, true), (12, false)] {
+        let mut b = bench("due-several");
+        for (id, until) in [
+            ("req-s1", "2030-02-12T10:30:01Z"),
+            ("req-s2", "2030-02-12T10:30:01Z"),
+            ("req-s3", "2030-02-12T10:30:08Z"),
+        ] {
+            let mut short = billing(id);
+            short["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!(until);
+            let answer = b.owner.on_request(PEER, &short).await.unwrap();
+            assert_eq!(answer, Answer::Composed(Released::Held));
+        }
+        b.wire.borrow_mut().stored_until = Some(at("2030-02-12T10:30:01Z"));
+        b.wire
+            .borrow_mut()
+            .stores_next
+            .push_back(at("2030-02-12T10:30:05Z"));
+        taken_at_half_past(&mut b, true, needs).await;
+        let ended = match in_time {
+            true => at("2030-02-12T10:30:09Z"),
+            false => at("2030-02-12T10:30:11Z"),
+        };
+        assert_eq!(b.out().len(), usize::from(in_time));
+        assert_eq!(b.settled.len(), 4);
+        assert!(
+            b.settled.iter().all(|(when, ..)| *when == ended),
+            "{:?}",
+            b.settled
+        );
+        assert_eq!(b.wire.borrow().pruned_at, [ended; 2]);
+    }
+}
+
+/// The timer wakes late. The limit is still counted from the deadline, and it is looked at
+/// before the hand-over goes on: one that would end now, after its limit, is cut off.
+#[tokio::test(start_paused = true)]
+async fn a_timer_that_wakes_late_moves_no_deadline() {
+    for (needs, in_time) in [(10_u64, true), (13, false)] {
+        let mut b = bench("late-wake");
+        b.wire.borrow_mut().stored_until = Some(at("2030-02-12T10:30:01Z"));
+        let needs = std::time::Duration::from_secs(needs);
+        b.wire.borrow_mut().slow_for = Some(("req-x1".into(), needs));
+        let (key, revision) = (key("req-x1"), b.hold("req-x1").await);
+        let mut script = script(b.clock);
+        script.todo = VecDeque::from([
+            (
+                at("2030-02-12T10:30:00Z"),
+                Command::Approve { key, revision },
+            ),
+            (at("2030-02-12T10:31:00Z"), Command::Stop),
+        ]);
+        let clock = b.clock;
+        let late = |when: OffsetDateTime| clock.sleep_until(when + Duration::seconds(5));
+        b.owner.run(&mut script, late).await;
+        let outcome = match in_time {
+            true => Released::Sent,
+            false => Released::Uncertain,
+        };
+        assert_eq!(script.settled[0].2, outcome);
+        assert_eq!(b.out().len(), usize::from(in_time));
+        assert_eq!(b.wire.borrow().pruned_at.len(), 1);
+    }
+}
+
+/// A reply's own deadline passes while it is encrypted and stored. What was stored is not
+/// delivered, and the owner is not told that it was sent.
+#[tokio::test(start_paused = true)]
+async fn a_reply_whose_own_deadline_passes_during_its_hand_over_is_not_sent() {
+    let mut b = bench("own-deadline");
+    let mut short = billing("req-x1");
+    short["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:30:02Z");
+    let answer = b.owner.on_request(PEER, &short).await.unwrap();
+    assert_eq!(answer, Answer::Composed(Released::Held));
+    let revision = b.owner.review(&key("req-x1")).unwrap().revision;
+    let slow = std::time::Duration::from_secs(4);
+    b.wire.borrow_mut().slow_for = Some(("req-x1".into(), slow));
+    let key = key("req-x1");
+    let approve = Command::Approve {
+        key: key.clone(),
+        revision,
+    };
+    b.run(vec![
+        ("2030-02-12T10:30:00Z", approve),
+        ("2030-02-12T10:31:00Z", Command::Stop),
+    ])
+    .await;
+    assert!(b.out().is_empty());
+    let when = at("2030-02-12T10:30:04Z");
+    assert_eq!(b.settled, [(when, key, Released::Uncertain)]);
+}
+
+/// The store never answers again and the owner types `quit`: it is served at the limit, not
+/// never.
+#[tokio::test(start_paused = true)]
+async fn quit_is_served_at_the_limit_when_the_store_never_answers() {
+    let mut b = bench("stalled-quit");
+    b.wire.borrow_mut().stalled_after_reading = true;
+    b.wire.borrow_mut().stored_until = Some(at("2030-02-12T10:30:01Z"));
+    let (key, revision) = (key("req-x1"), b.hold("req-x1").await);
+    b.run(vec![
+        ("2030-02-12T10:30:00Z", Command::Approve { key, revision }),
+        ("2030-02-12T10:30:02Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(b.clock.now(), at("2030-02-12T10:30:11Z"));
+    assert_eq!(b.settled[0].2, Released::Uncertain);
+}
+
+/// What fell due goes before the next reply is taken: of two approved replies the first is
+/// sent, then the held one that expired meanwhile is destroyed, then the second is sent.
+#[tokio::test(start_paused = true)]
+async fn what_fell_due_goes_before_the_next_reply_is_taken() {
+    let mut b = bench("due-between");
+    let mut short = billing("req-short");
+    short["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:01:01Z");
+    let answer = b.owner.on_request(PEER, &short).await.unwrap();
+    assert_eq!(answer, Answer::Composed(Released::Held));
+    let first = b.hold("req-b1").await;
+    let second = b.hold("req-b2").await;
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), first).await.is_err());
+    assert!(b.owner.approve(&key("req-b2"), second).await.is_err());
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.down = false;
+        wire.slow_after_reading = Some(std::time::Duration::from_secs(2));
+    }
+    b.run(vec![("2030-02-12T10:10:00Z", Command::Stop)]).await;
+    let order: Vec<_> = b.settled.iter().map(|(_, k, r)| (k.clone(), *r)).collect();
+    let expected = [
+        (key("req-b1"), Released::Sent),
+        (key("req-short"), Released::Discarded),
+        (key("req-b2"), Released::Sent),
+    ];
+    assert_eq!(order, expected);
+    assert_eq!(b.settled[0].0, b.settled[1].0, "destroyed right after");
+}
+
+/// An `unsupported` answer staged on the line needs the desk. Meanwhile it does not cut off a
+/// taken hand-over, does not keep the loop busy, and what is stored and due still goes. After
+/// the hand-over it is sent, or, if it expired, dropped.
+#[tokio::test(start_paused = true)]
+async fn a_staged_answer_waits_for_the_end_of_a_taken_hand_over() {
+    for (until, still_due) in [
+        ("2030-02-12T10:30:02Z", false),
+        ("2030-02-12T10:35:00Z", true),
+    ] {
+        let mut b = bench("staged-beside");
+        let (wire, clock) = (b.wire.clone(), b.clock);
+        let stages = async {
+            clock.go_to("2030-02-12T10:30:01Z").await;
+            let mut wire = wire.borrow_mut();
+            wire.staged.push((PEER.into(), "req-u1".into(), at(until)));
+            wire.stored_until = Some(at("2030-02-12T10:30:03Z"));
+            wire.version.send_modify(|v| *v += 1);
+        };
+        tokio::join!(taken_at_half_past(&mut b, true, 4), stages);
+        let reply = Out::Reply("req-x1".into());
+        let unsupported = Out::Unsupported("req-u1".into());
+        match still_due {
+            true => assert_eq!(b.out(), [reply, unsupported]),
+            false => assert_eq!(b.out(), [reply]),
+        }
+        assert_eq!(b.settled[0].2, Released::Sent);
+        assert_eq!(b.wire.borrow().pruned_at, [at("2030-02-12T10:30:04Z")]);
+    }
+}
+
+/// A held reply expires while a hand-over is taken. The hand-over that ends soon is made. The
+/// one that does not is cut off and not offered again, and the owner is told: of a reply, that
+/// it may have been sent; of a refusal, the same without whose it was.
+#[tokio::test(start_paused = true)]
+async fn a_taken_hand_over_that_does_not_end_is_cut_off_and_the_owner_is_told() {
+    for (reply, needs) in [(true, 4), (false, 4), (true, 60), (false, 60)] {
+        let mut b = bench("held-expires");
+        let mut other = billing("req-short");
+        other["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] =
+            json!("2030-02-12T10:30:01Z");
+        let answer = b.owner.on_request(PEER, &other).await.unwrap();
+        assert_eq!(answer, Answer::Composed(Released::Held));
+        taken_at_half_past(&mut b, reply, needs).await;
+        let made = needs == 4;
+        assert_eq!(b.out().len(), usize::from(made), "{:?}", b.out());
+        let (when, outcome) = match made {
+            true => (at("2030-02-12T10:30:04Z"), Released::Sent),
+            false => (at("2030-02-12T10:30:11Z"), Released::Uncertain),
+        };
+        let mut settled = vec![(when, key("req-short"), Released::Discarded)];
+        if reply {
+            settled.insert(0, (when, key("req-x1"), outcome));
+        }
+        assert_eq!(b.settled, settled);
+        let told = |line: &&String| *line == "refusals uncertain";
+        let expected = usize::from(!reply && !made);
+        assert_eq!(b.order.iter().filter(told).count(), expected);
+        assert_eq!(b.owner.held().count(), 0);
+    }
+}
+
+/// The same for an agent's questions. The first is taken, and stored ciphertext falls due: if
+/// its write ends within ten seconds it is confirmed, else its outcome is uncertain; it is
+/// taken once. What fell due goes before the second question is taken.
+#[tokio::test(start_paused = true)]
+async fn what_falls_due_gives_an_agents_question_past_its_take_ten_seconds() {
+    for in_time in [true, false] {
+        let (mut b, _tx) = agent_bench(&format!("agent-due-beside-{in_time}"));
+        open(&mut b, 1);
+        let g = grant(&mut b, 60, 5).await;
+        asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+        asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+        b.wire.borrow_mut().after_take_stalled = true;
+        b.wire.borrow_mut().stored_until = Some(at("2030-02-12T10:03:00Z"));
+        let (wire, clock) = (b.wire.clone(), b.clock);
+        let ends = async {
+            let when = match in_time {
+                true => "2030-02-12T10:03:08Z",
+                false => "2030-02-12T10:05:00Z",
+            };
+            clock.go_to(when).await;
+            wire.borrow_mut().after_take_stalled = false;
+        };
+        tokio::join!(b.run(vec![("2030-02-12T10:10:00Z", Command::Stop)]), ends);
+        let wire = b.wire.borrow();
+        assert_eq!(wire.takes_when_pruned, [1], "the second was taken first");
+        assert!(wire.pruned_at[0] <= at("2030-02-12T10:03:10Z"));
+        assert_eq!(
+            (wire.takes, wire.taken.len()),
+            (2, 1 + usize::from(in_time))
+        );
+        let uncertain =
+            |e: &&(OffsetDateTime, AgentEvent)| matches!(e.1, AgentEvent::Uncertain { .. });
+        let told = b.events.iter().filter(uncertain).count();
+        assert_eq!(told, usize::from(!in_time), "{:?}", b.events);
+    }
 }

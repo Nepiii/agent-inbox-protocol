@@ -269,6 +269,11 @@ pub trait Line: Clone {
     /// storage; if it is dropped before, what it had not deleted is still reported by
     /// [`Line::next_deadline`].
     fn prune(&self) -> impl Future<Output = ()>;
+    /// [`Line::prune`] without waiting for the storage: from the return on nothing that is due
+    /// is delivered or reported by [`Line::next_deadline`], and its deletion goes on by itself.
+    /// The loop uses this, so that a disk that does not answer holds up neither what the owner
+    /// has to be told nor a command.
+    fn begin_prune(&self);
     /// A number that changes whenever what is stored changes or a pairing is halted or
     /// revoked.
     fn version(&self) -> u64;
@@ -836,6 +841,11 @@ pub trait Console {
     /// reply waiting for the owner (a needs-approval `fact.lookup` rule), once each, in
     /// the rules' order.
     fn may_ask(&mut self, _pairing_ids: &[String]) {}
+    /// The hand-over of one or more refusals (or `unsupported` answers) was cut off after the
+    /// take, or its outcome is not known. None is encrypted a second time. The same stored
+    /// copy may still be sent to the relay, subject to expiry and revocation. Told once for all
+    /// of them, without whose they were.
+    fn refusals_uncertain(&mut self) {}
     /// The other side of a pairing confirmed it: its peer joined the pairing's room.
     fn joined(&mut self, _pairing_id: &str) {}
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
@@ -874,6 +884,9 @@ fn tell_settled(desk: &mut Desk, console: &mut impl Console) {
             console.settled(&key, released);
         }
     }
+    if desk.take_refusals_uncertain() {
+        console.refusals_uncertain();
+    }
 }
 
 /// The most refusals kept for [`Console::refused`] between two turns of the loop.
@@ -882,6 +895,9 @@ const MAX_REFUSALS_KEPT: usize = 64;
 /// The most of the owner's own questions that may be open at one time, waiting to be
 /// committed or waiting for an answer.
 pub const MAX_QUESTIONS: usize = 64;
+
+/// How long after a deadline a hand-over that the transport has taken may still go on (G12a).
+const HAND_OVER_LIMIT: time::Duration = time::Duration::seconds(10);
 
 /// How long the loop leaves the relay alone after it failed to answer.
 const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
@@ -932,7 +948,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     asks_reported: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// With each, whether it was refused because no rule covers it.
     refused: Vec<(ItemKey, crate::inbox::Reached, bool)>,
-    clock: Box<dyn Fn() -> OffsetDateTime>,
+    clock: std::rc::Rc<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
     /// The agent requester interface: templates, grants, handles (in memory only).
     requester: Requester,
@@ -987,7 +1003,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             asks_reported: Default::default(),
             refused: Vec::new(),
             channel,
-            clock: Box::new(clock),
+            clock: std::rc::Rc::new(clock),
             task_ids: Box::new(task_ids),
             requester: Requester::new(Templates::default(), crate::requester::os_random),
             harness_uid: None,
@@ -1176,7 +1192,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// repeated. Stops at the first ask the relay could not take now.
     async fn send_agent_asks(&mut self) {
         self.recover_dropped_take();
-        while let Some(take) = self.requester.next_take() {
+        loop {
+            // As in `send_asks`: before each take.
+            crate::release::GiveWay::default().await;
+            let Some(take) = self.requester.next_take() else {
+                return;
+            };
             let live = |sessions: &std::collections::BTreeMap<
                 u64,
                 std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1388,6 +1409,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// now stays and is tried again; one that never can be is reported.
     async fn send_asks(&mut self) {
         for _ in 0..self.asks.len() {
+            // The caller looks at what fell due before anything else is handed over.
+            crate::release::GiveWay::default().await;
             let Some((pairing_id, message)) = self.asks.first().cloned() else {
                 return;
             };
@@ -1552,7 +1575,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // Neither needs the relay.
             self.owe_unsupported();
             self.expire();
-            line.prune().await;
+            line.begin_prune();
             outcomes.borrow_and_update();
             tell_settled(&mut self.desk, console);
             // Suspended pairings: at the first turn every one, then each new one, once.
@@ -1583,7 +1606,31 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 .min();
             let reporting = self.requester.reports_pending();
             let woke = {
-                let due = reached(&mut held, &line, asks_due, &sleep_until);
+                // Once the transport has taken a reply's or an answer's bytes, what remains of
+                // that hand-over is local work.
+                let taken = || {
+                    committing.load(std::sync::atomic::Ordering::SeqCst)
+                        || agent_taking.load(std::sync::atomic::Ordering::SeqCst)
+                };
+                let held_now = held.clone();
+                // Wakes this at the next deadline, and after that at every change. It never ends.
+                let due = async {
+                    loop {
+                        reached(&mut held, &line, asks_due, &sleep_until).await;
+                        let seen = line.version();
+                        let (mut desk, mut stored) =
+                            (pin!(held.changed()), pin!(line.changed_since(seen)));
+                        std::future::poll_fn(|cx| {
+                            match desk.as_mut().poll(cx).is_ready()
+                                || stored.as_mut().poll(cx).is_ready()
+                            {
+                                true => Poll::Ready(()),
+                                false => Poll::Pending,
+                            }
+                        })
+                        .await;
+                    }
+                };
                 let pause = async {
                     match [listen_after, deliver_after].into_iter().flatten().min() {
                         Some(t) => sleep_until(t).await,
@@ -1612,6 +1659,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 // A report about the owner's own questions (committed, or not sent) is
                 // a reason for a turn, so that the console is told at once.
                 let asks_reported = self.asks_reported.clone();
+                let clock = self.clock.clone();
                 // What is held goes through the gate on every turn: an approved reply
                 // that could not be handed over before is handed over now.
                 let settling = self.settle();
@@ -1642,26 +1690,54 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 let (mut news, mut delivering, mut settling, mut reported) =
                     (pin!(news), pin!(delivering), pin!(settling), pin!(reported));
                 let mut settled = false;
+                // The earliest deadline that is reached now, if any: the actual one, however
+                // late this looks at it. A pairing that is gone counts as due at once.
+                let overdue = || {
+                    [*held_now.borrow(), line.next_deadline(), asks_due]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .filter(|due| clock() >= *due)
+                };
+                // While a hand-over is taken and something is due: its limit, and the timer.
+                let mut limit: Option<(OffsetDateTime, std::pin::Pin<Box<S>>)> = None;
                 std::future::poll_fn(|cx| {
-                    if due.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Woke::Due);
-                    }
-                    // Once the transport has taken a reply's or an answer's bytes,
-                    // what remains of that hand-over is local work, and from that
-                    // moment until it ends nothing but a deadline may stop it: not a
-                    // command, news, a pause or an outcome reported earlier in the same
-                    // pass. A reply dropped then would be lost as uncertain.
-                    let taken = || {
-                        committing.load(std::sync::atomic::Ordering::SeqCst)
-                            || agent_taking.load(std::sync::atomic::Ordering::SeqCst)
-                    };
-                    // A hand-over taken in an earlier poll is finished first.
+                    // The timer wakes this. What counts is the clock, read at each step: a timer
+                    // that fires late moves no deadline.
+                    let _: Poll<()> = due.as_mut().poll(cx);
+                    let over = overdue();
+                    // From the take until the hand-over ends nothing stops it: not a command,
+                    // news, a pause, an outcome reported earlier in the same pass, nor a
+                    // deadline of anything else. A reply dropped then would be lost as
+                    // uncertain. What is left of it is local work. It is given up only if it
+                    // has not ended at the limit, counted from the earliest deadline that was
+                    // reached (G12a); that is looked at before the work goes on.
                     if !settled && taken() {
+                        if let Some(until) = over.map(|due| due + HAND_OVER_LIMIT) {
+                            if clock() >= until {
+                                return Poll::Ready(Woke::Due);
+                            }
+                            if limit.as_ref().is_none_or(|(at, _)| until < *at) {
+                                limit = Some((until, Box::pin(sleep_until(until))));
+                            }
+                            if let Some((_, timer)) = limit.as_mut() {
+                                // Ready only at the limit, which the next step finds.
+                                if timer.as_mut().poll(cx).is_ready() {
+                                    limit = None;
+                                    cx.waker().wake_by_ref();
+                                }
+                            }
+                        }
                         if settling.as_mut().poll(cx).is_ready() {
                             settled = true;
                         } else if taken() {
                             return Poll::Pending;
                         }
+                    }
+                    // What fell due, also during that work, is destroyed before anything else
+                    // is taken or delivered.
+                    if overdue().is_some() {
+                        return Poll::Ready(Woke::Due);
                     }
                     if pause.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Pause);
@@ -1691,6 +1767,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         || asks_reported.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         return Poll::Ready(Woke::Settled);
+                    }
+                    if overdue().is_some() {
+                        return Poll::Ready(Woke::Due);
                     }
                     if delivering.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::NotDelivered);
@@ -1815,17 +1894,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             for event in std::mem::take(&mut self.agent_events) {
                                 console.agent_event(event);
                             }
-                            let mut pruning = pin!(line.prune());
-                            let finished = std::future::poll_fn(|cx| {
-                                if let Poll::Ready(taken) = taking.as_mut().poll(cx) {
-                                    return Poll::Ready(Some(taken));
-                                }
-                                pruning.as_mut().poll(cx).map(|()| None)
-                            })
-                            .await;
-                            if let Some(taken) = finished {
-                                break taken;
-                            }
+                            line.begin_prune();
                         }
                     };
                     // A pairing suspended by this news is told first: what follows

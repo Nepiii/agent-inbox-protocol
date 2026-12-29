@@ -10129,6 +10129,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         });
     }
 
+    fn refusals_uncertain(&mut self) {
+        let line = "* One or more refusals may not have gone out.";
+        self.say(format!("{line}\n  A saved refusal may still be delivered."));
+    }
+
     /// The other place content is printed: the answer to the owner's own question.
     fn arrived(&mut self, arrival: Arrival) {
         // The question, by its words when they are kept, else by its time (v0.2.1).
@@ -14994,6 +14999,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refusals_whose_outcome_is_not_known_are_told_without_whose_they_were() {
+        let mut t = named("", "ana");
+        Console::refusals_uncertain(&mut t);
+        assert_eq!(
+            printed(&t),
+            "* One or more refusals may not have gone out.\n  A saved refusal may still be delivered.\n"
+        );
+    }
+
     /// The lines that name a contact stay within 80 characters with a name of 12, the
     /// command to type on a line of its own.
     #[test]
@@ -15021,6 +15036,7 @@ mod tests {
         ] {
             Console::settled(&mut t, &key, released);
         }
+        Console::refusals_uncertain(&mut t);
         t.answer(Outcome::Confirmed("pairing-0001".into(), Some(who.into())));
         let out = printed(&t);
         assert!(

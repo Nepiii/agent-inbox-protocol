@@ -590,6 +590,11 @@ composed) gets the uniform refusal without being held, and is shown as
 `  If the refusal reaches ana, it will not say why.` (with ` (project <name>)` after the first
 "refused" for a project other than `general`). A refusal is recorded and queued here even
 while the relay cannot take it, so these lines say only what it says if it arrives.
+If sending refusals was cut off, or their outcome is not known, the inbox says so once for all
+of them, without whose they were: `* One or more refusals may not have gone out.` then, on its
+own line, `  A saved refusal may still be delivered.` (v0.2.2 says nothing then). None of them is
+made a second time. The same saved copy may still be sent to the relay, subject to expiry and
+revocation; that the relay has it does not mean that it was received.
 One that no rule covers, of the guided path's
 type (`fact.lookup`), is shown instead as
 `* A question from ana was refused: you have not allowed ana to get answers.` then, on its own line, `  To allow it, with each reply waiting for you:` and `allow ana`
@@ -1394,7 +1399,12 @@ operator, is in the threat model.
 - **Deadlines are kept by the running program.** While it runs, a held reply is
   destroyed at its request's deadline, and so is undelivered ciphertext and the text of
   a question of yours that could not be sent yet (also while the relay does not
-  answer); a question that missed its deadline is never sent. While it is
+  answer); a question that missed its deadline is never sent. What is
+  due stops counting at its deadline. If a reply is just being encrypted and stored then,
+  the inbox starts to clear what is due when that is finished, or else at its first
+  opportunity ten seconds after the earliest deadline. How long the disk takes is not
+  limited: while `revoke` waits for it, or a state file is being written, the inbox may
+  serve neither commands nor deadlines. While it is
   stopped nothing can happen at a deadline; at the next start, before anything else and
   before the relay is asked anything, undelivered ciphertext that is due, or whose
   pairing is gone, is deleted.
