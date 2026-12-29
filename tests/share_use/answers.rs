@@ -1720,10 +1720,15 @@ async fn what_ended_with_a_share_is_counted_on_the_screen() {
         }
         let (_, screen) = typed(&mut t.sam, lines).await;
         let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-        let says = "2 questions that waited have ended with it. ana isn't told";
+        // Only a stop of the owner's has the longer words.
+        let says = match changed {
+            true => "2 questions that waited have ended with it. ana isn't told",
+            false => "have ended with it. Your inbox does not tell ana about this.",
+        };
         assert!(flat.contains(says), "{changed}: {screen}");
         if !changed {
-            let was = "ana can't ask payments-api any more. What ana already received stays";
+            let was = "Your inbox no longer takes questions from ana about payments-api. \
+                       What ana already received stays with ana.";
             assert!(flat.contains(was), "{screen}");
         }
     }

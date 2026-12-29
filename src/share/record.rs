@@ -115,9 +115,7 @@ pub enum End {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum State {
     /// A link nobody has used.
-    Live {
-        link: Box<Link>,
-    },
+    Live { link: Box<Link> },
     /// Somebody used the link; the owner has not typed the digits.
     Claimed {
         link: Box<Link>,
@@ -140,7 +138,25 @@ enum State {
     Ended {
         why: End,
         told: bool,
+        /// It was still connecting, and its room is left: the other person can see that.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        left: bool,
     },
+}
+
+/// The room of a share that ended while the two were still being connected. This account leaves
+/// exactly this one, and makes, joins or looks for none to do so. Written with the end itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leave {
+    /// Whose room it is: the account that made it.
+    pub user: String,
+    pub share: String,
+    pub operation: String,
+    pub room: String,
+    /// The share's last day. From then on nobody waits for it, and it is not tried any more.
+    #[serde(with = "time::serde::rfc3339")]
+    pub until: OffsetDateTime,
 }
 
 /// What the owner was shown.
@@ -296,6 +312,11 @@ impl Share {
         &self.waiting
     }
 
+    /// It ended while it was still connecting, and its room is left.
+    pub fn leaves_room(&self) -> bool {
+        matches!(self.state, State::Ended { left: true, .. })
+    }
+
     pub fn ended(&self) -> Option<End> {
         match self.state {
             State::Ended { why, .. } => Some(why),
@@ -395,6 +416,8 @@ pub struct Shares {
     /// What became of the questions of ended shares whose name another share has now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     past: Vec<Past>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leaves: Vec<Leave>,
 }
 
 /// An ended share that gave its place to another of the same name: no text, and nothing that
@@ -417,6 +440,7 @@ impl Default for Shares {
             given: Vec::new(),
             shares: Vec::new(),
             past: Vec::new(),
+            leaves: Vec::new(),
         }
     }
 }
@@ -771,8 +795,43 @@ impl Shares {
     fn end(&mut self, at: usize, why: End) {
         // Who stopped it knows; the other ends are told to the owner once.
         let told = why == End::Stopped;
-        self.shares[at].waiting.end();
-        self.shares[at].state = State::Ended { why, told };
+        let share = &mut self.shares[at];
+        share.waiting.end();
+        // On its last day the other side's own time is over as well.
+        let leave = match &share.state {
+            State::Used { link, setup, .. } if !setup.ready() && why != End::Expired => {
+                setup.step().room().map(|room| Leave {
+                    user: link.owner().to_owned(),
+                    share: share.id.clone(),
+                    operation: setup.operation().to_owned(),
+                    room: room.to_owned(),
+                    until: share.until,
+                })
+            }
+            _ => None,
+        };
+        let left = leave.is_some();
+        share.state = State::Ended { why, told, left };
+        self.leaves.extend(leave);
+    }
+
+    /// The rooms that are still to be left.
+    pub fn leaves(&self) -> &[Leave] {
+        &self.leaves
+    }
+
+    /// This one is left, or is not to be any more.
+    pub fn left(&mut self, leave: &Leave) -> bool {
+        let before = self.leaves.len();
+        self.leaves.retain(|l| l != leave);
+        self.leaves.len() != before
+    }
+
+    /// Whether a share that has not ended has this room.
+    pub fn has_room(&self, room: &str) -> bool {
+        let live = self.shares.iter().filter(|s| s.ended().is_none());
+        let mut rooms = live.filter_map(|s| s.setup()?.step().room());
+        rooms.any(|r| r == room)
     }
 
     /// Ends every share whose last day has passed, and every link and claim that is over.
@@ -944,7 +1003,7 @@ impl Shares {
             .shares
             .iter()
             .filter(|s| match s.state {
-                State::Ended { why, told } => why == End::Altered && !told,
+                State::Ended { why, told, .. } => why == End::Altered && !told,
                 // Without a link, too: the owner's yes to these files stands.
                 _ => true,
             })

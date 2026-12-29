@@ -28,7 +28,8 @@ pub fn joined(project: &str, name: &str, known: bool, asks: bool) -> String {
         "To ask it something:".to_owned()
     };
     fit(&format!(
-        "You are connected to {project}: linked, not verified.{beside}\n{next}\n  ask \
+        "You are connected to {project}: linked, not verified.{beside}\nYour inbox can't see \
+         whether {name} still takes questions.\n{next}\n  ask \
          {project}"
     ))
 }
@@ -68,6 +69,14 @@ pub fn not_connected(row: &Row) -> String {
                  just the two of you.{ended}\nCall {from} on a number you already had."
             ))
         }
+        Over::Left => {
+            return fit(&format!(
+                "You are not connected to {project}. The relay shows that {from}'s account is no \
+                 longer part of it.{ended}\nThis ends only this one connection.\n\
+                 To connect, you need a new link from {from}. If you don't know why, ask \
+                 them."
+            ))
+        }
         Over::Stopped => format!("You gave up the link to {project}."),
         Over::Changed => {
             return fit(&format!(
@@ -103,6 +112,7 @@ mod tests {
             Over::Changed,
             Over::Unfinished,
             Over::Room,
+            Over::Left,
         ]
         .into_iter()
         .map(|why| not_connected(&row(why)))

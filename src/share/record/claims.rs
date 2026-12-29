@@ -595,8 +595,9 @@ impl Shares {
                 self.end(at, why);
                 // An owner who ended the contact reads it in the answer. A device that changed
                 // is still to be told, also after a stop before the window could say it.
-                let told = why == End::Revoked;
-                self.shares[at].state = State::Ended { why, told };
+                if let State::Ended { told, .. } = &mut self.shares[at].state {
+                    *told = why == End::Revoked;
+                }
             } else if claims {
                 self.unlink(at, Lost::Misfit);
             }

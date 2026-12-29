@@ -4285,6 +4285,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             // comes of this, and what fails now is gone on with after the next news.
             let _ = self.connect_rooms(|_| false).await;
         }
+        if matches!(&done, Done::Stopped { row, .. } if row.leaves) {
+            // The same: the end is committed, and what is not left now is left later.
+            let _ = self.leave_rooms().await;
+        }
         if let Done::Question(crate::share::opened::Done::Taken {
             share,
             answer,

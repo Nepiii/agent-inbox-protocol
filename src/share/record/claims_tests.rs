@@ -1159,3 +1159,54 @@ fn a_room_in_time_and_one_too_late() {
         assert_eq!(share.waiting().decided().next().unwrap().0.became(), became);
     }
 }
+
+/// Only a room that is known, of two who are not connected yet, is left, and it is written down
+/// with the end itself. On the last day the other side's time is over too.
+#[test]
+fn an_end_while_connecting_writes_down_the_room_to_leave() {
+    let (_p, mut shares) = matched("leaves");
+    let one = shares.connecting().next().unwrap();
+    let (id, operation) = (
+        one.id().to_owned(),
+        one.setup().unwrap().operation().to_owned(),
+    );
+    let who = one.used_by().unwrap().who.clone();
+    let relay = one.any_link().unwrap().relay().to_owned();
+    let (project, whom) = (one.project().to_owned(), one.whom().to_owned());
+    let until = one.until();
+    let room = || "!synthetic:relay.example".to_owned();
+    let steps = [
+        (Step::InFlight { since: now() }, false),
+        (Step::Created { room: room() }, true),
+        (Step::Invited { room: room() }, true),
+        (Step::Announced { room: room() }, true),
+        (Step::Ready { room: room() }, false),
+    ];
+    for (step, leaves) in steps {
+        assert!(shares.step(&id, &operation, step.clone(), now()));
+        let mut stopped = shares.clone();
+        stopped.stop(&project, &whom).unwrap();
+        let mut revoked = shares.clone();
+        let contact = Contact {
+            name: whom.clone(),
+            relay: relay.clone(),
+            who: who.clone(),
+            how: How::Linked,
+        };
+        assert_eq!(revoked.end_contact(&contact, End::Revoked).len(), 1);
+        for ended in [stopped, revoked] {
+            let mut ended = restarted(&ended);
+            assert_eq!(ended.all()[0].leaves_room(), leaves, "{step:?}");
+            let owed = ended.leaves().to_vec();
+            assert_eq!(owed.len(), usize::from(leaves), "{step:?}");
+            for leave in owed {
+                assert_eq!((leave.room.clone(), leave.until), (room(), until));
+                assert!(!ended.has_room(&leave.room));
+                assert!(ended.left(&leave) && !ended.left(&leave));
+            }
+        }
+        let mut expired = shares.clone();
+        assert!(expired.expire(until));
+        assert!(expired.leaves().is_empty() && !expired.all()[0].leaves_room());
+    }
+}

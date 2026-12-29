@@ -16993,6 +16993,7 @@ approve 1
             link_id: None,
             waiting: 0,
             cut: 0,
+            leaves: false,
             saved: 0,
         };
         let line = attempt::Line {

@@ -414,6 +414,7 @@ pub fn said(shares: &Shares, share: &str, answer: &str, files: usize) -> Option<
         link_id: None,
         waiting: 0,
         cut: 0,
+        leaves: false,
         saved: 0,
     };
     Some(Said {
