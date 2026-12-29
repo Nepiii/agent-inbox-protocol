@@ -4878,7 +4878,7 @@ pub fn no_isolation_warning(form: StderrWarning) -> String {
     }
 }
 
-/// At opening: shares whose last day has passed end now, copies nobody needs any more are
+/// At opening: shares whose time is over end now, copies nobody needs any more are
 /// removed, and what ended without the owner is said, once. It counts as said only when all
 /// of it was written to `output`: otherwise it is said again the next time, and an altered
 /// copy stays until then. A record that cannot be read closes nothing: the inbox opens, says
@@ -5851,6 +5851,31 @@ pub(crate) fn local_exact(at: OffsetDateTime, now: OffsetDateTime) -> String {
     )
 }
 
+/// When something ends by itself, with its day always: `26 January, 14:07 (UTC+01:00)`. At that
+/// minute it is over, or it is within it.
+pub(crate) fn local_end(at: OffsetDateTime) -> String {
+    end_on(at, ", ")
+}
+
+/// The same within a sentence: `26 January at 14:07 (UTC+01:00)`.
+pub(crate) fn local_end_at(at: OffsetDateTime) -> String {
+    end_on(at, " at ")
+}
+
+fn end_on(at: OffsetDateTime, between: &str) -> String {
+    let at = local(at);
+    let zone = zone(at.offset().whole_minutes().into());
+    let (day, h, m) = (crate::share::talk::day(at), at.hour(), at.minute());
+    format!("{day}{between}{h:02}:{m:02} ({zone})")
+}
+
+/// For somebody whose clock is not known: `3 January, 13:07 UTC`.
+pub(crate) fn utc_end(at: OffsetDateTime) -> String {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    let (day, h, m) = (crate::share::talk::day(at), at.hour(), at.minute());
+    format!("{day}, {h:02}:{m:02} UTC")
+}
+
 fn zone(minutes: i64) -> String {
     let sign = if minutes < 0 { '-' } else { '+' };
     match minutes.unsigned_abs() {
@@ -5867,7 +5892,7 @@ pub(crate) fn local_hh_mm(at: OffsetDateTime) -> String {
 
 #[cfg(test)]
 #[path = "cli_times_tests.rs"]
-mod times_tests;
+pub(crate) mod times_tests;
 
 /// Commands that work but are not listed by `help`: an older name kept working.
 const NOT_IN_HELP: &[&str] = &["peers"];

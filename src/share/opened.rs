@@ -670,7 +670,10 @@ fn not_sent(said: &Said, now: OffsetDateTime) -> String {
              already had."
         ),
         (Some(End::Stopped | End::Revoked), _) => format!("You ended this share. {tell}"),
-        (Some(End::Expired), _) => format!("This share has ended. {tell}"),
+        (Some(End::Expired), _) => format!(
+            "This share ended on {}. {tell}",
+            crate::cli::local_end_at(said.row.until)
+        ),
         (None, Some(Why::Replaced)) => format!("The share it was for has ended. {tell}"),
         (None, Some(Why::Room)) => format!("The room for this connection changed. {tell}"),
         (None, None) if said.never && said.row.lost == Some(Lost::Room) => format!(

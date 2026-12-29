@@ -5,8 +5,8 @@ use time::OffsetDateTime;
 use super::acts::{Done, LinkState, Row};
 use super::attempt::Line;
 use super::record::{same_project, End, Refused, Unused, MOST};
-use super::talk::day;
 use crate::cli::inert_text;
+use crate::cli::{local_end, local_end_at};
 
 /// The lines for what was done. For a link this is the message to send, without an example.
 pub fn done(done: &Done) -> String {
@@ -141,8 +141,8 @@ pub fn done(done: &Done) -> String {
             row.whom, row.whom
         ),
         Done::Passed { folder } => format!(
-            "Nothing was shared: the last day on that screen has passed.\n\
-             To share it with a new last day:  share {}",
+            "The share would have ended by now, so nothing was shared.\n\
+             To start again:  share {}",
             inert_text(folder)
         ),
         // Asked and said in the window.
@@ -217,9 +217,10 @@ pub(super) fn cut_short(row: &Row) -> String {
     let whom = &row.whom;
     let mut text = cut_count(row);
     if row.leaves {
+        let until = crate::cli::local_end(row.until);
         text.push_str(&super::digits::fit(&format!(
             "\nYour inbox now tries to leave the unfinished connection. If it can't at once, it \
-             keeps trying while it runs, until the day and time this share would have ended.\n\
+             keeps trying while it runs, until {until}.\n\
              If that works, {whom} and the relay can see it, \
              and when. {whom} isn't told why: tell them yourself."
         )));
@@ -240,7 +241,7 @@ fn cut_count(row: &Row) -> String {
 
 fn state(row: &Row) -> String {
     match row.link {
-        LinkState::Unused(until) => format!("link not used yet, until {}", day(until)),
+        LinkState::Unused(_) => "link not used yet".into(),
         LinkState::Claimed(Some(until)) => format!(
             "someone used the link; type the digits by {}",
             crate::cli::local_soon(until, OffsetDateTime::now_utc())
@@ -260,9 +261,18 @@ fn state(row: &Row) -> String {
                 1 => ", 1 question waits".to_owned(),
                 n => format!(", {n} questions wait"),
             };
-            format!("connected, until {}{waits}", day(row.until))
+            format!("connected{waits}")
         }
-        LinkState::None => format!("no working link, share ends {}", day(row.until)),
+        LinkState::None => "no working link".into(),
+    }
+}
+
+/// When it ends by itself: a line of its own, so that a long name of a project leaves room.
+fn ends(row: &Row) -> String {
+    match row.link {
+        LinkState::Unused(until) => format!("the link ends {}", local_end(until)),
+        LinkState::None => format!("the share ends {}", local_end(row.until)),
+        _ => format!("ends {}", local_end(row.until)),
     }
 }
 
@@ -320,8 +330,8 @@ pub fn ended_lines(ended: &[Row]) -> String {
                 super::digits::changed(whom, &projects) + "\n"
             }
             _ => format!(
-                "{project} for {whom} has ended: {} was its last day.\n",
-                day(row.until)
+                "{project} for {whom} has ended by itself, on {}.\n",
+                local_end_at(row.until)
             ),
         });
     }
@@ -356,6 +366,7 @@ fn list(live: &[Row], unused: Unused, mine: &[Line]) -> String {
         text.push_str(&format!("{whom}\n"));
         for row in live.iter().filter(|r| r.whom == whom) {
             text.push_str(&format!("  {}    {}\n", row.project, state(row)));
+            text.push_str(&format!("    {}\n", ends(row)));
             let next = match row.link {
                 LinkState::None => "For a new one:  new link",
                 LinkState::Claimed(_) => "To type them:  digits",
@@ -391,17 +402,17 @@ fn unused_line(unused: Unused) -> String {
                 .into()
         }
         (1, Some(end), _) => format!(
-            "1 unused invitation in this inbox. It expires on {}.",
-            day(end)
+            "1 unused invitation in this inbox. It expires {}.",
+            local_end(end)
         ),
         (n, Some(end), same) => format!(
-            "{n} unused invitations in this inbox. {} on {}.",
+            "{n} unused invitations in this inbox.\n{} {}.",
             if same {
                 "They expire"
             } else {
                 "The first expires"
             },
-            day(end)
+            local_end(end)
         ),
     }
 }
@@ -431,7 +442,7 @@ fn refused(why: &Refused) -> String {
                     with the folder."
                 .into()
         }
-        Refused::Passed => "The last day on that screen has passed.",
+        Refused::Passed => "The share would have ended by now.",
         Refused::Over => {
             return "This link can't be used any more, so there is no message to send.\n\
                     To see what you share:  links"
@@ -472,6 +483,47 @@ mod tests {
         }
     }
 
+    /// Every end on the owner's screens is that of the owner's clock, and the lines still fit.
+    #[test]
+    fn the_list_ends_on_the_clock_of_the_one_who_reads_it() {
+        use crate::cli::times_tests::{on_clock, utc, PACIFIC};
+        let me = "share::words::tests::the_list_ends_on_the_clock_of_the_one_who_reads_it";
+        if !on_clock(me, PACIFIC) {
+            return;
+        }
+        let until = utc("2027-01-03T02:12:45Z");
+        let of = |link, project: &str| Row {
+            link,
+            until,
+            project: project.into(),
+            ..row("ana", true)
+        };
+        let long = "a".repeat(40);
+        let mut rows = vec![
+            of(LinkState::Connected, &long),
+            of(LinkState::Unused(until), "one"),
+            of(LinkState::None, "two"),
+        ];
+        rows[0].waiting = 12;
+        let text = list(&rows, (2, Some(until), false), &[]);
+        let end = "2 January, 18:12 (UTC-08:00)";
+        for says in [
+            format!("connected, 12 questions wait\n    ends {end}\n"),
+            format!("link not used yet\n    the link ends {end}\n"),
+            format!("no working link\n    the share ends {end}\n"),
+            format!("The first expires {end}."),
+        ] {
+            assert!(text.contains(&says), "{says}: {text}");
+        }
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        let over = Row {
+            ended: Some(End::Expired),
+            ..of(LinkState::None, "one")
+        };
+        let says = "one for ana has ended by itself, on 2 January at 18:12 (UTC-08:00).\n";
+        assert_eq!(ended_lines(&[over]), says);
+    }
+
     #[test]
     fn the_list_says_who_has_to_do_what() {
         let with = |link| {
@@ -485,7 +537,7 @@ mod tests {
         for (link, state, next) in [
             (
                 LinkState::None,
-                "no working link, share ends 17 March",
+                "no working link\n    the share ends ",
                 "    For a new one:  new link payments-api ana",
             ),
             (
@@ -501,7 +553,7 @@ mod tests {
         ] {
             let text = with(link);
             let at = text.find(state).unwrap_or_else(|| panic!("{text}"));
-            assert_eq!(text[at..].lines().nth(1), Some(next));
+            assert_eq!(text[at..].lines().nth(2), Some(next));
             assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
         }
         assert!(!with(LinkState::Connected).contains("For a new one"));
@@ -622,14 +674,14 @@ mod tests {
             ),
             (
                 list(live.clone(), vec![], 3),
-                "3 unused invitations in this inbox. They expire on 1 January.",
+                "3 unused invitations in this inbox.\nThey expire ",
             ),
             (
                 Done::Which {
                     rows: live,
                     link: false,
                 },
-                "  stop payments-api ana    connected, until 17 March\n  stop payments-api bo     link not",
+                "  stop payments-api ana    connected\n  stop payments-api bo     link not",
             ),
             (
                 Done::Stopped {
@@ -674,7 +726,7 @@ mod tests {
             ),
             (
                 Done::Guests { new: 3, known: 7, unused: (4, Some(OffsetDateTime::UNIX_EPOCH), false) },
-                "You had added the other 7 before.\n4 unused invitations in this inbox. The first expires",
+                "You had added the other 7 before.\n4 unused invitations in this inbox.\nThe first expires",
             ),
             (
                 Done::Guests { new: 0, known: 2, unused: (1, Some(OffsetDateTime::UNIX_EPOCH), true) },

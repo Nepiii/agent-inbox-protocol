@@ -6,7 +6,6 @@
 use super::link::Link;
 use super::search::{Index, Passage};
 use super::snapshot::{Snapshot, SpanError};
-use super::talk::day;
 use crate::cli::inert_text;
 
 /// Where a person who has nothing yet starts.
@@ -234,7 +233,8 @@ fn cut(question: &str, passage: &Passage, path: &str, bytes: Vec<u8>) -> Option<
 /// No line of it is a command.
 pub fn message(link: &Link, example: Option<&Example>) -> String {
     let project = inert_text(link.project());
-    let until = link.until().map(day).unwrap_or_default();
+    // Her clock is not known here, and may be another.
+    let until = link.until().map(crate::cli::utc_end).unwrap_or_default();
     // A link without an invitation is for a person who has the program already.
     let again = link.invite().is_none();
     let mut text = format!(
@@ -263,7 +263,7 @@ pub fn message(link: &Link, example: Option<&Example>) -> String {
         ));
     }
     text.push_str(&format!(
-        "\n\n{}\n\nIt works once, until {until}. When you're in, send me the 4 digits\nyou see.\n",
+        "\n\n{}\n\nIt works once. Use it before {until}. When you're in, send me\nthe 4 digits you see.\n",
         link.text()
     ));
     text

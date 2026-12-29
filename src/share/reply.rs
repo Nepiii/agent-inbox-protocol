@@ -35,6 +35,11 @@ pub struct About {
     pub connecting: Option<Times>,
 }
 
+/// The day of a copy is a word about the text, the same for both who read it: in UTC.
+pub(crate) fn copied_on(made: OffsetDateTime) -> String {
+    format!("{} (UTC)", day(made.to_offset(time::UtcOffset::UTC)))
+}
+
 /// The two times of an answer that is given before the two are connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Times {
@@ -107,7 +112,10 @@ pub(super) fn quoted(passages: &[Quote], made: OffsetDateTime) -> String {
     let one = |q: &Quote| {
         let (path, place) = (inert_text(&q.path), lines(q.first, q.last));
         let text = marked(&q.text);
-        format!("{text}   from {path}, {place}, copied {}\n", day(made))
+        format!(
+            "{text}   from {path}, {place}, copied {}\n",
+            copied_on(made)
+        )
     };
     passages.iter().map(one).collect()
 }

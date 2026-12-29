@@ -413,7 +413,7 @@ fn said(says: &Says, name: &str) -> String {
     match says {
         Says::Quote { copied, passages } => {
             let copied = super::link::read_moment(copied)
-                .map(day)
+                .map(super::reply::copied_on)
                 .unwrap_or_default();
             let one = |q: &super::answer::Quote| {
                 let (path, place) = (inert_text(&q.path), lines(q.first, q.last));

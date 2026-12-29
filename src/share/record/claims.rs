@@ -4,7 +4,7 @@
 //! connected then: the owner types the four digits the person sent, and only a match uses the
 //! link. A link that fails before that (three wrong entries, the 24 hours, a claim that does
 //! not fit) is over, with its secret, digits and question. The share it was for goes on
-//! without one until its own last day, for the same person, until the owner makes a new link.
+//! without one until its own end, for the same person, until the owner makes a new link.
 //!
 //! As everywhere in the record, a change here is one on the caller's copy, and nothing is
 //! shown or sent before it is committed.

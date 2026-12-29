@@ -117,6 +117,7 @@ fn a_yes_names_the_copy_whose_list_was_shown() {
     assert!(first.contains("1  README and docs      3 files"), "{first}");
     assert_eq!(text(say(&mut talk, &[""])), WHO);
     let screen = text(say(&mut talk, &["ana"]));
+    let until = format!("by itself on {}, or", crate::cli::local_end_at(talk.until));
     for part in [
         "README.md",
         "docs/\n    setup.md",
@@ -126,7 +127,7 @@ fn a_yes_names_the_copy_whose_list_was_shown() {
         assert!(screen.contains(part), "{part}: {screen}");
     }
     assert!(
-        screen.contains("17 March") && !screen.contains(".env"),
+        screen.contains(&until) && !screen.contains(".env"),
         "{screen}"
     );
     let digest = talk.staged.as_ref().unwrap().snapshot.digest().to_owned();

@@ -576,7 +576,7 @@ fn a_link_is_shown_only_while_it_can_be_used() {
     ready(&mut shares, &id, false, now()).unwrap();
     let last = days(7) - Duration::seconds(1);
     ready(&mut shares, &id, false, last).unwrap();
-    // The link's last day passed while the question was open.
+    // The link's end passed while the question was open.
     let r = ready(&mut shares, &id, false, days(7));
     assert!(matches!(r, Err(Refused::Over)));
     // Another link took its place; or the share was stopped.

@@ -271,8 +271,8 @@ async fn a_room_is_left_later_when_the_relay_is_silent() {
 }
 
 /// Out of the room already, as when the program stopped between the relay's answer and the
-/// record: done. A relay that refuses and still lists the room is asked again. On the share's
-/// last day it is given up, and a room that another share has is never left.
+/// record: done. A relay that refuses and still lists the room is asked again. At the share's
+/// end it is given up, and a room that another share has is never left.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_left_already_is_done_and_no_other_room_is_left() {
     let (mut sam, _ana, _) = matched("stop-twice").await;
@@ -386,6 +386,101 @@ async fn many_rooms_to_leave_hold_up_no_other_share() {
     let mut sam = restart(sam).await;
     look(&mut sam).await;
     assert_eq!((leaves(&sam), owed(&sam).await), (2, 0));
+}
+
+/// A pass that spent its time on a silent relay still forgets what is over, wherever it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_over_is_forgotten_behind_a_silent_room() {
+    let (mut sam, _ana, _) = matched("stop-backlog").await;
+    sam.tap.hang(Some(STOP));
+    stopped(&mut sam).await;
+    let shares = sam.agent.shares().await.unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&shares.bytes()).unwrap();
+    let owes = record["leaves"].as_array_mut().unwrap();
+    let mut over = owes[0].clone();
+    over["until"] = "2026-01-01T00:00:00Z".into();
+    for n in 0..4 {
+        over["operation"] = format!("over-{n}").into();
+        owes.push(over.clone());
+    }
+    let record = Shares::read(Some(&serde_json::to_vec(&record).unwrap())).unwrap();
+    sam.agent.set_shares(&record).await.unwrap();
+    assert_eq!(owed(&sam).await, 5);
+    let mut sam = restart(sam).await;
+    sam.tap.hung.lock().unwrap().clear();
+    look(&mut sam).await;
+    assert_eq!(owed(&sam).await, 1);
+    assert_eq!(sam.tap.hung.lock().unwrap().len(), 1);
+}
+
+/// Sam left two connections that Ana had joined, and the relay is silent about both. Each pass
+/// of hers looks at one, not at the same one again, and the third project goes on. Both end
+/// once the relay answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_halted_rooms_are_looked_at_in_turn() {
+    let (mut sam, mut ana, first) = matched("stop-halted").await;
+    let mut ids = vec![first];
+    for project in ["design-notes", "third"] {
+        let link = share(&sam, project, &format!("ana-{}", &project[..1])).await;
+        let id = use_link(&mut ana, &link).await.unwrap();
+        look(&mut sam).await;
+        digits(&mut sam, project, &ana, &id).await;
+        ids.push(id);
+    }
+    look(&mut ana).await;
+    let shares = sam.agent.shares().await.unwrap();
+    let mut gone = Vec::new();
+    for share in shares.all().iter().take(2) {
+        let room = share.setup().unwrap().step().room().unwrap();
+        let name = room.trim_start_matches('!').split(':').next().unwrap();
+        gone.push(name.to_owned());
+    }
+    for project in ["payments-api", "design-notes"] {
+        let act_ = Act::Stop {
+            project: project.into(),
+            whom: None,
+        };
+        act(&mut sam, act_).await;
+    }
+    assert_eq!(owed(&sam).await, 0);
+    let silent = gone.clone();
+    ana.tap.hang_when(move |path, _| {
+        path.ends_with("/state") && silent.iter().any(|room| path.contains(room.as_str()))
+    });
+    look(&mut ana).await;
+    // After a start both are due at once: one in each pass, and not the same one.
+    let mut ana = restart(ana).await;
+    ana.tap.hung.lock().unwrap().clear();
+    for passes in [1, 2] {
+        // One pass each, also where the first one goes to read the history.
+        let _ = ana.agent.sync_once(0).await;
+        let hung = ana.tap.hung.lock().unwrap().clone();
+        let asked = |room: &&String| hung.iter().any(|p| p.contains(room.as_str()));
+        assert_eq!(hung.len(), passes, "{hung:?}");
+        assert_eq!(gone.iter().filter(asked).count(), passes, "{hung:?}");
+    }
+    assert!(ends(&mut ana).is_empty());
+    look(&mut sam).await;
+    let is = state(&ana, &ids[2]).await;
+    assert!(matches!(is, State::Connected { .. }), "{is:?}");
+    let shares = sam.agent.shares().await.unwrap();
+    let live = shares.all().iter().find(|s| s.ended().is_none()).unwrap();
+    assert!(live.setup().unwrap().ready());
+
+    ana.tap.hang_when(|_, _| false);
+    let mut ana = restart(ana).await;
+    look(&mut ana).await;
+    for id in &ids[..2] {
+        let is = state(&ana, id).await;
+        let left = matches!(
+            is,
+            State::Over {
+                why: Over::Left,
+                ..
+            }
+        );
+        assert!(left, "{is:?}");
+    }
 }
 
 /// The end comes while the relay refuses: its list of rooms is not asked for any more. And one

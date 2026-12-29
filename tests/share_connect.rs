@@ -436,7 +436,10 @@ async fn after_the_digits_the_two_get_one_room_and_are_connected_when_ana_is_in_
     assert_eq!(count(&sam, Method::Post, "/createRoom"), 1);
     assert_eq!(count(&sam, Method::Post, "/invite"), 1);
     let list = window(&sam, "links\n", |_| {}).await;
-    assert!(list.contains("connected, until"), "{list}");
+    assert!(
+        list.contains("connected, 1 question waits\n    ends "),
+        "{list}"
+    );
 
     // Somebody new with the link, now: nobody is looked at for a room that is ready.
     let bo = person("room", "bo").await;

@@ -31,7 +31,7 @@ pub struct Me<'a> {
 
 /// An owner's act. The relay is the one this session is on.
 pub enum Act {
-    /// What is shared now. Shares whose last day has passed end here.
+    /// What is shared now. Shares whose end has come end here.
     List,
     /// The owner's yes to exactly this copy.
     Share {
@@ -116,7 +116,7 @@ pub struct Row {
 /// How far the link of a share has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
-    /// Not used; its last day.
+    /// Not used; its end.
     Unused(OffsetDateTime),
     /// Used, and the digits are still to be typed: until when, once the owner was asked.
     Claimed(Option<OffsetDateTime>),
@@ -353,7 +353,7 @@ fn still_means(contacts: &[Contact], whom: &str, bound: Option<&Bound>) -> bool 
 /// `clock` gives the time now; what takes long reads it again.
 pub fn act(shares: &mut Shares, me: &Me<'_>, act: Act, clock: &dyn Fn() -> OffsetDateTime) -> Done {
     let now = clock();
-    // Whatever is asked: a share whose last day has passed is over.
+    // Whatever is asked: a share whose end has come is over.
     shares.expire(now);
     match act {
         Act::List => Done::List {

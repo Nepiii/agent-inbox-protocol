@@ -455,10 +455,10 @@ impl Talk {
                 self.forget();
                 let stop = stop_command(&project, word, known.both(&project, word));
                 return over(format!(
-                    "You already share {project} with {word}, until {}.\n\
+                    "You already share {project} with {word}.\nIt ends {}.\n\
                      To end it:        {stop}\n\
                      For a new link:   new link {project} {word}",
-                    day(until)
+                    crate::cli::local_end(until)
                 ));
             }
         };
@@ -521,7 +521,7 @@ impl Talk {
             1 => ("this file, with its name".to_owned(), "its"),
             n => (format!("these {n} files, with file names"), "their"),
         };
-        let until = day(self.until);
+        let until = crate::cli::local_end_at(self.until);
         let from = &self.from;
         let stop = stop_command(project, whom, self.both);
         self.at = At::Yes;
@@ -532,7 +532,7 @@ impl Talk {
              {whom} will see: {project}, shared by {from}\n\
              Who decides\n  you: nothing is sent until you have read it and said yes\n\
              Which version\n  a copy made now. Your later edits are not in it\n\
-             Until when\n  {until}, or any moment before:\n  {stop}\n\n\
+             Until when\n  It ends by itself on {until}, or when you type:\n  {stop}\n\n\
              Share only material you have permission to publish. Nothing confidential yet.\n\
              Share it? [y = yes / Return = no] "
         ))
@@ -605,7 +605,7 @@ fn files(n: usize) -> String {
     format!("{n} {}", if n == 1 { "file" } else { "files" })
 }
 
-/// A day as the screens say it: `24 January`. A share ends within a month, so no year.
+/// The day of `t` on the clock that it has: `24 January`. A share ends within a month, so no year.
 pub fn day(t: OffsetDateTime) -> String {
     format!("{} {}", t.day(), t.month())
 }

@@ -211,7 +211,7 @@ fn each_kind_of_answer_names_where_it_comes_from() {
     for (says, part) in [
         (
             quote,
-            "be partial.\n   from docs/refunds.md, lines 2-3, copied 25 December",
+            "be partial.\n   from docs/refunds.md, lines 2-3, copied 25 December (UTC)",
         ),
         (
             own,

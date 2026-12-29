@@ -4896,7 +4896,7 @@ mod tests {
         let loaded = Agent::load_claimed(claimed, transport, user, "SYNTHETICDEV", words);
         let agent = loaded.await.unwrap().0;
         agent.machine.bootstrap_cross_signing(false).await.unwrap();
-        // Two shares from forty days ago: nobody looked since their last day.
+        // Two shares from forty days ago: nobody looked since their end.
         let then = OffsetDateTime::now_utc() - Duration::days(40);
         let invites = (0..3).map(|i| format!("synthetic-{i}")).collect();
         let act = Act::AddGuests {
@@ -4954,7 +4954,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// At opening: a share past its last day ends, its copy goes, a copy no share names goes,
+    /// At opening: a share past its end ends, its copy goes, a copy no share names goes,
     /// and it is said once. A record that cannot be read is said, and does not stop the inbox.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
@@ -5013,7 +5013,7 @@ mod tests {
         }
         let said = told(&agent).await;
         assert!(
-            said.starts_with("payments-api for ana has ended:"),
+            said.starts_with("payments-api for ana has ended by itself, on "),
             "{said}"
         );
         assert_eq!(copies(), 0);
