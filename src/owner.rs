@@ -196,6 +196,27 @@ pub enum Settlement {
     Gone,
 }
 
+/// How a reply that was stored for the relay ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyEnd {
+    /// The relay confirmed that it has this very reply. Not that the other side has it.
+    Relayed,
+    /// Its question's time ran out before the relay confirmed it.
+    TimeOver,
+    /// The pairing ended (revoked, halted, left) before the relay confirmed it.
+    Stopped,
+    /// Not confirmed, and why is not known (the store failed).
+    Unknown,
+}
+
+/// What is known of a stored reply. Unless the relay confirmed it, it may still have it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyFate {
+    /// Stored, not confirmed by the relay; it can be tried until this time.
+    OnItsWay(OffsetDateTime),
+    Ended(ReplyEnd),
+}
+
 /// An authenticated answer to a request this owner sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arrival {
@@ -297,6 +318,13 @@ pub trait Line: Clone {
     fn settlement(&self, _queue_id: &str) -> Settlement {
         Settlement::Gone
     }
+    /// What is known of the reply to this request, which the channel said is committed. For a
+    /// line whose channel commits by handing over to the relay, that is the end of it.
+    fn reply_fate(&self, _key: &ItemKey) -> ReplyFate {
+        ReplyFate::Ended(ReplyEnd::Relayed)
+    }
+    /// Nothing more is asked about the reply to this request.
+    fn forget_reply(&self, _key: &ItemKey) {}
 }
 
 /// What [`Owner::admit`] made of a request, before anything is handed over.
@@ -876,23 +904,77 @@ pub trait Console {
     fn sent_without_asking(&mut self, key: &ItemKey) {
         self.settled(key, Released::Sent);
     }
+    /// A reply is stored, and the relay has not confirmed it yet; it can be tried until `until`. Its end
+    /// is told later: [`Console::settled`] if the relay confirms it, else
+    /// [`Console::may_not_be_sent`]. Not called for one sent without asking.
+    fn on_its_way(&mut self, _key: &ItemKey, _until: OffsetDateTime) {}
+    /// A stored reply ended and the relay had not confirmed it, for this reason (never
+    /// [`ReplyEnd::Relayed`]). The relay may have it all the same. `unasked`: it was to go out
+    /// without asking the owner.
+    fn may_not_be_sent(&mut self, key: &ItemKey, _why: ReplyEnd, _unasked: bool) {
+        self.settled(key, Released::Uncertain);
+    }
+    /// The loop ends now; nothing more is told after this.
+    fn closing(&mut self) {}
     /// The contacts and projects whose replies go out without asking now, as (pairing,
     /// project): at the start and after every command.
     fn without_asking(&mut self, _bound: &[(String, String)]) {}
 }
 
-/// Tells the console what became of replies since it was last told: each reply sent
-/// without asking as such, every other outcome as it is.
-fn tell_settled(desk: &mut Desk, console: &mut impl Console) {
+/// Tells the console what became of replies since it was last told. A committed reply is
+/// told as sent only once the relay confirmed it, and as such if it went without asking.
+fn tell_settled(
+    desk: &mut Desk,
+    on_way: &mut Vec<(ItemKey, bool)>,
+    line: &impl Line,
+    console: &mut impl Console,
+) {
+    tell_ended(on_way, line, console);
     for (key, released, unasked) in desk.take_finished_marked() {
-        if unasked {
-            console.sent_without_asking(&key);
-        } else {
+        if released != Released::Sent {
+            line.forget_reply(&key);
             console.settled(&key, released);
+            continue;
+        }
+        match line.reply_fate(&key) {
+            ReplyFate::OnItsWay(until) => {
+                if !unasked {
+                    console.on_its_way(&key, until);
+                }
+                on_way.push((key, unasked));
+            }
+            ReplyFate::Ended(end) => tell_end(&key, end, unasked, line, console),
         }
     }
     if desk.take_refusals_uncertain() {
         console.refusals_uncertain();
+    }
+}
+
+/// Tells the end of every reply on its way that has one now.
+fn tell_ended(on_way: &mut Vec<(ItemKey, bool)>, line: &impl Line, console: &mut impl Console) {
+    on_way.retain(|(key, unasked)| match line.reply_fate(key) {
+        ReplyFate::OnItsWay(_) => true,
+        ReplyFate::Ended(end) => {
+            tell_end(key, end, *unasked, line, console);
+            false
+        }
+    });
+}
+
+/// The one last thing said of a committed reply.
+fn tell_end(
+    key: &ItemKey,
+    end: ReplyEnd,
+    unasked: bool,
+    line: &impl Line,
+    console: &mut impl Console,
+) {
+    line.forget_reply(key);
+    match end {
+        ReplyEnd::Relayed if unasked => console.sent_without_asking(key),
+        ReplyEnd::Relayed => console.settled(key, Released::Sent),
+        why => console.may_not_be_sent(key, why, unasked),
     }
 }
 
@@ -930,6 +1012,9 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     alerts: A,
     channel: C,
     line: C::Line,
+    /// Committed replies whose end the console was not told yet, each with whether it goes
+    /// without asking. At most as many as the line watches: every other one has an end.
+    on_way: Vec<(ItemKey, bool)>,
     /// Requests of this owner that are not committed yet.
     asks: Vec<(String, Value)>,
     /// Requests of this owner that were committed and may still be answered, as
@@ -999,6 +1084,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             desk,
             alerts,
             line,
+            on_way: Vec::new(),
             asks: Vec::new(),
             asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
@@ -1584,7 +1670,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             self.expire();
             line.begin_prune();
             outcomes.borrow_and_update();
-            tell_settled(&mut self.desk, console);
+            tell_settled(&mut self.desk, &mut self.on_way, &line, console);
             // Suspended pairings: at the first turn every one, then each new one, once.
             for (pairing_id, reason) in self.channel.suspended() {
                 console.suspended(&pairing_id, &reason);
@@ -1616,6 +1702,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 .flatten()
                 .min();
             let reporting = self.requester.reports_pending();
+            let on_way: Vec<ItemKey> = self.on_way.iter().map(|(key, _)| key.clone()).collect();
             let woke = {
                 // Once the transport has taken a reply's or an answer's bytes, what remains of
                 // that hand-over is local work.
@@ -1676,12 +1763,17 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 let settling = self.settle();
                 let reported = outcomes.changed();
                 // While a grant's final report waits for a write, a change of what is
-                // stored is a reason for a turn (G7).
+                // stored is a reason for a turn (G7). So is the end of a reply on its way, but
+                // no other change: a turn drops the delivery that is under way.
                 let stored_changed = async {
-                    if reporting {
-                        line.changed_since(stored_seen).await;
-                    } else {
-                        std::future::pending::<()>().await;
+                    let ended = |key: &ItemKey| matches!(line.reply_fate(key), ReplyFate::Ended(_));
+                    let mut seen = stored_seen;
+                    loop {
+                        line.changed_since(seen).await;
+                        seen = line.version();
+                        if reporting || on_way.iter().any(ended) {
+                            return;
+                        }
                     }
                 };
                 // `recv` may be dropped and called again without losing a call.
@@ -1796,7 +1888,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Due | Woke::Pause | Woke::Settled => {}
                 Woke::NotDelivered => deliver_after = Some((self.clock)() + RELAY_PAUSE),
                 Woke::Command(None | Some(Command::Stop)) => {
-                    tell_settled(&mut self.desk, console);
+                    tell_settled(&mut self.desk, &mut self.on_way, &line, console);
                     self.tell_asks(console);
                     for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
                         tell_refused(console, &key, scope, no_rule);
@@ -1804,6 +1896,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for event in std::mem::take(&mut self.agent_events) {
                         console.agent_event(event);
                     }
+                    console.closing();
                     // The endpoint's calls stay with the owner, for a later loop.
                     self.agent_calls = calls;
                     return;
@@ -1815,7 +1908,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // hand-overs that follow from it are made by `settle`, beside
                     // listening, on the next turn. What was settled in the meantime is told
                     // first: a command's answer (quit's warning) may speak of what is not.
-                    tell_settled(&mut self.desk, console);
+                    tell_settled(&mut self.desk, &mut self.on_way, &line, console);
                     self.tell_asks(console);
                     let outcome = self.execute(command).await;
                     // It may have ended just what everything waits for.
@@ -1906,6 +1999,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                                 console.agent_event(event);
                             }
                             line.begin_prune();
+                            tell_ended(&mut self.on_way, &line, console);
                         }
                     };
                     // A pairing suspended by this news is told first: what follows

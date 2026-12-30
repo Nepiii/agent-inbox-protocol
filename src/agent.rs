@@ -622,6 +622,12 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     fn settlement(&self, queue_id: &str) -> crate::owner::Settlement {
         self.queue.settlement(queue_id)
     }
+    fn reply_fate(&self, key: &crate::release::ItemKey) -> crate::owner::ReplyFate {
+        self.queue.reply_fate((&key.pairing_id, &key.request_id))
+    }
+    fn forget_reply(&self, key: &crate::release::ItemKey) {
+        self.queue.forget_reply((&key.pairing_id, &key.request_id));
+    }
 }
 
 /// The content was encrypted; what is left to say is whether its ciphertext is stored.
@@ -4415,6 +4421,10 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         let pairing_id = reply.pairing_id().to_owned();
         let not_after = reply.not_after();
+        // What becomes of it is noted from before it can be delivered.
+        let txn_id = TransactionId::new().to_string();
+        self.outgoing
+            .watch_reply((&pairing_id, reply.request_id()), &txn_id, not_after);
         // The permit's bytes are taken only at the moment of encryption (that is the
         // hand-over). Only the outer object is built around them; the task is used as
         // it is.
@@ -4424,7 +4434,7 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
                 reply.take()
             )
         };
-        self.commit_for_release(&pairing_id, content, not_after)
+        self.commit_for_release(&pairing_id, content, not_after, txn_id)
             .await
     }
 
@@ -4447,7 +4457,8 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
             };
             envelope.content().to_string()
         };
-        self.commit_for_release(&pairing_id, content, not_after)
+        let txn_id = TransactionId::new().to_string();
+        self.commit_for_release(&pairing_id, content, not_after, txn_id)
             .await
     }
 }
@@ -4460,10 +4471,11 @@ impl<T: Transport> Agent<T> {
         pairing_id: &str,
         content: impl FnOnce() -> String,
         not_after: OffsetDateTime,
+        txn_id: String,
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         use crate::release::{Handoff, NotCommitted};
         match self
-            .commit(pairing_id, || Some(content()), Some(not_after))
+            .commit_as(pairing_id, || Some(content()), Some(not_after), txn_id)
             .await
         {
             Ok(Queued::Stored(_)) => Ok(Handoff::Committed),

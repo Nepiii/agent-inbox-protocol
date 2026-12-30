@@ -148,9 +148,7 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
         .1;
     bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
     b.type_terminal(&format!("approve 1 {}", revision(&header)));
-    bt = b
-        .wait_for(bt, "T| * Your reply to pairing-0001 was sent.")
-        .1;
+    bt = b.wait_for(bt, "T| * Your reply to a contact was sent.").1;
     at = a
         .wait_for(
             at,
@@ -396,7 +394,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     bt = b.wait_for(next, &format!("1. {EDITED}")).1;
     b.type_line(&format!("approve 1 {edited}"));
     // Said in words, with no request ID.
-    let (sent, next) = b.wait_for(bt, "* Your reply to pairing-0001 was sent.");
+    let (sent, next) = b.wait_for(bt, "* Your reply to a contact was sent.");
     assert!(!sent.contains(&billing), "{sent}");
     bt = next;
     let (lines, next) = answer_lines(
@@ -948,9 +946,7 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     assert_eq!(revision(&header), held_revision);
     let bt = b.wait_for(next, "T| To send exactly this").1;
     b.type_terminal(&format!("approve 1 {held_revision}"));
-    let bt = b
-        .wait_for(bt, "T| * Your reply to pairing-0001 was sent.")
-        .1;
+    let bt = b.wait_for(bt, "T| * Your reply to a contact was sent.").1;
     a.wait_for(
         at,
         "T| * pairing-0001 answered your question \"What is the synthetic run-json invoice amount?\":",
