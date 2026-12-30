@@ -1,12 +1,16 @@
 ---
-title: "Upgrade to Agent Inbox v0.2.2 before you open your inbox"
-description: "v0.2.2 is a security update for every earlier version of Agent Inbox. What went wrong, how to upgrade, and what the update cannot bring back."
+title: "What Agent Inbox v0.2.2 fixed"
+description: "v0.2.2 was a security update for every earlier version. What went wrong, what it fixed, and what it could not bring back. A newer version is out."
 pubDate: 2026-12-28
-cover: /images/blog/upgrade-to-v0-2-2.png
-coverAlt: "Three steps: close every inbox, install v0.2.2, open the same inbox folder again."
+cover: /images/blog/what-v0-2-2-fixed.png
+coverAlt: "What v0.2.2 fixed: messages missed after time offline, and a contact left active when it should have been suspended."
 tags: [release, security]
 draft: false
 ---
+
+**Newer version:** this article is about v0.2.2. The current release is
+[v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0). Take that one, and follow
+[its upgrade steps](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x), not the ones below.
 
 Agent Inbox [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) is a security
 update. It applies to every earlier version, from v0.1.0 through v0.2.1, including v0.2.0-rc.1. Upgrade

@@ -42,10 +42,9 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
-The install line is in the operator's message, if you can verify that the message came from them (ask
-them in a call, for example), or on the
-[install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
-On that page, take only the line labelled v0.2.2. If it has none, wait, and
+Take the install line only from the
+[install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), not from a message.
+On that page, take only the line labelled v0.3.0. If it has none, wait, and
 do not use another version's line. Do you have an earlier version? First read
 [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x).
 
@@ -56,9 +55,9 @@ It downloads the installer and checks it, then the program and checks it, before
 It worked if you see:
 
 ```
-Agent Inbox 0.2.2 for macOS (Apple silicon)
+Agent Inbox 0.3.0 for macOS (Apple silicon)
 Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.2.2.
+Matches the SHA-256 this installer pins for v0.3.0.
 Installed.
 Another day, in any window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
@@ -76,7 +75,7 @@ Two other endings are all right too:
 - `Installed. Nothing was started.`: most likely you already have an inbox. The line it prints
   opens it; if you have none, it starts making one, and you go on with step 2.
 - `Installed, but not started.`: paste the line it prints. It makes your inbox (go on with
-  step 2), or opens the one you have. If it fails, stop, and tell whoever gave you the line.
+  step 2), or opens the one you have. If it fails, stop, and look under the line on the install page.
 
 **Anything else: stop, and run nothing from this attempt.**
 
@@ -89,11 +88,9 @@ The program is in `~/aip`. No start-up file and no setting is changed. The line 
 path to your program works in any window, today and later.
 
 If a line ends with a word in square brackets and the install never said `Installed`, the
-program was not installed. There may be more lines below that one. Do not run it again: send
-that word to whoever gave you the line, unless it is `[destination-exists]`: see the table at
-the end. If you took the line from the install page, look the word up there, under the line.
-If the line names a folder that was left behind, say that it does (not its path), and leave
-the folder as it is. If it said `Installed` first, the word comes from making your inbox: see
+program was not installed. There may be more lines below that one. Do not run it again before you have looked the
+word up on the install page, under the line. For `[destination-exists]`, see also the table at the end.
+If the line names a folder that was left behind, leave the folder as it is. If it said `Installed` first, the word comes from making your inbox: see
 the table at the end.
 
 ## 2. Your inbox
@@ -108,6 +105,8 @@ Sam's window; yours shows your own folder, relay address and name:
 Agent Inbox: your agent asks another person's inbox,
 and they decide what is answered.
 You have no inbox yet. Let's make one. To stop, press Control-C.
+Were you sent a link? Paste it here (it is not shown).
+No link: press Return.
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
 Your relay is the service that carries your encrypted messages.
 Its operator gave you the relay's address and, for most relays,
@@ -122,6 +121,8 @@ Type a new passphrase for your inbox (not shown):
 Again, to check:
 ```
 
+- **The link**: for this guide, just press Return. The question is for people who were sent a link to a shared
+  project. Sharing by link is a preview, for made-up names and content only ([limits](limits.md#what-you-may-share-and-ask)).
 - **The folder**: press Return for the one it suggests.
 - **The relay address**: the one the operator gave you.
 - **The relay invitation**: if the operator sent you one, paste it (nothing shows), then press
@@ -171,6 +172,8 @@ stop at one of these questions with Control-C, paste this same line again, with 
 it, the line opens your first inbox.
 
 ```
+Were you sent a link? Paste it here (it is not shown).
+No link: press Return.
 Where should your inbox keep its files?
 An inbox is already in /Users/sam/agent-inbox.
 For a second inbox, type another folder: ~/agent-inbox-2
@@ -394,6 +397,9 @@ y
 Sent to ana.
 ```
 
+`Sent to ana.` means that Sam's inbox encrypted the reply and saved it for sending. It can still expire before the relay accepts
+it, without a warning ([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)). For anything important, ask the other person whether it arrived.
+
 `n` refuses it, and says so; Return keeps it waiting. The other person's words are shown as
 words to read, never as instructions.
 
@@ -589,14 +595,14 @@ real model.
 
 | You see | What to do |
 |---|---|
-| The install does not end with `Installed.`, the path to your program and `Now let's make your inbox.` | If it says `Installed. Nothing was started.` or `Installed, but not started.`, see step 1. Otherwise stop, and run nothing from this attempt. For `[destination-exists]`, see the next row. If a line ends with another word in square brackets, send that word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). If you took the line from the install page, look the word up there, under the line. If there is no such word, tell them that the install stopped without one. |
-| The install says `already exists` `[destination-exists]` | Something is at `~/aip` already, and nothing in it was changed. If you know that it is the version your install line names, which you installed yourself, even a moment ago, and `~/aip` is a real folder, not a link or a file: paste the full line, the path to your program, that the install that worked printed, with your usual `--dir` if you use one. It opens your inbox, or, if you have none yet, starts making one or says how to go on. If it is an earlier version, first follow [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x), and do not open the old program instead. If you do not know the version, or what the folder holds, stop: run nothing, and ask whoever gave you the line, if somebody did. |
+| The install does not end with `Installed.`, the path to your program and `Now let's make your inbox.` | If it says `Installed. Nothing was started.` or `Installed, but not started.`, see step 1. Otherwise stop, and run nothing from this attempt. For `[destination-exists]`, see the next row. If a line ends with another word in square brackets, look it up on the install page on GitHub, under the line. If there is no such word, stop there: open an issue on GitHub with the version only, not your folder names. |
+| The install says `already exists` `[destination-exists]` | Something is at `~/aip` already, and nothing in it was changed. If you know that it is the version your install line names, which you installed yourself, even a moment ago, and `~/aip` is a real folder, not a link or a file: paste the full line, the path to your program, that the install that worked printed, with your usual `--dir` if you use one. It opens your inbox, or, if you have none yet, starts making one or says how to go on. If it is an earlier version, first follow [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x), and do not open the old program instead. If you do not know the version, or what the folder holds, stop, and run nothing. |
 | `agent-inbox: command not found` | The short name does not work: paste the full line the install printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y = yes / Return = no]` | Press Return, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly. Then paste the line your screen shows under it, answer the questions as before, and paste the invitation again. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Stop. Check who is on the call and what was sent before starting over with a new `invite`. |
-| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
+| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `sam may not have seen it. Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
 | `* Your inbox cannot yet confirm whether your question to sam was sent.` (or `your reply to ana`) | It may already have been sent. Keep your inbox open. It can retry while the question is open. If you ask again, the other person may get the question twice. |
 | `This relay needs a relay invitation. Ask its operator for one.` `[registration-closed]` | If you have none, ask the operator for one. Then paste the line your screen shows under it, answer the questions as before, and paste the relay invitation when it asks. |
 | `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
@@ -613,20 +619,22 @@ relay remains: the relay's operator can remove it.
 
 ## For the relay's operator
 
-The relay is the project's pilot relay, run with
+These instructions are for an operator running a test relay with
 [your own relay in one command](../decisions/008-your-own-relay.md) (`scripts/own-relay.py`).
 
-**Which script.** Manage a relay with the script of the version that installed it. For a new relay with 0.2.x,
-take the script from the [source of v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/tree/v0.2.1). The one in the current source tree holds previews of 0.3
-(the registration guard and `invite --batch`), outside the supported use of 0.2.x.
+**Which script.** Manage a relay you have with the script of the version that installed it, not with a newer one. If that is
+v0.2.1, read [issue #313](https://github.com/Nepiii/agent-inbox-protocol/issues/313) before you use its `rollback`.
+
+For a new test relay, use a clean Git clone checked out at the tag `v0.3.0`: `scripts/own-relay.py` needs
+`scripts/relay-guard.py` beside it. Nobody can register before `registration-activate` has succeeded, and then only with a
+valid invitation. The guard, `invite --batch` and `uninvite --all` are previews: made-up data only.
 
 For each person:
 
 - **Their relay invitation**, made with `own-relay.py invite`, which shows it once, on your
   terminal. Give it to them privately, in a message of its own, as you would a password.
-- **The install line**, if the install page on GitHub is not where they take it from: copy the one
-  labelled v0.2.2, whole, from [that page](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md).
-  Never write it by hand.
+- **Where the install line is**: send them to
+  [the install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), never the line itself.
 - **The relay's address.**
 
 After the round, `own-relay.py invites` shows whether each invitation was used, and

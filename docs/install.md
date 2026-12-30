@@ -1,16 +1,22 @@
 # Install from a release
 
-> **The current release is [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2)**, the 0.1 draft for a local pilot,
-> not for real data. To build from source instead, follow the
+> **The current release is [v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0)**, the 0.1 draft for a pilot.
+> **Use it with made-up names and content only.** Sharing by link is a preview. Nobody has walked it on a real Mac yet
+> ([limits](guide/limits.md#what-you-may-share-and-ask)).
+> To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
-> **Known issues in v0.2.2 and v0.3.0-rc.1. For anything important, check with the other person separately.**
-> - **An inbox can silently miss a question or answer** ([#350](https://github.com/Nepiii/agent-inbox-protocol/issues/350)). A relay confirmation does not mean the other
->   inbox received the message. Do not count on an update to recover a missed message.
-> - **An approved reply can be interrupted before it is sent** ([#351](https://github.com/Nepiii/agent-inbox-protocol/issues/351)). A warning that delivery is uncertain does
->   not tell you whether the reply went out. Check with the other person before deciding whether to send again.
+> **Known issue in v0.3.0.** For an ordinary question, `Sent to NAME.` and `Your reply to NAME was sent.` can appear before the relay
+> accepts the reply, and the reply can still expire without a warning ([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)).
+> For anything important, check with the other person separately.
+
+> **Do you have v0.2.2 or an earlier version? [Upgrade](#how-to-upgrade-from-01x).** Two faults are fixed in v0.3.0. v0.2.2 and
+> v0.3.0-rc.1 remain affected:
+> - an inbox can silently miss a question or answer ([#350](https://github.com/Nepiii/agent-inbox-protocol/issues/350));
+> - an approved reply can be interrupted before it is sent ([#351](https://github.com/Nepiii/agent-inbox-protocol/issues/351)).
 >
-> Both issues stay open until releases have a fix.
+> The update does not bring back a missed message, and it does not make delivery certain. For anything important, check with
+> the other person separately.
 
 A release holds the `agent-inbox` program for Linux (x86_64 and 64-bit Arm) and macOS, a checksum file, and a build
 provenance attestation for each program. It does not hold the local relay: the relay is
@@ -36,7 +42,30 @@ licence notices of the software built into it. All four builds are made by the r
 release workflow (`.github/workflows/release.yml`) on GitHub's hosted runners, from the
 commit the release tag points at, after that commit's tests have passed there.
 
-## v0.2.2: install in one line
+## Install
+
+**Copy an install line only from this page on GitHub.** Its address is exactly
+`https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md`, and may end with
+`#install` or `#v030-install-in-one-line`. If you
+were sent a link to a project, compare it with the address in your message first. Are you reading this
+anywhere else, on agentinboxprotocol.com for example? Copy nothing here: open the page on GitHub.
+
+**Already have Agent Inbox?** Do not make a second inbox. A link needs v0.3.0 or later. If your version is older, or you
+are not sure, keep your inbox closed and [upgrade](#how-to-upgrade-from-01x) first. Then open the inbox you have. If you
+were sent a link, type `connect`. If it answers `Not a command`, stop: do not paste your link there, and upgrade.
+
+**New here?**
+
+1. Take the line for your computer whose label names the current release, the one at the top of this page.
+   Links to a project need v0.3.0 or later. Copy all of the line, paste it into Terminal, and press Return.
+2. If you were sent a link, paste it only when Agent Inbox itself asks for it: never at Terminal's own
+   prompt, in a browser or to an agent. The link is a secret.
+
+It puts two folders on your computer: the program, in `~/aip`, and your inbox, in `~/agent-inbox`. It asks
+for no administrator password, and never starts by itself: after a restart or a log-out you open it again.
+[How to remove it](#remove-it).
+
+## v0.3.0: install in one line
 
 There are two ways to install, and you need only one:
 - **this one line**, which [your inbox, step by step](guide/start.md) expects. It downloads this version's
@@ -47,9 +76,8 @@ There are two ways to install, and you need only one:
 - **steps 1 to 4 below**, with the GitHub CLI, which always check where the program was built. Choose
   them from the start if you want that check.
 
-**Take the line from [this page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#v022-install-in-one-line)**, or from
-the message of an operator you trust, if you can verify that it came from them (ask them in a call, for
-example). The copy of this page on agentinboxprotocol.com is there to read and to
+**Take the line from [this page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#v030-install-in-one-line)**,
+nowhere else. The copy of this page on agentinboxprotocol.com is there to read and to
 compare, not to copy from: that site also serves the installer, so someone who changed the one could
 change the other.
 
@@ -57,22 +85,22 @@ change the other.
 
 You need a Mac with Apple silicon (macOS 14 or later), or Linux on x86_64 or 64-bit Arm with glibc
 2.35 or newer (Ubuntu 22.04, Debian 12, or later). On Alpine, or an older Linux on x86_64, these
-lines are not for you: take the static build, `agent-inbox-v0.2.2-linux-x86_64-musl.tar`, with
+lines are not for you: take the static build, `agent-inbox-v0.3.0-linux-x86_64-musl.tar`, with
 steps 1 to 4 below. The line uses `curl` and `tar`, and `shasum` on a Mac or `sha256sum` on Linux.
 
 Copy the line for your computer, all of it, paste it into a terminal, and press Return. It is one long
 line. Nothing shows for a while as it downloads (about 30 MB).
 
-**v0.2.2, on a Mac with Apple silicon:**
+**v0.3.0, on a Mac with Apple silicon:**
 
 ```
-( s=$(curl -q --proto '=https' --proto-redir '=https' -fsSL https://agentinboxprotocol.com/install-v0.2.2) && [ "$(printf '%s\n' "$s" | shasum -a 256 | cut -c 1-64)" = 52f893a3c8389bc497d193c5d75f5900bbc00680d7273d40e04fc66ca84fd94f ] || { echo 'agent-inbox install: the installer did not download, or does not match its SHA-256. Nothing was run. [installer]' >&2; exit 1; }; sh -c "$s" aip-install ) && export PATH="$HOME/aip:$PATH"
+( s=$(curl -q --proto '=https' --proto-redir '=https' -fsSL https://agentinboxprotocol.com/install-v0.3.0) && [ "$(printf '%s\n' "$s" | shasum -a 256 | cut -c 1-64)" = 420c3aa1e70dbe6f814c6c6f415ea858938c9d26d3b435277fd16091e79f300f ] || { echo 'agent-inbox install: the installer did not download, or does not match its SHA-256. Nothing was run. [installer]' >&2; exit 1; }; sh -c "$s" aip-install ) && export PATH="$HOME/aip:$PATH"
 ```
 
-**v0.2.2, on Linux (x86_64 or 64-bit Arm):**
+**v0.3.0, on Linux (x86_64 or 64-bit Arm):**
 
 ```
-( s=$(curl -q --proto '=https' --proto-redir '=https' -fsSL https://agentinboxprotocol.com/install-v0.2.2) && [ "$(printf '%s\n' "$s" | sha256sum | cut -c 1-64)" = 52f893a3c8389bc497d193c5d75f5900bbc00680d7273d40e04fc66ca84fd94f ] || { echo 'agent-inbox install: the installer did not download, or does not match its SHA-256. Nothing was run. [installer]' >&2; exit 1; }; sh -c "$s" aip-install ) && export PATH="$HOME/aip:$PATH"
+( s=$(curl -q --proto '=https' --proto-redir '=https' -fsSL https://agentinboxprotocol.com/install-v0.3.0) && [ "$(printf '%s\n' "$s" | sha256sum | cut -c 1-64)" = 420c3aa1e70dbe6f814c6c6f415ea858938c9d26d3b435277fd16091e79f300f ] || { echo 'agent-inbox install: the installer did not download, or does not match its SHA-256. Nothing was run. [installer]' >&2; exit 1; }; sh -c "$s" aip-install ) && export PATH="$HOME/aip:$PATH"
 ```
 
 **It worked only if you see `Installed` and the full path to your program, with no error above them.**
@@ -90,11 +118,10 @@ setting is changed.
 Anything else: stop, and run nothing from this try. If a line ends with a word in square brackets and the
 install never said `Installed`, the program was not installed. (If it said `Installed` first, the word
 comes from making your inbox: see the table at the end of
-[your inbox, step by step](guide/start.md).) If somebody gave you the line, do not run it again: send them
-that word. If you took the line from this page, the word says what to do:
+[your inbox, step by step](guide/start.md).) The word says what to do:
 
 - `[destination-exists]`: there is a `~/aip` already, and nothing in it was changed. If you know that it
-  is v0.2.2, which you installed yourself, even a moment ago, and `~/aip` is a real folder, not a link or
+  is v0.3.0, which you installed yourself, even a moment ago, and `~/aip` is a real folder, not a link or
   a file, you have the program already: paste the full line printed at the end of the install that worked,
   with your usual `--dir` if you use one. It opens your inbox, or, if you have none yet, starts making
   one or says how to go on. If it is an earlier version, see
@@ -116,14 +143,18 @@ If the message names a folder that was left behind, leave that folder as it is.
 
 ## How to upgrade from 0.1.x
 
-**The same steps are for every earlier version, v0.2.0 and v0.2.1 too.** They are the steps of the
-[notes of v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2). **Upgrade before you open your inbox again. Keep your inbox's folder.**
-v0.2.2 has two known issues: an inbox can silently miss a message ([#350](https://github.com/Nepiii/agent-inbox-protocol/issues/350)), and an approved reply can be
-interrupted before it is sent ([#351](https://github.com/Nepiii/agent-inbox-protocol/issues/351)). For anything important, check with the other person separately.
+**The same steps are for every earlier version, v0.2.0 to v0.2.2 and the candidates of v0.3.0 too.** They are the steps of the
+[notes of v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0). **Upgrade before you open your inbox again. Keep your inbox's folder.**
+
+**Coming from v0.2.2 or a release candidate of v0.3.0?** Read the next paragraph, then start at step 1.
 
 Keep your inbox folder where it is. The installer puts the new program in `~/aip`, and changes
 nothing that is already there. With a `~/aip` in place it stops with `[destination-exists]`. So the
 old program in `~/aip` has to be moved aside first. If yours is in another folder, skip step 3.
+
+**Coming from a version before v0.2.2?** Those can also miss messages after time offline, and can leave a contact active
+when a change in room membership should have suspended it. The
+[notes of v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) say more. The steps below are the same.
 
 **Coming from v0.1.1 or older?** Do this after step 1 below, before you move anything. With the
 inbox closed, look at your `auto` rules with your **old** program, as steps 2 and 3 of "How to
@@ -134,16 +165,23 @@ it did not send before. If you are unsure, leave the inbox closed. And never typ
 `ask <peer> <type> <project>` line again. The new program sends those words to the other person as
 your question.
 
-1. Close every inbox you have. Type `quit` in its window. Keep every inbox closed
-   until step 5. You can check your rules as described above. In step 4 the installer may start the new program.
-2. On [this page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#v022-install-in-one-line),
-   find the line labelled v0.2.2 for your computer. If there is none, wait, and move nothing.
-3. Move the old program to `~/aip-before-0.2.2`. Copy all these lines, paste them in one go, press
+1. Is your inbox open now? Then first answer or refuse what waits for you (`held`): upgrading with a reply still waiting,
+   or saved but not yet delivered, was not tried. After a yes, wait for the whole line: `Sent to NAME.` after `review`, or `Your reply to NAME was sent.`
+   after `approve`, where NAME is your contact. If it says that the reply may have been sent, ask that person. If a reply matters,
+   ask that person whether it arrived before you type `quit`. Then type `quit` in the window of every inbox you have open.
+   Is your inbox closed? Leave it closed: do not open it with the old program to look. Keep every inbox closed until step 5.
+   Coming from v0.1.1 or older, check your `auto` rules now, as described above.
+2. On [this page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#v030-install-in-one-line),
+   find the line labelled v0.3.0 for your computer. If there is none, wait, and move nothing.
+   Check now that the line is for your computer: a Mac with Apple silicon and macOS 14 or later, or Linux on x86_64 or
+   64-bit Arm with glibc 2.35 or newer. If yours is another, such as Alpine, or if you have the static Linux program, move
+   nothing: these steps are not for you. The [install page](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#1-download) shows how to download the static build and check it.
+3. Move the old program to `~/aip-before-0.3.0`. Copy all these lines, paste them in one go, press
    Return.
 
    ```
    (
-     a="$HOME/aip" && b="$HOME/aip-before-0.2.2" &&
+     a="$HOME/aip" && b="$HOME/aip-before-0.3.0" &&
      [ -d "$a" ] && [ ! -L "$a" ] && cd -P "$a" &&
      [ -f agent-inbox ] && [ ! -L agent-inbox ] &&
      [ -f THIRD-PARTY-NOTICES ] && [ ! -L THIRD-PARTY-NOTICES ] &&
@@ -153,22 +191,22 @@ your question.
      /bin/mv -n "$a" "$b" &&
      [ . -ef "$b" ] && [ ! -L "$b" ] &&
      [ ! -e "$a" ] && [ ! -L "$a" ] &&
-     echo "Moved: ~/aip-before-0.2.2"
+     echo "Moved: ~/${b##*/}"
    ) || echo "Stop here."
    ```
 
-   Go on only if you see `Moved: ~/aip-before-0.2.2`. If you see `Stop here.`, look at both folders
+   Go on only if you see `Moved: ~/aip-before-0.3.0`. If you see `Stop here.`, look at both folders
    before you do anything else. The last checks come after the move, so the folder may have been
    moved already. The lines look only at names and kinds of files, not at what is in them. They move
    nothing if `~/aip` holds anything but the program and its notices, or if there is a
-   `~/aip-before-0.2.2` already. A `~/aip-old` from an earlier upgrade does not matter, and stays as
-   it is.
-4. Paste the install line. You have an inbox, so make no new one. **Do not paste the line it prints.
-   Step 5 says which line opens yours.** Go on only if you see `Installed` and the full path to your
-   program, with no error above them. Check how the installation ends.
+   `~/aip-before-0.3.0` already. A folder from an earlier upgrade, such as `~/aip-old` or `~/aip-before-0.2.2`, does not matter,
+   and stays as it is.
+4. Paste the install line. The installer may start the new program. You have an inbox, so make no new one. **Do not paste the line it prints.
+   Step 5 says which line opens yours.** Go on only if you see `Agent Inbox 0.3.0 for` and the name
+   of your computer's system, then `Installed` and the full path to your program, with no error above them. Check how the installation ends.
    - If you see `Installed. Nothing was started.` or `Installed, but not started.`, go on with step 5.
    - If you see `Now let's make your inbox.`, the program found no inbox in `~/agent-inbox`. Press Control-C at the
-     first question, `Where should your inbox keep its files?`. The program stays installed. If
+     first question, `Were you sent a link?`, and paste no link there. The program stays installed. If
      yours is in another folder, this is expected. Go on with step 5. If you expected yours in
      `~/agent-inbox`, stop, and check that folder before you do anything else.
    - If you see anything else, stop. Leave the inbox closed, and run nothing from this attempt.
@@ -184,21 +222,34 @@ your question.
    older may ask for its relay password too. If it says `You have no inbox yet`, press Control-C and
    make no new one. Check the folder in the line you always used.
 
+Once you have opened your inbox with v0.3.0, do not open it with an older program again: that was not tried.
+
+You can leave the old folder in place. If you want to remove it, first open your usual inbox with v0.3.0 and check that your
+contacts are there. Remove only the folder this upgrade said it moved, and only if you know it contains just the old program and
+its notices. If unsure, keep it. Leave your inbox folder alone.
+
+**Which version do you have?** Only the install tells you: its first line begins `Agent Inbox 0.3.0 for`. The install of
+v0.3.0-rc.1 began with `Agent Inbox 0.3.0-rc.1 for`, and v0.3.0-rc.2 had no installer. Once installed, all three say 0.3.0. If you are not sure which
+one is in `~/aip`, follow these steps again from step 1, and if `~/aip-before-0.3.0`
+exists, change that name in the second line of the block in step 3, for example to `aip-before-0.3.0-second`, before you paste it.
+`Moved:` then shows the new name.
+
 **After opening your inbox**
 
-On the first start after upgrading, the inbox checks the room membership history the relay supplies for each active contact. On later starts and while running, it checks for gaps in the updates it receives and asks the relay for missing events. It cannot detect events the relay leaves out of its own history.
+Coming from a version before v0.2.2, the inbox checks on its first start the room membership history the relay supplies for each active contact. A contact that v0.2.2 or a release candidate of v0.3.0 has already checked is not read whole again. On every start and while running, the inbox checks for gaps in the updates it receives and asks the relay for missing events. It cannot detect events the relay leaves out of its own history.
 
 - If the relay is busy, unreachable or takes longer than a minute to supply a room’s history, sending and receiving pause for all contacts. Leave the inbox open and online so it can retry. Waiting items can expire, and quitting can drop them.
 - The inbox stops a connection if it finds an unexpected participant or if either of you left the room or was removed, even if you both came back.
 - It also stops that connection if it cannot establish a complete history. A single history check can read up to 5,000 events, 300 pages or 32 MiB, counting repeated events on those pages. Going over any limit stops that connection. Other contacts can continue once their checks finish.
-- If a connection stops, call the person on a number you already had. If you cannot confirm who they are or explain the change, leave the connection stopped. Otherwise revoke the old connection, retire it and pair again.
+- One case is different: if the owner of a project shared by link has left, and the relay doesn't show everything before that, your whole inbox can wait until you end that one connection yourself. If you end it, you may lose an answer still on its way.
+- If a connection stops with a contact you paired by comparing codes, call the person on a number you already had. If you cannot confirm who they are or explain the change, leave the connection stopped. Otherwise revoke the old connection, retire it and pair again.
 
 ## 1. Download
 
 With the [GitHub CLI](https://cli.github.com/), for example for Linux:
 
 ```
-TAG=v0.2.2   # the release you are installing
+TAG=v0.3.0   # the release you are installing
 gh release download "$TAG" --repo Nepiii/agent-inbox-protocol \
   --pattern "agent-inbox-$TAG-linux-x86_64.tar" --pattern SHA256SUMS
 ```
@@ -252,10 +303,45 @@ downloaded with `gh` or `curl` is not marked. With steps 1 to 4, check the check
 attestation before you unpack; the one line checks the installer's SHA-256, and the
 installer the archive's.
 
+## Remove it
+
+Keep to this order. The first step needs your keys, so delete nothing before the end. If you have more than
+one inbox, do steps 1 and 2 for each.
+
+1. **End your connections**, in your inbox's window.
+   - `stop` and the project's name ends one project in your inbox, whether you share it or were sent a link to
+     it. What was already sent may still reach the other person.
+     - If you share it, your inbox also tries to leave the connection. If that works, the other person's inbox
+       and the relay can see that your account left, and when. No reason is sent. Leave your inbox open
+       and online for about a minute, so that it can try. It does not show whether that worked. If it did not,
+       the other person's inbox shows you as connected until the share would have ended by itself.
+     - If you were sent the link, it asks you first. Nothing tells the other person: their inbox can go on
+       showing you as connected.
+
+     If they should know, tell them yourself.
+   - `revoke` and the person's name ends everything with that person.
+
+   Your account on the relay remains until the relay's operator removes it.
+2. **Stop your inbox:** type `quit` in its window. Go on only when it says that it has stopped or is closed.
+3. **If you connected a coding agent,** disconnect it in each project where you did. For Claude Code, in that project's
+   folder: `claude mcp remove agent-inbox -s local`.
+4. **Look before you delete.** The usual folders are `~/aip` (the program) and `~/agent-inbox` (your inbox,
+   unless you chose another folder). Check for each one:
+   - it is a real folder, not a link;
+   - this install made it;
+   - nothing else is in it;
+   - no other inbox of yours uses that program.
+5. **Delete only the folders that passed every check in step 4.** If you are not sure about one, leave it alone.
+   The keys, questions, answers and copies of shared files in your inbox's folder are then gone from there.
+   Deleting is not secure erasure.
+
+This removes Agent Inbox from your computer only. The relay, the people you exchanged questions with, and
+the companies that run the agents you used may keep what they already have.
+
 ## What a release is, and is not
 
-A release is the 0.1 draft for a local pilot, with the [limits](guide/limits.md) stated
-there; it is not for real data. Which releases receive security fixes is in
+A release is the 0.1 draft for a pilot, with the [limits](guide/limits.md) stated
+there. It is for made-up names and content only. Sharing by link is a preview. Nobody has walked it on a real Mac yet. Which releases receive security fixes is in
 [SECURITY.md](../SECURITY.md).
 
 ## Earlier versions
@@ -263,12 +349,17 @@ there; it is not for real data. Which releases receive security fixes is in
 Their install lines are no longer here. Take the one at the top of this page. If you have one of these versions, read
 [How to upgrade](#how-to-upgrade-from-01x).
 
+## v0.2.2: install in one line
+
+Do not install v0.2.2. For a new install, take [v0.3.0](#v030-install-in-one-line). If you have v0.2.2, keep your
+inbox closed and read [How to upgrade](#how-to-upgrade-from-01x).
+
 ## v0.2.1: install in one line
 
-Do not install v0.2.1. For a new install, take [v0.2.2](#v022-install-in-one-line). If you have v0.2.1, keep your
+Do not install v0.2.1. For a new install, take [v0.3.0](#v030-install-in-one-line). If you have v0.2.1, keep your
 inbox closed and read [How to upgrade](#how-to-upgrade-from-01x).
 
 ## v0.2.0: install in one line
 
-Do not install v0.2.0. For a new install, take [v0.2.2](#v022-install-in-one-line). If you have v0.2.0, keep your
+Do not install v0.2.0. For a new install, take [v0.3.0](#v030-install-in-one-line). If you have v0.2.0, keep your
 inbox closed and read [How to upgrade](#how-to-upgrade-from-01x).
