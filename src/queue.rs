@@ -27,6 +27,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::owner::{ReplyEnd, ReplyFate};
+
 /// The most encrypted events that may wait for the relay at one time.
 pub(crate) const MAX_QUEUED: usize = 64;
 
@@ -51,6 +53,17 @@ pub(crate) enum Undelivered<E> {
     Store(String),
     /// `send` failed for an entry, which stays queued.
     Send(E),
+}
+
+/// A reply whose outcome the owner is told: what became of its entry, kept in memory only
+/// until the owner took it ([`Queue::forget_reply`]).
+struct Watched {
+    /// The pairing and the request it answers.
+    key: (String, String),
+    txn_id: String,
+    until: OffsetDateTime,
+    /// Set once and never changed.
+    end: Option<ReplyEnd>,
 }
 
 /// Where the queue is kept at rest. A write replaces everything stored before.
@@ -88,6 +101,8 @@ struct Inner {
     entries: Arc<Mutex<Vec<Entry>>>,
     /// Pairings that are revoked or halted. Their entries are due at once.
     gone: Mutex<BTreeSet<String>>,
+    /// The replies being watched. Locked after the entries, never before.
+    watched: Mutex<Vec<Watched>>,
     /// Set when a write failed: memory and store may differ.
     failed: Arc<AtomicBool>,
     /// Counts every change of the entries or of `gone`, and every confirmed write.
@@ -159,6 +174,7 @@ impl Queue {
             writer,
             entries,
             gone: Mutex::default(),
+            watched: Mutex::default(),
             failed,
             version,
             confirmed,
@@ -182,6 +198,63 @@ impl Queue {
             Some(_) if self.failed() => Settlement::Failed,
             Some(_) => Settlement::Pending,
         }
+    }
+
+    /// Watches the reply that is about to be stored under `txn_id`. Called before it is: the
+    /// relay may have it before whoever stored it goes on. An earlier try for the same request
+    /// is forgotten.
+    pub fn watch_reply(&self, key: (&str, &str), txn_id: &str, until: OffsetDateTime) {
+        let mut watched = self.watched();
+        let key = (key.0.to_owned(), key.1.to_owned());
+        watched.retain(|w| w.key != key);
+        // More than the queue holds are here only if nobody takes the ends: the oldest goes,
+        // and is "not known" from then on.
+        if watched.len() >= 2 * MAX_QUEUED {
+            let oldest = watched.iter().position(|w| w.end.is_some()).unwrap_or(0);
+            watched.remove(oldest);
+        }
+        watched.push(Watched {
+            key,
+            txn_id: txn_id.to_owned(),
+            until,
+            end: None,
+        });
+    }
+
+    /// What is known of a watched reply now. That its entry is gone says nothing by itself.
+    pub fn reply_fate(&self, key: (&str, &str)) -> ReplyFate {
+        let entries = self.entries();
+        let watched = self.watched();
+        let Some(w) = watched
+            .iter()
+            .find(|w| w.key.0 == key.0 && w.key.1 == key.1)
+        else {
+            return ReplyFate::Ended(ReplyEnd::Unknown);
+        };
+        let waits = || entries.iter().any(|e| e.event.txn_id == w.txn_id);
+        match w.end {
+            Some(end) => ReplyFate::Ended(end),
+            None if self.failed() || !waits() => ReplyFate::Ended(ReplyEnd::Unknown),
+            None => ReplyFate::OnItsWay(w.until),
+        }
+    }
+
+    /// Its outcome was taken, or is told in another way.
+    pub fn forget_reply(&self, key: (&str, &str)) {
+        self.watched()
+            .retain(|w| w.key.0 != key.0 || w.key.1 != key.1);
+    }
+
+    /// The first end of an entry is the one that counts.
+    fn ended(&self, txn_id: &str, end: ReplyEnd) {
+        let mut watched = self.watched();
+        if let Some(w) = watched.iter_mut().find(|w| w.txn_id == txn_id) {
+            w.end.get_or_insert(end);
+        }
+    }
+
+    fn watched(&self) -> std::sync::MutexGuard<'_, Vec<Watched>> {
+        self.0.watched.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// True once the store has confirmed a write that contains the entry. A write that
@@ -231,6 +304,9 @@ impl Queue {
             };
             let txn_id = next.txn_id.clone();
             send(next).await.map_err(Undelivered::Send)?;
+            // Only here: the relay answered this very event with success. Known whatever
+            // becomes of the removal.
+            self.ended(&txn_id, ReplyEnd::Relayed);
             self.remove(&txn_id).await.map_err(Undelivered::Store)?;
         }
     }
@@ -313,7 +389,8 @@ impl Queue {
 
     /// Deletes the entry with this transaction ID: from the store, then from memory.
     pub async fn remove(&self, txn_id: &str) -> Result<(), String> {
-        self.remove_where(|e| e.txn_id == txn_id).await
+        self.remove_where(|e| (e.txn_id == txn_id).then_some(ReplyEnd::Unknown))
+            .await
     }
 
     /// Deletes every entry whose deadline is reached at `now`, whose pairing is gone,
@@ -321,7 +398,7 @@ impl Queue {
     /// Needs nothing but the store.
     pub async fn prune(&self, now: OffsetDateTime) -> Result<(), String> {
         let gone = self.gone();
-        self.remove_where(|e| now >= e.keep_until || gone.contains(&e.pairing_id))
+        self.remove_where(|e| due(e, now, gone.contains(&e.pairing_id)))
             .await
     }
 
@@ -335,7 +412,8 @@ impl Queue {
     ) -> Result<(), String> {
         let gone = self.gone();
         self.remove_where(|e| {
-            now >= e.keep_until || gone.contains(&e.pairing_id) || !active.contains(&e.pairing_id)
+            let ended = gone.contains(&e.pairing_id) || !active.contains(&e.pairing_id);
+            due(e, now, ended)
         })
         .await
     }
@@ -347,10 +425,13 @@ impl Queue {
     pub fn begin_prune(&self, now: OffsetDateTime) {
         let gone = self.gone();
         // An error means that the queue has stopped already.
-        let _ = self.begin_removal(|e| now >= e.keep_until || gone.contains(&e.pairing_id));
+        let _ = self.begin_removal(|e| due(e, now, gone.contains(&e.pairing_id)));
     }
 
-    async fn remove_where(&self, goes: impl Fn(&Outgoing) -> bool) -> Result<(), String> {
+    async fn remove_where(
+        &self,
+        goes: impl Fn(&Outgoing) -> Option<ReplyEnd>,
+    ) -> Result<(), String> {
         let Some(until) = self.begin_removal(goes)? else {
             return Ok(());
         };
@@ -367,8 +448,12 @@ impl Queue {
 
     /// Marks what goes and sends the write without it to the writing task. Returns the number
     /// of the write that has to be confirmed before nothing marked is stored any more, also
-    /// what an earlier call marked. Nothing is written for what is on its way already.
-    fn begin_removal(&self, goes: impl Fn(&Outgoing) -> bool) -> Result<Option<u64>, String> {
+    /// what an earlier call marked. Nothing is written for what is on its way already. `goes`
+    /// says which go, and what that means for a watched reply.
+    fn begin_removal(
+        &self,
+        goes: impl Fn(&Outgoing) -> Option<ReplyEnd>,
+    ) -> Result<Option<u64>, String> {
         if self.failed() {
             return Err("the queue of undelivered events is not usable".into());
         }
@@ -379,8 +464,12 @@ impl Queue {
             let number = self.0.writes.load(Ordering::SeqCst) + 1;
             let mut new = false;
             for entry in entries.iter_mut() {
-                if entry.leaving.is_none() && goes(&entry.event) {
+                if entry.leaving.is_some() {
+                    continue;
+                }
+                if let Some(end) = goes(&entry.event) {
                     entry.leaving = Some(number);
+                    self.ended(&entry.event.txn_id, end);
                     new = true;
                 }
             }
@@ -447,6 +536,15 @@ impl Queue {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+/// Whether an entry is due, and why: its own time, or its pairing.
+fn due(entry: &Outgoing, now: OffsetDateTime, pairing_ended: bool) -> Option<ReplyEnd> {
+    if now >= entry.keep_until {
+        Some(ReplyEnd::TimeOver)
+    } else {
+        pairing_ended.then_some(ReplyEnd::Stopped)
     }
 }
 
@@ -1052,5 +1150,129 @@ mod tests {
             assert!(desk.owed().is_empty());
             assert!(!desk.take_refusals_uncertain(), "{write}");
         }
+    }
+
+    const KEY: (&str, &str) = ("pairing-0001", "req-1");
+    const ENDED: fn(ReplyEnd) -> ReplyFate = ReplyFate::Ended;
+
+    /// A queue on an empty disk, with one watched reply due at 900.
+    async fn watching(writes: usize) -> (Queue, Disk) {
+        let disk = Disk::holding(&[]);
+        disk.let_through(writes);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        queue.watch_reply(KEY, "a", at(900));
+        queue.push(entry("a", "pairing-0001", 900)).await.unwrap();
+        (queue, disk)
+    }
+
+    /// Only the relay's answer to this very event makes a reply "relayed": not its storing,
+    /// not another one's delivery, not that its entry is gone. An answer that was lost changes
+    /// nothing: the same event goes again under the same ID, and it ends once.
+    #[tokio::test]
+    async fn a_reply_is_relayed_only_when_the_relay_answered_for_it() {
+        let (queue, _disk) = watching(9).await;
+        let other = ("pairing-0001", "req-2");
+        queue.watch_reply(other, "b", at(900));
+        queue.push(entry("b", "pairing-0001", 900)).await.unwrap();
+        let waits = ReplyFate::OnItsWay(at(900));
+        assert_eq!(
+            (queue.reply_fate(KEY), queue.reply_fate(other)),
+            (waits, waits)
+        );
+
+        // The first is taken; the answer to the second is lost, although the relay has it.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let send = |lost: Option<&'static str>| {
+            let sent = sent.clone();
+            move |e: Outgoing| {
+                sent.lock().unwrap().push(e.txn_id.clone());
+                async move {
+                    (lost != Some(e.txn_id.as_str()))
+                        .then_some(())
+                        .ok_or("lost")
+                }
+            }
+        };
+        assert!(queue.deliver(|| at(100), send(Some("b"))).await.is_err());
+        let relayed = ENDED(ReplyEnd::Relayed);
+        assert_eq!(
+            (queue.reply_fate(KEY), queue.reply_fate(other)),
+            (relayed, waits)
+        );
+        queue.deliver(|| at(100), send(None)).await.unwrap();
+        assert_eq!(queue.reply_fate(other), relayed);
+        assert_eq!(*sent.lock().unwrap(), ["a", "b", "b"]);
+        // The first end counts, whatever comes later; and it is there until it is taken.
+        queue.mark_gone("pairing-0001");
+        queue.prune(at(901)).await.unwrap();
+        assert_eq!(
+            (queue.reply_fate(KEY), queue.reply_fate(other)),
+            (relayed, relayed)
+        );
+        queue.forget_reply(KEY);
+        assert_eq!(queue.reply_fate(KEY), ENDED(ReplyEnd::Unknown));
+        assert_eq!(queue.reply_fate(other), relayed, "the other one is kept");
+    }
+
+    /// Deleted undelivered: for its time, or for its pairing. Never "relayed", also when the
+    /// delivery under way is dropped and the relay may have taken it.
+    #[tokio::test]
+    async fn a_reply_that_is_deleted_undelivered_says_why() {
+        for (now, revoked, end) in [
+            (900, false, ReplyEnd::TimeOver),
+            (899, true, ReplyEnd::Stopped),
+        ] {
+            let (queue, _disk) = watching(9).await;
+            let under_way = queue.deliver(|| at(100), |_| std::future::pending::<Result<(), ()>>());
+            assert!(tokio::time::timeout(Duration::from_millis(20), under_way)
+                .await
+                .is_err());
+            queue.begin_prune(at(899));
+            assert_eq!(queue.reply_fate(KEY), ReplyFate::OnItsWay(at(900)));
+            if revoked {
+                queue.mark_gone("pairing-0001");
+            }
+            queue.begin_prune(at(now));
+            assert_eq!(queue.reply_fate(KEY), ENDED(end));
+        }
+        let (queue, _disk) = watching(9).await;
+        queue.prune_except(at(100), &BTreeSet::new()).await.unwrap();
+        assert_eq!(queue.reply_fate(KEY), ENDED(ReplyEnd::Stopped));
+    }
+
+    /// The store fails. What the relay had confirmed stays confirmed, although its entry could
+    /// not be removed; what it had not is "not known", and does not wait for ever.
+    #[tokio::test]
+    async fn a_failed_store_makes_no_reply_relayed_and_takes_none_back() {
+        for (confirmed, end) in [(true, ReplyEnd::Relayed), (false, ReplyEnd::Unknown)] {
+            let (queue, disk) = watching(9).await;
+            *disk.fails.lock().unwrap() = Some(2);
+            if confirmed {
+                let sent = queue.deliver(|| at(100), |_| async { Ok::<(), ()>(()) });
+                assert!(matches!(sent.await, Err(Undelivered::Store(_))));
+            } else {
+                assert!(queue.push(entry("b", "pairing-0001", 900)).await.is_err());
+            }
+            assert_eq!(queue.reply_fate(KEY), ENDED(end));
+        }
+    }
+
+    /// What nobody takes stays bounded: the oldest ended one goes first.
+    #[tokio::test]
+    async fn the_watched_replies_are_bounded() {
+        let (queue, _disk) = watching(9).await;
+        queue.mark_gone("pairing-0001");
+        queue.prune(at(100)).await.unwrap();
+        let ids: Vec<String> = (0..3 * MAX_QUEUED).map(|n| format!("more-{n}")).collect();
+        for id in &ids {
+            queue.watch_reply(("pairing-0002", id), id, at(900));
+            assert!(queue.watched().len() <= 2 * MAX_QUEUED);
+        }
+        assert_eq!(queue.reply_fate(KEY), ENDED(ReplyEnd::Unknown));
+        let first = ("pairing-0002", ids[0].as_str());
+        queue.watch_reply(first, "again", at(900));
+        queue.watch_reply(first, "and-again", at(900));
+        let of_first = |w: &&Watched| w.key.1 == ids[0];
+        assert_eq!(queue.watched().iter().filter(of_first).count(), 1);
     }
 }

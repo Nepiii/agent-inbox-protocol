@@ -5221,6 +5221,8 @@ struct Typing {
     began: std::time::Instant,
     todo: std::collections::VecDeque<(Duration, agent_inbox::owner::Command)>,
     settled: Vec<(String, agent_inbox::release::Released)>,
+    /// What was told of replies that were stored and not confirmed by the relay.
+    saved: Vec<String>,
 }
 
 impl Typing {
@@ -5230,11 +5232,23 @@ impl Typing {
             began: std::time::Instant::now(),
             todo: todo.collect(),
             settled: Vec::new(),
+            saved: Vec::new(),
         }
     }
 }
 
 impl agent_inbox::owner::Console for Typing {
+    fn on_its_way(&mut self, key: &agent_inbox::release::ItemKey, _: time::OffsetDateTime) {
+        self.saved.push(format!("{} waits", key.request_id));
+    }
+    fn may_not_be_sent(
+        &mut self,
+        key: &agent_inbox::release::ItemKey,
+        why: agent_inbox::owner::ReplyEnd,
+        _: bool,
+    ) {
+        self.saved.push(format!("{} {why:?}", key.request_id));
+    }
     async fn next(&mut self) -> Option<agent_inbox::owner::Command> {
         let Some((after, _)) = self.todo.front() else {
             return std::future::pending().await;
@@ -5408,4 +5422,84 @@ async fn a_reply_stored_after_its_own_deadline_is_not_called_sent() {
         assert_eq!(got.len(), usize::from(in_time), "{name}");
     };
     tokio::join!(one(true), one(false));
+}
+
+/// "Sent" is told only when the relay confirmed the reply. The relay takes no message (503)
+/// while everything else works: the owner is told once that it is on its way, and then its one
+/// end: its time ran out, and Alice has nothing; the contact was revoked first, and nothing of
+/// that reply reaches the relay any more, as the tap in front of it sees; or the relay takes it
+/// after all, and she has it once. The four run beside each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_is_told_as_sent_only_when_the_relay_has_it() {
+    use agent_inbox::{owner::Command, release::Released};
+    let one = |name: &'static str, valid: i64, refuses: bool, recovers: bool, revoke: bool| async move {
+        let mut alice = party(name, "alice").await;
+        let mut bob = party(name, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+        let approve = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, valid).await;
+        if refuses {
+            tap.refuse(Some(("/send/m.room.encrypted/", 503, "M_UNKNOWN")));
+        }
+        let mut todo = vec![(0, approve)];
+        if revoke {
+            todo.push((6, Command::Revoke(pb.clone())));
+        }
+        let mut typing = Typing::new(todo);
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            if recovers {
+                tap.refuse(None);
+            }
+            // After the revocation the relay would take it: nothing may be offered to it.
+            if revoke {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                tap.refuse(None);
+            }
+        };
+        let running =
+            tokio::time::timeout(Duration::from_secs(24), owner.run(&mut typing, real_sleep));
+        let (ended, ()) = tokio::join!(running, later);
+        assert!(ended.is_err(), "{name}: the loop ended");
+        let refused = tap.cut_off.lock().unwrap().len();
+        assert_eq!(refused > 0, refuses, "{name}: {refused} tries refused");
+        assert_eq!(owner.channel().pending_outgoing(), 0, "{name}");
+        tap.refuse(None);
+        let _ = owner.sync().await;
+        // Which of the tries reached the relay, by the reply's own path at the relay.
+        let tried = tap.cut_off.lock().unwrap().first().cloned();
+        let taken = |path: &String| tap.calls().iter().filter(|c| c.path == *path).count();
+        if let Some(path) = &tried {
+            assert_eq!(taken(path), usize::from(recovers), "{name}: {path}");
+        }
+        let got = match revoke {
+            true => None, // she is not asked: nothing was offered after it, as just seen
+            false => Some(alice.agent.sync_once(300).await.unwrap().len()),
+        };
+        (typing.settled, typing.saved, got)
+    };
+    let (over, back, stopped, calm) = tokio::join!(
+        one("told-over", 18, true, false, false),
+        one("told-back", 3600, true, true, false),
+        one("told-stopped", 3600, true, false, true),
+        one("told-calm", 3600, false, false, false),
+    );
+    let sent = || vec![("req-b1".to_owned(), Released::Sent)];
+    let waits = "req-b1 waits".to_owned();
+    assert_eq!(
+        over,
+        (
+            vec![],
+            vec![waits.clone(), "req-b1 TimeOver".into()],
+            Some(0)
+        )
+    );
+    assert_eq!(back, (sent(), vec![waits.clone()], Some(1)));
+    assert_eq!(
+        stopped,
+        (vec![], vec![waits.clone(), "req-b1 Stopped".into()], None)
+    );
+    // The relay may be so quick that nothing is on its way when the owner is told.
+    assert_eq!((calm.0, calm.2), (sent(), Some(1)));
+    assert!(calm.1.iter().all(|said| *said == waits), "{:?}", calm.1);
 }

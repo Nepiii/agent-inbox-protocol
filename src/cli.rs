@@ -5510,6 +5510,11 @@ pub struct Terminal<R, W> {
     /// Replies approved here whose outcome is not said yet. A refusal or an edit that was
     /// carried out takes one off; one that failed changes nothing.
     approved: std::collections::BTreeMap<ItemKey, OnTheWay>,
+    /// Replies approved here, stored and not confirmed by the relay, until their end is said.
+    saved: std::collections::BTreeMap<ItemKey, Saved>,
+    /// The last approvals given here, oldest first: the reply, when, and its place among
+    /// those of its minute to who is called the same.
+    yeses: std::collections::VecDeque<(ItemKey, OffsetDateTime, usize)>,
     /// The change to a reply just given to the loop, until its answer.
     changing: Option<(ItemKey, Change)>,
     /// Until when the prompt waits for a command's own result line (a review decision's
@@ -6264,6 +6269,10 @@ enum Change {
 struct OnTheWay {
     pairing_id: String,
     since: tokio::time::Instant,
+    /// When the owner typed it, on the clock.
+    at: OffsetDateTime,
+    /// For a reply: the how-many-th yes to this contact in that minute ([`Terminal::nth_yes`]).
+    nth: usize,
     /// Said once that it cannot be confirmed yet.
     told: bool,
 }
@@ -6276,10 +6285,52 @@ impl OnTheWay {
         Self {
             pairing_id: pairing_id.to_owned(),
             since: tokio::time::Instant::now(),
+            at: OffsetDateTime::now_utc(),
+            nth: 1,
             told: false,
         }
     }
 }
+
+/// A reply approved here that is stored and that the relay has not confirmed yet.
+struct Saved {
+    /// When the owner said yes, and which yes of that minute it was.
+    at: OffsetDateTime,
+    nth: usize,
+    until: OffsetDateTime,
+    /// When that is said, unless its end came first.
+    due: tokio::time::Instant,
+    told: bool,
+}
+
+/// How long the relay has to confirm a reply before the owner is told that it has not.
+const CONFIRMED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Two halves of a sentence, on one line if it stays within 80 characters.
+fn joined(first: &str, rest: &str) -> String {
+    let fits = first.chars().count() + 1 + rest.chars().count() <= 80;
+    format!("{first}{}{rest}", if fits { " " } else { "\n  " })
+}
+
+/// `at` on the owner's clock, exactly, with its day if that is not today's.
+fn local_until(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let zone = zone(local(at).offset().whole_minutes().into());
+    format!("{} ({zone})", with_day(at, now, clock(local(at))))
+}
+
+/// `time`, which is `at`'s on the owner's clock, after its day if that is not today's.
+fn with_day(at: OffsetDateTime, now: OffsetDateTime, time: String) -> String {
+    match local(at).date() == local(now).date() {
+        true => time,
+        false => format!("{} at {time}", crate::share::talk::day(local(at))),
+    }
+}
+
+/// Who is meant when a contact has no name (any more). Never its internal ID.
+const NAMELESS: &str = "a contact";
+
+/// How many approvals are remembered to tell those of one minute apart.
+const YESES_KEPT: usize = 256;
 
 /// "Your inbox cannot yet confirm whether your question to sam was sent.": `what` is
 /// `question` or `reply`, `count` how many of them. A long name gets a line break, so that
@@ -6401,6 +6452,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             changing: None,
             hold_prompt_until: None,
             reviewed: std::collections::BTreeSet::new(),
+            saved: std::collections::BTreeMap::new(),
+            yeses: std::collections::VecDeque::new(),
             bound: Vec::new(),
         }
     }
@@ -7965,7 +8018,104 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             .chain(self.approved.values())
             .filter(|item| !item.told)
             .map(|item| item.since + UNCONFIRMED_AFTER)
+            .chain(self.saved.values().filter(|s| !s.told).map(|s| s.due))
             .min()
+    }
+
+    /// A contact by its name, or as [`NAMELESS`].
+    fn whom(&self, pairing_id: &str) -> &str {
+        let contact = self.contacts.iter().find(|p| p.pairing_id == pairing_id);
+        contact.and_then(|p| p.name.as_deref()).unwrap_or(NAMELESS)
+    }
+
+    /// The approvals of the minute of `at` whose contact is called as this one is.
+    fn yeses_beside(
+        &self,
+        key: &ItemKey,
+        at: OffsetDateTime,
+    ) -> impl Iterator<Item = (&ItemKey, usize)> {
+        let whom = self.whom(&key.pairing_id);
+        let minute = |t: OffsetDateTime| t.unix_timestamp().div_euclid(60);
+        self.yeses
+            .iter()
+            .filter(move |(k, t, _)| minute(*t) == minute(at) && self.whom(&k.pairing_id) == whom)
+            .map(|(k, _, nth)| (k, *nth))
+    }
+
+    /// Notes an approval, and says which one of its minute it is. A reply that was changed and
+    /// approved again in that minute keeps its place while it is remembered; a new one comes
+    /// after the last, also when older ones are forgotten.
+    fn nth_yes(&mut self, key: &ItemKey, at: OffsetDateTime) -> usize {
+        let before = self.yeses_beside(key, at).find(|(k, _)| *k == key);
+        if let Some((_, nth)) = before {
+            return nth;
+        }
+        let last = self.yeses_beside(key, at).map(|(_, nth)| nth).max();
+        let nth = last.unwrap_or(0) + 1;
+        if self.yeses.len() >= YESES_KEPT {
+            self.yeses.pop_front();
+        }
+        self.yeses.push_back((key.clone(), at, nth));
+        nth
+    }
+
+    /// `answer of 14:02`: by the time of the owner's yes; with its place if more than
+    /// one yes to this contact in that minute is remembered.
+    fn answer_of(&self, key: &ItemKey, at: OffsetDateTime, nth: usize) -> String {
+        let place = match nth {
+            1 if self.yeses_beside(key, at).count() < 2 => "answer".to_owned(),
+            1 => "first answer".to_owned(),
+            2 => "second answer".to_owned(),
+            3 => "third answer".to_owned(),
+            n => format!("answer {n}"),
+        };
+        let when = with_day(at, OffsetDateTime::now_utc(), local_hh_mm(at));
+        format!("{place} of {when}")
+    }
+
+    /// Whether another reply to who is called so is saved and not confirmed.
+    fn others_saved(&self, key: &ItemKey) -> bool {
+        let whom = self.whom(&key.pairing_id);
+        let mut saved = self.saved.keys();
+        saved.any(|k| k != key && self.whom(&k.pairing_id) == whom)
+    }
+
+    /// Says, once for each, which approved replies are saved and not confirmed by the relay,
+    /// when their time for it is up. `closing`: now, and nothing of what an open inbox can do.
+    fn tell_saved(&mut self, closing: bool) {
+        let now = tokio::time::Instant::now();
+        let due = |s: &Saved| !s.told && (closing || s.due <= now);
+        let mut keys: Vec<ItemKey> = Vec::new();
+        for (key, saved) in &mut self.saved {
+            if due(saved) {
+                saved.told = true;
+                keys.push(key.clone());
+            }
+        }
+        // In the order of the yeses.
+        keys.sort_by_key(|key| (self.saved[key].at, self.saved[key].nth));
+        for key in keys {
+            // The prompt no longer waits for it.
+            self.reviewed.remove(&key);
+            let saved = &self.saved[&key];
+            let which = if saved.nth > 1 || self.others_saved(&key) {
+                self.answer_of(&key, saved.at, saved.nth)
+            } else {
+                "answer".to_owned()
+            };
+            let first = joined(
+                &format!("Your {which} to {} is saved.", self.whom(&key.pairing_id)),
+                "The relay has not confirmed it yet.",
+            );
+            if closing {
+                self.say(first);
+                continue;
+            }
+            let until = local_until(saved.until, OffsetDateTime::now_utc());
+            let until = format!("until {until}.");
+            let tries = joined("  Your inbox can keep trying while it is open,", &until);
+            self.say(format!("{first}\n{tries}"));
+        }
     }
 
     /// Says, once for each, which questions and approved replies the relay has not taken
@@ -9982,6 +10132,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 self.bell.typed();
                 continue;
             }
+            if self.waiting.is_none() {
+                self.tell_saved(false);
+            }
             // The prompt, once for each wait for a command (not inside a question), after the
             // last command's own result line when that line is on its way.
             let holding = self.holding_prompt();
@@ -10112,8 +10265,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // failed leaves an earlier approval, and its time, as they were.
         match (self.changing.take(), &outcome) {
             (Some((key, Change::Approve)), Outcome::Decided) => {
-                let item = OnTheWay::now(&key.pairing_id);
-                self.approved.entry(key).or_insert(item);
+                if !self.approved.contains_key(&key) {
+                    let mut item = OnTheWay::now(&key.pairing_id);
+                    item.nth = self.nth_yes(&key, item.at);
+                    self.approved.insert(key, item);
+                }
             }
             (Some((key, Change::Decline)), Outcome::Decided)
             | (Some((key, Change::Edit)), Outcome::Edited { .. }) => {
@@ -10148,11 +10304,32 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // step 6), when it is one of the two the decision asked for.
         let decided = self.reviewed.remove(key);
         // Whether an approval stands now: a recorded refusal or edit after a yes ended it.
-        let approved = self.approved.remove(key).is_some();
+        let approved = self.approved.remove(key).map(|item| (item.at, item.nth));
+        let saved = self.saved.remove(key);
+        let told = saved.as_ref().is_some_and(|s| s.told);
+        let yes = saved.map(|s| (s.at, s.nth)).or(approved);
+        let approved = yes.is_some();
+        if released == Released::Sent {
+            match yes {
+                // It was said to be saved, or another one to the same contact still is.
+                Some((at, nth)) if told || self.others_saved(key) => {
+                    return self.say(joined(
+                        &format!("* Sent to {}:", self.whom(&key.pairing_id)),
+                        &format!("the relay has your {} now.", self.answer_of(key, at, nth)),
+                    ));
+                }
+                // No yes was given here: an automatic rule sent it.
+                None if !decided => return self.sent_without_asking(key),
+                _ => {}
+            }
+        }
         if decided {
             let who = self.who(&key.pairing_id);
             match released {
-                Released::Sent => return self.say(format!("Sent to {who}.")),
+                Released::Sent => {
+                    let whom = self.whom(&key.pairing_id);
+                    return self.say(format!("Sent to {whom}."));
+                }
                 Released::Refused => {
                     // Recorded and queued here; whether it reaches them is not known yet.
                     return self.say(format!(
@@ -10178,7 +10355,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // Who, and what became of the reply; no request ID (v0.2.1).
         let who = self.who(&key.pairing_id);
         self.say(match released {
-            Released::Sent => format!("* Your reply to {who} was sent."),
+            Released::Sent => {
+                let whom = self.whom(&key.pairing_id);
+                format!("* Your reply to {whom} was sent.")
+            }
             Released::Refused => {
                 // Recorded and queued here: nothing is claimed of its delivery.
                 format!(
@@ -10191,6 +10371,72 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             }
             Released::Discarded => return, // said above
         });
+    }
+
+    fn on_its_way(&mut self, key: &ItemKey, until: OffsetDateTime) {
+        self.shown.retain(|(shown, _), _| shown != key);
+        self.last_seen.remove(key);
+        // Only for a yes given here: nobody waits at the prompt for an automatic reply.
+        let Some(item) = self.approved.remove(key) else {
+            return;
+        };
+        // In the time the prompt waits anyway, if enough of it is left for the relay.
+        let now = tokio::time::Instant::now();
+        let enough = now + CONFIRMED_WITHIN / 2;
+        let held = self.hold_prompt_until.filter(|at| *at >= enough);
+        let due = held
+            .filter(|_| self.reviewed.contains(key))
+            .unwrap_or(now + CONFIRMED_WITHIN);
+        let saved = Saved {
+            at: item.at,
+            nth: item.nth,
+            until,
+            due,
+            told: false,
+        };
+        self.saved.insert(key.clone(), saved);
+    }
+
+    fn may_not_be_sent(&mut self, key: &ItemKey, why: crate::owner::ReplyEnd, unasked: bool) {
+        use crate::owner::ReplyEnd;
+        self.shown.retain(|(shown, _), _| shown != key);
+        self.last_seen.remove(key);
+        self.reviewed.remove(key);
+        let approved = self.approved.remove(key).map(|item| (item.at, item.nth));
+        let saved = self.saved.remove(key).map(|s| (s.at, s.nth));
+        let yes = saved.or(approved).filter(|_| !unasked);
+        let whom = self.whom(&key.pairing_id).to_owned();
+        let them = if whom == NAMELESS { "them" } else { &whom };
+        let whose = match yes {
+            Some((at, nth)) => format!("* Your {} to {whom}", self.answer_of(key, at, nth)),
+            None => format!("* An automatic reply to {whom}"),
+        };
+        let mut lines = vec![joined(&whose, "may not have been sent.")];
+        match why {
+            ReplyEnd::TimeOver => {
+                lines.push(
+                    "  The relay did not confirm it before the question's time ran out.".into(),
+                );
+                lines.push(format!("  If it matters, ask {them}."));
+            }
+            ReplyEnd::Stopped => {
+                lines.push(joined(
+                    "  The relay did not confirm it before",
+                    &format!("your connection with {them} stopped."),
+                ));
+                if yes.is_some() {
+                    lines.push("  It is not tried again.".into());
+                }
+            }
+            ReplyEnd::Unknown | ReplyEnd::Relayed => {
+                lines.push("  Your inbox cannot confirm whether the relay has it.".into());
+            }
+        }
+        self.say(lines.join("\n"));
+    }
+
+    fn closing(&mut self) {
+        self.tell_saved(true);
     }
 
     fn refusals_uncertain(&mut self) {
@@ -10363,8 +10609,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn sent_without_asking(&mut self, key: &ItemKey) {
         self.shown.retain(|(shown, _), _| shown != key);
         self.last_seen.remove(key);
-        let who = self.who(&key.pairing_id);
-        self.say(format!("* A reply was sent to {who} without asking you."));
+        let whom = self.whom(&key.pairing_id);
+        self.say(format!("* A reply was sent to {whom} without asking you."));
     }
 
     fn without_asking(&mut self, bound: &[(String, String)]) {
@@ -12579,15 +12825,13 @@ mod tests {
         }
         // `approve` typed directly: as before.
         let mut t = terminal("");
+        let key = ItemKey::new("pairing-0001", "req-b1");
+        t.changing = Some((key.clone(), Change::Approve));
         t.answer(Outcome::Decided);
-        Console::settled(
-            &mut t,
-            &ItemKey::new("pairing-0001", "req-b1"),
-            Released::Sent,
-        );
+        Console::settled(&mut t, &key, Released::Sent);
         assert_eq!(
             printed(&t),
-            "Recorded.\n* Your reply to pairing-0001 was sent.\n"
+            "Recorded.\n* Your reply to a contact was sent.\n"
         );
     }
 
@@ -15271,6 +15515,289 @@ mod tests {
         assert!(out.text().ends_with(&format!("{QUESTION}{REPLY}")));
     }
 
+    /// "Sent" waits for the relay. Within 2 seconds of the yes it is said as ever, and the
+    /// prompt comes after it. After that the reply is said to be saved, once, then its one end.
+    #[tokio::test(start_paused = true)]
+    async fn sent_is_said_when_the_relay_has_the_reply_and_not_before() {
+        use crate::owner::ReplyEnd;
+        async fn idle(t: &mut Terminal<impl AsyncBufRead + Unpin, Shared>, millis: u64) {
+            let time = std::time::Duration::from_millis(millis);
+            assert!(tokio::time::timeout(time, t.next()).await.is_err());
+        }
+        let key = |n: u32| ItemKey::new("pairing-0001", &format!("req-000{n}"));
+        let until = OffsetDateTime::now_utc() + time::Duration::days(3);
+        let until = until.replace_second(41).unwrap();
+        let start = |who: &str, reviewed: bool| {
+            let (keys, input) = tokio::io::duplex(1024);
+            let out = Shared::default();
+            let mut t = Terminal::new(tokio::io::BufReader::new(input), out.clone());
+            t.contacts = named("", who).contacts.clone();
+            t.contacts_known = true;
+            t.prompt = true;
+            t.changing = Some((key(1), Change::Approve));
+            t.deciding = reviewed.then(|| key(1));
+            t.answer(Outcome::Decided);
+            t.on_its_way(&key(1), until);
+            (keys, t, out)
+        };
+        let day = local(until);
+        let zone = zone(day.offset().whole_minutes().into());
+        let at = |t: OffsetDateTime| local_hh_mm(t);
+        let long = "a".repeat(32);
+        for who in ["ana", long.as_str()] {
+            for reviewed in [true, false] {
+                let heading = if reviewed { "" } else { "Recorded.\n" };
+                // The relay is quick: as ever.
+                let (_keys, mut t, out) = start(who, reviewed);
+                idle(&mut t, 1900).await;
+                assert_eq!(out.text().contains(PROMPT), !reviewed, "{}", out.text());
+                assert!(!out.text().contains("Sent") && !out.text().contains("saved"));
+                t.settled(&key(1), Released::Sent);
+                idle(&mut t, 60_000).await;
+                let quick = match reviewed {
+                    true => format!("Sent to {who}."),
+                    false => format!("* Your reply to {who} was sent."),
+                };
+                assert_eq!(out.text().matches("ent").count(), 1, "{}", out.text());
+                assert!(out.text().contains(&quick), "{}", out.text());
+
+                // It is not: said once, with the time, and the prompt is free.
+                for end in [
+                    ReplyEnd::Relayed,
+                    ReplyEnd::TimeOver,
+                    ReplyEnd::Stopped,
+                    ReplyEnd::Unknown,
+                ] {
+                    let (_keys, mut t, out) = start(who, reviewed);
+                    let yes = at(t.saved[&key(1)].at);
+                    idle(&mut t, 2100).await;
+                    let said = out.text();
+                    let day = crate::share::talk::day(day);
+                    let saved = format!(
+                        "Your answer to {who} is saved. The relay has not confirmed it yet. Your inbox can keep trying while it is open, until {day} at {}:41 ({zone}).",
+                        at(until)
+                    );
+                    let folded = said.replace("\n  ", " ");
+                    assert!(folded.contains(&saved), "{said}");
+                    assert!(said.starts_with(heading), "{said}");
+                    // After `review` the prompt waited for this; it is there already else.
+                    assert_eq!(said.matches(PROMPT).count(), 1, "{said}");
+                    assert_eq!(said.ends_with(PROMPT), reviewed, "{said}");
+                    idle(&mut t, 600_000).await;
+                    assert_eq!(out.text(), said, "said twice");
+                    match end {
+                        ReplyEnd::Relayed => t.settled(&key(1), Released::Sent),
+                        why => t.may_not_be_sent(&key(1), why, false),
+                    }
+                    idle(&mut t, 600_000).await;
+                    let last = out.text()[said.len()..]
+                        .replace("\n  ", " ")
+                        .replace(PROMPT, "");
+                    let maybe = format!("* Your answer of {yes} to {who} may not have been sent.");
+                    let whole = match end {
+                        ReplyEnd::Relayed => {
+                            format!("* Sent to {who}: the relay has your answer of {yes} now.")
+                        }
+                        ReplyEnd::TimeOver => format!(
+                            "{maybe} The relay did not confirm it before the question's time ran out. If it matters, ask {who}."
+                        ),
+                        ReplyEnd::Stopped => format!(
+                            "{maybe} The relay did not confirm it before your connection with {who} stopped. It is not tried again."
+                        ),
+                        ReplyEnd::Unknown => format!(
+                            "{maybe} Your inbox cannot confirm whether the relay has it."
+                        ),
+                    };
+                    assert_eq!(last.trim(), whole);
+                    let text = out.text();
+                    assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+                    assert!(
+                        !text.contains("req-") && !text.contains("pairing-"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+
+        // Never in the middle of a question asked here; when it closes, what is true then.
+        let (_keys, mut t, out) = start("ana", false);
+        t.waiting = Some(Waiting::QuitConfirm);
+        idle(&mut t, 60_000).await;
+        assert!(!out.text().contains("saved"), "{}", out.text());
+        t.closing();
+        t.closing();
+        let last = "Your answer to ana is saved. The relay has not confirmed it yet.\n";
+        assert!(out.text().ends_with(last), "{}", out.text());
+        assert_eq!(out.text().matches("saved").count(), 1);
+    }
+
+    /// Several answers to one contact, approved in the same second: each has its own name from
+    /// the first line to the last, whichever ends first and however. One of another day has its
+    /// day. A contact without a name is never shown by its internal ID.
+    #[tokio::test(start_paused = true)]
+    async fn answers_on_their_way_at_once_are_told_apart() {
+        use crate::owner::ReplyEnd;
+        let key = |n: u32| ItemKey::new("pairing-0001", &format!("req-000{n}"));
+        let now = OffsetDateTime::now_utc();
+        let until = now + time::Duration::days(1);
+        fn yes<R: AsyncBufRead + Unpin, W: Write>(
+            t: &mut Terminal<R, W>,
+            key: &ItemKey,
+            at: OffsetDateTime,
+        ) {
+            let mut item = OnTheWay::now(&key.pairing_id);
+            item.at = at;
+            item.nth = t.nth_yes(key, at);
+            t.approved.insert(key.clone(), item);
+        }
+        let time = with_day(now, now, local_hh_mm(now));
+        for named_so in [true, false] {
+            for swapped in [false, true] {
+                let mut t = named("", "ana");
+                if !named_so {
+                    t.contacts[0].name = None;
+                }
+                let who = if named_so { "ana" } else { "a contact" };
+                for n in 1..=4 {
+                    yes(&mut t, &key(n), now);
+                    t.on_its_way(&key(n), until);
+                }
+                tokio::time::advance(CONFIRMED_WITHIN).await;
+                t.tell_saved(false);
+                let said = printed(&t);
+                for which in ["first answer", "second answer", "third answer", "answer 4"] {
+                    let line = format!("Your {which} of {time} to {who} is saved.");
+                    assert_eq!(said.matches(&line).count(), 1, "{said}");
+                }
+                let (sent, not) = if swapped { (1, 2) } else { (2, 1) };
+                let name = |n| if n == 1 { "first" } else { "second" };
+                t.out.clear();
+                t.may_not_be_sent(&key(not), ReplyEnd::TimeOver, false);
+                t.settled(&key(sent), Released::Sent);
+                let them = if named_so { "ana" } else { "them" };
+                assert_eq!(
+                    printed(&t).replace("\n  ", " "),
+                    format!(
+                        "* Your {} answer of {time} to {who} may not have been sent. The relay did not confirm it before the question's time ran out. If it matters, ask {them}.\n* Sent to {who}: the relay has your {} answer of {time} now.\n",
+                        name(not), name(sent)
+                    )
+                );
+                // The pairing goes, and with it its row in the list.
+                t.contacts.clear();
+                t.out.clear();
+                t.may_not_be_sent(&key(3), ReplyEnd::Stopped, false);
+                t.settled(&key(4), Released::Sent);
+                let said = printed(&t);
+                assert!(said.contains("your connection with them stopped"), "{said}");
+                assert!(
+                    said.contains("third answer") && said.contains("answer 4"),
+                    "{said}"
+                );
+                assert!(
+                    !said.contains("pairing-") && !said.contains("req-"),
+                    "{said}"
+                );
+            }
+        }
+
+        // Quick for the second while the first still waits: which one it was is said.
+        let mut t = named("", "ana");
+        yes(&mut t, &key(1), now);
+        t.on_its_way(&key(1), until);
+        yes(&mut t, &key(2), now);
+        t.settled(&key(2), Released::Sent);
+        assert_eq!(
+            printed(&t).replace("\n  ", " "),
+            format!("* Sent to ana: the relay has your second answer of {time} now.\n")
+        );
+        // Changed and approved again within the minute: still the second. A minute later: a
+        // first one again. Another day: with its day.
+        assert_eq!(t.nth_yes(&key(2), now), 2);
+        assert_eq!(t.nth_yes(&key(3), now + time::Duration::minutes(1)), 1);
+        let before = now - time::Duration::days(2);
+        let day = crate::share::talk::day(local(before));
+        let old = format!("answer of {day} at {}", local_hh_mm(before));
+        assert_eq!(t.answer_of(&key(5), before, 1), old);
+        // More than are remembered: a new one never takes the place of one before it.
+        let later = now + time::Duration::minutes(5);
+        for n in 1..=2 * YESES_KEPT {
+            let key = ItemKey::new("pairing-0001", &format!("req-{n}"));
+            assert_eq!(t.nth_yes(&key, later), n);
+        }
+        assert_eq!(t.yeses.len(), YESES_KEPT);
+    }
+
+    /// The quick lines too, by every way a reply goes out: a contact without a name, or one no
+    /// longer in the list, is never shown by its internal ID.
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_reply_never_shows_an_internal_id() {
+        let key = ItemKey::new("pairing-0001", "req-0001");
+        for (name, gone, who) in [
+            (Some("ana"), false, "ana"),
+            (None, false, "a contact"),
+            (None, true, "a contact"),
+        ] {
+            for way in ["review", "approve", "auto", "bound"] {
+                let mut t = named("", "ana");
+                t.contacts[0].name = name.map(Into::into);
+                if gone {
+                    t.contacts.clear();
+                }
+                if way == "review" || way == "approve" {
+                    t.changing = Some((key.clone(), Change::Approve));
+                    t.answer(Outcome::Decided);
+                }
+                if way == "review" {
+                    t.reviewed.insert(key.clone());
+                }
+                t.out.clear();
+                match way {
+                    "bound" => t.sent_without_asking(&key),
+                    _ => t.settled(&key, Released::Sent),
+                }
+                let line = match way {
+                    "review" => format!("Sent to {who}.\n"),
+                    "approve" => format!("* Your reply to {who} was sent.\n"),
+                    _ => format!("* A reply was sent to {who} without asking you.\n"),
+                };
+                assert_eq!(printed(&t), line, "{way}");
+            }
+        }
+    }
+
+    /// A reply nobody said yes to here is always called automatic, and only its end is said.
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_reply_is_called_so_and_only_its_end_is_said() {
+        use crate::owner::ReplyEnd;
+        let key = ItemKey::new("pairing-0001", "req-0001");
+        for unasked in [true, false] {
+            for (why, reason) in [
+                (
+                    ReplyEnd::TimeOver,
+                    "before the question's time ran out.\n  If it matters, ask ana",
+                ),
+                (ReplyEnd::Stopped, "before your connection with ana stopped"),
+            ] {
+                let mut t = named("", "ana");
+                t.on_its_way(&key, OffsetDateTime::now_utc());
+                assert_eq!(printed(&t), "");
+                assert!(t.saved.is_empty());
+                t.may_not_be_sent(&key, why, unasked);
+                let mut sent = named("", "ana");
+                sent.on_its_way(&key, OffsetDateTime::now_utc());
+                sent.settled(&key, Released::Sent);
+                assert_eq!(
+                    printed(&sent),
+                    "* A reply was sent to ana without asking you.\n"
+                );
+                assert_eq!(
+                    printed(&t),
+                    format!("* An automatic reply to ana may not have been sent.\n  The relay did not confirm it {reason}.\n")
+                );
+            }
+        }
+    }
+
     /// An approved reply that the relay has not taken yet, changed again by a typed command:
     /// a change that failed leaves it as it was, its time included; one that was carried out
     /// (an edit, or a refusal in its place) ends both lines about it; so does its outcome,
@@ -16447,7 +16974,7 @@ mod tests {
                 "* The reply to pairing-0001 may have been sent: the relay did not confirm it."
             ) && out.contains("revision 8")
         );
-        assert!(out.contains("* Your reply to pairing-0001 was sent.\n* Your refusal of pairing-0001's question is recorded.\n  If it reaches pairing-0001, it will not say why.\n"), "{out}");
+        assert!(out.contains("* A reply was sent to a contact without asking you.\n* Your refusal of pairing-0001's question is recorded.\n  If it reaches pairing-0001, it will not say why.\n"), "{out}");
         assert!(!out.contains("password=x"), "a typed line was echoed");
     }
 
@@ -16784,6 +17311,11 @@ mod tests {
             Released::Uncertain,
             Released::Discarded,
         ] {
+            if released == Released::Sent {
+                t.changing = Some((key.clone(), Change::Approve));
+                t.answer(Outcome::Decided);
+                t.out.clear();
+            }
             t.settled(&key, released);
         }
         assert_eq!(
