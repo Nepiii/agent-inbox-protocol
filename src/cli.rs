@@ -4585,6 +4585,51 @@ pub fn inert_text(text: &str) -> String {
     inert(text)
 }
 
+/// What follows the contact in 0.1.x's `ask <peer> <type> <project> [minutes]`: exactly one
+/// of its three types, one word and at most a number. Today those words would be sent as the
+/// question. In quotes they are a question like any other.
+///
+/// Gives the same as today's options, without what is usual; or what has to be corrected
+/// first, so that no line is shown that would ask in another project or for another time.
+fn old_ask_form(rest: &[&str]) -> Option<Result<String, &'static str>> {
+    let (request_type, project, minutes) = match *rest {
+        [t, p] => (t, p, "60"),
+        [t, p, m] if m.bytes().all(|b| b.is_ascii_digit()) => (t, p, m),
+        _ => return None,
+    };
+    if !crate::inbox::REQUEST_TYPES.contains(&request_type) || project.starts_with("--") {
+        return None;
+    }
+    let project_fits =
+        project.len() <= crate::envelope::MAX_PROJECT_BYTES && inert(project) == project;
+    let minutes = minutes
+        .parse::<i64>()
+        .ok()
+        .filter(|m| (1..=7 * 24 * 60).contains(m));
+    let minutes = match (project_fits, minutes) {
+        (true, Some(minutes)) => minutes,
+        (false, Some(_)) => return Some(Err(OLD_ASK_PROJECT)),
+        (true, None) => return Some(Err(OLD_ASK_MINUTES)),
+        (false, None) => return Some(Err(OLD_ASK_BOTH)),
+    };
+    let mut options = String::new();
+    if request_type != DEFAULT_TYPE {
+        options.push_str(&format!(" --type {request_type}"));
+    }
+    if project != DEFAULT_PROJECT {
+        options.push_str(&format!(" --project {project}"));
+    }
+    if minutes != 60 {
+        options.push_str(&format!(" --minutes {minutes}"));
+    }
+    Some(Ok(options))
+}
+
+const OLD_ASK_PROJECT: &str = "The project's name can't be used as you typed it.";
+const OLD_ASK_MINUTES: &str = "The minutes must be a number from 1 to 10080 (seven days).";
+const OLD_ASK_BOTH: &str = "The project's name can't be used as you typed it.\n\
+                            The minutes must be a number from 1 to 10080 (seven days).";
+
 /// A path, shown inert.
 pub fn inert_path(path: &Path) -> String {
     inert(&path.to_string_lossy())
@@ -7083,6 +7128,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "{} is connected by a link. Ask a project of theirs by its name:  ask <project>\n\
                          To see them:  links\nNothing was asked.",
                 self.who(&pairing_id)
+            ));
+            return None;
+        }
+        if let Some(old) = old_ask_form(rest) {
+            let today = match old {
+                Ok(options) => format!(
+                    "Type this line. Your inbox then asks for your question:\n  ask {}{options}",
+                    self.who(&pairing_id)
+                ),
+                Err(correct) => format!("{correct}\nToday it is:  {usage}"),
+            };
+            self.say(format!(
+                "Nothing was sent. That is how ask was typed in an older version.\n{today}"
             ));
             return None;
         }
@@ -16443,6 +16501,82 @@ mod tests {
             "{}",
             printed(&t)
         );
+    }
+
+    /// 0.1.x's `ask <peer> <type> <project> [minutes]` is told how to ask today, and its words
+    /// are not sent. Anything that is not exactly that is a question.
+    #[tokio::test]
+    async fn the_old_form_of_ask_sends_nothing_and_says_the_new_one() {
+        let typed = |line: String| terminal(Box::leak(line.into_boxed_str()));
+        for (old, new) in [
+            ("fact.lookup general", ""),
+            ("fact.lookup general 60", ""),
+            ("fact.lookup demo 10080", " --project demo --minutes 10080"),
+            ("fact.lookup demo", " --project demo"),
+            (
+                "billing.question demo 30",
+                " --type billing.question --project demo --minutes 30",
+            ),
+            ("activity.query general", " --type activity.query"),
+        ] {
+            // The question typed on the next line, as it was then, is not sent either.
+            let mut t = typed(format!("ask pairing-0001 {old}\nWhen is it due?\n"));
+            assert!(t.next().await.is_none(), "{old}: {}", printed(&t));
+            let told = format!(
+                "Nothing was sent. That is how ask was typed in an older version.\nType this \
+                 line. Your inbox then asks for your question:\n  ask pairing-0001{new}\n"
+            );
+            assert!(printed(&t).contains(&told), "{old}: {}", printed(&t));
+            assert!(printed(&t).contains("Not a command."), "{}", printed(&t));
+            assert!(!printed(&t).contains("Your question ("), "{}", printed(&t));
+            // The line that was shown works as it stands.
+            let mut t = typed(format!("ask pairing-0001{new}\nWhen is it due?\n"));
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("{new}: {}", printed(&t))
+            };
+            assert_eq!(message["parts"][0]["text"], "When is it due?");
+            assert!(printed(&t).contains("Your question ("), "{}", printed(&t));
+        }
+        // What can't be carried over is named, not repeated, and no line is offered that
+        // would ask in the usual project or for the usual time instead.
+        let long = "x".repeat(129);
+        for (old, correct) in [
+            ("fact.lookup de\u{202e}mo", OLD_ASK_PROJECT),
+            (&format!("billing.question {long} 30"), OLD_ASK_PROJECT),
+            ("fact.lookup demo 0", OLD_ASK_MINUTES),
+            ("fact.lookup demo 10081", OLD_ASK_MINUTES),
+            ("fact.lookup demo 99999999999999999999", OLD_ASK_MINUTES),
+            (&format!("fact.lookup {long} 0"), OLD_ASK_BOTH),
+        ] {
+            let mut t = typed(format!("ask pairing-0001 {old}\n"));
+            assert!(t.next().await.is_none(), "{old}: {}", printed(&t));
+            let told = format!(
+                "Nothing was sent. That is how ask was typed in an older version.\n{correct}\n\
+                 Today it is:  ask <contact> <question>\n  (options: --project <name>, "
+            );
+            let shown = printed(&t);
+            assert!(shown.contains(&told), "{old}: {shown}");
+            assert!(!shown.contains("  ask pairing-0001"), "{shown}");
+            assert!(
+                !shown.contains(&long) && !shown.contains("202e") && !shown.contains('\u{202e}')
+            );
+        }
+        for question in [
+            "fact.lookup",
+            "fact.lookup general now",
+            "fact.lookup general 30 minutes",
+            "Fact.lookup general",
+            "facts general",
+            "general fact.lookup",
+            "fact.lookup general \u{663}\u{660}",
+            "\"fact.lookup general\"",
+        ] {
+            let mut t = typed(format!("ask pairing-0001 {question}\n"));
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("{question}: {}", printed(&t))
+            };
+            assert_eq!(message["parts"][0]["text"], question.trim_matches('"'));
+        }
     }
 
     /// `edit` and `ask` take their text on a line of its own, and that line is used as
