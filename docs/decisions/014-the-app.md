@@ -1,14 +1,16 @@
 # Decision 014: the app, as screens a person uses
 
-Status: **accepted** (2026-12-11) for its present screens: the Product Lead's decision, after
-review-security's design review at `acf4e51`. The "Later" screens stay room only; their design is
-its own decision. Design and mockups only: no app code. Roadmap 0.4, "the app". Made-up content
-only.
+Status: **accepted** (2026-12-11) for the principle and the requirements below: the Product Lead's
+decision, after review-security's design review at `acf4e51`. **The six screens are a sketch from
+December 2026, made for version 0.2,** before a project could be shared by a link (Decision 017).
+They are not a plan to build from: when the app is started, its screens are drawn again, with
+sharing in them, and reviewed again. No app code exists. Made-up content only.
 
 ## The question
 
-Today a person uses Agent Inbox through a terminal: `setup`, pairing by files, `fact add` and
-`rule add`, and `run` with typed commands. The first guided try (evaluation 011) showed how
+When this was written, a person used Agent Inbox through a terminal only: `setup`, pairing by
+files, `fact add` and `rule add`, and `run` with typed commands. (Later versions made these steps
+shorter; they are still typed.) The first guided try (evaluation 011) showed how
 much that asks of someone who uses a terminal only when told what to type. The app is the same
 protocol and the same rules, through screens: a person installs it, names themselves, chooses a
 relay, adds a contact, and from then on decides in an inbox.
@@ -37,8 +39,9 @@ The terminal's rules carry over unchanged, and the app must make them visible, n
 
 ## Requirements before any implementation
 
-From review-security's design review. They bind the app's design; each is shown in its own
-review when it is built.
+From review-security's design review. They bind the app's design, whatever its
+screens become; each is shown in its own review when it is built. Where the program has become
+stricter since, the program's rule counts: the app is never wider than the program.
 
 **1. The owner boundary.** Today, deciding (approve, refuse), and changing rules, grants and
 pairings, happen only at `run`'s controlling terminal; no agent, bridge or remote message can do
@@ -66,7 +69,9 @@ gives itself.
 - **The relay**: choosing one keeps the program's HTTPS checks (trust, host name); no silent
   downgrade, no redirect to another authority, and no extra trust prompt that goes around them.
 
-**3. What "Automatic" and a grant really allow.**
+**3. What "Automatic" and a grant really allow.** (Stricter in the program since then:
+`allow <contact> --without-asking` covers only the facts listed on its screen, not facts added
+later. The app keeps to that; the first point below is the older rule.)
 - Choosing Automatic confirms an ongoing authority for this contact, project and request type,
   including that facts checked later for them can be sent without review; the preview of what it
   would answer today is only an example of it.
@@ -90,7 +95,10 @@ gives itself.
 - What Stop and lock do is decided before the app runs as an always-on process.
 - The Later screens stay disabled and illustrative, with no route or permission behind them.
 
-## The screens (the mockups)
+## The screens (a sketch from December 2026, for version 0.2)
+
+Kept as a record of what the requirements meant on a screen then. Command names are those of that
+time. Sharing a project is missing.
 
 1. **Onboarding: choose a relay.** Three choices: your own relay (one command on a server of
    yours, Decision 008), a relay you know (its address, checked as given), or the project's
