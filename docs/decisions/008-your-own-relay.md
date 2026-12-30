@@ -4,13 +4,17 @@ Status: **accepted**, 2026-12-10, with Decision 006 (the owner chose B). Built i
 rehearsed on a real server the same day: the record and its findings are below. Issue #198,
 roadmap 0.2. Synthetic data only.
 
-> **Which script to use.** In this source tree, `scripts/own-relay.py` holds previews of 0.3: the registration
-> guard and `invite --batch`. They are outside the supported use of 0.2.x.
+> **Which script to use.**
 >
-> - **You run a relay already:** go on managing it with the script of the version that installed it. Do not run
->   this tree's script on it.
-> - **You set up a new relay for 0.2.x:** take the script from the [source of v0.2.1](https://github.com/Nepiii/agent-inbox-protocol/tree/v0.2.1), not from this tree.
->   Read [issue #313](https://github.com/Nepiii/agent-inbox-protocol/issues/313) before you use its `rollback`.
+> - **You run a relay already:** go on managing it with the script of the version that installed it. Do not run a newer
+>   script on it. If that is v0.2.1, read [issue #313](https://github.com/Nepiii/agent-inbox-protocol/issues/313) before you
+>   use its `rollback`.
+> - **You set up a new test relay:** use a clean Git clone checked out at the tag `v0.3.0`. `scripts/own-relay.py` needs
+>   `scripts/relay-guard.py` beside it. Nobody can register before `registration-activate` has succeeded, and then only with
+>   a valid invitation.
+>
+> The registration guard, `invite --batch` and `uninvite --all` are previews: use them with made-up data only. An inbox of
+> version 0.2.x can't take a block of invitations.
 
 The free path must not depend on the project. Anyone who can rent a small Linux server and
 point a DNS name at it should be able to run their own relay in under 15 minutes, with one
@@ -43,7 +47,7 @@ restrict who can reach the relay at all.
 ## The command
 
 `scripts/own-relay.py`, run on the server as root from a clone of the project at a release's
-commit (for 0.2.x, the one named at the top of this page; checked the way [install-release](../../scripts/install-release.py) checks its
+commit (checked the way [install-release](../../scripts/install-release.py) checks its
 clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the end.
 
 | Subcommand | What it does |
@@ -53,11 +57,11 @@ clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the 
 | `open` | The explicit, separate step that lets any address reach the relay. It asks for the name, typed back. |
 | `restrict --allow-from <address>…` | Back to restricted, at once. |
 | `invite [--days <n>]` | One single-use invitation (a registration token), valid 7 days unless said otherwise. |
-| `invite --batch <n> [--days <n>]` | **Coming in 0.3, not in 0.2.x.** 2 to 20 single-use invitations in one block, valid 30 days unless said otherwise, for one person who shares projects (Decision 017): they paste it in their inbox with `add invitations`. It asks before it starts. |
+| `invite --batch <n> [--days <n>]` | **Since 0.3.0.** 2 to 20 single-use invitations in one block, valid 30 days unless said otherwise, for one person who shares projects (Decision 017): they paste it in their inbox with `add invitations`. It asks before it starts. |
 | `invites`, `uninvite <handle>` | Lists invitations by a short handle (never the token), with their uses and expiry; or revokes one by its handle. |
-| `uninvite --all` | **Coming in 0.3, not in 0.2.x.** Cancels every unused invitation and turns registration off, in one operation, for a relay whose trial or rehearsal is over (below). It asks for the relay's name, typed back. |
-| `registration-activate` | **Coming in 0.3, not in 0.2.x.** Once per server, after `install`: opens guarded registration, so that invitations can be made and used. It refuses, changing nothing, unless the relay, its front (with a valid certificate) and the guard are all shown live to be the installed ones. |
-| `registration-reopen` | **Coming in 0.3, not in 0.2.x.** After a quarantine (`status` names it): restarts the relay, proves the earlier run is gone, and opens registration again. Nothing is replayed: check `accounts`. |
+| `uninvite --all` | **Since 0.3.0.** Cancels every unused invitation and turns registration off, in one operation, for a relay whose trial or rehearsal is over (below). It asks for the relay's name, typed back. |
+| `registration-activate` | **Since 0.3.0.** Once per server, after `install`: opens guarded registration, so that invitations can be made and used. It refuses, changing nothing, unless the relay, its front (with a valid certificate) and the guard are all shown live to be the installed ones. |
+| `registration-reopen` | **Since 0.3.0.** After a quarantine (`status` names it): restarts the relay, proves the earlier run is gone, and opens registration again. Nothing is replayed. Check `accounts` for any made before the stop. |
 | `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
 | `stop`, `start` | The emergency stop, which lasts until `start`; and `start`. |
 | `rollback` | After a failed activation: the previous files back, checked, then committed. |
@@ -76,13 +80,13 @@ certificate store. It records each one before making it.
   manifest: another relay, another Caddy, a unit or user of the same name, another nftables
   table that filters input, `ufw` or `firewalld` active. It changes nothing in that case.
 - `teardown`, or `install` after a partial failure, works from the manifest only. It never
-  removes anything that is not listed. Coming in 0.3: temporary copies are made in folders of the
+  removes anything that is not listed. Since 0.3.0: temporary copies are made in folders of the
   command's own (`.tmp`, listed before they are made), so what an interrupted command left there is known
   to be its own. Only before those folders exist, or for a file on another disk, is a temporary copy made
   beside its target; if the command is killed then, that copy is not listed. Anything not listed in its
   folders is kept and named, whatever it is called. That includes what an interrupted 0.2.x command left:
   look at it, and remove it yourself.
-- Coming in 0.3: `rollback` puts back only files that are listed, and plain files. It checks all of them
+- Since 0.3.0: `rollback` puts back only files that are listed, and plain files. It checks all of them
   before it stops or replaces anything; one that is not listed makes it refuse, with nothing changed.
 
 ## What `install` does, in order
@@ -195,13 +199,13 @@ panics is ended and a fresh one started after a longer wait, up to five times; a
 ever retried. Every failed attempt ends its console and everything it started.
 
 `invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
-seconds each; `invite --batch`, coming in 0.3, for longer (20 invitations took 38 seconds on a test relay).
+seconds each; `invite --batch`, since 0.3.0, for longer (20 invitations took 38 seconds on a test relay).
 
 ## Invitations and accounts
 
 - `invite` prints the token once, to the terminal only (refused if standard output is not a
   terminal), never in a log, a file or a command line.
-- `invite --batch` (coming in 0.3, not in 0.2.x) prints its block under the same rules. The block names the relay, the first
+- `invite --batch` (since 0.3.0) prints its block under the same rules. The block names the relay, the first
   end the relay gave and the tokens. It is all or nothing. The relay's list must be understood
   in full, with as many tokens as it says, before anything is made and again afterwards. If the
   relay made fewer than were asked for, those it named as made are revoked, no earlier one is
@@ -214,7 +218,7 @@ seconds each; `invite --batch`, coming in 0.3, for longer (20 invitations took 3
 
 ### The registration guard
 
-**Coming in 0.3, not in 0.2.x.** A small service on the server (`scripts/relay-guard.py`), between
+**Since 0.3.0.** A small service on the server (`scripts/relay-guard.py`), between
 the front and the relay, is the only way to register:
 
 - **One at a time.** It passes one registration to the relay at a time, and records it on disk
@@ -228,19 +232,19 @@ What it does not do: whoever holds an unused invitation can still use it, so it 
 a password. After a quarantine, one account may have been made whose owner never got an answer:
 look at `accounts`, and `disable` what you do not recognize.
 
-A relay installed by 0.2.x keeps running as its own version set it up. Until you upgrade it, manage
+A relay installed by 0.2.x keeps running as its own version set it up. Manage
 it with the `own-relay.py` of the release that installed it. Run from the newer clone, the commands that
 would restart it (`open`, `restrict`, `start`, `rollback`, `invite`, `invites`, `uninvite`, `accounts`,
 `disable`) refuse before changing anything. `stop` still stops it, and the newer `start` then refuses:
-use the older one, or upgrade. To upgrade, run `install` from the newer clone. It keeps the accounts, the
-open invitations and the access mode; registration is then closed until `registration-activate`.
-That step makes every earlier invitation that is unused and not expired usable again, with the same
-expiry and number of uses. It says so and asks before it goes on. See them first with `invites`, and
-cancel any you do not want with `uninvite`: both work before activation.
+use the older one. **Moving a relay you have to a newer script is outside the supported use.** What the code does if `install` is
+run from the newer clone: it keeps the accounts, the open invitations and the access mode; registration is then closed until
+`registration-activate`. That step makes every earlier invitation that is unused and not expired usable again, with the same
+expiry and number of uses. It says so and asks before it goes on. `invites` lists them and `uninvite` cancels one: both work
+before activation.
 
 ### Registration's states
 
-Two things decide whether someone can register: the relay's own setting, and (coming in 0.3) the
+Two things decide whether someone can register: the relay's own setting, and (since 0.3.0) the
 guard in front of it. **While the guard is closed, nobody can register, whatever the setting says.**
 `status`, `invites` and `uninvite` then say `CLOSED by the guard`, why, and name the relay's setting
 only as what is behind it. The guard is closed:
@@ -265,7 +269,7 @@ says which of these holds:
 | At least one invitation is unused and unexpired | `true` | `registration: on, N invitation(s) unused when last listed` |
 | Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation, but the static token still permits registration until it is turned off: run invites or uninvite` |
 
-**Cancelling all of them** (`uninvite --all`, coming in 0.3, not in 0.2.x). Only for a relay set up for a test,
+**Cancelling all of them** (`uninvite --all`, since 0.3.0). Only for a relay set up for a test,
 where every invitation is yours to cancel: it does not ask whose they are. Accounts stay. It also cancels
 those the guard only holds back, before activation and in a quarantine it is seen to hold. It runs at a
 terminal only. After the question, on a normal return, it prints one line, and
