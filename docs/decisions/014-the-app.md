@@ -29,9 +29,9 @@ The terminal's rules carry over unchanged, and the app must make them visible, n
    marked box, labelled as the other person's words, never mixed into the app's own text or
    controls.
 3. **Automatic answers are a choice made with their consequence in view.** Choosing "Automatic"
-   for a contact and a question type first shows what it would answer today, and asks for that
-   consent on its own, as `rule add` does. Only facts marked checked are answered
-   automatically.
+   for a contact and a question type first shows, in full, the only facts it would answer from,
+   and asks for that consent on its own, as `allow <contact> --without-asking` does. Only facts
+   marked checked are answered automatically (requirement 3).
 4. **A notification only when a decision waits.** Nothing else interrupts the person.
 5. **Secrets are never shown or kept in view:** the invitation, the passphrase and the relay
    password are typed in hidden fields; the pairing code is compared on a call, never sent in
@@ -69,12 +69,10 @@ gives itself.
 - **The relay**: choosing one keeps the program's HTTPS checks (trust, host name); no silent
   downgrade, no redirect to another authority, and no extra trust prompt that goes around them.
 
-**3. What "Automatic" and a grant really allow.** (Stricter in the program since then:
-`allow <contact> --without-asking` covers only the facts listed on its screen, not facts added
-later. The app keeps to that; the first point below is the older rule.)
-- Choosing Automatic confirms an ongoing authority for this contact, project and request type,
-  including that facts checked later for them can be sent without review; the preview of what it
-  would answer today is only an example of it.
+**3. What "Automatic" and a grant really allow.**
+- Choosing Automatic confirms repeated replies for this contact, project and request type, using
+  only the checked facts shown in full with their source details and accepted by the owner. A fact
+  added or changed later waits for fresh permission, as in `allow <contact> --without-asking`.
 - The app answers automatically from checked facts only, a deliberate restriction: the command
   line also has an option, confirmed separately, to answer from unchecked facts. If the app reads
   a rule that allows it, it shows that rule as it is, never labels it checked-only, and never
