@@ -14,7 +14,7 @@ which holds the details and the acceptance. Last revised 2026-12-10.
 Milestone 1 (the protocol, pairing, the rule check before retrieval, exact-reply
 approval, the `agent-inbox` command) is merged and independently reviewed. Since then:
 the person's onboarding (`setup`, pairing by files with a compared code, `status`, and a
-step-by-step guide tested by a fresh agent), release builds for Linux and macOS, and a
+step-by-step guide followed literally by an AI agent), release builds for Linux and macOS, and a
 release gate that only the owner can pass. See [limits](guide/limits.md) for what has and
 has not been shown.
 

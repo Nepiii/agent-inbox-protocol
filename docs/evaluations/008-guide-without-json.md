@@ -1,5 +1,10 @@
 # Evaluation 008: a first answered question, without editing a file?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 Status: done, 2026-12-10, one run. Result: **yes, from an empty home folder to an answered
 question in about four minutes, with no retry and no file edited.** A fresh agent acting as a
 non-expert followed only [Your inbox, step by step](../guide/start.md), steps 3 to 7. It

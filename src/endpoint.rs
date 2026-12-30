@@ -119,7 +119,7 @@ pub struct Endpoint {
     socket: PathBuf,
     stop: Arc<AtomicBool>,
     /// The lock on the directory; released after the socket is removed.
-    _lock: std::fs::File,
+    _lock: crate::forkguard::LockFile,
 }
 
 impl Endpoint {

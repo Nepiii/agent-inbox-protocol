@@ -57,7 +57,21 @@ Matrix references are to
   set to [`m.megolm.v1.aes-sha2`](https://spec.matrix.org/v1.19/client-server-api/#mmegolmv1aes-sha2).
   Megolm session keys are shared over Olm, as the Matrix spec requires.
 - T2. One room per pairing, with exactly two members. An agent MUST stop sending and
-  alert its owner if the membership or the device list of the room changes.
+  alert its owner if the membership or the device list of the room changes. This holds for
+  the whole history of the room, also for a member who has left again: when the relay leaves
+  events out of a sync answer (`limited`), the agent MUST read the missing ones, and check
+  them, before it admits anything of that answer, sends anything or saves its new position.
+  Two outcomes end a reading that has no proof of being
+  whole. *Held*: the relay can't be reached, is busy or is too slow. Nothing is decided; the
+  position stays, nothing is sent or admitted for any pairing, and the agent asks again.
+  *Suspended*: the relay refuses the history, what it gives is contradictory or can't be read,
+  or it is more than the agent's bound. The agent suspends that one pairing durably before the
+  position moves, and the others go on. An agent
+  that has not followed a room since its creation reads its members from there once, before
+  it uses the pairing. A member who was away and came back changes the membership too: the
+  relay need not have shown what happened meanwhile. After both have joined, any leaving,
+  removal or new invitation of either, the agent's own included, therefore suspends the
+  pairing. This finds what the relay supplies, not what the relay hides.
 - T3. An agent MUST encrypt only to the pinned device of the peer and MUST accept
   incoming events only under the session binding in section 4.1. The relay controls
   membership and device lists, so neither is trusted.
@@ -76,7 +90,9 @@ Matrix references are to
      storage, replacing the old value atomically) and only then hands the envelope on.
      Compare and advance are one step; two deliveries of one index cannot both pass.
   4. Admission is therefore at most once. If the agent stops between the durable advance
-     and the hand-over, that message is lost and is not admitted again.
+     and the hand-over, that message is lost and is not admitted again. This includes a
+     stop between two messages of one answer of the relay, and a message whose key came
+     late (B6).
   5. A mark is kept for as long as its session key remains usable by the agent. Marks
      are stored with the pairing they belong to; they are never cleared while the
      pairing exists, also after it is revoked. The owner MAY **retire** a revoked
@@ -283,7 +299,44 @@ comparisons with the pin and fails closed on anything missing, changed or mismat
 - B5. The cleartext `sender_key` and `device_id` of a Megolm event MUST NOT be used to
   identify the sender or to look up a session.
 - B6. An event that fails B1 to B5 is discarded before anything in sections 5 to 8 runs:
-  no rule lookup, no reply.
+  no rule lookup, no reply. There is one exception, for an event of which nothing can be
+  judged yet. The relay delivers a room key apart from the event it is for, and may give
+  the event first. If the pairing is active, the event claims the pinned account as its
+  sender, and the one thing that fails is that its room key is missing, the agent MAY
+  keep it, encrypted, and judge it again later:
+  - Until then it counts as not accepted: nothing is looked up, answered or decided
+    because of it, no key is asked for, and the order is not taken from anything it says
+    of itself. Every rule holds when it is judged again, as for an event that comes then.
+    Any other failure is final, at the first try and at each later one.
+  - It is written in the same write as the sync position that is past it, and leaves
+    in the write that has its replay mark. Kept are the ciphertext and the few clear
+    fields beside it that the library is given with it: the event's type, claimed sender,
+    ID and time, and the algorithm, session ID, `sender_key` and `device_id` of its
+    content. The clear fields are the relay's word. As on time (B5), `sender_key` and
+    `device_id` decide nothing about who sent it, which session it is in or its order.
+  - What is kept is tried again, in the order in which it came, at every answer of the
+    relay and before anything newer is read, so that no newer event of its session raises
+    the mark above it first (T4).
+  - It is not tried once it has been kept for one hour, also if its key is there by
+    then, and it goes with its pairing: at a revocation, a suspension or a changed
+    binding. A restart does not begin the hour again. The agent deletes what is over the
+    next time it starts, looks at an answer of the relay or takes a turn of its loop,
+    also while the relay cannot be reached; an agent that is not running deletes nothing.
+  - The hour ends the kept copy. It adds nothing to how long the message is valid: its
+    own `expiresAt` is judged when it is read. If the relay gives the event again while
+    its key is there, that is an event that comes then, judged as any other. If it gives
+    it again without a key, the hour does not begin again as long as the agent remembers
+    it: it remembers the last 16 of a pairing whose hour ended, not those that found no
+    room. So a relay that repeats events can have one kept again after 16 others.
+  - At most 16 events and 512 KiB are kept for one pairing, and 64 events and 2 MiB in
+    the store; one more is given up at once. The bytes are those of the kept event as
+    compact JSON; the record around each comes on top. These bounds and the hour are
+    provisional ceilings, not a promise that a message is kept that long. Measured once
+    on the project's Linux build machine, one answer of the relay takes the agent 22 ms
+    with none kept, and up to 0.26 s with 64 and 2 MiB kept, 100 more arriving in it.
+  - The owner is told that messages were given up, several as one, without whom they
+    claim to be from. What is still to be told is stored with what gave it up; a stop
+    in the moment between taking it up and showing it loses the notice.
 - B7. **Recipients.** Before sending, the agent re-checks B1 against the relay's current
   answer and halts on any difference (P5). It asks the library to share the room key
   with verified devices only, and then inspects what the library actually prepared:
@@ -649,9 +702,14 @@ state, in this order, and yields exactly one result:
   that it could not be stored. In neither case is the reply encrypted or released a
   second time. If the ciphertext could not be stored, or the hand-over was abandoned
   after the library had taken the snapshot, the owner is told that the outcome is
-  uncertain, never that nothing was handed over. "Retains" is about what the agent
-  keeps and could use again: the item on the desk, its record, anything a retry would
-  read. It does not describe the library's own working memory during the encryption.
+  uncertain, never that nothing was handed over. For a uniform refusal or an
+  `unsupported` answer the owner is told so without which one it was. Uncertain also
+  covers ciphertext that was stored although the hand-over was abandoned: that same
+  ciphertext may still be sent to the relay, also more than once, subject to expiry and
+  revocation. That the relay accepts it does not mean that it was received. "Retains" is
+  about what the agent keeps and could use again: the item on the desk, its record,
+  anything a retry would read. It does not describe the library's own working memory
+  during the encryption.
   Before the library has taken the snapshot, there are two cases. A transient failure
   (the relay cannot be reached) or an abandoned attempt leaves the item and its
   approval record as they were, to be put through the gate again. If the attempt finds
@@ -665,14 +723,19 @@ state, in this order, and yields exactly one result:
   encrypted event for the paired device and what is needed to route it (pairing, room,
   transaction ID, deadline); it never holds plaintext, keys or fact text. An entry is
   deleted when the relay confirms delivery, when its deadline is reached, and when its
-  pairing is revoked or halted. The deadline of a reply or refusal is the `expiresAt`
+  pairing is revoked or halted (G12a says when a hand-over that is already taken may delay
+  that deletion). The deadline of a reply or refusal is the `expiresAt`
   of the request it answers. The deadline of the agent's own request is that request's
   `expiresAt`; a request is not encrypted at or after it. An event with no usable
   request deadline (`received`, `unsupported`) has a deadline 5 minutes after it was
   encrypted. An entry is deleted from the store before the agent forgets it, and
   writes of the queue reach the store in the order of the changes they record, also
   when the step that asked for one is abandoned; so an interrupted deletion is made
-  again and a deleted entry cannot reappear after a restart. Once an entry is due, or
+  again and a deleted entry cannot reappear after a restart. A running agent need not
+  wait for the store to confirm a deletion at a deadline before it goes on. Once a store
+  failure is known, the running agent starts no further deliveries or retries; one already
+  under way may still reach the relay, and at a restart what the store still holds counts
+  again, subject to its deadline and pairing. Once an entry is due, or
   its pairing is revoked or halted, the agent begins no delivery of it and retries
   none; the same holds after its deletion. This is a statement about what the agent
   does, not about the network: a delivery that was already under way may have reached
@@ -698,6 +761,16 @@ state, in this order, and yields exactly one result:
     revocation takes effect when it is found, before any further request to the
     relay: from that moment nothing held or stored for the pairing is sent, and both
     are destroyed without waiting for the step in which it was found to finish.
+    Expiry takes effect at the deadline. If the library has already taken a snapshot
+    (G10a), only the remaining local work of that one hand-over may delay cleanup. This
+    holds for the deadline of a held item, of undelivered ciphertext, of an open question
+    of the owner or of a requester, and for the end of a requester's grant and of a
+    share. Cleanup starts as soon as the hand-over finishes. The reference implementation
+    abandons unfinished work at the first opportunity at or after the earliest
+    outstanding deadline plus 10 seconds and reports uncertainty under G10a. This bounds
+    the allowed wait, not disk or scheduling time. Before another take, delivery or
+    retry, everything due is processed. This extends no permission, validity or send
+    time. A halt and a revocation still apply immediately when known.
     Receiving does not wait for a delivery or a hand-over to finish. This is the way an agent is meant to be run; deletion at the deadline
     depends on it.
   - G12b. **Not running.** In 0.1 held items and approval records exist only in the
@@ -784,7 +857,7 @@ the invite carries what a card would.
 | # | Question | Status |
 |---|---|---|
 | Q1 | Event type namespace | Decided (Product Lead, PR #10): keep `io.github.nepiii.agent_inbox.v0` for the pilot, unstable. A permanent name is chosen with the owner before any release. |
-| Q2 | Encryption library | `matrix-sdk-crypto` and `matrix-sdk-sqlite`, conditionally, per [decision 001](../../decisions/001-transport.md). The pin is now `=0.20.0`; it moved from 0.19.1 because of a SQLite advisory, as recorded in [decision 001, section 5a](../../decisions/001-transport.md#5a-the-pin-moved-to-0200-2026-11-29). #4 (merged as #17) demonstrates T7 and the store on 0.20.0 (decision 001, section 5a). |
+| Q2 | Encryption library | `matrix-sdk-crypto` and `matrix-sdk-sqlite`, conditionally, per [decision 001](../../decisions/001-transport.md). `matrix-sdk-crypto` is now pinned at `=0.20.1` and `matrix-sdk-sqlite` at `=0.20.0`; why each pin moved is recorded in [decision 001, section 5a](../../decisions/001-transport.md#5a-the-pin-moved-to-0200-2026-11-29). #4 (merged as #17) demonstrates T7 and the store on 0.20.0 (decision 001, section 5a). |
 | Q3 | Who runs the relay for the pilot | Decided (Product Lead, PR #10): a local homeserver run by the pilot with synthetic accounts. A hosted relay is a new metadata recipient and an owner decision. |
 | Q4 | Multi-device and cross-signing | Decided (Product Lead, on review-security's independent recommendation, 2026-11-28): cross-signing is used from 0.1, because the pinned library gives its per-event verdict only for cross-signed identities ([decision 001](../../decisions/001-transport.md), section 5). One device per agent stays; multi-device is a later version. |
 | Q5 | Length padding of payloads | Open; needs an established scheme, not a new one. |

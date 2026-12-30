@@ -86,8 +86,74 @@ pub trait Channel: Outbox {
     fn suspended(&mut self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// How many messages were given up because their key did not come, since the owner was last
+    /// told. Not each time at once: nobody can make the inbox write line after line.
+    fn given_up(&mut self) -> usize {
+        0
+    }
     /// The pairings of this channel and the state of each, for a listing.
     fn peers(&self) -> Vec<Peer>;
+    /// Makes an invite with this session's login (Decision 015, 1). Not every channel can.
+    fn invite(
+        &mut self,
+        _valid_for: std::time::Duration,
+    ) -> impl Future<Output = Result<crate::pairing::Invite, String>> {
+        async { Err("this inbox cannot make invites".to_owned()) }
+    }
+    /// Accepts an invite whose code the owner confirmed: the local pairing ID and the
+    /// acceptance to pass back (Decision 015, 1).
+    fn accept(
+        &mut self,
+        _invite: &crate::pairing::Invite,
+    ) -> impl Future<Output = Result<(String, crate::pairing::Acceptance), String>> {
+        async { Err("this inbox cannot accept invites".to_owned()) }
+    }
+    /// Confirms an acceptance whose code the owner confirmed: the local pairing ID.
+    fn confirm(
+        &mut self,
+        _acceptance: &crate::pairing::Acceptance,
+    ) -> impl Future<Output = Result<String, String>> {
+        async { Err("this inbox cannot confirm acceptances".to_owned()) }
+    }
+    /// Pairings whose peer joined their room since this was last called: the other side
+    /// confirmed (Decision 015, 3). A notice; nothing is decided by it.
+    fn joined(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Shares, ends or lists (Decision 017). Local: nothing is sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn share(
+        &mut self,
+        _act: crate::share::acts::Act,
+        _now: OffsetDateTime,
+    ) -> impl Future<Output = Result<crate::share::acts::Done, String>> {
+        async { Err("this inbox cannot share".to_owned()) }
+    }
+    /// Gives a pairing the owner's own name for its contact (Decision 015, 3): local, never
+    /// sent.
+    fn name_pairing(
+        &mut self,
+        _pairing_id: &str,
+        _name: &str,
+    ) -> impl Future<Output = Result<(), String>> {
+        async { Err("this inbox cannot name contacts".to_owned()) }
+    }
+    /// When something that is kept from others ends next (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn next_end(&self) -> Option<OffsetDateTime> {
+        None
+    }
+    /// Ends what is due by `now`. Local: the relay is not asked. Afterwards
+    /// [`Channel::next_end`] is later than `now`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_due(&mut self, _now: OffsetDateTime) -> impl Future<Output = ()> {
+        async {}
+    }
+    /// What happened to the links since this was last called (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
+        Vec::new()
+    }
 }
 
 /// Why a request of this owner was not committed.
@@ -139,13 +205,30 @@ pub struct Arrival {
     pub task: Option<Value>,
 }
 
+/// Where the session writes what the owner adds to the inbox (Decision 015): the running
+/// inbox holds its lock, so it writes `facts.json` and `rules.json` itself.
+pub trait LocalFiles {
+    /// Writes `fact` (its ID chosen here) and returns it as it is to be used.
+    fn add_fact(&mut self, fact: crate::inbox::Fact) -> Result<ValidFact, String>;
+    /// Writes `rule` in place of any for the same pairing, type and project.
+    fn set_rule(&mut self, rule: Rule) -> Result<(), String>;
+}
+
 /// One pairing in a listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub pairing_id: String,
+    /// The owner's own name for the contact (Decision 015, 3); local, never identity.
+    pub name: Option<String>,
     pub user_id: String,
-    /// `active`, `awaiting-room`, `suspended` or `revoked`.
+    /// `active`, `awaiting-room`, `suspended` or `revoked`. For a contact a link made
+    /// `linked`, or `nothing-shared` when the shares are all over: never `active`, so nothing
+    /// ordinary is asked, answered or allowed there.
     pub state: &'static str,
+    /// The day the pairing was made (UTC, year-month-day), if it was recorded.
+    pub paired_on: Option<String>,
+    /// For a contact a link made: the projects shared with them now.
+    pub projects: Option<Vec<String>>,
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while
@@ -159,6 +242,20 @@ pub trait Line: Clone {
     /// Deletes stored ciphertext that is due, then offers the rest to the relay. No
     /// delivery is begun for an entry that is due or whose pairing is gone.
     fn deliver(&self) -> impl Future<Output = Result<(), String>>;
+    /// Whether nothing is delivered yet, because what happened in the rooms while this inbox
+    /// did not look is not known.
+    fn waits_to_send(&self) -> bool {
+        false
+    }
+    /// The pairing whose room's history could not be read yet: everything waits for it.
+    fn waits_for(&self) -> Option<String> {
+        None
+    }
+    /// If it waits because the relay showed that the other side left, and does not show it in its
+    /// place now: the project that connection is for.
+    fn waits_left(&self) -> Option<String> {
+        None
+    }
     /// The earliest time at which something stored is due for deletion (at once, if
     /// its pairing is gone), or at which a staged `unsupported` answer expires.
     fn next_deadline(&self) -> Option<OffsetDateTime>;
@@ -177,6 +274,11 @@ pub trait Line: Clone {
     /// storage; if it is dropped before, what it had not deleted is still reported by
     /// [`Line::next_deadline`].
     fn prune(&self) -> impl Future<Output = ()>;
+    /// [`Line::prune`] without waiting for the storage: from the return on nothing that is due
+    /// is delivered or reported by [`Line::next_deadline`], and its deletion goes on by itself.
+    /// The loop uses this, so that a disk that does not answer holds up neither what the owner
+    /// has to be told nor a command.
+    fn begin_prune(&self);
     /// A number that changes whenever what is stored changes or a pairing is halted or
     /// revoked.
     fn version(&self) -> u64;
@@ -283,8 +385,81 @@ pub enum Command {
     Grants,
     /// Ends a grant at once.
     EndGrant(String),
+    /// Makes an invite valid for this many minutes (Decision 015, 1).
+    Invite(u64),
+    /// Accepts an invite; the owner compared its code first, and gave the contact this
+    /// name (Decision 015, 3).
+    Accept(Box<crate::pairing::Invite>, String),
+    /// Confirms an acceptance; the owner compared its code first, and gave the contact
+    /// this name.
+    Confirm(Box<crate::pairing::Acceptance>, String),
+    /// Gives a pairing the owner's own name for its contact, or changes it.
+    Rename {
+        pairing_id: String,
+        name: String,
+    },
+    /// Shares, ends or lists shares (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share(Box<crate::share::acts::Act>),
+    /// Adds a fact (its ID is chosen when it is written), written first, then used.
+    AddFact(Box<crate::inbox::Fact>),
+    /// Writes a rule in place of any for the same pairing, type and project, then uses it.
+    Allow(Rule),
+    /// What answering without asking would allow for this contact, type and project: every
+    /// fact that could leave, in full (Decision 015, after the path). Nothing is allowed.
+    OfferWithoutAsking {
+        pairing_id: String,
+        request_type: String,
+        project: String,
+    },
+    /// The owner said yes to exactly this offer, shown in full: the binding is written
+    /// with the rule, then used. If the offer is no longer what the facts give, or cannot
+    /// be bound or written, nothing changes.
+    AllowWithoutAsking(Box<crate::unasked::Offer>),
+    /// Back to review-first for this contact, type and project: the binding goes.
+    BackToReview {
+        pairing_id: String,
+        request_type: String,
+        project: String,
+    },
     /// Ends [`Owner::run`].
     Stop,
+}
+
+/// How a contact is answered now, over all its rules in every project: what a choice
+/// that changes nothing can truthfully say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answering {
+    /// No rule lets it ask: its questions are refused.
+    Not,
+    /// Every reply to it waits for the owner.
+    ReviewFirst,
+    /// Some replies to it go out without asking (an automatic rule, or a binding).
+    SomeWithoutAsking,
+}
+
+/// Why a command did nothing, for the session to say with the contact's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotDone {
+    /// A question to a pairing that is not active (unknown, revoked or halted).
+    NotActive(String),
+    /// A question under an ID that is still open.
+    AlreadyOpen,
+    /// No held reply for this pairing and request.
+    NoReply(String),
+    /// A reply for this pairing and request is already held.
+    ReplyWaiting(String),
+}
+
+impl NotDone {
+    /// The release layer's refusal for `key`, when it is one of these.
+    fn of_release(error: &ReleaseError, key: &ItemKey) -> Option<Self> {
+        match error {
+            ReleaseError::NotHeld => Some(Self::NoReply(key.pairing_id.clone())),
+            ReleaseError::AlreadyHeld => Some(Self::ReplyWaiting(key.pairing_id.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// The answer to a [`Command`]. `Review` is the only one that carries reply text.
@@ -301,6 +476,8 @@ pub enum Outcome {
     },
     Done,
     Failed(String),
+    /// Nothing was done, for a reason the session says in its own words (v0.2.1).
+    NotDone(NotDone),
     /// The owner's decision on the revision shown was recorded. The hand-over (of the
     /// reply, or of the refusal after a decline) is made by the loop; what becomes of
     /// it is reported through [`Console::settled`].
@@ -311,6 +488,47 @@ pub enum Outcome {
     Grants(Vec<Grant>),
     /// A grant ended: what of it may still be delivered (G7).
     GrantEnded(GrantEnd),
+    Invited(Box<crate::pairing::Invite>),
+    /// The pairing ID, the name it was given (`None` if naming it failed after the
+    /// pairing was made) and the acceptance to pass back.
+    Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
+    /// What a share command did; if it is not [`crate::share::acts::Done::Refused`], it is
+    /// committed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Share(Box<crate::share::acts::Done>),
+    /// The pairing ID and the name it was given.
+    Confirmed(String, Option<String>),
+    /// A fact was written and is used from now on: its project, and whether any contact
+    /// that is not revoked has a rule (golden path, step 4: the hint to allow one is given
+    /// only while none has).
+    FactAdded(String, bool),
+    /// A rule was written and is used from now on.
+    Allowed(Rule),
+    /// What answering without asking would allow (the screen's list). Nothing is allowed.
+    /// The offer to show, and how this contact is answered now, so that what the screen
+    /// says about the other choices is true.
+    WithoutAskingOffer(Box<crate::unasked::Offer>, Answering),
+    /// Replies to this contact about this project now go out without asking, from these
+    /// many facts only.
+    AllowedWithoutAsking {
+        pairing_id: String,
+        project: String,
+        facts: usize,
+    },
+    /// The yes could not be bound to what was shown, or not written: nothing changed, and
+    /// replies stay review-first.
+    NotBound {
+        pairing_id: String,
+        project: String,
+        why: String,
+        /// How this contact is answered now, unchanged.
+        answering: Answering,
+    },
+    /// Replies to this contact about this project wait for the owner again.
+    BackToReview {
+        pairing_id: String,
+        project: String,
+    },
 }
 
 /// One call of the agent harness, from the endpoint (agent requester section 6). It is
@@ -378,6 +596,10 @@ pub enum AgentEvent {
         request_type: String,
         project: String,
         request_id: String,
+        /// The owner's own words for it: the template's ID and the grant's purpose
+        /// (both local, never sent).
+        template: String,
+        purpose: String,
     },
     /// The answer to this request was handed to the agent.
     HandedOff { request_id: String },
@@ -401,6 +623,7 @@ fn tell_asks_of(
     committed: &mut Vec<(String, String)>,
     unsent: &mut Vec<(String, String, String)>,
     uncertain: &mut Vec<(String, String, String)>,
+    closed: &mut Vec<(String, String, bool)>,
     reported: &std::sync::atomic::AtomicBool,
 ) {
     reported.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -412,6 +635,9 @@ fn tell_asks_of(
     }
     for (pairing_id, request_id, why) in std::mem::take(uncertain) {
         console.uncertain(&pairing_id, &request_id, &why);
+    }
+    for (pairing_id, request_id, timed_out) in std::mem::take(closed) {
+        console.question_closed(&pairing_id, &request_id, timed_out);
     }
 }
 
@@ -467,6 +693,9 @@ struct Questions<'a> {
     maybe_sent: &'a mut std::collections::BTreeSet<(String, String)>,
     unsent: &'a mut Vec<(String, String, String)>,
     uncertain: &'a mut Vec<(String, String, String)>,
+    /// Sent questions that went with their deadline or their pairing, unanswered, and
+    /// whether it was the deadline (the pairing is still there).
+    closed: &'a mut Vec<(String, String, bool)>,
     reported: &'a std::sync::atomic::AtomicBool,
 }
 
@@ -508,10 +737,68 @@ fn prune_questions(q: Questions<'_>, now: OffsetDateTime, gone: impl Fn(&str) ->
         told = true;
         false
     });
-    q.asked
-        .retain(|(pairing, _), until| live(pairing, Some(*until)));
+    // A question already sent that goes now (its deadline, or its pairing) is no longer
+    // open: the console is told, so that it lets go of what it kept of it. Nothing is said
+    // of whether it was sent: that was told when it was committed.
+    let pending: std::collections::BTreeSet<(String, String)> = q
+        .unsent
+        .iter()
+        .chain(q.uncertain.iter())
+        .map(|(p, r, _)| (p.clone(), r.clone()))
+        .collect();
+    q.asked.retain(|(pairing, request), until| {
+        if live(pairing, Some(*until)) {
+            return true;
+        }
+        let key = (pairing.clone(), request.clone());
+        if !pending.contains(&key) {
+            q.closed.push((key.0, key.1, !gone(pairing)));
+            told = true;
+        }
+        false
+    });
     if told {
         q.reported.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Tells the console of one refusal, in the form its cause calls for.
+fn tell_refused(
+    console: &mut impl Console,
+    key: &ItemKey,
+    scope: Option<(String, String)>,
+    no_rule: bool,
+) {
+    match scope {
+        Some((request_type, project)) if no_rule => {
+            console.refused_without_rule(key, &request_type, &project)
+        }
+        scope => console.refused(key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str()))),
+    }
+}
+
+/// The pairing everything waits for, and the project if its other side's leaving is missing.
+type Waits = (String, Option<String>);
+
+/// Tells once for which pairing everything waits, and once when that is over.
+fn tell_waits(line: &impl Line, told: &mut Option<Waits>, console: &mut impl Console) {
+    let now = line.waits_for().map(|id| (id, line.waits_left()));
+    if now == *told {
+        return;
+    }
+    match &now {
+        Some((pairing_id, None)) => console.waits_for(pairing_id),
+        Some((pairing_id, Some(project))) => console.waits_for_leaving(pairing_id, project),
+        None => console.waits_no_more(),
+    }
+    *told = now;
+}
+
+/// One more time in a row that a leaving is missing, or none.
+fn missed_again(line: &impl Line, missed: u32) -> u32 {
+    match line.waits_left() {
+        Some(_) => missed.saturating_add(1),
+        None => 0,
     }
 }
 
@@ -536,16 +823,77 @@ pub trait Console {
     /// is not known: a commit of it may have got past the queue (it was interrupted, or
     /// its outcome was uncertain) before it expired or its pairing went.
     fn uncertain(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
+    /// A question this owner sent is no longer open, unanswered: its deadline passed or its
+    /// pairing went. Nothing more will come for it; what was kept of it can go.
+    /// `timed_out`: its deadline passed while its pairing was still there.
+    fn question_closed(&mut self, _pairing_id: &str, _request_id: &str, _timed_out: bool) {}
     /// A request was refused without anything being composed: the uniform refusal is
     /// owed to the peer. `scope` is the type and project of a well-formed request (for
     /// example one the rules refuse), and `None` for an invalid one, of which nothing is
     /// to be shown but the pairing.
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
+    /// As [`Console::refused`], for a well-formed request that no rule covers: the owner
+    /// has not allowed this contact this type and project.
+    fn refused_without_rule(&mut self, key: &ItemKey, request_type: &str, project: &str) {
+        self.refused(key, Some((request_type, project)));
+    }
     /// Something the owner is told about the agent's use of its grants.
     fn agent_event(&mut self, _event: AgentEvent) {}
+    /// The pairings and the owner's names for them, at the start and after every command,
+    /// so that names are shown and resolved as they are now (Decision 015, 3).
+    fn names(&mut self, _peers: &[Peer]) {}
+    /// When the inbox opens, after the pairings: those that may ask for facts with each
+    /// reply waiting for the owner (a needs-approval `fact.lookup` rule), once each, in
+    /// the rules' order.
+    fn may_ask(&mut self, _pairing_ids: &[String]) {}
+    /// The hand-over of one or more refusals (or `unsupported` answers) was cut off after the
+    /// take, or its outcome is not known. None is encrypted a second time. The same stored
+    /// copy may still be sent to the relay, subject to expiry and revocation. Told once for all
+    /// of them, without whose they were.
+    fn refusals_uncertain(&mut self) {}
+    /// The other side of a pairing confirmed it: its peer joined the pairing's room.
+    fn joined(&mut self, _pairing_id: &str) {}
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
+    /// So many messages were given up: their key did not come in time.
+    fn given_up(&mut self, _how_many: usize) {}
+    /// Something happened to a link the owner made (Decision 017).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news(&mut self, _news: crate::share::acts::LinkNews) {}
+    /// Nothing is sent to anybody or taken in, because the relay does not give the history of
+    /// this pairing's room now. Told once; it is tried again by itself.
+    fn waits_for(&mut self, _pairing_id: &str) {}
+    /// The same, because the relay showed that the other side of this connection left, and does
+    /// not show it in its place now.
+    fn waits_for_leaving(&mut self, pairing_id: &str, _project: &str) {
+        self.waits_for(pairing_id);
+    }
+    /// What [`Console::waits_for`] told is over.
+    fn waits_no_more(&mut self) {}
+    /// A reply was sent without asking the owner, under a binding of the facts it carries
+    /// (answering without asking). Called in place of [`Console::settled`] for it.
+    fn sent_without_asking(&mut self, key: &ItemKey) {
+        self.settled(key, Released::Sent);
+    }
+    /// The contacts and projects whose replies go out without asking now, as (pairing,
+    /// project): at the start and after every command.
+    fn without_asking(&mut self, _bound: &[(String, String)]) {}
+}
+
+/// Tells the console what became of replies since it was last told: each reply sent
+/// without asking as such, every other outcome as it is.
+fn tell_settled(desk: &mut Desk, console: &mut impl Console) {
+    for (key, released, unasked) in desk.take_finished_marked() {
+        if unasked {
+            console.sent_without_asking(&key);
+        } else {
+            console.settled(&key, released);
+        }
+    }
+    if desk.take_refusals_uncertain() {
+        console.refusals_uncertain();
+    }
 }
 
 /// The most refusals kept for [`Console::refused`] between two turns of the loop.
@@ -555,12 +903,28 @@ const MAX_REFUSALS_KEPT: usize = 64;
 /// committed or waiting for an answer.
 pub const MAX_QUESTIONS: usize = 64;
 
+/// How long after a deadline a hand-over that the transport has taken may still go on (G12a).
+const HAND_OVER_LIMIT: time::Duration = time::Duration::seconds(10);
+
 /// How long the loop leaves the relay alone after it failed to answer.
 const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
+
+/// The longest it is left alone while a leaving that it showed is missing from its history.
+const LEAVING_PAUSE: time::Duration = time::Duration::minutes(5);
+
+/// How long the loop leaves the relay alone now. `missed`: how often in a row a leaving was
+/// missing. It may stay so for good, so these tries grow ever rarer.
+fn relay_pause(missed: u32) -> time::Duration {
+    let doubled = 2_i32.saturating_pow(missed.saturating_sub(1).min(16));
+    (RELAY_PAUSE * doubled).min(LEAVING_PAUSE)
+}
 
 pub struct Owner<A: AlertSurface, C: Channel> {
     rules: RuleTable,
     facts: MemoryFacts,
+    /// Where a fact or a rule added in the session is written (Decision 015): without it,
+    /// those commands are refused.
+    files: Option<Box<dyn LocalFiles>>,
     markers: MarkerStore,
     desk: Desk,
     alerts: A,
@@ -578,6 +942,8 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     committed: Vec<(String, String)>,
     /// Requests no longer tried whose sending is not known, until the console is told.
     uncertain: Vec<(String, String, String)>,
+    /// Sent questions that went unanswered, until the console is told.
+    closed_asks: Vec<(String, String, bool)>,
     /// Requests whose commit is under way, as (pairing, request ID). One still here when
     /// the next attempt starts was dropped mid-commit and may have got past the queue.
     in_commit: std::collections::BTreeSet<(String, String)>,
@@ -587,8 +953,9 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Set when a report about the owner's own requests is waiting for the console, so
     /// that the loop takes a turn and tells it at once.
     asks_reported: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    refused: Vec<(ItemKey, Option<(String, String)>)>,
-    clock: Box<dyn Fn() -> OffsetDateTime>,
+    /// With each, whether it was refused because no rule covers it.
+    refused: Vec<(ItemKey, crate::inbox::Reached, bool)>,
+    clock: std::rc::Rc<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
     /// The agent requester interface: templates, grants, handles (in memory only).
     requester: Requester,
@@ -637,12 +1004,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             unsent: Vec::new(),
             committed: Vec::new(),
             uncertain: Vec::new(),
+            closed_asks: Vec::new(),
             in_commit: Default::default(),
             maybe_sent: Default::default(),
             asks_reported: Default::default(),
             refused: Vec::new(),
             channel,
-            clock: Box::new(clock),
+            clock: std::rc::Rc::new(clock),
             task_ids: Box::new(task_ids),
             requester: Requester::new(Templates::default(), crate::requester::os_random),
             harness_uid: None,
@@ -651,7 +1019,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             in_take: std::cell::RefCell::new(None),
             agent_events: Vec::new(),
             agent_calls: None,
+            files: None,
         }
+    }
+
+    /// Lets the session add facts and rules: each is written with `files` first, and only
+    /// then used (Decision 015).
+    pub fn with_files(mut self, files: Box<dyn LocalFiles>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     /// Serves the agent requester interface for `harness_uid`, with these templates,
@@ -718,6 +1094,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             &mut self.committed,
             &mut self.unsent,
             &mut self.uncertain,
+            &mut self.closed_asks,
             &self.asks_reported,
         );
     }
@@ -739,6 +1116,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 maybe_sent: &mut self.maybe_sent,
                 unsent: &mut self.unsent,
                 uncertain: &mut self.uncertain,
+                closed: &mut self.closed_asks,
                 reported: &self.asks_reported,
             },
             now,
@@ -821,7 +1199,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// repeated. Stops at the first ask the relay could not take now.
     async fn send_agent_asks(&mut self) {
         self.recover_dropped_take();
-        while let Some(take) = self.requester.next_take() {
+        loop {
+            // As in `send_asks`: before each take.
+            crate::release::GiveWay::default().await;
+            let Some(take) = self.requester.next_take() else {
+                return;
+            };
             let live = |sessions: &std::collections::BTreeMap<
                 u64,
                 std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -993,12 +1376,21 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             self.requester.describe_handle(&handle)
                         {
                             let t = self.requester.templates().get(&template);
+                            let purpose = self
+                                .requester
+                                .grants(now)
+                                .into_iter()
+                                .find(|g| g.id == grant)
+                                .map(|g| g.purpose)
+                                .unwrap_or_default();
                             self.agent_events.push(AgentEvent::Asked {
                                 grant,
                                 pairing_id,
                                 request_type: t.map(|t| t.request_type.clone()).unwrap_or_default(),
                                 project: t.map(|t| t.project.clone()).unwrap_or_default(),
                                 request_id,
+                                template: template.clone(),
+                                purpose,
                             });
                         }
                         AgentReply::Asked { handle, expires_at }
@@ -1024,6 +1416,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// now stays and is tried again; one that never can be is reported.
     async fn send_asks(&mut self) {
         for _ in 0..self.asks.len() {
+            // The caller looks at what fell due before anything else is handed over.
+            crate::release::GiveWay::default().await;
             let Some((pairing_id, message)) = self.asks.first().cloned() else {
                 return;
             };
@@ -1106,6 +1500,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// halted has lost its held replies when this returns. For programs that do not
     /// run [`Owner::run`]; nothing here keeps a deadline while it waits.
     pub async fn sync(&mut self) -> Result<Vec<Answer>, OwnerError> {
+        let held = self.line.waits_to_send();
         let _ = self.line.deliver().await;
         let news = self.line.wait().await.map_err(OwnerError::Channel)?;
         let taken = self.channel.take_in(news).await;
@@ -1114,6 +1509,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let answers = self.answer_all(taken.as_deref().unwrap_or_default()).await;
         self.settle().await;
         taken.map_err(OwnerError::Channel)?;
+        if held {
+            // What waited for the first news after opening.
+            let _ = self.line.deliver().await;
+        }
         Ok(answers)
     }
 
@@ -1156,6 +1555,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             NotDelivered,
             Settled,
         }
+        console.names(&self.channel.peers());
+        console.without_asking(&self.bound_without_asking());
+        console.may_ask(&self.askers());
         let line = self.line.clone();
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
@@ -1165,6 +1567,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let mut calls = self.agent_calls.take();
         // The relay is left alone until these times after it failed to answer.
         let mut listen_after: Option<OffsetDateTime> = None;
+        // The pairing the owner was told that everything waits for.
+        let mut waits: Option<Waits> = None;
+        // How often in a row it waited because a leaving is missing.
+        let mut missed: u32 = 0;
         let mut deliver_after: Option<OffsetDateTime> = None;
         loop {
             // The queue's version is read before anything below asks the queue about a
@@ -1176,18 +1582,26 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // Neither needs the relay.
             self.owe_unsupported();
             self.expire();
-            line.prune().await;
+            line.begin_prune();
             outcomes.borrow_and_update();
-            for (key, released) in self.desk.take_finished() {
-                console.settled(&key, released);
-            }
+            tell_settled(&mut self.desk, console);
             // Suspended pairings: at the first turn every one, then each new one, once.
             for (pairing_id, reason) in self.channel.suspended() {
                 console.suspended(&pairing_id, &reason);
             }
+            match self.channel.given_up() {
+                0 => {}
+                some => console.given_up(some),
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            self.channel.end_due((self.clock)()).await;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            for news in self.channel.link_news() {
+                console.link_news(news);
+            }
             self.tell_asks(console);
-            for (key, scope) in std::mem::take(&mut self.refused) {
-                console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+            for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
+                tell_refused(console, &key, scope, no_rule);
             }
             for event in std::mem::take(&mut self.agent_events) {
                 console.agent_event(event);
@@ -1196,9 +1610,38 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
             let asks_due = self.asks_due();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let asks_due = [asks_due, self.channel.next_end()]
+                .into_iter()
+                .flatten()
+                .min();
             let reporting = self.requester.reports_pending();
             let woke = {
-                let due = reached(&mut held, &line, asks_due, &sleep_until);
+                // Once the transport has taken a reply's or an answer's bytes, what remains of
+                // that hand-over is local work.
+                let taken = || {
+                    committing.load(std::sync::atomic::Ordering::SeqCst)
+                        || agent_taking.load(std::sync::atomic::Ordering::SeqCst)
+                };
+                let held_now = held.clone();
+                // Wakes this at the next deadline, and after that at every change. It never ends.
+                let due = async {
+                    loop {
+                        reached(&mut held, &line, asks_due, &sleep_until).await;
+                        let seen = line.version();
+                        let (mut desk, mut stored) =
+                            (pin!(held.changed()), pin!(line.changed_since(seen)));
+                        std::future::poll_fn(|cx| {
+                            match desk.as_mut().poll(cx).is_ready()
+                                || stored.as_mut().poll(cx).is_ready()
+                            {
+                                true => Poll::Ready(()),
+                                false => Poll::Pending,
+                            }
+                        })
+                        .await;
+                    }
+                };
                 let pause = async {
                     match [listen_after, deliver_after].into_iter().flatten().min() {
                         Some(t) => sleep_until(t).await,
@@ -1227,6 +1670,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 // A report about the owner's own questions (committed, or not sent) is
                 // a reason for a turn, so that the console is told at once.
                 let asks_reported = self.asks_reported.clone();
+                let clock = self.clock.clone();
                 // What is held goes through the gate on every turn: an approved reply
                 // that could not be handed over before is handed over now.
                 let settling = self.settle();
@@ -1257,26 +1701,54 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 let (mut news, mut delivering, mut settling, mut reported) =
                     (pin!(news), pin!(delivering), pin!(settling), pin!(reported));
                 let mut settled = false;
+                // The earliest deadline that is reached now, if any: the actual one, however
+                // late this looks at it. A pairing that is gone counts as due at once.
+                let overdue = || {
+                    [*held_now.borrow(), line.next_deadline(), asks_due]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .filter(|due| clock() >= *due)
+                };
+                // While a hand-over is taken and something is due: its limit, and the timer.
+                let mut limit: Option<(OffsetDateTime, std::pin::Pin<Box<S>>)> = None;
                 std::future::poll_fn(|cx| {
-                    if due.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Woke::Due);
-                    }
-                    // Once the transport has taken a reply's or an answer's bytes,
-                    // what remains of that hand-over is local work, and from that
-                    // moment until it ends nothing but a deadline may stop it: not a
-                    // command, news, a pause or an outcome reported earlier in the same
-                    // pass. A reply dropped then would be lost as uncertain.
-                    let taken = || {
-                        committing.load(std::sync::atomic::Ordering::SeqCst)
-                            || agent_taking.load(std::sync::atomic::Ordering::SeqCst)
-                    };
-                    // A hand-over taken in an earlier poll is finished first.
+                    // The timer wakes this. What counts is the clock, read at each step: a timer
+                    // that fires late moves no deadline.
+                    let _: Poll<()> = due.as_mut().poll(cx);
+                    let over = overdue();
+                    // From the take until the hand-over ends nothing stops it: not a command,
+                    // news, a pause, an outcome reported earlier in the same pass, nor a
+                    // deadline of anything else. A reply dropped then would be lost as
+                    // uncertain. What is left of it is local work. It is given up only if it
+                    // has not ended at the limit, counted from the earliest deadline that was
+                    // reached (G12a); that is looked at before the work goes on.
                     if !settled && taken() {
+                        if let Some(until) = over.map(|due| due + HAND_OVER_LIMIT) {
+                            if clock() >= until {
+                                return Poll::Ready(Woke::Due);
+                            }
+                            if limit.as_ref().is_none_or(|(at, _)| until < *at) {
+                                limit = Some((until, Box::pin(sleep_until(until))));
+                            }
+                            if let Some((_, timer)) = limit.as_mut() {
+                                // Ready only at the limit, which the next step finds.
+                                if timer.as_mut().poll(cx).is_ready() {
+                                    limit = None;
+                                    cx.waker().wake_by_ref();
+                                }
+                            }
+                        }
                         if settling.as_mut().poll(cx).is_ready() {
                             settled = true;
                         } else if taken() {
                             return Poll::Pending;
                         }
+                    }
+                    // What fell due, also during that work, is destroyed before anything else
+                    // is taken or delivered.
+                    if overdue().is_some() {
+                        return Poll::Ready(Woke::Due);
                     }
                     if pause.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Pause);
@@ -1307,6 +1779,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     {
                         return Poll::Ready(Woke::Settled);
                     }
+                    if overdue().is_some() {
+                        return Poll::Ready(Woke::Due);
+                    }
                     if delivering.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::NotDelivered);
                     }
@@ -1321,13 +1796,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Due | Woke::Pause | Woke::Settled => {}
                 Woke::NotDelivered => deliver_after = Some((self.clock)() + RELAY_PAUSE),
                 Woke::Command(None | Some(Command::Stop)) => {
-                    for (key, released) in self.desk.take_finished() {
-                        console.settled(&key, released);
-                    }
+                    tell_settled(&mut self.desk, console);
                     self.tell_asks(console);
-                    for (key, scope) in std::mem::take(&mut self.refused) {
-                        console
-                            .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+                    for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
+                        tell_refused(console, &key, scope, no_rule);
                     }
                     for event in std::mem::take(&mut self.agent_events) {
                         console.agent_event(event);
@@ -1341,11 +1813,26 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Command(Some(command)) => {
                     // No command waits for the relay: it changes local state, and the
                     // hand-overs that follow from it are made by `settle`, beside
-                    // listening, on the next turn.
+                    // listening, on the next turn. What was settled in the meantime is told
+                    // first: a command's answer (quit's warning) may speak of what is not.
+                    tell_settled(&mut self.desk, console);
+                    self.tell_asks(console);
                     let outcome = self.execute(command).await;
+                    // It may have ended just what everything waits for.
+                    if missed > 0 {
+                        missed = 0;
+                        let soon = (self.clock)() + RELAY_PAUSE;
+                        listen_after = listen_after.map(|at| at.min(soon));
+                    }
+                    console.names(&self.channel.peers());
+                    console.without_asking(&self.bound_without_asking());
                     console.answer(outcome);
                 }
-                Woke::News(Err(_)) => listen_after = Some((self.clock)() + RELAY_PAUSE),
+                Woke::News(Err(_)) => {
+                    missed = missed_again(&line, missed);
+                    listen_after = Some((self.clock)() + relay_pause(missed));
+                    tell_waits(&line, &mut waits, console);
+                }
                 Woke::News(Ok(news)) => {
                     // Taking in is not interrupted. It uses only the channel, so the
                     // desk and the line stay free. Whenever a deadline is reached, or
@@ -1393,6 +1880,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                                     maybe_sent: &mut self.maybe_sent,
                                     unsent: &mut self.unsent,
                                     uncertain: &mut self.uncertain,
+                                    closed: &mut self.closed_asks,
                                     reported: &self.asks_reported,
                                 },
                                 now,
@@ -1411,28 +1899,25 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                                 &mut self.committed,
                                 &mut self.unsent,
                                 &mut self.uncertain,
+                                &mut self.closed_asks,
                                 &self.asks_reported,
                             );
                             for event in std::mem::take(&mut self.agent_events) {
                                 console.agent_event(event);
                             }
-                            let mut pruning = pin!(line.prune());
-                            let finished = std::future::poll_fn(|cx| {
-                                if let Poll::Ready(taken) = taking.as_mut().poll(cx) {
-                                    return Poll::Ready(Some(taken));
-                                }
-                                pruning.as_mut().poll(cx).map(|()| None)
-                            })
-                            .await;
-                            if let Some(taken) = finished {
-                                break taken;
-                            }
+                            line.begin_prune();
                         }
                     };
                     // A pairing suspended by this news is told first: what follows
                     // for it will not be sent.
                     for (pairing_id, reason) in self.channel.suspended() {
                         console.suspended(&pairing_id, &reason);
+                    }
+                    // The pairings as they are now, then any whose other side has just
+                    // confirmed (Decision 015, 3: the person who accepted is told).
+                    console.names(&self.channel.peers());
+                    for pairing_id in self.channel.joined() {
+                        console.joined(&pairing_id);
                     }
                     // What became of the owner's own questions is told before any
                     // answer to them: "Asked as" before the reply.
@@ -1459,8 +1944,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // Whatever became of the taking-in, `unsupported` answers it staged
                     // are owed now, with the deadline fixed when they were seen.
                     self.owe_unsupported();
+                    tell_waits(&line, &mut waits, console);
+                    missed = missed_again(&line, missed);
                     let Ok(requests) = taken else {
-                        listen_after = Some((self.clock)() + RELAY_PAUSE);
+                        listen_after = Some((self.clock)() + relay_pause(missed));
                         continue;
                     };
                     // Admitting is local: rules, facts, the desk. What has to be sent
@@ -1474,13 +1961,43 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
     }
 
+    /// How this contact is answered now, over all its rules in every project.
+    fn answering(&self, pairing_id: &str) -> Answering {
+        answering_of(self.rules.rules(), pairing_id)
+    }
+
+    /// The pairings for which "each reply waits for you" is true: a needs-approval
+    /// `fact.lookup` rule, and nothing, in any project, that can send without asking (an
+    /// automatic rule, or a binding of `--without-asking`). Once each, in the rules' order
+    /// ([`Console::may_ask`], which also names only active contacts).
+    fn askers(&self) -> Vec<String> {
+        askers(self.rules.rules())
+    }
+
     /// Carries out a command. Nothing here waits for the relay.
+    /// Why `name` cannot be given to a new pairing, checked before the pairing is made:
+    /// its grammar, or another contact has it. Nothing is done when it cannot.
+    fn name_refused(&self, name: &str) -> Option<String> {
+        if let Err(why) = crate::names::check(name) {
+            return Some(format!("{why}; nothing was done"));
+        }
+        self.channel
+            .peers()
+            .iter()
+            .any(|p| p.name.as_deref() == Some(name))
+            .then(|| format!("{name} is already the name of another contact; nothing was done"))
+    }
+
     async fn execute(&mut self, command: Command) -> Outcome {
         self.expire();
         let now = (self.clock)();
-        let decided = |result: Result<(), ReleaseError>| match result {
+        let failed = |e: ReleaseError, key: &ItemKey| match NotDone::of_release(&e, key) {
+            Some(not_done) => Outcome::NotDone(not_done),
+            None => Outcome::Failed(e.to_string()),
+        };
+        let decided = |result: Result<(), ReleaseError>, key: &ItemKey| match result {
             Ok(()) => Outcome::Decided,
-            Err(e) => Outcome::Failed(e.to_string()),
+            Err(e) => failed(e, key),
         };
         match command {
             Command::Held => Outcome::Held(self.held().cloned().collect()),
@@ -1507,13 +2024,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     .asked
                     .contains_key(&(pairing_id.clone(), request_id.clone()))
                 {
-                    return Outcome::Failed("a question with this ID is already open".into());
+                    return Outcome::NotDone(NotDone::AlreadyOpen);
                 }
                 if self.line.gone(&pairing_id) {
-                    return Outcome::Failed(
-                        "that pairing is not active (unknown, revoked or halted); nothing was sent"
-                            .into(),
-                    );
+                    return Outcome::NotDone(NotDone::NotActive(pairing_id));
                 }
                 let Some(until) = until else {
                     return Outcome::Failed(
@@ -1528,23 +2042,21 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             Command::Review(key) => match self.review(&key) {
                 Ok(review) => Outcome::Review(Box::new(review)),
-                Err(e) => Outcome::Failed(e.to_string()),
+                Err(e) => failed(e, &key),
             },
-            Command::Approve { key, revision } => {
-                decided(
-                    self.desk
-                        .decide(&key, revision, OwnerDecision::Approved, now),
-                )
-            }
-            Command::Decline { key, revision } => {
-                decided(
-                    self.desk
-                        .decide(&key, revision, OwnerDecision::Declined, now),
-                )
-            }
+            Command::Approve { key, revision } => decided(
+                self.desk
+                    .decide(&key, revision, OwnerDecision::Approved, now),
+                &key,
+            ),
+            Command::Decline { key, revision } => decided(
+                self.desk
+                    .decide(&key, revision, OwnerDecision::Declined, now),
+                &key,
+            ),
             Command::Edit { key, index, text } => match self.edit_statement(&key, index, &text) {
                 Ok(revision) => Outcome::Edited { revision },
-                Err(e) => Outcome::Failed(e.to_string()),
+                Err(e) => failed(e, &key),
             },
             Command::SetRule(rule) => {
                 self.rules.set(rule);
@@ -1573,6 +2085,153 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 self.requester.pairing_gone(&pairing_id);
                 self.expire();
                 match revoked {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Invite(minutes) => {
+                match self
+                    .channel
+                    .invite(std::time::Duration::from_secs(minutes.saturating_mul(60)))
+                    .await
+                {
+                    Ok(invite) => Outcome::Invited(Box::new(invite)),
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Accept(invite, name) => {
+                if let Some(why) = self.name_refused(&name) {
+                    return Outcome::Failed(why);
+                }
+                match self.channel.accept(&invite).await {
+                    Ok((pairing_id, acceptance)) => {
+                        let named = self.channel.name_pairing(&pairing_id, &name).await.is_ok();
+                        Outcome::Accepted(pairing_id, named.then_some(name), Box::new(acceptance))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Confirm(acceptance, name) => {
+                if let Some(why) = self.name_refused(&name) {
+                    return Outcome::Failed(why);
+                }
+                match self.channel.confirm(&acceptance).await {
+                    Ok(pairing_id) => {
+                        let named = self.channel.name_pairing(&pairing_id, &name).await.is_ok();
+                        Outcome::Confirmed(pairing_id, named.then_some(name))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::AddFact(fact) => {
+                // A fact added here must never go out without the owner because of a rule
+                // made before it (the consent of an automatic rule is bound to the facts
+                // it was given for): with an automatic rule that would reach it, nothing
+                // is written (Decision 015, 2b; the automatic step is 2c's).
+                if self.rules.rules().iter().any(|r| {
+                    r.decision == crate::inbox::Decision::Auto
+                        && r.project == fact.project
+                        && fact.answers.contains(&r.request_type)
+                }) {
+                    return Outcome::Failed(format!(
+                        "a rule answers questions about the project {} automatically, so this fact could be sent without asking you; nothing was saved",
+                        fact.project
+                    ));
+                }
+                let Some(files) = self.files.as_mut() else {
+                    return Outcome::Failed("this inbox cannot add facts here".into());
+                };
+                match files.add_fact(*fact) {
+                    Ok(valid) => {
+                        let project = valid.project.clone();
+                        self.facts.put(valid);
+                        let live: Vec<String> = self
+                            .channel
+                            .peers()
+                            .into_iter()
+                            .filter(|p| p.state != "revoked")
+                            .map(|p| p.pairing_id)
+                            .collect();
+                        let any_rule = self.rules.rules().iter().any(|r| live.contains(&r.peer));
+                        Outcome::FactAdded(project, any_rule)
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Allow(rule) => {
+                let Some(files) = self.files.as_mut() else {
+                    return Outcome::Failed("this inbox cannot add rules here".into());
+                };
+                match files.set_rule(rule.clone()) {
+                    Ok(()) => {
+                        self.rules.set(rule.clone());
+                        Outcome::Allowed(rule)
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::OfferWithoutAsking {
+                pairing_id,
+                request_type,
+                project,
+            } => {
+                if !self.pairing_is_active(&pairing_id) {
+                    return Outcome::Failed(
+                        "that contact is not paired now; nothing was allowed".into(),
+                    );
+                }
+                let answering = self.answering(&pairing_id);
+                match crate::unasked::Offer::of(&pairing_id, &request_type, &project, &self.facts) {
+                    Ok(offer) => Outcome::WithoutAskingOffer(Box::new(offer), answering),
+                    Err(why) => Outcome::NotBound {
+                        pairing_id,
+                        project,
+                        why,
+                        answering,
+                    },
+                }
+            }
+            Command::AllowWithoutAsking(offer) => match self.allow_without_asking(&offer) {
+                Ok(facts) => Outcome::AllowedWithoutAsking {
+                    pairing_id: offer.pairing_id,
+                    project: offer.project,
+                    facts,
+                },
+                Err(why) => Outcome::NotBound {
+                    answering: self.answering(&offer.pairing_id),
+                    pairing_id: offer.pairing_id,
+                    project: offer.project,
+                    why,
+                },
+            },
+            Command::BackToReview {
+                pairing_id,
+                request_type,
+                project,
+            } => {
+                let rule = Rule {
+                    peer: pairing_id.clone(),
+                    request_type,
+                    project: project.clone(),
+                    decision: crate::inbox::Decision::NeedsApproval,
+                    require_reviewed: false,
+                    without_asking: None,
+                };
+                match self.write_rule(rule) {
+                    Ok(()) => Outcome::BackToReview {
+                        pairing_id,
+                        project,
+                    },
+                    Err(why) => Outcome::Failed(why),
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Share(act) => match self.channel.share(*act, now).await {
+                Ok(done) => Outcome::Share(Box::new(done)),
+                Err(e) => Outcome::Failed(e),
+            },
+            Command::Rename { pairing_id, name } => {
+                match self.channel.name_pairing(&pairing_id, &name).await {
                     Ok(()) => Outcome::Done,
                     Err(e) => Outcome::Failed(e),
                 }
@@ -1615,6 +2274,60 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             Command::Stop => Outcome::Done,
         }
+    }
+
+    /// The contacts and projects whose rule carries a binding that checks out, as
+    /// (pairing, project).
+    fn bound_without_asking(&self) -> Vec<(String, String)> {
+        self.rules
+            .rules()
+            .iter()
+            .filter(|r| crate::unasked::Binding::of_rule(r).is_some())
+            .map(|r| (r.peer.clone(), r.project.clone()))
+            .collect()
+    }
+
+    /// Writes `rule` with the session's files, then uses it.
+    fn write_rule(&mut self, rule: Rule) -> Result<(), String> {
+        let files = self
+            .files
+            .as_mut()
+            .ok_or_else(|| "this inbox cannot add rules here".to_owned())?;
+        files.set_rule(rule.clone())?;
+        self.rules.set(rule);
+        Ok(())
+    }
+
+    /// The yes of answering without asking: bound to exactly `offer`, as shown, or nothing.
+    fn allow_without_asking(&mut self, offer: &crate::unasked::Offer) -> Result<usize, String> {
+        if !self.pairing_is_active(&offer.pairing_id) {
+            return Err("that contact is not paired now".into());
+        }
+        let now = crate::unasked::Offer::of(
+            &offer.pairing_id,
+            &offer.request_type,
+            &offer.project,
+            &self.facts,
+        )?;
+        if now != *offer {
+            return Err("your facts changed after they were shown".into());
+        }
+        let Some(record) = offer.binding() else {
+            return Err("what was shown could not be bound to your yes".into());
+        };
+        let rule = Rule {
+            peer: offer.pairing_id.clone(),
+            request_type: offer.request_type.clone(),
+            project: offer.project.clone(),
+            decision: crate::inbox::Decision::NeedsApproval,
+            require_reviewed: false,
+            without_asking: Some(record),
+        };
+        if crate::unasked::Binding::of_rule(&rule).is_none() {
+            return Err("what was shown could not be bound to your yes".into());
+        }
+        self.write_rule(rule)?;
+        Ok(offer.facts.len())
     }
 
     fn pairing_is_active(&self, pairing_id: &str) -> bool {
@@ -1667,7 +2380,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         let now = (self.clock)();
         let task_id = (self.task_ids)();
-        let (handled, admitted) = {
+        let (handled, admitted, no_rule) = {
             let mut responder = Responder {
                 facts: &self.facts,
                 rules: &self.rules,
@@ -1695,7 +2408,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         self.refused.remove(0);
                     }
                     self.refused
-                        .push((ItemKey::new(pairing_id, request_id), admitted));
+                        .push((ItemKey::new(pairing_id, request_id), admitted, no_rule));
                 }
                 Admitted::Refused
             }
@@ -1869,5 +2582,129 @@ async fn reached<L: Line, S: Future<Output = ()>>(
         if fired {
             return;
         }
+    }
+}
+
+/// [`Owner::answering`], from the rules alone.
+fn answering_of(rules: &[crate::inbox::Rule], pairing_id: &str) -> Answering {
+    use crate::inbox::Decision;
+    let mine: Vec<_> = rules
+        .iter()
+        .filter(|rule| rule.peer == pairing_id)
+        .collect();
+    if mine.iter().any(|rule| {
+        rule.decision == Decision::Auto || crate::unasked::Binding::of_rule(rule).is_some()
+    }) {
+        Answering::SomeWithoutAsking
+    } else if mine
+        .iter()
+        .any(|rule| rule.decision == Decision::NeedsApproval)
+    {
+        Answering::ReviewFirst
+    } else {
+        Answering::Not
+    }
+}
+
+/// [`Owner::askers`], from the rules alone: the contacts answered review-first only
+/// ([`answering_of`]) with a needs-approval `fact.lookup` rule.
+fn askers(rules: &[crate::inbox::Rule]) -> Vec<String> {
+    use crate::inbox::Decision;
+    let mut askers: Vec<String> = Vec::new();
+    for rule in rules {
+        if rule.decision == Decision::NeedsApproval
+            && rule.request_type == "fact.lookup"
+            && !askers.contains(&rule.peer)
+            && answering_of(rules, &rule.peer) == Answering::ReviewFirst
+        {
+            askers.push(rule.peer.clone());
+        }
+    }
+    askers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{answering_of, askers, relay_pause, Answering};
+    use crate::inbox::{Decision, Rule};
+
+    #[test]
+    fn a_missing_leaving_is_asked_for_ever_more_rarely() {
+        let pauses = [0, 1, 2, 3, 6, 7, u32::MAX].map(|n| relay_pause(n).whole_seconds());
+        assert_eq!(pauses, [5, 5, 10, 20, 160, 300, 300]);
+    }
+
+    fn rule(peer: &str, project: &str, decision: Decision) -> Rule {
+        Rule {
+            peer: peer.into(),
+            request_type: "fact.lookup".into(),
+            project: project.into(),
+            decision,
+            require_reviewed: false,
+            without_asking: None,
+        }
+    }
+
+    /// The state a choice that changes nothing reports, over every project's rules: none
+    /// (or only refusals) is Not; a waiting rule is ReviewFirst; any automatic rule, in
+    /// any project, is SomeWithoutAsking.
+    #[test]
+    fn how_a_contact_is_answered_counts_every_project() {
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Refuse),
+        ];
+        assert_eq!(answering_of(&rules, "pairing-ana"), Answering::ReviewFirst);
+        assert_eq!(
+            answering_of(&rules, "pairing-bo"),
+            Answering::SomeWithoutAsking
+        );
+        assert_eq!(answering_of(&rules, "pairing-cy"), Answering::Not);
+        assert_eq!(answering_of(&rules, "pairing-di"), Answering::Not);
+    }
+
+    /// "each reply waits for you" is said only of a contact for whom it is true: a
+    /// contact with an automatic rule in another project is not named, nor is one with
+    /// only automatic or refusing rules, nor one with a binding of `--without-asking`
+    /// (which lives on a needs-approval rule), in any project.
+    #[test]
+    fn only_contacts_whose_replies_all_wait_may_ask() {
+        // A real binding, made as `allow ed --without-asking` makes one.
+        let fact = crate::inbox::ValidFact::new(crate::inbox::Fact {
+            id: "fact-0001".into(),
+            project: "garden".into(),
+            answers: vec!["fact.lookup".into()],
+            statement: "The greenhouse opens at 08:00.".into(),
+            provenance: crate::inbox::Provenance {
+                source: "site notice".into(),
+                recorded_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            synonyms: Vec::new(),
+            reviewed: true,
+        })
+        .unwrap();
+        let offer = crate::unasked::Offer::of(
+            "pairing-ed",
+            "fact.lookup",
+            "garden",
+            &crate::inbox::MemoryFacts::new(vec![fact]),
+        )
+        .unwrap();
+        let mut bound = rule("pairing-ed", "garden", Decision::NeedsApproval);
+        bound.without_asking = offer.binding();
+        assert!(crate::unasked::Binding::of_rule(&bound).is_some());
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-ana", "garden", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Auto),
+            rule("pairing-di", "general", Decision::Refuse),
+            rule("pairing-ed", "general", Decision::NeedsApproval),
+            bound,
+        ];
+        assert_eq!(askers(&rules), vec!["pairing-ana".to_owned()]);
     }
 }

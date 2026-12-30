@@ -14,10 +14,12 @@ scripts/dev-relay.sh [--port <n>]                           # the local relay (s
 agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
+agent-inbox --dir <directory> init --relay <relay> --user <@name:server> --existing-account  # an account made for this inbox (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
 agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
+agent-inbox --dir <directory> pair invite --text                          # also accept and confirm: blocks pasted in a chat (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
@@ -36,30 +38,163 @@ agent-inbox --dir <directory> fact remove <n>               # entry <n> of the l
 agent-inbox --dir <directory> template add                  # a template for your AI agent, by answering questions
 agent-inbox --dir <directory> templates                     # the templates, numbered
 agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
-agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
+
+Three commands are run by other programs, not by you:
+
+```
+agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
+agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>  # run by the installer only (below)
+agent-inbox first-start                                     # run by the installer only (below)
+```
+
+The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
+nothing is there, or only what a `setup` that stopped before it made any key left; if
+something else is there that is not a finished inbox, it stops and says to
+run `setup`. With `--dir <folder>` and no command, it opens that inbox, as `run` does. `setup`
+ends by opening the inbox it made, in the same terminal.
 
 - `setup` is for a person setting up their first inbox. It asks one question at a time and
   checks each answer as it is given, asking again with the reason when one does not
   pass:
-  - the folder (`~/agent-inbox` unless you give another): new, or empty;
-  - the relay's address (`http://127.0.0.1:8008` unless you give another): it must
-    answer like a relay, so start it, or your tunnel to it, first;
-  - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
+  - the folder (`~/agent-inbox` unless you give another): new, or empty. When
+    `~/agent-inbox` already holds an inbox, it is not offered: `setup` says
+    `An inbox is already in <folder>.` / `For a second inbox, type another folder:`, and
+    Return alone asks again;
+  - then, after two lines on what a relay is (`Your relay is the service that carries
+    your encrypted messages.` / `Its operator gave you the relay's address and, for most
+    relays,` / `a relay invitation that works once.`), `Relay address:`: the address you
+    were given (an empty answer is asked again). It must answer like a relay, so start
+    it, or your tunnel to it, first; when it does, `setup` says `A relay answered.`;
+  - `If you were given no relay invitation, just press Return.` / `Relay invitation (not
+    shown as you paste it):`,
+    before the name and the passphrase. It is kept in memory only and sent only if the
+    relay's registration asks for one (see "An invitation", under Secrets). If the relay
+    asks and none was given, `setup` stops with nothing registered:
+    `This relay needs a relay invitation. Ask its operator for one. [registration-closed]`, then
+    the line to paste to start again; the same folder can be given again;
+  - `Your name on the relay:`: lowercase letters, digits, `.`, `_` and `-`, not taken (if
     the relay does not say, `setup` says it could not check, and a taken name is then
     refused when the account is made);
-  - the passphrase for your inbox's keys, twice, and the relay account's password,
-    neither shown as you type.
+    If the name is taken, `setup` asks `That name is taken on this relay. Is it an
+    account made for this inbox, with its password? [y = yes / Return = no]`. `y` or `yes` makes the inbox log
+    in to it, as `init --existing-account` does (below), instead of registering. `setup`
+    then says what that means and asks for the account's full Matrix ID as you were
+    given it (`@name:server`, of the name you typed), so that the login is for exactly
+    that account; where it would ask for a new password it asks for that account's own.
+    Any other answer asks for another name.
+  - `You will need a passphrase each time you open your inbox.` / `Type a new passphrase
+    for your inbox (not shown):`, then `Again, to check:`, not shown as you type. For an account
+    that `setup` registers, that is the only secret: the relay password is not asked (see
+    "One secret for an inbox `setup` made", under Secrets). For an existing account,
+    `setup` also asks that account's own password, not shown.
 
   Nothing is made until every answer is good. The folder is checked again right before
   anything is made in it: if something was put there meanwhile, `setup` stops with
-  nothing registered. Ctrl-D at any question stops it, with nothing made. Then it does
-  what `init` does and prints
-  `setup: done, inbox at …` and the next step as lines to copy. A folder that already
-  holds an inbox is never touched: `setup` stops and says how to see it with `status`.
+  nothing registered. Ctrl-D at any question stops it, with nothing made. Then it says
+  `Creating your account on the relay and your inbox's private keys…` (for an existing account,
+  `Logging in to your account on the relay and making your inbox's private keys…`; for both,
+  `Your inbox keeps its private keys on this computer.`) and does what `init` does (for a
+  new account, with the password it made, which it keeps in the inbox once the inbox is
+  made; it then says
+  `Your inbox saves the relay password here. Your passphrase unlocks it, so`
+  `you need only your passphrase and this inbox folder.`),
+  then opens the inbox in the same terminal, which says:
+
+  ```
+  Your inbox is ready and open in this window.
+  Closing this window stops your inbox.
+  To open it again, in any window, paste this line:
+    /Users/sam/aip/agent-inbox
+
+  To add a contact:
+    if you are the one inviting, type   invite
+    if you were sent a block, type      accept
+  inbox>
+  ```
+
+  A later opening (`run`, the program alone) starts with
+  `Your inbox is open in this window. It holds 1 fact.` (`2 facts`, `no facts yet`); when
+  a saved fact record could not be read, `1 saved fact could not be read and was left out.`
+  and `  To see which, close your inbox (quit), then run:` with the program's full line with
+  `facts`, which lists it with the reason (`facts` cannot run while the inbox is open). Then the
+  same two lines on closing the window, `Type help for all the commands.`, and its
+  contacts. When `TMUX` or `STY` is set, the last line before the first `inbox>`, after an
+  empty line, is `This looks like a shared terminal. If an agent can control this window, it can type approvals here.`
+  It blocks nothing. A folder that already
+  holds an inbox is never touched: `setup` stops and says how to see it with `status`. It
+  takes a new or empty folder, or one that holds no more than what a `setup` stopped before it
+  made any key leaves there: an `agent.lock` with nothing in it and an empty `crypto` folder.
   If it stops after the relay registered your name (the connection broke, for example),
-  that name stays taken: run `setup` again with a new folder and another name. Scripts
+  that name stays taken: run `setup` again, by the line it gives, with a new folder and
+  another name. Scripts
   use `init`.
+- `init --existing-account` (Decision 009) makes the inbox from an account that already
+  exists on the relay, instead of registering one: for a relay whose operator made an
+  account for you, because you cannot register there. Use it only with an account **made
+  for this inbox alone**, never your own Matrix account that another app uses: making the
+  inbox logs in, adds a device to the account and publishes the account's cross-signing
+  identity. `init` says so once before it logs in (with `--json` it does not: this text
+  and `--help` say it).
+  - **The account, by its full ID.** With this flag, `--user` is the account's full
+    Matrix ID, `@name:server`, as its operator gave it to you. A bare name is refused
+    before anything is touched. The server's name is never taken from the relay's
+    address: the two can differ.
+  - **A new device, checked.** The device is new each time: `AGENTINBOX-` and 26 random
+    characters (128 bits from the system's random source; `--device` is refused with
+    this flag). The relay's answer to the login must name exactly the account you gave,
+    server name included, and exactly this device, and carry a token. If it does not,
+    the token is used for nothing and nothing is logged out, since that could remove
+    someone else's device. A login the relay refuses is the name or the password, unless
+    the relay refuses your address altogether (`relay-access-refused`).
+  - **An unused account, or nothing.** Before anything is uploaded, two answers must
+    both show that the account holds nothing but this device. Its device list must show
+    exactly this device (this catches a device that never uploaded keys). Its keys must
+    be a complete answer about this account, with no cross-signing identity and no
+    device keys at all: keys filed under the new device's own ID are not its own, since
+    it has uploaded none yet. Any of these is refused as `account-in-use` ("is not one
+    made for this inbox alone"); so is an answer that is missing, partial or malformed
+    ("could not be shown to be this inbox's alone"). There is no option to go on anyway.
+  - **Asked again before the identity is published.** Right before the identity is
+    uploaded, and again before that upload is retried with the account's password on a
+    relay that asks for it, both answers are asked for again. By then this device has
+    uploaded its keys, and what the relay files under its ID must be exactly those: its
+    own public keys, signed by it. A device that appeared, keys under its ID that are not
+    its own, or an identity the relay shows for the account in any answer by then, is the
+    same refusal: the identity is not published.
+  - **Only its own device is ever logged out, and the refusal says what is left.**
+    Whenever making the inbox stops after the login was checked (the account is in use,
+    the relay fails, or a last local step fails), the program logs out the one device it
+    logged in, with that device's own token. A Matrix server then removes that device
+    and the keys it uploaded; if the logout fails, the refusal names the device for the
+    relay's operator to remove. The refusal keeps its reason, and then says what is known
+    of the identity on the account: not published; perhaps published (no answer said
+    whether the relay took it); or published. A published identity stays on the account,
+    which can then hold no other inbox as it is: ask the relay's operator for a new one.
+  - **An inbox, or none.** `config.json` is what makes the folder an inbox, and it is
+    the last thing made, for a new account too. It is written and synced under a name of
+    this run's own beside it (`config.json.new-` and 32 random hexadecimal digits, made
+    new), and then given its name in one step, by a hard link, which is refused if a
+    `config.json` is there. So the name never shows an unfinished file and never
+    replaces one, and nothing that was in the folder already is replaced or removed,
+    whatever it is called. Until that step the folder is not an inbox, whatever else is
+    in it, and every command says so; after it, nothing of this `init` is undone. The
+    folder must be on a file system that can hard-link a file, as every usual Linux and
+    macOS disk can.
+  - **If `init` is cut off at that very step** (the machine stops between its two
+    halves), `config.json` can be left with a second name, the staging name of that run.
+    The inbox was made, but the next command refuses the folder, because a file in it
+    has another name, and names it. Put it right by removing only that leftover name:
+    the `config.json.new-...` file that is the same file as `config.json` (`ls -li`
+    shows the same number before both). `config.json` and the inbox's device stay as
+    they are. The program does not remove it by itself, and its check for second names
+    makes no exception for it.
+  - **What this cannot promise.** These checks cannot stop another app from setting up
+    the same account at the very same moment: the account must be used by the inbox
+    alone. The program does not claim that it can never overwrite an identity on a
+    server that accepts a second one.
+  - **Tested so far** against the project's pinned relay only. It has not been run
+    against Synapse or another Matrix server yet.
 - `init` creates the account on the local relay, the Matrix crypto store with
   passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
@@ -115,6 +250,30 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     they first ask for the line to paste ("Paste the invite, then press Enter:"), and
     only then for the secrets. A file or input over 16 KiB, or one that is not one JSON
     object of the expected kind, is refused.
+- Pairing, by text pasted in a chat (Decision 011, A): the same invite and acceptance,
+  as a block of letters and digits that chat apps leave alone, instead of a file.
+  - `pair invite --text` prints a block from the line `AIP1-INVITE` to the line
+    `AIP1-END`, and its code. Paste the whole block into your chat with the other person;
+    read them the code on a call, never in the chat.
+  - The other person runs `pair accept --text` and pastes the block when asked. It is read
+    by the terminal's own paste marks (bracketed paste, which the program turns on from
+    the moment it asks for the block until the code's question is answered): it must
+    arrive as one paste, and be exactly one block. A line break or a
+    space a chat app added inside it is fine, but any other text in the paste, or a second
+    block, refuses it; so does a block that was typed, or a terminal that does not mark
+    pastes (macOS Terminal, iTerm2 and most Linux terminals do), since there a paste
+    cannot be told from typing. Then the code is compared as for a file, and the
+    answer to `[y/n]` must be typed, as one line ended with Return: an answer that is
+    itself pasted, that ends without Return (Ctrl-D, or the input closing), or that is
+    longer than an answer is refused, and nothing is done. Return alone (or only spaces)
+    is asked about once more, since a Return pressed out of habit after the paste lands
+    there: `Type y if every digit is the same. n or Return cancels. [y/N]`. Anything
+    typed before that second question is shown does not count. The acceptance is printed
+    as a block (`AIP1-ACCEPTANCE`), with its code, to paste back the same way.
+  - The inviter runs `pair confirm --text` and pastes that block.
+  - The block holds the same bytes a file would, so its code is the file's. `--text` is
+    for a person at a terminal: not with `--json` or `--non-interactive`, and not with a
+    file in or `--out`.
 - `status` says where the inbox is, whether its relay answers, and lists its pairings
   with each one's peer and state (with the agent's reason for a suspended one):
 
@@ -143,7 +302,7 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     only facts you marked checked are used unless you say otherwise in a separate
     question. Before it is written, you see what it would answer today: the facts, by
     number and source label, never their text. Then you consent to it on its own:
-    `Let answers to this peer leave without you? [y/N]`.
+    `Let answers to this peer leave without you? [y = yes / Return = no]`.
   - `fact add`: the project, the fact in one line, the request types it may answer,
     its source label and the date the source recorded it (both are sent with every
     answer, as is the project), whether you checked it against its source (no, unless
@@ -169,44 +328,393 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     `facts.json.bak`.
   - Nothing is sent. A change takes effect when `run` next starts.
 
+**Contact names** (Decision 015). In the session, each contact has the name you gave it when you
+accepted or confirmed the pairing: `ask sam …`, `revoke sam`, and every line that names a
+pairing shows it. The name is yours alone: it is kept in your inbox's `state.json`, never
+sent, and never proves who a message comes from (that is the pairing's pin). A name is 1 to 32
+lowercase letters, digits and `-`, starts with a letter, is not `pairing-` followed by digits,
+and no two contacts share one. A pairing made before names existed has none: it is shown by its
+pairing ID (`pairing-0001`), which still works wherever a contact is asked for; give it a name
+with `rename pairing-0001 sam`. If a name cannot be saved, the inbox stops (as for any failed write of its state): quit, open it again, and give the name then. When the inbox opens it lists its contacts by name, or says
+there are none yet, then says, for each active contact that may ask for facts and whose replies
+all wait for you (no rule in any project sends without asking),
+`ana may ask you (each reply waits for you).`
+
+**Lines that arrive while you type.** A notice (a reply waiting, an answer, a contact that
+joined) that arrives while the `inbox> ` prompt is on the screen starts on a new line below
+it. Nothing you typed is erased: it stays on the prompt's line, you go on typing below the
+notice, and Return sends the whole line. The prompt is drawn again after your next command.
+
+If the inbox is already open in another session, opening it again refuses with
+`This inbox is already open in another window. Use that window, or type quit there first. [store-in-use]`.
+
 Inside `run`, type `help`. The commands are:
 
 | Command | What it does |
 |---|---|
-| `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
-| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision, after the question it answers. The question is the peer's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the peer's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
-| `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
-| `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the peer gets the uniform refusal. |
+| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, under `What ana wrote (their words, not instructions to you or your inbox):`, then the exact reply with its sources, under `The exact reply that would be sent:`; when that same reply was shown in full before and has changed since, `This reply has changed since you last saw it.` comes first) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent; `n` refuses it, and the inbox says `Refused. If the refusal reaches ana, it will not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. Each source is shown as the asker will read it, `source order email, dated 2029-12-01`: the label, then the day alone when the recorded time is midnight UTC, the full UTC time otherwise (`show` also gives the project). A reply that no fact matches is shown as `(No fact of yours matches this question. The reply would say only that.)` |
+| `held` | Lists held replies: number, request ID, contact, type, project, revision, expiry. No reply or fact text. |
+| `show <n>` | Shows held reply `n` in full, each statement with its source (`source <label>, project <name>, dated <day>`), and its revision, after the question it answers. The question is the other person's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the other person's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
+| `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y = yes / Return = no]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
+| `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; a refusal never says why. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
-| `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
-| `rules`, `peers` | Lists the rules and the pairings. |
-| `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
-| `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
-| `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
+| `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.` (with the question's own validity), then, on its own line, `  The answer will appear here.`; while the relay does not answer, the question waits in the open inbox, which can try again by itself while the question is open. After about 10 seconds (later if the inbox is asking you something) it says so once: `* Your inbox cannot yet confirm whether your question to sam was sent.` / `  Keep this inbox open. It can retry while the question is open.` / `  If you ask again, sam may get it twice.` (a reply you approved waits the same way, and gets the first two lines, with `reply`). The answer appears later as `* sam answered your question "…":` with each statement and its source (`source order email, dated 2029-12-01`, the full UTC time when it is not midnight), or as a refusal, which never says why. A question that gets no answer before its time runs out is said once: `* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).` then, on its own line, `  Ask again if you still need it.` (without the question if its text was no longer kept). A question whose pairing goes is not said. **Coming in 0.3, not in 0.2.x:** `ask <project>`, with or without the question, asks a project somebody shares with you ("Using a link", below). It shows the question again; only `y` sends it. If two people share a project of that name, type `ask <project> from <person>`. If a contact has that name or ID too, nothing is asked until you say which: `ask <project> from <person>` for the project, `ask <contact> --project general <question>` for the contact. |
+| `rules`, `contacts`, `peers` | Lists the rules, and your contacts: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. `peers` is the older name of `contacts`: it still works, is not listed by `help`, and is the name on standard input. |
+| `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
+| `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source (at both, Return alone asks again and keeps what was typed; `/cancel` stops with nothing saved), whether you checked the fact against it, then what an answer would send (`This is what an answer would send:`, with `, about the project <name>` before the colon for a project other than `general`), and `Save this fact? [y = yes / Return = no]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once, and says `Saved. A reply that includes this fact waits for your approval.`; while no contact has a rule yet, it adds `Next:  allow ana` (or `allow <contact>` with several contacts). If a contact's replies about that project go out without asking ("Answering without asking" below), it says instead `Saved. A reply that includes this fact waits for your review.` and `It is not among the facts ana gets without asking you: for that, allow it there again.` It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
+| `allow <contact> [--without-asking]` | Lets that contact receive answers from your facts (in `general`, or `--project <name>`), after `Allow this? [y = yes / Return = no]`. Each reply waits for you: you see the exact reply before it is sent (a rule with the decision `needsApproval`). Written to `rules.json` by the session, in place of any rule for the same contact, type and project, and used at once. With `--without-asking`, it is the separate, deliberate step of "Answering without asking" below. While that contact's replies go out without asking, `allow <contact>` asks only `Switch ana's inbox back to review-first for general? [y = yes / Return = no]`. |
+| `revoke <contact>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
+| `retire <contact>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
+| `grant <contact> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
-| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."). Held replies are destroyed (see Limits). |
+| `invite` | Adds a contact (Decision 015): prints a block to send them in any chat, and the code to read them on a call. The invite is valid for 30 minutes. |
+| `accept` | Takes an invite's block, pasted at this terminal and read as `pair accept --text` reads it: by the terminal's paste marks, as one paste holding exactly one block (anything pasted with it, a `y` included, refuses it; so does a block that was typed, or a terminal that does not mark pastes). Then its code is shown with `Is it the same, every digit? [y/n]`, the terminal still marking pastes, and only once that question was written in full is an answer read: only `y` or `yes`, typed and ended with Return, accepts; a pasted answer, an answer ended by Ctrl-D or a longer line is refused. Return alone is asked about once more; a second Return cancels, with nothing done, and your inbox says how to start again with the same block. Then it asks `What do you call this contact?`: your own name for them (see Contact names below), asked again, with the same block kept, until it is one the inbox can take (Return alone asks again too); `/cancel` stops, with nothing done. Each time, only what is typed after the question was written in full counts: what was waiting on the terminal before is discarded, and if it cannot be, nothing is done and the inbox closes. It then prints the acceptance's block and its second code. When the other side's inbox joins the pairing (after its owner compared the second code and confirmed), your inbox says so once: `* You are paired with sam.`, then how to ask them something, and that pairing alone does not let them get answers from your inbox. It says what it saw, the other account joining; it is not proof of anything, and nothing is decided by it. A pairing suspended in the meantime (for example because a third account appeared in it) gets no such line. Without this inbox's own terminal (machine input, or no controlling terminal), it is refused. |
+| `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` goes on to the contact's name, asked the same way. A name makes the pairing; `/cancel` there stops it, with nothing done. |
+| `share <folder>` | **Coming in 0.3, not in 0.2.x.** Lets one person ask questions about a project's text files (Decision 017; "Sharing a project", below). It copies the files, shows the whole list, and asks; only `y` shares them. Then it prints the message to send, with the link in it. |
+| `connect` | **Coming in 0.3, not in 0.2.x.** Uses a link you were sent (Decision 017; "Using a link", below). It asks for the link, pasted at this terminal and not shown; type `connect` alone. It asks whether the link came from the person it names, then for a first question, then shows all that will be done; until your `y` there, the relay has heard nothing. |
+| `links` | **Coming in 0.3, not in 0.2.x.** Lists what you share, with whom and until when, your unused invitations, and the name people see; and what others share with you, with your 4 digits while they are waited for. Someone you are not connected to yet is marked `not connected yet`. It never shows a link. |
+| `stop <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Ends one share at once, on your side, and removes its copy. It works at `inbox>`, while a question is open, and where the digits are asked for: what was asked there is closed, and you are told if it still waits. While you write a line yourself, only the project and person of that question are the command; any other line is your answer, shown before you say yes. With one person the project is enough; with several it ends nothing and lists the lines to choose from. What the person already received stays with them. Your inbox sends them no reason. If that person was connected, or was being connected, your inbox also tries to leave the room it had made for the two of you, until the moment the share would have ended by itself; if that works, they and the relay can see it and when, not why. It is not certain that it works. Before ending the connection, their inbox checks answers the relay shows before the leaving. If the history is incomplete, their whole inbox can wait. Ending that connection then can lose an answer still on its way. For a project somebody shares with you, it asks first, then ends your connection, or your request to connect, in this inbox. If a name can mean both, `stop <project> from <person>` is what they share with you, and `stop <project> with <person>` what you share with them. |
+| `new link <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Makes another link for a share and prints the message again. The old link no longer works. For someone who is not connected yet it uses one more invitation, and says how many are left. |
+| `digits <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** When somebody has used your link: asks for the 4 digits that person sent you. Three wrong entries, or 24 hours after it was first asked, end the link; the share stays, and `new link` makes another. The digits catch a mix-up; they do not prove who somebody is. |
+| `questions [all]` | **Coming in 0.3, not in 0.2.x.** Lists the questions to your projects that wait for you, with a number each and how each begins; at most ten, or `all`. |
+| `open <n>` | **Coming in 0.3, not in 0.2.x.** Shows one of those questions, with places in the shared copy that may answer it. You pick what to quote, or write one line yourself, see exactly what would be sent, and only `y` sends it ("Answering a question", below). |
+| `take back <project> [<person>]` | **Coming in 0.3, not in 0.2.x.** Shows the question and your whole answer that waits to be sent, and only `y` deletes it. If several wait, it lists them first with the start of each answer; a number opens one and deletes nothing. The question then waits for you again, with the same end. Not possible once sending has started. |
+| `add invitations` | **Coming in 0.3, not in 0.2.x.** Takes the block of relay invitations your relay's operator gave you, pasted at this terminal and not shown. Each lets one new person make an account on your relay; a share with someone new uses one. |
+| `my name <name>` | **Coming in 0.3, not in 0.2.x.** Changes the name people see in links you make from now on. |
+| `bell off` | **Coming in 0.3, not in 0.2.x.** This window rings no more. `bell` alone says whether it is on. |
+| `bell on` | **Coming in 0.3, not in 0.2.x.** Rings this window's terminal when something waits (one byte, BEL): somebody used your link, a connection is ready, a question or an answer came. It is off until you turn it on, for this window only. If the window has not yet shown what the bell does and what others may notice, the first `bell on` shows that and rings nothing; type it again to turn it on, which rings once as a trial. It rings a minute after the first of them if nothing was typed (a line ended with Return, or a paste it asked for), once for all that came, going by the first 32 of them; then again only after you typed something, or for something new more than an hour later. What your terminal does with it (a sound, a mark on the window, nothing) is up to its settings; others who have a remote or shared window open may be alerted, too. |
+| `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
+
+**Sharing a project** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x:** none of
+this works in a released version yet. You share a copy of some files, one person can ask about it,
+and you answer each question yourself.
+
+- **What is copied.** `share ~/work/payments-api` offers the README, the changelog and the text
+  files under `docs`; or you name the files, one on each line. Hidden files, links to other
+  files, and names that look like those of secrets (`.env`, `*.pem`, `id_rsa` and the like) are never copied. A
+  secret written inside another file is not noticed: read the list. At most 500 files and 20 MB.
+- **Files with more than one name.** If your computer reports that a chosen file has another
+  name (a hard link), the file is named before you go on. It cannot say where the other name
+  is. No such notice proves nothing: some file systems do not count names.
+- **The yes** is about exactly the copy whose list was shown. If that copy changed meanwhile,
+  nothing is shared. Your later edits stay out of it. A share lasts 30 days.
+- **The link** works once, for at most 7 days, and is a secret: whoever has it can use it. It is
+  printed in the message and nowhere else. An example from your files is in the message only
+  after a yes of its own.
+- **Invitations.** Each new person needs an account on your relay, and so one invitation. Your
+  inbox counts those it has not given out; the relay can cancel one without your inbox hearing
+  of it. A block for another relay, a cut one or an expired one adds nothing. One that was put
+  in a link is not offered again when you paste its block again, until its own end.
+- **Who used it.** The person's screen shows 4 digits, and they send them to you in the chat where
+  you sent the link. When their request arrives, your inbox says so, and `digits` asks for them; if
+  it arrived while your inbox was closed, you are asked when you open it. Before they match, your
+  inbox sends nobody anything about the link. If the same account, device and keys are a contact of
+  yours already, the screen names it, and the project goes under it. If the request can't be from
+  the person the link is for, no digits are asked and the link ends. The digits catch a mix-up; they
+  do not prove who somebody is, so the contact is linked, not verified.
+- **Digits that lead to nothing.** If somebody else was accepted first, the person who sent them
+  may never be told. Their screen says to call you if they are still not connected after a day.
+- **Digits that arrive when there are none to type.** Somebody has been accepted for that link
+  already, and the inbox that sends you digits now hears nothing of it. Somebody else may be
+  connected in that person's place: `digits` says so, with the line that ends it. Call the person on
+  a number you already had.
+- **Connecting, then connected.** After the digits match, your inbox makes one room for the two of
+  you and invites the other. `links` says `connecting` until their inbox is in it; that can take as
+  long as their computer sleeps. If the relay does not say within 24 hours whether it made the
+  room, the link ends.
+- **A link that ends before anybody is connected** leaves the share as it is: the files stay ready
+  for that person until the share ends, and `new link` makes another link. `stop` ends the share too.
+- **When a share with a contact ends,** the person stays a contact, and you can share another project
+  with them without a new invitation, until you end the contact.
+- **Ending the contact.** `revoke` ends every share with a contact made by a link, and names them.
+  So does a changed device or key of theirs, by itself: call them on a number you already had.
+  This version can't move a contact to a new device or key.
+- **Questions are kept** in your inbox's encrypted store until you decide: the first one, which comes
+  with the request, and later ones. Closing the inbox and opening it again keeps them. Your inbox
+  says that one came, without its words; `questions` lists them. A question ends 7 days after it was
+  asked, or with its share. Its text is deleted then if the inbox is open, or else the next time you
+  open it; that is no secure erasure. At most 20 asked on one day (UTC) and 40 waiting are kept for
+  each share. For one beyond that, your inbox can tell the other person's once that it was not taken,
+  if it still knows the question, the question has not ended, and the same checks pass as before an
+  answer; anything that is no such question is only counted. If somebody sends far more than that, the share takes no
+  new questions until it ends, and your inbox says so once.
+- **Answering a question.** `open` shows places in the shared copy that have words in common with the
+  question. They are found by a search on your computer; no AI reads the files or the question. Pick
+  places by number, type other words to search again, write one line yourself, or say that nothing
+  here answers it, or that you send no answer. A quote is sent exactly as it is in the copy, with its
+  file, lines and date; a line of yours is marked as yours. You see all that would be sent first.
+  Return sends nothing, and the question goes on waiting.
+- **After your `y`** the answer is sent once. Before that, your inbox checks again that the copy is
+  the one you shared, that the share and the question haven't ended, and that the connection is with
+  the same person and device. If the relay can't be reached, it tries again while it is open, until
+  the question ends, with the same checks each time. If a check fails, the answer is not sent and is
+  deleted, and you are told. That is also so if the copy can't be read at that moment. If the
+  question or the share ends first, the same happens.
+- **While you are still being connected,** right after the digits matched, you can already answer the
+  question that came with the request. `y` saves the answer in the encrypted store, and nothing is
+  sent yet. When the connection is ready, also after a restart, your inbox makes the same checks and
+  tries to send it. The screen shows two times, or one if they are the same, on this computer's clock
+  and with its offset from UTC then. **To connect by:** the
+  first of the question's end, the share's end and, if the relay did not say whether it made the
+  room, 24 hours after your inbox asked the relay to make it. From that moment on this answer is not sent, also if you are
+  connected later. **To send by,** once you were connected in time: the question's or the share's
+  end. The answer is deleted, and you are told, if you are still connecting at the first time, if it
+  is not sent at the second, if a check fails or if you stop the share. If the first time gets earlier while you look at the answer, nothing is saved and you
+  see it again.
+- **Taking an answer back** works until sending starts, with `take back`. It deletes that answer; the
+  question waits again until its old end, and a new answer needs a new `y`. If several wait, you pick
+  one. If the relay has it, or that is not known, it can't be taken back.
+- **"Sent" means that the relay has it,** and no more: not that it arrived at the other person's inbox,
+  and not that they read it. If the connection breaks just as it is sent, nobody may know whether
+  the relay has it. Your inbox looks for it there and never sends it a second time. If a look that
+  the relay answered after the question's end does not find it, your inbox tells you once that it
+  can't find out, and stops looking. When that is depends on the relay and on when your inbox is
+  open.
+- **If the shared copy was changed** on your computer, the share ends, and nothing is sent from it. If
+  it only can't be read when you open a question or pick a place, nothing is decided and the question
+  goes on waiting.
+- **If the record of shares can't be read,** the inbox does not open, and says why. The record is left
+  as it was.
+- **Where it is kept.** The record of shares, links and invitations is in the inbox's encrypted
+  store. The copies are plain files in the inbox's folder, in `shares`, readable by your user
+  only. When a share ends, nobody can ask its copy any more, and the copy is removed. That can wait:
+  a copy that was changed on your computer stays until you have been told, and one that can't be
+  removed now is tried again at the next share command or when the inbox opens. Deleting the inbox's
+  folder deletes the copies too; that is no secure erasure. A share that ended by itself is said
+  once, when you open the inbox or type `links` or `share`.
+
+**Using a link** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x.**
+
+- **From an inbox you have.** `connect` uses a link with the account of this inbox; it makes no
+  account. The link must be for the relay your inbox is on. If the link carries an invitation for
+  a new account, the invitation stays unused.
+- **What is checked before you are asked.** Your own link, one that has ended, one for another
+  relay, one used here before, and one that names a contact with another device or key are not
+  used, and you are told which it is. In this version, neither is a link of a contact you
+  have by codes.
+- **The names in a link** are typed by whoever made it. Use it only if it came from that person, in
+  a chat where you know them.
+- **The first question** goes along with the request, and can reach the other person's computer
+  before the digits are compared: ask only what you could publish. It lasts 7 days, and the screen
+  names the moment it ends. The answer appears in your inbox.
+- **More questions.** `ask payments-api` asks another one: at most 20 a day (UTC) for each project, and
+  40 open at once. The other person can read every question, and no answer comes without their yes;
+  they may not answer. If the relay can't be reached, your inbox sends the question when it can,
+  while it is open. "The relay has your question" says no more than that. It is sent once. If nobody can say whether it arrived, your inbox tells you so
+  and does not send it again.
+- **Answers** are shown with your question above them: a quote with its file, lines and the day the
+  copy was made, or a line that the person wrote themselves. A question ends after 7 days, and your
+  inbox deletes its text then, or the next time you open it. An answer that comes later is shown
+  once, marked as late.
+- **The project's name here** is one word. If the owner's name for it isn't, or you have a project of
+  that name with them already, waiting or connected, you are asked for another. If you know that the owner ended
+  the old one, it also says how to end it here and use the link then. The line to send with the 4 digits has the owner's name for it.
+- **The 4 digits** are shown when the relay has your request, and not before. Send them to the
+  person in the chat where you got the link. If the relay can't be reached, your inbox keeps the
+  request, tries again by itself, and shows the digits then; until then `links` says that the relay may not
+  have your request yet. While the digits are waited for, `links` shows them again, and when the link
+  ends. The owner can end it earlier.
+- **Connected** means that their inbox made a room for the two of you, and that your inbox saw both
+  of you in it and nobody else, and exactly the account, device and keys the link names. The contact
+  is linked, not verified, under a name made from theirs; `rename` changes it.
+- **At most 24 hours to finish.** That is how long connecting may take after their inbox accepted, also
+  if the link ends meanwhile. After that the request is over, and you need a new link.
+- **A link that comes to nothing** (another request was accepted first, not accepted in time, given
+  up) leaves your account and your other connections as they were. You need a new link then. If
+  another request was accepted first and it wasn't yours, call the person: someone else may be
+  connected in your place.
+- **Another device or key of theirs** ends everything with that person, what you share with them
+  too: call them on a number you already had.
+- **`stop` ends it in your inbox alone.** What was already sent may still reach the other person, and
+  no message tells them. If they should know, tell them.
+- **Where it is kept.** The request, with the link's secret, the digits and the question, is in the
+  inbox's encrypted store. The link's secret and the digits are deleted when the request is connected
+  or over. The question is deleted when its own time ends, or when the request is over.
+
+**Setup with a link** (Decision 017; Linux and macOS). **Coming in 0.3, not in 0.2.x.** `setup`
+asks first: `Were you sent a link? Paste it here (it is not shown). No link: press Return.` With
+Return it goes on as described under `setup`, above. With a link:
+
+- **It is for somebody with no account on the link's relay.** If `~/agent-inbox` is an inbox on that
+  relay, setup stops and says to use `connect` there. The inbox is made in `~/agent-inbox`; if
+  something else is there, it asks for another folder.
+- **The relay hears nothing before the last yes.** Setup asks whether the link came from the person
+  it names, for a passphrase, and for a first question. Then it shows the relay, the new account,
+  the project and who shares it. Only `y` or `yes` goes on; anything else makes nothing. This
+  question, and whether the link came from the person it names, take no answer that was typed before
+  they were on the screen.
+- **The paste ends by itself.** No Return is needed after it. One pressed out of habit, after the
+  link or after one that was cut, decides nothing: the question is asked once more.
+- **The account** gets a random name, made on the relay with the invitation in the link. Its password
+  is made by the program and kept in the inbox, as for any new account (Secrets, below).
+- **The inbox is written first, then the account is made.** So an answer of the relay that was lost,
+  or a program that was stopped, leaves no account nobody can use: if a try may have reached the
+  relay, the inbox first logs in to find out whether the account is there, and registers only if the
+  relay says clearly that it is not. Once the link has ended, it registers nothing more. While that is not known, it says so (`I don't know yet whether your account was made.`; and, when the reply was incomplete or missing, that it got no complete reply from the relay), and asks
+  again after 5 seconds, then less and less often, at least every 5 minutes. Until it is known, the
+  other commands on that inbox stop and say so.
+- **A link whose invitation the relay does not take, or that has ended,** makes no account. The
+  password made for it is deleted. The inbox says so and asks
+  for another link, now or when it is opened again. It must be for the same relay; the passphrase
+  and the folder stay.
+- **Then it connects** as `connect` does, with the same 4 digits. Opened again while it waits, the
+  inbox shows them again.
+
+**Which facts answer a question.** A fact answers a question in its project when the question
+contains one of the fact's synonyms, or when the question and the fact's statement share at
+least two different words of four or more letters. Two words count as the same when they are
+equal after removing one ending, `-ing`, `-ed` or `-s` (not `-ss`), if at least three letters
+remain: `open`, `opens`, `opened` and `opening` meet, as do `order` and `orders`. Case does not
+matter; nothing else (no dictionary, no synonyms of its own) is used. So word a fact with the
+words a question would use: "The greenhouse opens at 08:00." answers "When does the
+greenhouse open?", while "When does the shop open?" shares only one word and gets no fact.
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
 listing: after a new alert, type `held` again before using it.
 
-What becomes of each reply is printed when it happens: sent, refused, destroyed
-(expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits). A
-request that reached your rules and is refused there (or later, without a reply being
-composed) gets the uniform refusal without being held, and is shown as one line with
-its request ID, peer, type and project only. A request refused before your rules were
-consulted (malformed, outside its validity, or older than the replay barrier) is shown
-with its peer alone: nothing it contains is shown.
+A command's own result comes before the next `inbox> `: after `review`'s `y` or `n`, and
+after `ask`, the prompt waits for that line ("Sent to ana.", "Asked sam. …"), at most 2
+seconds, so that it is never printed under an empty prompt. A reply dropped unsent (its
+question ran out of time, or its pairing went) says so with no request ID: `* The reply to
+ana was dropped. Nothing was sent.`
 
-When the agent suspends a pairing, `run` prints one line about it once it has finished
-handling the news that caused it: the pairing, the agent's reason and what to do. The
+What becomes of a reply you decided with `approve` or `refuse` is printed when it happens,
+by the contact's name and with no request ID: `* Your reply to ana was sent.`,
+`* Your refusal of ana's question is recorded. If it reaches ana, it will not say why.` (on two
+lines when it would pass about 90 characters),
+`* The reply to ana is still waiting for you.`, or
+`* The reply to ana may have been sent: the relay did not confirm it.` (see Limits). A
+request that reached your rules and is refused there (or later, without a reply being
+composed) gets the uniform refusal without being held, and is shown as
+`* A question from ana was refused: your permissions do not cover it.` then, on its own line,
+`  If the refusal reaches ana, it will not say why.` (with ` (project <name>)` after the first
+"refused" for a project other than `general`). A refusal is recorded and queued here even
+while the relay cannot take it, so these lines say only what it says if it arrives.
+**Coming in 0.3, not in 0.2.x or v0.3.0-rc.1:** if sending refusals was cut off, or their outcome
+is not known, the inbox says so once for all of them, without whose they were:
+`* One or more refusals may not have gone out.` then, on its own line,
+`  A saved refusal may still be delivered.` None of them is made a second time. The same saved
+copy may still be sent to the relay, subject to expiry and revocation; that the relay has it
+does not mean that it was received. (v0.2.2 and v0.3.0-rc.1 say nothing then.)
+One that no rule covers, of the guided path's
+type (`fact.lookup`), is shown instead as
+`* A question from ana was refused: you have not allowed ana to get answers.` then, on its own line, `  To allow it, with each reply waiting for you:` and `allow ana`
+(with `--project <name>` after `allow ana` for a project other than `general`), with no request
+ID, type or question text. A request refused before your rules were
+consulted (malformed, outside its validity, or older than the replay barrier) is shown
+as `* Something ana's inbox sent was not a valid question and was refused.` then, on its own
+line, `  If the refusal reaches ana, it will not say why.`: nothing it contains is shown.
+
+Your own questions are named in these lines by their words, or, when the words are no
+longer kept, by the time you asked (`your question of 10:42`, local time), never by a
+request ID: `* ana's inbox has received your question "…".`; a question not sent,
+`* Your question to ana "…" was not sent: <reason>.` then `  Ask again.`; one whose send the
+relay did not confirm, `* You tried to ask ana "…". The relay did not confirm whether the question was sent.`
+then `  Your inbox will not send it again by itself. If you ask again, ana may get it twice.`
+(`You tried to ask ana a question at 10:42.` when its words are no longer kept). For a question
+of your AI agent's: `* Your agent tried to ask ana. The relay did not confirm whether the question was sent.`
+then `  Your inbox will not send it again by itself. If your agent asks again, ana may get the question twice.`
+A contact you have not named yet is shown by its
+pairing number, with how to name it: `Your contacts: ana, and 1 with no name yet
+(pairing-0002; name it:  rename pairing-0002 <name>).`
+
+When the agent suspends a pairing, `run` prints it once it has finished handling the
+news that caused it: `* Your connection with ana has stopped: <the agent's reason>.`, then,
+on its own line, `  Nothing is sent to ana or accepted from them any more. Before you pair again, ask them on a number you already know what happened. Then revoke it, retire it, and pair again.` The
 reasons include, for example, a failed check of the peer's identity or device, an
 unexpected member in the pairing room, and full replay capacity (see Limits). A
 suspended pairing sends and accepts nothing more. The line is printed again at each
-start of `run` for as long as the pairing stays suspended. It contains nothing the peer
-wrote. Without an owner terminal (`--non-interactive`, or no terminal at all), it
+start of `run` for as long as the pairing stays suspended. It contains nothing the other
+person wrote. Without an owner terminal (`--non-interactive`, or no terminal at all), it
 depends on the output: as text, the line goes to standard output on a best-effort basis,
 like other output there; with `--json`, `run`'s notices are not printed at all, this
 one included. `peers` is the place to check a pairing's state.
+
+### Answering without asking
+
+Not part of the guided path, and never asked about unless you type it. `allow ana
+--without-asking` (with `--project <name>` for another project than `general`) shows every
+fact that could leave this way, in full, then asks:
+
+```
+Let ana's inbox receive automatic replies about general?
+ana is your name for the contact you paired on 2026-12-11.
+
+These are the only facts it could receive, each with the source details shown:
+   1. The seed order is due on 2030-03-01.
+      source order email, dated 2029-12-01
+That is all of it: 1 fact.
+
+Replies with these facts can go out without asking you again, as often as ana asks.
+Only these facts, as shown. A fact you add or change later waits for you, as now, until you
+allow it here again.
+To go back to reviewing each reply:  allow ana
+
+Type y to allow automatic replies for these facts.
+Press Return to keep reviewing each reply: y
+ana's inbox now gets automatic replies about general, from this 1 fact only.
+```
+
+- **The way back** names the project when it is not `general` (`allow ana --project garden`),
+  since `allow ana` alone means `general`.
+- **The list** is every fact of the project that answers `fact.lookup` and that you checked
+  against its source (`fact add`'s question), with everything a reply sends of it: the
+  statement, the source, and the recorded time, shown as `dated <day>` (its day when it is midnight UTC, as
+  `fact add` records it, otherwise the whole UTC time). A fact you did not check is never
+  listed and never sent this way. The recorded day of the pairing is shown for a pairing
+  made by this version or later; an older pairing says the day was not recorded. With no
+  such fact, the inbox says so and changes nothing.
+- **The contact** must be one of your contacts, paired now, and named by you (`rename`
+  first otherwise); anything else is refused as `allow` refuses it, and nothing is asked.
+- **The yes** is `y` alone. Return, `n` or anything else changes nothing, and what is said
+  then is what holds for that contact, over its rules in every project:
+  - every reply waits for you: `Nothing was allowed. Each reply to ana still waits for you.`;
+  - no rule lets it ask (its questions are refused): `Nothing was allowed. ana still gets no
+    answers from you. To let ana ask, with each reply waiting for you:` and `allow ana` (with
+    `--project <name>` after it when the offer was for another project than `general`);
+  - some replies can already go out without asking (a binding made earlier, or an older
+    `auto` rule): `Nothing was allowed, and nothing changed. Some replies to ana can still go
+    out without asking you. Type  rules  to see which permissions are in force.`
+  The screen's last line is `Press Return to keep reviewing each reply:` only in the first
+  case, and `Press Return to leave permissions unchanged:` otherwise. The same holds for an
+  offer with no eligible fact and for a yes that cannot be bound.
+- **The binding.** On `y` the session writes the rule for that contact, `fact.lookup` and the
+  project to `rules.json`, in one step as `allow` writes (staged, then replacing the file,
+  the previous one kept as `rules.json.bak`): the decision `needs-approval`, with a
+  `withoutAsking` record of exactly what was shown: the pairing ID, the type, the project,
+  each fact's ID with the SHA-256 of its exact sent content (statement and provenance entry:
+  source, project, recorded time, in RFC 8785 canonical form), and a SHA-256 of the whole
+  set. No fact text is in it. If the facts changed after they were shown, or the record
+  cannot be made or written, nothing changes: `Nothing was allowed: <why>.`, followed by what
+  holds, as above. A rule from before (`allow`, or an
+  `auto` rule of `rule add`) is replaced by this one.
+- **The check at the release gate.** A reply goes out without asking only if the contact's
+  rule carries a `withoutAsking` record that checks out (this version, no field more or
+  less, no fact twice, the set's digest matching, and the same contact, type and project
+  as its rule, beside `needs-approval`), the reply carries at least one fact, every one of
+  them is still checked, and every one is in the record with an identical digest,
+  recomputed at that moment from the reply exactly as it would be sent. Anything else
+  waits for you exactly as before (`* A reply is waiting for you. Type:  review`), with
+  nothing said to the asker: a fact added after the yes, a fact changed (its statement or
+  its source), removed and added again differently, or no longer checked, a reply that
+  says there are no facts, and a record that is missing, unreadable or altered. The same
+  content saved again is the version you saw, and still goes. A refusal still gives the
+  asker no reason.
+- **The notice.** When a reply goes out this way, the open inbox prints one line, with no
+  content: `* A reply was sent to ana without asking you.`
+- **`fact add`** while a contact has this permission saves the fact as usual: it is not
+  among the facts shown, so a reply that includes it waits for you, until you allow it on
+  this screen again. The inbox says so in place of the `Next:  allow` hint. An older `auto`
+  rule keeps its own refusal: `fact add` still saves nothing that such a rule would send.
+- **Going back.** While a contact has this permission, `allow ana` asks only `Switch ana's
+  inbox back to review-first for general? [y = yes / Return = no]`. `y` writes the rule without the record
+  (`Replies about general now wait for your review.`); anything else changes nothing.
+- **Older rules.** An `auto` rule written before (by `rule add`) is not changed: it still
+  answers from every fact in its scope, facts checked later included, and its replies are
+  printed as before. `rules` lists a rule with a record as `needs-approval, except replies
+  from the N fact(s) you allowed without asking`; the JSON listing keeps its fixed fields
+  and leaves the record out. A version of this program from before this step refuses to
+  start with a `rules.json` that holds a record.
 
 ## Driving agent-inbox from an agent or a script
 
@@ -529,10 +1037,105 @@ directory and writing the harness's configuration by hand:
   separate commands, the add with that warning. Without `--user-wide` it prints nothing to
   run, and exits 1.
 
+## After the install: `first-start`
+
+`agent-inbox first-start` is what the one-command installer runs last, by the installed program's
+full path, once its own staging folder is gone. It takes nothing, and prints that the program is
+installed and the one line that opens the inbox. Then:
+
+- **It starts `setup`** only when all of this is so: standard input, output and error are this
+  window's own terminal, and the program is in its foreground; none of the three secret variables
+  is set, not even to nothing; and nothing is at `~/agent-inbox`, or only what a `setup` that
+  stopped before it made any key left there.
+- **Otherwise it starts nothing** and exits 0. An inbox that is there is never opened: opening it
+  makes it answer, and nobody asked for that yet.
+
+In a `setup` started this way, whatever was typed or pasted before a question is shown is
+discarded, and again once the new inbox shows its first `inbox>`, before a command is read, so a
+line pasted after the install command answers nothing and is no command. If that cannot be done at
+a question of `setup`, no answer is taken and `setup` stops, before there is an inbox. If it cannot
+be done at the first `inbox>`, the inbox has been made: no command is taken, and the program ends
+with the line that opens it. That is about input waiting on the terminal; it does not show that a
+person typed the answer. If the installer cannot
+remove its staging folder, or cannot run the program, it says `Installed, but not started.` with
+the line to paste. The exit code is the program's.
+
+## Installing itself: `self-install`
+
+`agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>`
+is the last step of the one-command installer
+([Decision 016](decisions/016-install-in-one-command.md), part 3), with the guarantees of
+`scripts/install-release.py`. The installer runs it, with the SHA-256 of each of the two files
+pinned from the release's reviewed evidence; a person does not need to. It runs only on Linux
+and macOS, reads no secret, no inbox and no standard input, opens no network connection, asks
+nothing, and changes neither PATH nor any start-up file. Like `bridge`, it is taken only as
+the very first word after the program, and takes no `--dir`.
+
+1. Never as root, also not through `sudo`, and never with a user or group other than the
+   one that started the process.
+2. It runs only as the copy the installer staged: the running program is a regular file
+   named `agent-inbox` (not a link), in a folder of yours of mode 700 (not a link) that holds
+   exactly the two regular files `agent-inbox` and `THIRD-PARTY-NOTICES`, each with one link,
+   and nothing else. Neither the folder nor the two files may have an access-control entry
+   that grants anyone else anything (Linux: `system.posix_acl_access`, and for the folder
+   `system.posix_acl_default`; macOS: deny entries only). The folders above the staging
+   folder are not checked: the installer makes it with `mktemp -d`, below the system's
+   shared temporary folder. That the opened `agent-inbox` is the file the system names as
+   the running program is checked too, as a consistency check; what binds the installed
+   bytes to the release is the SHA-256 (step 5).
+3. `--to` is a plain absolute path (no `.`, `..`, repeated or trailing `/`), and nothing is
+   there, not even a link. Every folder from `/` down to its parent is a real folder (not a
+   link), owned by you or by root, that neither group nor others can write in, by its mode
+   or by an access-control entry (Linux `system.posix_acl_access`; macOS: only deny
+   entries), as `connect` checks a program's path. A shared folder such as `/tmp` is
+   refused. Whatever cannot be checked counts as unsafe. The walk opens each folder through
+   the one above it, and keeps the parent open: everything after this is done in that
+   folder, through its descriptor, not by its path.
+4. In it, it makes a new private folder (700, with no access-control entry for anyone else),
+   `.<name>.staging-<random>`, and copies the two staged files into it, read from the files
+   it checked and written new: the program 700, the notices 600.
+5. The SHA-256 of exactly the bytes copied must be the `--program-sha256` and
+   `--notices-sha256` given; otherwise nothing is run or installed.
+6. Before the copy is run, after it, and just before the publish, it checks that the
+   staging folder in the parent, and its two files, are still the ones it made, and that the
+   parent's path, walked again from `/`, still passes the checks and leads to the folder it
+   holds.
+7. The copy is run once by its exact path (`--help`, an empty environment, at most 30
+   seconds), and must exit 0 and answer `Usage: agent-inbox setup`.
+8. The staging folder becomes `<dir>` in one exclusive, atomic rename within the held parent,
+   which fails if `<dir>` exists, even one made a moment ago (Linux `renameat2` with
+   `RENAME_NOREPLACE`, macOS `renameatx_np` with `RENAME_EXCL`; where neither is available,
+   it refuses). There is never an empty or partial `<dir>`.
+
+On success it prints nothing and exits 0. On a refusal it removes only what it made, through
+the folders it holds and only while they are still what it made (the two files it wrote, then
+its staging folder), never `<dir>`, the installer's staging folder or anything that took the
+place of what it made. It prints one line on standard error ending in "nothing was installed"
+and its code in brackets (`agent-inbox: self-install: … ; nothing was installed
+[destination-exists]`), and exits 1. Its codes are its own (it sends no usage report, so they
+are not in the table below):
+
+| Code | Meaning |
+|---|---|
+| usage | the arguments are not exactly --to, --program-sha256 and --notices-sha256, each once with its value |
+| platform-unsupported | self-install runs on Linux and macOS only |
+| root-refused | it runs as root (also through sudo); the installer is run as yourself |
+| privileges-changed | the process runs with another user or group than the one that started it |
+| not-staged | the running program is not the copy the installer staged in its private folder |
+| destination-relative | the destination is not a plain absolute path |
+| destination-exists | the destination exists |
+| parent-unsafe | a folder above the destination is not a real folder of yours or root's that only its owner may write in |
+| staging-failed | the private staging folder next to the destination could not be made, kept private or filled |
+| member-digest | a copied file does not match the SHA-256 the installer gave for it |
+| identity-changed | the destination's parent, the staging folder or a copied file was replaced while it ran |
+| smoke-failed | the copied program did not answer as expected when run by its exact path |
+| publish-failed | the exclusive rename into place failed or is not available |
+
 ## Error codes
 
 Each refusal the program prints carries one of these codes: in brackets after the message
-(`agent-inbox: … [relay-unreachable]`), except `other`, and as `code` in a `--json` failure.
+(`agent-inbox: … [relay-unreachable]`), or after its first line when the last one is a line to
+paste, except `other`, and as `code` in a `--json` failure.
 They are fixed, and the guide's troubleshooting table names them. The same list, with the
 steps and platforms a usage report may name, is
 [`docs/spec/v0.1/usage-codes.json`](spec/v0.1/usage-codes.json) (Decision 005); the
@@ -549,8 +1152,10 @@ program's `--help --json` gives it as `usage`.
 | registration-closed | the relay does not let the program create an account now (ask its operator for an invitation) |
 | invitation-refused | the relay did not accept the invitation (it may be used, expired or revoked) |
 | relay-access-refused | the relay refused this address (it may not be open to it yet) |
+| account-in-use | the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer) |
 | store-passphrase-wrong | the passphrase does not open the inbox's store |
 | secret-missing | a secret was not given, or was empty |
+| stored-password-unusable | the relay password this inbox keeps is missing, unreadable, or not for its account and relay; nothing was sent |
 | store-in-use | another process has the inbox open |
 | store-unsafe | the inbox's folder can be entered or changed by others |
 | no-inbox-here | this folder holds no inbox |
@@ -567,14 +1172,14 @@ program's `--help --json` gives it as `usage`.
 
 ## Secrets
 
-Two secrets belong to each owner: the **store passphrase** (asked as the passphrase for
-your inbox's keys), which encrypts the
+Two secrets belong to each owner: the **store passphrase** (asked as your inbox's
+passphrase), which encrypts the
 agent's keys and its queue of undelivered messages, and the **relay account
 password**. Each command asks for both on the terminal, without showing what you type:
 echo is switched off before each question appears, and the terminal's settings are
 put back afterwards (tested on a pseudo-terminal). If the program is killed while it
 waits for your input, echo can stay off; `stty sane` restores it. An empty answer is
-refused ("nothing was typed for the passphrase for your inbox's keys"), and a passphrase that does not
+refused ("nothing was typed for your inbox's passphrase"), and a passphrase that does not
 open the store is reported as such, without repeating it.
 
 - They are never accepted as command-line arguments (an option that is not listed
@@ -596,13 +1201,47 @@ open the store is reported as such, without repeating it.
   one into a file, a shell profile or a command line: that would leave the store's
   encryption guarded by a readable file.
 
+**One secret for an inbox `setup` made** (Decision 015, 1). When `setup` registers a new
+account itself, the program makes that account's relay password (32 random bytes from the
+operating system, as 64 hex digits), registers with it, and keeps it inside the inbox's
+encrypted store, under the passphrase, as the keys are. So the person remembers one secret,
+the passphrase. `setup` says so: `Your inbox saves the relay password here. Your passphrase unlocks it, so`
+`you need only your passphrase and this inbox folder.`
+
+- It is kept only once the inbox is made: after `config.json` is written, with
+  `"accountPasswordKept": true`, and still under the store's lock. A `setup` that stops
+  before leaves no kept password. The record (`agent-inbox.account-password` among the
+  store's encrypted values) holds the password with the account's full user ID and the
+  relay origin, as `config.json` names them.
+- Every opening of such an inbox (the session `setup` opens, `run`, the program alone,
+  `--dir <folder>`, and every other command that logs in) opens the store with the
+  passphrase, reads the record, and uses it only if it is whole, of the known version, and
+  for exactly `config.json`'s `userId` and `relay`. Then it logs in once with it, and the
+  password is not asked and `AGENT_INBOX_ACCOUNT_PASSWORD` is not used.
+- If the record is missing, cannot be read, or is for another account or relay, the
+  inbox refuses to open, before anything is sent to the relay, with nothing asked instead
+  and nothing registered again: `this inbox keeps its relay password in its store, and …:
+  it was not used, nothing was sent and nothing is asked instead. Put back the inbox's
+  folder as setup made it, or make a new inbox with setup [stored-password-unusable]`
+  (exit 3).
+- The password is never in `state.json`, `config.json`, a temporary file, an output or a
+  log, and no access token is written anywhere. Someone with both a copy of the inbox's
+  folder and the passphrase can use it to log in to that dedicated account, as they could
+  already use the inbox's keys.
+- An existing account's password (Decision 009, `init --existing-account` or `setup` on a
+  taken name) is never kept: it is asked at every opening, as before. `init` never keeps
+  one, and an inbox made before this is not changed.
+
 **An invitation** (Decision 009) is a third secret, needed only to make an account on a
 relay that registers by invitation, such as one run with Decision 008's script. Its
 operator gives it to you; it is single-use and expires.
 
-- `setup` and `init` ask for it only when the relay asks for one. `setup` asks at its
-  terminal, hidden (`Invitation from the relay's operator (not shown):`). `init` asks
-  the same way, or takes it from `AGENT_INBOX_REGISTRATION_TOKEN`, taken out of the
+- `setup` asks for it before the name, hidden (`Relay invitation (not shown as you
+  paste it):`; Return alone if you were given none), keeps it in memory only and sends it only
+  if the relay asks for one; a relay that asks when none was given stops `setup` with
+  `This relay needs a relay invitation. Ask its operator for one.` (`registration-closed`) and
+  the line that starts it again. `init` asks for it only when the relay asks for one, at its
+  terminal, hidden (`Invitation from the relay's operator (not shown):`), or takes it from `AGENT_INBOX_REGISTRATION_TOKEN`, taken out of the
   environment with the other two; with `--non-interactive` and no such variable, `init`
   stops before sending anything that carries an invitation.
 - Your name is checked first: if the relay says it is taken, no invitation is sent.
@@ -615,10 +1254,12 @@ operator gives it to you; it is single-use and expires.
   `--json` answer or an error.
 - A relay that registers no one now (`registration-closed`) or refuses your address
   (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
-  the way around it. A refusal of your address is an HTTP 403 to the relay's versions
-  question, whatever comes with it: the relay's own answer, or, from a front before the
-  relay that does not serve your address, no body at all or a page. Nothing of such a
-  body is kept or shown.
+  the way around it. The first names the two ways forward: an invitation from the relay's
+  operator, or an account its operator made for this inbox (`init --existing-account`,
+  above). A refusal of your address is an HTTP 403 to the relay's versions question,
+  whatever comes with it: the relay's own answer, or, from a front before the relay that
+  does not serve your address, no body at all or a page. Nothing of such a body is kept
+  or shown.
 
 ## The local relay
 
@@ -741,6 +1382,20 @@ operator, is in the threat model.
   exit message carry identifiers, types, projects, revisions and times only.
 - An answer is shown only if it answers a question you asked that peer and that has
   not expired, and only once. Anything else a peer sends is not shown.
+- **Coming in 0.3, not in 0.2.x or v0.3.0-rc.1:** a message can arrive before the key to read
+  it. Your inbox can then keep it for up to an hour and tries it again on each relay
+  response, under the usual checks. The key alone does not make sure that it is read. In `state.json` are its encrypted text and, in the clear and only
+  as the relay says them, the sender's ID, the event's ID and time, and the IDs of the device,
+  the device's key and the session. A closed inbox deletes nothing: what is over goes at its
+  next start. If the message can't be read in time, or too many wait, the inbox gives up and
+  says so, once for several:
+  `* A message could not be read in time. Your inbox gave up on it.` (or `* One or more
+  messages could not be read in time. Your inbox gave up on them.`) then, on its own line,
+  `  If you are waiting for something, ask that person.` It does not say who sent it: nothing
+  proves that before it is read. While it runs, the inbox says this at most once in ten
+  minutes; what is still to be told may appear when you open it again. (v0.2.2 and
+  v0.3.0-rc.1 lose such a message without a word,
+  [#350](https://github.com/Nepiii/agent-inbox-protocol/issues/350).)
 - Everything a peer supplied, and every reply shown for approval, is shown as inert
   text: control characters (line breaks, terminal escape sequences) and bidirectional
   formatting characters appear as `\u{..}` escapes instead of acting on your terminal,
@@ -759,8 +1414,15 @@ operator, is in the threat model.
 - **Deadlines are kept by the running program.** While it runs, a held reply is
   destroyed at its request's deadline, and so is undelivered ciphertext and the text of
   a question of yours that could not be sent yet (also while the relay does not
-  answer); a question that missed its deadline is never sent. While it is
-  stopped nothing can happen at a deadline; at the next start, before anything else and
+  answer); a question that missed its deadline is never sent. What is
+  due stops counting at its deadline. How long the disk takes is not limited: while
+  `revoke` waits for it, or a state file is being written, the inbox may serve neither
+  commands nor deadlines. **Coming in 0.3, not in 0.2.x or v0.3.0-rc.1** (there, a deadline
+  can interrupt a reply that is just being encrypted and stored,
+  [#351](https://github.com/Nepiii/agent-inbox-protocol/issues/351)): if a reply is
+  just being encrypted and stored, the inbox starts to clear what is due when that is
+  finished, or else at its first opportunity ten seconds after the earliest deadline.
+  While the inbox is stopped nothing can happen at a deadline; at the next start, before anything else and
   before the relay is asked anything, undelivered ciphertext that is due, or whose
   pairing is gone, is deleted.
 - **"Handed over, but not confirmed"** means the reply was given to the encryption

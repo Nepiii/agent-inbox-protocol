@@ -1,5 +1,10 @@
 # Evaluation 007: can a person connect their AI agent?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 Status: done, 2026-12-08, one run. Result: **yes, end to end, after one step the person had to
 invent**. A fresh agent acting as a non-expert followed only step 6 of
 [Your inbox, step by step](../guide/start.md), "Connect your AI agent". Claude Code listed its

@@ -1,5 +1,10 @@
 # Evaluation 003: can an AI agent ask through the MCP bridge from the public docs alone?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 Status: done, 2026-12-04, two runs. Run 1: **yes, with one workaround the docs did not
 describe** (the socket path limit), and one owner set up twice. Run 2, after the fixes
 were live: **yes, from the docs alone**, in about 6 minutes, with no workaround and no

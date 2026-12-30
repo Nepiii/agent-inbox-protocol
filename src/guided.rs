@@ -279,6 +279,55 @@ fn check_rules(items: &[Value]) -> Result<Vec<Rule>, Failure> {
     Ok(rules)
 }
 
+/// Decision 015 (the session): adds `fact` to `facts.json` in `dir`, whose lock the caller
+/// (the running inbox) already holds, and returns it as the session will use it. Its ID is
+/// chosen here. The checks are `fact add`'s: the fact must be valid, the file must still
+/// load as it does now with only this fact added, and it is written as `fact add` writes
+/// it (staged, then replacing the file, the previous one kept as the backup). On any
+/// refusal nothing is written.
+pub fn session_add_fact(dir: &Path, mut fact: Fact) -> Result<ValidFact, Failure> {
+    let before = read_snapshot(dir, FACTS)?;
+    let facts = load_fact_file(&before)?;
+    fact.id = next_fact_id(&facts.items);
+    let valid = ValidFact::new(fact.clone())
+        .map_err(|why| Failure::refused(format!("this fact cannot be used: {why}")))?;
+    let mut items = facts.items.clone();
+    items.push(serde_json::to_value(&fact)?);
+    let after = classify_facts(items);
+    let mut wanted = facts.accepted_ids();
+    wanted.insert(fact.id.clone());
+    if after.accepted_ids() != wanted || after.rejected != facts.rejected {
+        return refused(format!(
+            "{FACTS} would not load as it does now with this fact added; nothing was written"
+        ));
+    }
+    commit(dir, FACTS, &before, &after.items)?;
+    Ok(valid)
+}
+
+/// Decision 015 (the session): writes `rule` to `rules.json` in `dir`, whose lock the
+/// caller already holds, in place of any rule for the same contact, type and project. The
+/// file must load as it does now, and still load after; it is written as `rule add` writes
+/// it. On any refusal nothing is written.
+pub fn session_set_rule(dir: &Path, rule: Rule) -> Result<(), Failure> {
+    let before = read_snapshot(dir, RULES)?;
+    let (items, rules) = load_rules(&before)?;
+    let mut kept: Vec<Value> = items
+        .into_iter()
+        .zip(rules)
+        .filter(|(_, r)| {
+            !(r.peer == rule.peer
+                && r.request_type == rule.request_type
+                && r.project == rule.project)
+        })
+        .map(|(item, _)| item)
+        .collect();
+    kept.push(serde_json::to_value(&rule)?);
+    check_rules(&kept)?;
+    commit(dir, RULES, &before, &kept)?;
+    Ok(())
+}
+
 /// A file `run` needs beside the one being changed: it must be there, or `run` would not
 /// start after the change.
 fn companion(dir: &Path, name: &str) -> Result<Snapshot, Failure> {
@@ -558,6 +607,9 @@ fn decision_words(rule: &Rule) -> &'static str {
     match (rule.decision, rule.require_reviewed) {
         (Decision::Auto, true) => "auto, from checked facts only",
         (Decision::Auto, false) => "auto, from any fact, checked or not",
+        (Decision::NeedsApproval, _) if crate::unasked::Binding::of_rule(rule).is_some() => {
+            "needs-approval, except replies from the facts allowed without asking"
+        }
         (Decision::NeedsApproval, _) => "needs-approval",
         (Decision::Refuse, _) => "refuse",
     }
@@ -580,14 +632,23 @@ fn recorded(fact: &Fact) -> String {
         .unwrap_or_else(|_| "(a time that cannot be shown)".into())
 }
 
+/// The day of a fact's source, in UTC, as the `facts` listing shows it (v0.2.1).
+fn dated(fact: &Fact) -> String {
+    fact.provenance
+        .recorded_at
+        .to_offset(time::UtcOffset::UTC)
+        .date()
+        .to_string()
+}
+
 /// A fact's metadata, never its statement.
 fn describe_fact(n: usize, fact: &Fact) -> String {
     format!(
-        "fact {n}: project \"{}\", answers {}, source \"{}\", recorded {}, {}",
+        "fact {n}: project \"{}\", answers {}, source \"{}\", dated {}, {}",
         inert_text(&fact.project),
         inert_text(&fact.answers.join(", ")),
         inert_text(&fact.provenance.source),
-        recorded(fact),
+        dated(fact),
         if fact.reviewed {
             "checked"
         } else {
@@ -659,6 +720,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
         project,
         decision,
         require_reviewed: false,
+        without_asking: None,
     };
 
     let same = |r: &Rule| {
@@ -671,7 +733,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
             n + 1,
             describe_rule(&rules[n], &peers)
         ));
-        if !yes(io, "Replace it? [y/N] ")? {
+        if !yes(io, "Replace it? [y = yes / Return = no] ")? {
             return nothing(io);
         }
     }
@@ -680,13 +742,19 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
         rule.require_reviewed = true;
         if yes(
             io,
-            "Also answer automatically from facts you have NOT checked against their source? [y/N] ",
+            "Also answer automatically from facts you have NOT checked against their source? [y = yes / Return = no] ",
         )? {
             rule.require_reviewed = false;
         }
         show_disclosure(io, &rule, &peers, &facts);
-        if !yes(io, "Let answers to this peer leave without you? [y/N] ")? {
-            if !yes(io, "Write it as needs-approval instead? [y/N] ")? {
+        if !yes(
+            io,
+            "Let answers to this peer leave without you? [y = yes / Return = no] ",
+        )? {
+            if !yes(
+                io,
+                "Write it as needs-approval instead? [y = yes / Return = no] ",
+            )? {
                 return nothing(io);
             }
             rule.decision = Decision::NeedsApproval;
@@ -695,7 +763,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
     }
 
     io.say(&format!("The rule: {}.", describe_rule(&rule, &peers)));
-    if !yes(io, "Write this rule? [y/N] ")? {
+    if !yes(io, "Write this rule? [y = yes / Return = no] ")? {
         return nothing(io);
     }
 
@@ -847,7 +915,7 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
     };
     let reviewed = yes(
         io,
-        "Have you checked this statement against its source? [y/N] ",
+        "Have you checked this statement against its source? [y = yes / Return = no] ",
     )?;
     let synonyms: Vec<String> = loop {
         let answer = ask(
@@ -927,10 +995,10 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
             peer_name(&r.peer, &peers)
         ));
     }
-    if !automatic.is_empty() && !yes(io, "Continue? [y/N] ")? {
+    if !automatic.is_empty() && !yes(io, "Continue? [y = yes / Return = no] ")? {
         return nothing(io);
     }
-    if !yes(io, "Write this fact? [y/N] ")? {
+    if !yes(io, "Write this fact? [y = yes / Return = no] ")? {
         return nothing(io);
     }
 
@@ -959,7 +1027,7 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
 }
 
 /// `YYYY-MM-DD`, as midnight UTC.
-fn parse_date(text: &str) -> Option<OffsetDateTime> {
+pub fn parse_date(text: &str) -> Option<OffsetDateTime> {
     let mut parts = text.split('-');
     let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
@@ -1197,7 +1265,7 @@ pub fn template_add(dir: &Path, io: &mut dyn SetupIo) -> Result<(), Failure> {
         for line in describe_template(n + 1, &current) {
             io.say(&line);
         }
-        if !yes(io, "Replace it? [y/N] ")? {
+        if !yes(io, "Replace it? [y = yes / Return = no] ")? {
             return nothing(io);
         }
     }
@@ -1278,7 +1346,7 @@ pub fn template_add(dir: &Path, io: &mut dyn SetupIo) -> Result<(), Failure> {
         ));
     }
     io.say("This text is sent to the peer in your words; inputs limit the format, not the meaning: a choice, a reference or a number can still carry something sensitive.");
-    if !yes(io, "Write this template? [y/N] ")? {
+    if !yes(io, "Write this template? [y = yes / Return = no] ")? {
         return nothing(io);
     }
 
@@ -1444,7 +1512,10 @@ pub fn rule_remove(
         index + 1,
         describe_rule(&rules[index], &peers)
     ));
-    if !yes(io, &format!("Remove rule {}? [y/N] ", index + 1))? {
+    if !yes(
+        io,
+        &format!("Remove rule {}? [y = yes / Return = no] ", index + 1),
+    )? {
         return nothing(io);
     }
     if read_snapshot(dir, RULES)? != before {
@@ -1476,7 +1547,10 @@ pub fn fact_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), Fail
             index + 1
         )),
     }
-    if !yes(io, &format!("Remove entry {}? [y/N] ", index + 1))? {
+    if !yes(
+        io,
+        &format!("Remove entry {}? [y = yes / Return = no] ", index + 1),
+    )? {
         return nothing(io);
     }
     if read_snapshot(dir, FACTS)? != before {
@@ -1526,7 +1600,10 @@ pub fn template_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), 
             None
         }
     };
-    if !yes(io, &format!("Remove entry {}? [y/N] ", index + 1))? {
+    if !yes(
+        io,
+        &format!("Remove entry {}? [y = yes / Return = no] ", index + 1),
+    )? {
         return nothing(io);
     }
     if read_snapshot(dir, TEMPLATES)? != before {
@@ -1621,6 +1698,7 @@ mod tests {
     fn pairing(id: &str, user: &str, state: &'static str) -> PairingRecord {
         PairingRecord {
             pairing_id: id.into(),
+            name: None,
             user_id: user.into(),
             state,
             reason: None,
@@ -1966,6 +2044,17 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("fact 3: project \"garden\""), "{lines}");
+        // v0.2.1: the source's day, as `dated`; the full time only in machine output.
+        assert!(
+            lines.contains(
+                "fact 3: project \"garden\", answers fact.lookup, source \"label-other\", dated 2026-01-02, not checked"
+            ),
+            "{lines}"
+        );
+        assert!(
+            !lines.contains("recorded") && !lines.contains("T00:00:00Z"),
+            "{lines}"
+        );
 
         let Failure(why, ..) = fact_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
         assert!(

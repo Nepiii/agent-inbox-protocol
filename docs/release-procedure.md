@@ -68,11 +68,12 @@ The live refusal test (part 1) must pass before the first tag is pushed.
 | Run | Trigger | Builds and checks | Uploads, attests, releases |
 |---|---|---|---|
 | Dry run | A pull request or a push to `main` that changes the workflow, the release build scripts or the release notes; or a manual run (workflow_dispatch) | Yes | No: the log says each was skipped |
-| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix`, by the owner (part 1) | Yes | A **draft** release only |
+| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-rc.N`, by the owner (part 1) | Yes | A **draft** release only |
 
 In both, from the same exact commit:
 
-- `plan` checks the commit. For a tag, it also checks that the tag is annotated, points at a
+- `plan` checks the commit. For a tag, it also checks that the tag is `vX.Y.Z` or `vX.Y.Z-rc.N`
+  with `X.Y.Z` the version in the commit's `Cargo.toml`, is annotated, points at a
   commit on `main`, and has finished release notes in `docs/releases/<tag>.md` (no
   `TODO(release)` left).
 - `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
@@ -100,12 +101,29 @@ In both, from the same exact commit:
 - Each build job prints its tar's SHA-256.
 
 Only for a tag, the `release` job then runs. It is the only job with write permissions:
-`contents` for the draft, and `id-token` and `attestations` for the provenance. It:
+`contents` for the draft, and `id-token` and `attestations` for the provenance. It first lists
+the releases and stops if one, or a draft, has this tag. That is all it checks: if an earlier
+run attested and stopped before its draft, there is no draft to find, and running it again would
+attest a second time. So **this job is never run again once it has run**, whatever its result
+(step 7). It:
 
 1. checks each tar against the SHA-256 its build job printed;
 2. names the tars with the tag and writes `SHA256SUMS`;
 3. makes a build provenance attestation for the four tars;
-4. creates the draft release with the notes.
+4. creates the draft release with the notes;
+5. reads the macOS tar and `SHA256SUMS` back from the draft, each by its asset ID, and
+   compares them with what the build job printed and with the file it wrote.
+
+Then `draft-on-mac` (`scripts/draft-mac-check.py`) starts the draft's macOS program on a fresh
+hosted Mac. It gets the bytes that were read back, hashes them again before unpacking, and
+checks the two files, the architecture, `--help`, and that `--help --json` names macOS and the
+version in the tagged commit's `Cargo.toml`. It can only read: only a job that may write can see
+a draft, so the release job hands it the bytes. It shows that the program starts on the hosted
+macOS that its log names. It does not show the public installer, a download with a browser,
+every Mac, or setup.
+
+The bytes read back are kept for 7 days as a file of the workflow run. This repository is
+public, so that file counts as public from that moment, even while the release is a draft.
 
 A draft is visible only to the repository's writers until it is published by hand.
 
@@ -167,7 +185,8 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    git push origin v0.1.0
    ```
 
-6. **The release workflow runs for the tag.** If `plan` refuses (the tag is not annotated,
+6. **The release workflow runs for the tag.** If `plan` refuses (the tag has another
+   form or is not `Cargo.toml`'s version, it is not annotated,
    the commit is not on `main`, the notes are missing or unfinished, or the commit has no
    successful dry run of its own from a push to `main`: part 2 of "Before release is
    enabled"), nothing is built and nothing is released. The tag is already public: see "If something fails".
@@ -186,8 +205,34 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    be the SHA-256 of the candidate commit's `Cargo.lock`. On a matching machine, run
    `agent-inbox --help`. review-security makes
    the final verification of the candidate here.
+
+   `draft-on-mac` must have passed as well. Until it has agreed once with the owner's own check
+   on a Mac, on a real tag, the owner's check is still needed too. If the job got no machine from GitHub,
+   a person may re-run that job alone; nothing else is run again, and the automatic retry leaves
+   it. If it failed for any other reason, the draft is not published. If it gets no machine at
+   all, only the lead's explicit approval and the owner's check stand in for it, for that one
+   release; that is not proof that the job works.
+
+   A re-run of `draft-on-mac` tests the bytes that the release job read back earlier. It does not
+   look at the draft again.
+
+   The release job itself is never run again once it has run. If it stopped before its end,
+   for example after attesting and before the draft, or with a draft but no read-back, hold the
+   release: compare by hand what exists (the attestations, the draft, its files) with the build
+   jobs' SHA-256 values, and decide with review-security. Do not use "Re-run failed jobs" then.
+
+   **Immediately before publishing**, read the draft afresh, whatever was checked before: its
+   release ID, that it is still a draft, its tag and the tag's commit, whether it is marked as a
+   pre-release, and the five files with their asset IDs. The mark must be there for a candidate
+   (`vX.Y.Z-rc.N`) and must not be there for any other tag. For a candidate, also note the ID and
+   the tag of the release that is the latest now.
+   Compare the four tars' SHA-256 values with `SHA256SUMS` and with the build jobs' logs, `SHA256SUMS` itself with the one the release job printed, and the notes with
+   `docs/releases/<tag>.md` at the tagged commit. Verify the attestations. review-security does this independently. Any difference holds the release.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
-   release public.
+   release public. The workflow set the pre-release mark, and its read-back checked it, but the
+   workflow does not see a later change; that is why it is read again in step 7. Leave it as it
+   is. After publishing a candidate, read back that it is a pre-release and that the latest
+   release still has the ID and the tag noted in step 7.
 
 ## The site at release
 
@@ -202,7 +247,8 @@ the site.
 |---|---|
 | `README.md` | The status line and "Nothing has been released": name the release, for the local pilot only |
 | `SECURITY.md` | "No release has been published yet": the latest release is the supported one |
-| `docs/install.md` | The "No release has been published yet" note: the current release and its tag |
+| `docs/install.md` | The "No release has been published yet" note: the current release and its tag. In a second pull request, after the installer is served and checked: this version's own section with its two install lines ([Decision 016](decisions/016-install-in-one-command.md), the amendment) |
+| `site/public/install-<tag>.txt` | The installer that `scripts/install-compose.py` makes from the published archives, served at `/install-<tag>`. Merged and deployed first, with no install line on any page yet |
 | `docs/guide/limits.md` | "Nothing has been released", the "No release assurance" section, and the two-machine row (the result of #48, only from its independently checked evidence) |
 | `docs/guide/README.md`, `docs/guide/quickstart.md` | "Nothing has been released" in their status lines |
 | `site/src/lib/site.ts` | The status shown on every page ("not released") |
@@ -217,7 +263,11 @@ specification), and nothing claims more than the release and its checked evidenc
 
 - **Before the tag:** fix it on `main` through review, and start again at step 1.
 - **After the tag, before publishing:**
-  - Delete the draft (`gh release delete v0.1.0 --yes`, which keeps the tag).
+  - Hold first, and delete nothing: compare by hand what exists (step 7). If only
+    `draft-on-mac` got no machine, keep the draft: that job may be re-run alone, or the lead's
+    approval and the owner's check stand in for it.
+  - Only if the owner then decides to give this release up: delete the draft
+    (`gh release delete v0.1.0 --yes`, which keeps the tag).
   - The tag, and any attestation already made, stay public and cannot be taken back.
   - Do not move or reuse the tag. The fix is released under the next version (for
     example `v0.1.1`), from step 1.

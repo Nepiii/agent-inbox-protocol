@@ -1,7 +1,8 @@
 # Deploying the website
 
 The website is served by a Cloudflare Worker with static assets. Its only code is
-`scripts/site-worker.mjs`, which hands each request to the uploaded files. A seat publishes
+`scripts/site-worker.mjs`, which hands each request to the uploaded files, and answers
+`/install-v<version>` with the file `install-v<version>.txt`. A seat publishes
 a new version after a change to the site is merged to `main`, through the helper that the
 project owner installed once ([website-deploy-helper.md](website-deploy-helper.md)). CI
 never deploys. CI tests the helper, the uploader and the post-deploy check against local
@@ -36,13 +37,48 @@ and use no token.
   cannot tell whether the publishing request took effect, the attempt is held, and nothing
   more is published until the owner resolves it.
 
+## Never too many commits waiting
+
+The helper publishes at most 25 commits in one run, and GitHub answers 60 requests an hour
+without a login. With more than 25 commits waiting, a deploy takes several runs, about an
+hour apart. So the seat that deploys counts them, without credentials and without using
+that quota:
+
+```sh
+git fetch origin main
+python3 -I scripts/site-pending.py --receipts <the seat's receipts file>
+```
+
+It says how many commits wait and what publishing them costs, or `UNKNOWN`. It is for
+planning only: it authorises nothing, and does not promise that the quota is still free.
+Without `--receipts` it gives an estimate, which is never enough to call a deploy ready.
+Run it after merges, at every candidate and tag approval, and before calling a deploy ready.
+
+- **From 15 waiting,** deploy, even when nothing changed for readers.
+- **Only words the released program has.** A merge that changes a page the site serves for
+  a version not yet published stops these deploys. So deploy the last commit before it
+  (`--target <commit>`), or confirm that it is already live. Every commit after that one
+  counts, the merge itself included.
+- **At 20 waiting,** product-lead holds the merges the release does not need. The last five
+  are for the release, and main stays below 26 until the site is deployed.
+- **For the release itself,** nothing merges and nothing else on the machine uses GitHub's
+  API without a login until the live check has passed.
+
 ## Steps, for each release
 
 1. Check out the merge commit on `main`, with a clean tree. Build with
    `scripts/site-build.sh`. It ends with every check green and the dist matching the
    reviewed manifest.
 2. Tell product-lead that a publish is about to run, naming the commit.
-3. Publish through the helper:
+3. Add a line `<UTC time> attempt <commit>` to the receipts file, a private file of the seat
+   (for example `2026-01-31T12:00:00Z attempt <full commit ID>`). Once the result is known, add
+   one more: `confirmed` after exit 0 and a passed step 4, `nothing` after exit 1 or 2. After
+   `HELD`, or a failed step 4, add none until it is settled: the count then says `UNKNOWN`.
+   - A new file starts with both lines of a deploy known from the helper's own success output
+     and a passed step 4, never from the public pages alone.
+   - If a deploy is missing from the file, the count says `UNKNOWN`. Find the missing result in
+     the helper's saved output and add it; without that evidence ask the lead, never guess.
+   Publish through the helper:
    ```sh
    COMMIT=$(git rev-parse HEAD)
    { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy

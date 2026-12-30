@@ -13,7 +13,7 @@ use std::{
 };
 
 use common::{
-    process::{wait_exit, DevRelay, Running},
+    process::{driver, wait_exit, DevRelay, Running},
     scratch,
 };
 
@@ -106,7 +106,7 @@ fn at_terminal_with(
     let mut argv = vec![
         "-I".to_owned(),
         "-c".to_owned(),
-        PTY.to_owned(),
+        driver(PTY),
         program().to_string_lossy().into_owned(),
         "--dir".to_owned(),
         dir.to_string_lossy().into_owned(),
@@ -345,7 +345,7 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
 
     let mut b = Running::start_on_terminal(bob.command(&["run", "--agent"]));
     b.wait_for(0, "(1 template(s), 0 template record(s) rejected)");
-    b.wait_for(0, "1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.");
+    b.wait_for(0, "Your inbox is open in this window. It holds 1 fact.");
     for args in [
         &["rule", "add"][..],
         &["rules"],

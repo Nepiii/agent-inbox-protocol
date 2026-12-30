@@ -18,13 +18,13 @@ right.
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Two-machine pilot (#48) | **Reported by the pilot's operator, not independently checked**: on 2026-12-06, at `2b2e64e`, a Linux machine ran the relay, one owner and an AI agent; the other owner, on a Mac, reached the relay through an SSH tunnel over gcloud IAP; all four pilot scenarios reported as passed with synthetic data ([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)). An independently checked two-owner pilot follows the release |
-| Release | **[v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1)**, for the local pilot ([install](../install.md)) |
+| Release | **[v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2)**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to
 127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
 the built program; one walkthrough by hand of an earlier revision of the command-line
 path during #35; and, separately, a hand check of the final relay start and stop. No use
-with real data has been verified. [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1) is released for this local pilot.
+with real data has been verified. [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) is released for this local pilot.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
@@ -39,6 +39,9 @@ left registering the account without making an inbox, is fixed in v0.1.1.
 
 ## What 0.1 is limited to
 
+- **Who typed an approval is not known.** An agent with access to a shared terminal can read
+  what is shown and type an approval; the inbox cannot tell who typed it. Review and approve
+  in an inbox window an agent cannot read or type into.
 - **Local pilot only.** 0.1 is designed for a pilot in which the relay is a local server
   run by the pilot itself. A relay hosted by someone else would be a new recipient of
   metadata and is an owner decision that has not been taken (protocol section 12, Q3).
@@ -135,10 +138,22 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
 - **Changes on the relay.** A visible second device, a replaced identity and a third room
   member halt the pairing; a hidden second device cannot speak; substituted keys are
   refused (`visible_extra_device_halts_pairing`, `identity_reset_halts_pairing`,
-  `third_member_halts_pairing`, `hidden_extra_device_cannot_speak`,
+  `third_member_halts_pairing`, `a_third_member_who_left_is_found_behind_any_number_of_messages`,
+  `hidden_extra_device_cannot_speak`,
   `relay_substituting_keys_is_refused`). A hidden device is not detected: nothing from it
   is accepted, and room keys go to exactly the pinned device or nowhere
   (`agent::tests::room_keys_go_to_exactly_the_pinned_device_or_nowhere`, a unit test).
+- **A long absence.** What the relay leaves out of an answer is read before anything is taken
+  in or sent. Tested with 9, 10, 11 and 65 messages waiting, and with 120 while the reading was
+  broken off three times: each arrived, in order and once
+  (`everything_sent_during_a_long_absence_arrives_once`,
+  `a_broken_reading_loses_nothing_and_takes_nothing_in`). While the relay can't give one
+  contact's history, the inbox waits with every contact, and says for whom. At most 5,000
+  events, 300 pages or 32 MiB of one room are read at one time; more suspends that contact.
+  Messages that v0.2.1 or older skipped do not come back. A relay
+  that leaves events out of its own history is not found out. A pairing also stops when either
+  of the two was out of its room, even if both are back
+  (`a_member_who_was_away_in_between_stops_the_pairing`).
 - **Revocation.** A revoked pairing neither sends nor accepts
   (`revoked_pairing_neither_sends_nor_accepts`).
 - **Local store.** The store needs its key, keeps identity and pairing across a restart,
@@ -185,7 +200,8 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   (`a_billing_answer_is_held_until_the_owner_approves_exactly_it`,
   `an_approval_does_not_survive_an_edit`,
   `stale_consent_is_refused_also_after_the_text_is_changed_back`,
-  `the_committed_bytes_are_the_approved_bytes`).
+  `the_committed_bytes_are_the_approved_bytes`). That is about which reply is
+  approved, not about who typed the approval (see the limit above).
 - **The release gate re-checks.** A declined reply is refused; a withdrawn or tightened
   rule stops or holds the reply; a reply whose fact was replaced or lost eligibility is
   refused despite approval; expiry or revocation before release sends nothing at all
@@ -267,7 +283,7 @@ Source: threat model, section 4.
 
 ## Release assurance
 
-Release [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1) is the 0.1 draft for a local pilot. Which versions receive
+Release [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
 software is fit for use with real data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).

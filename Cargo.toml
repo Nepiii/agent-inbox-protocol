@@ -1,6 +1,6 @@
 [package]
 name = "agent-inbox"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -24,11 +24,23 @@ name = "exchange"
 required-features = ["test-support"]
 
 [[test]]
+name = "late_key"
+required-features = ["test-support"]
+
+[[test]]
+name = "share_connect"
+required-features = ["test-support"]
+
+[[test]]
 name = "cli"
 required-features = ["test-support"]
 
 [[test]]
 name = "cli_machine"
+required-features = ["test-support"]
+
+[[test]]
+name = "self_install"
 required-features = ["test-support"]
 
 [[test]]
@@ -38,10 +50,11 @@ required-features = ["test-support", "soak"]
 [dependencies]
 # Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
 # limits are in docs/decisions/001-transport.md.
-matrix-sdk-crypto = { version = "=0.20.0", default-features = false }
-matrix-sdk-common = { version = "=0.20.0", default-features = false }
+matrix-sdk-crypto = { version = "=0.20.1", default-features = false }
+matrix-sdk-common = { version = "=0.20.1", default-features = false }
 matrix-sdk-sqlite = { version = "=0.20.0", default-features = false, features = ["crypto-store", "bundled"] }
 ruma = { version = "0.18", default-features = false, features = ["client-api-c", "events"] }
+hmac = "0.13"
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -60,7 +73,8 @@ tokio = { version = "1", default-features = false, features = ["sync", "rt", "ti
 libc = "0.2"
 
 [dev-dependencies]
-# Only to ask the SQLite that the store links for its version (tests/sqlite_version.rs).
+# Only for tests: to ask the SQLite that the store links for its version
+# (tests/sqlite_version.rs), and to make a store that takes no value (src/cli_link_tests.rs).
 # The same locked version the store uses, already in the tree.
 rusqlite = { version = "=0.41.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }

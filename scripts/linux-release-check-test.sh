@@ -154,6 +154,17 @@ pie fail "no header read" FAKE_HEADER=""
 pie fail "no program headers read" FAKE_PROGRAM=""
 pie fail "no dynamic table read" FAKE_DYNAMIC="There is no dynamic section in this file."
 pie fail "readelf fails on the static PIE" FAKE_EXIT=1
+# Output larger than a pipe holds: a forbidden line at its start is still found, and what
+# must be there still counts (a search that ends at its first match cuts off a pipe's writer).
+filler="$(for _ in $(seq 1800); do echo " 0x0000000000000000 (NULL)               0x0 synthetic"; done)"
+pie pass "a static PIE with long tables" FAKE_PROGRAM="$pie_segments
+$filler" FAKE_DYNAMIC="$pie_dynamic
+$filler"
+# In readelf's order: the libraries first, the PIE flag after the long part.
+pie fail "a NEEDED library before a long table" FAKE_DYNAMIC=" 0x0000000000000001 (NEEDED)             Shared library: [libc.so]
+$filler$pie_dynamic"
+pie fail "a RUNPATH tag before a long table" FAKE_DYNAMIC="$(dynamic RUNPATH)
+$filler$pie_dynamic"
 
 # Each architecture's profile; any other architecture fails.
 expect pass "the x86_64 profile" 'arch_profile x86_64; [ "$GNU_TARGET $MUSL_TARGET $INTERPRETER" = "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl /lib64/ld-linux-x86-64.so.2" ]'

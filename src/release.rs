@@ -373,6 +373,8 @@ pub struct Desk {
     in_hand: Option<OffsetDateTime>,
     /// Deadline of the refusal that is in the middle of a hand-over, if any.
     refusal_in_hand: Option<OffsetDateTime>,
+    /// A refusal was taken and what became of it is not known, since this was last asked.
+    refusals_uncertain: bool,
     /// The count behind [`MAX_OWED`], shared with a transport's staging.
     owed_count: std::sync::Arc<OwedCount>,
     /// Set from the moment a transport takes a reply's or an answer's bytes until
@@ -390,6 +392,9 @@ pub struct Desk {
     passes: u64,
     /// Counts recorded outcomes, for whoever reports them.
     outcomes: tokio::sync::watch::Sender<u64>,
+    /// Replies among `finished` that were sent without asking the owner, under a binding of
+    /// their facts; bounded with `finished`.
+    unasked: std::collections::BTreeSet<ItemKey>,
 }
 
 /// A uniform refusal that is owed for a request.
@@ -403,7 +408,7 @@ struct Owed {
 /// the second time: a point at which whoever drives a pass over the desk can look at
 /// other work, and drop the pass, between two items.
 #[derive(Default)]
-struct GiveWay(bool);
+pub(crate) struct GiveWay(bool);
 
 impl Future for GiveWay {
     type Output = ();
@@ -463,6 +468,7 @@ impl Default for Desk {
             deadline: tokio::sync::watch::Sender::new(None),
             in_hand: None,
             refusal_in_hand: None,
+            refusals_uncertain: false,
             owed_count: std::sync::Arc::default(),
             committing: std::sync::Arc::default(),
             refusals: Vec::new(),
@@ -470,6 +476,7 @@ impl Default for Desk {
             last_tried: None,
             passes: 0,
             outcomes: tokio::sync::watch::Sender::new(0),
+            unasked: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -512,12 +519,19 @@ struct RefusalInHand<'d> {
     desk: &'d mut Desk,
     owed: Option<Owed>,
     taken: AtomicBool,
+    /// What became of it is known. Otherwise, if it was taken, the attempt was dropped after
+    /// the hand-over, and its outcome is uncertain.
+    known: bool,
 }
 
 impl Drop for RefusalInHand<'_> {
     fn drop(&mut self) {
         self.desk.committing.store(false, Ordering::SeqCst);
         self.desk.refusal_in_hand = None;
+        if self.taken.load(Ordering::SeqCst) && !self.known {
+            self.desk.refusals_uncertain = true;
+            self.desk.outcomes.send_modify(|n| *n += 1);
+        }
         if !self.taken.load(Ordering::SeqCst) {
             if let Some(owed) = self.owed.take() {
                 // To the back: the next attempt starts with another one.
@@ -533,6 +547,9 @@ enum Verdict {
     Refuse,
     Hold,
     Send,
+    /// Sent without asking the owner, under a binding of the facts it carries
+    /// ([`crate::unasked::Binding`]).
+    SendUnasked,
 }
 
 /// 8.5, G2 to G9 in order, on current state. G1 is checked by the caller on the outbox.
@@ -639,9 +656,52 @@ fn verdict<R: Rules, F: FactScopes>(
     if effective == Decision::Auto || binding.is_some_and(|r| r.decision == OwnerDecision::Approved)
     {
         Verdict::Send
+    } else if all_reviewed && bound_without_asking(item, &rule) {
+        Verdict::SendUnasked
     } else {
         Verdict::Hold
     }
+}
+
+/// Answering without asking: true only if `rule` carries a binding that checks out, and
+/// every fact this reply carries is bound in it with an identical digest, recomputed here
+/// from the reply exactly as it would be sent (each statement with its provenance entry).
+/// A reply with no fact, or in any other shape, is not covered.
+fn bound_without_asking(item: &ReleaseItem, rule: &crate::inbox::Rule) -> bool {
+    let Some(binding) = crate::unasked::Binding::of_rule(rule) else {
+        return false;
+    };
+    let Some([artifact]) = item
+        .snapshot
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return false;
+    };
+    let parts = artifact["parts"].as_array();
+    let provenance = artifact["metadata"][REPLY_EXT]["provenance"].as_array();
+    let (Some(parts), Some(provenance)) = (parts, provenance) else {
+        return false;
+    };
+    if item.outcome != Outcome::Answer
+        || parts.len() != item.uses.len()
+        || provenance.len() != item.uses.len()
+    {
+        return false;
+    }
+    let sent: Vec<(&str, Option<String>)> = item
+        .uses
+        .iter()
+        .zip(parts.iter().zip(provenance))
+        .map(|(used, (part, entry))| {
+            let digest = part["text"]
+                .as_str()
+                .and_then(|text| crate::unasked::fact_sha256(&used.fact_id, text, entry));
+            (used.fact_id.as_str(), digest)
+        })
+        .collect();
+    binding.covers(&item.pairing_id, &item.request_type, &item.project, &sent)
 }
 
 impl Desk {
@@ -759,13 +819,35 @@ impl Desk {
     /// uncertain, in the order it happened. Nothing is lost when a hand-over is dropped
     /// half-way: its outcome is recorded all the same.
     pub fn take_finished(&mut self) -> Vec<(ItemKey, Released)> {
+        self.take_finished_marked()
+            .into_iter()
+            .map(|(key, released, _)| (key, released))
+            .collect()
+    }
+
+    /// [`Desk::take_finished`], each with whether the reply went out without asking the
+    /// owner, under a binding of its facts ([`crate::unasked`]).
+    pub fn take_finished_marked(&mut self) -> Vec<(ItemKey, Released, bool)> {
+        let unasked = std::mem::take(&mut self.unasked);
         std::mem::take(&mut self.finished)
+            .into_iter()
+            .map(|(key, released)| {
+                let marked = released == Released::Sent && unasked.contains(&key);
+                (key, released, marked)
+            })
+            .collect()
     }
 
     /// Changes whenever an outcome is recorded, also in the middle of a pass over the
     /// desk, so that it can be reported without waiting for the pass to end.
     pub fn outcomes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.outcomes.subscribe()
+    }
+
+    /// Whether the outcome of a refusal became uncertain since this was last asked: it was
+    /// taken, and is not offered again. Not which, nor how many.
+    pub fn take_refusals_uncertain(&mut self) -> bool {
+        std::mem::take(&mut self.refusals_uncertain)
     }
 
     /// The outcome recorded for this reply and not yet taken, if any.
@@ -779,8 +861,10 @@ impl Desk {
 
     fn finish(&mut self, key: &ItemKey, released: Released) {
         if self.finished.len() >= FINISHED_KEPT {
-            self.finished.remove(0);
+            let (dropped, _) = self.finished.remove(0);
+            self.unasked.remove(&dropped);
         }
+        self.unasked.remove(key);
         self.finished.push((key.clone(), released));
         self.outcomes.send_modify(|n| *n += 1);
     }
@@ -801,10 +885,11 @@ impl Desk {
             self.refusal_in_hand = Some(owed.not_after);
             self.announce();
             let committing = self.committing.clone();
-            let in_hand = RefusalInHand {
+            let mut in_hand = RefusalInHand {
                 desk: self,
                 owed: Some(owed),
                 taken: AtomicBool::new(false),
+                known: false,
             };
             let committed = {
                 let Some(owed) = in_hand.owed.as_ref() else {
@@ -826,6 +911,7 @@ impl Desk {
                 continue;
             }
             // Handed over, or never to be: expired or the pairing is gone.
+            in_hand.known = !taken || committed == Ok(Handoff::Committed);
             in_hand.taken.store(true, Ordering::SeqCst);
             drop(in_hand);
             GiveWay::default().await;
@@ -1097,7 +1183,9 @@ impl Desk {
             return Ok(Released::Discarded);
         }
         let not_after = held.item.expires_at;
-        match verdict(held, self.records.get(key), world) {
+        let judged = verdict(held, self.records.get(key), world);
+        let unasked = matches!(judged, Verdict::SendUnasked);
+        match judged {
             Verdict::Hold => return Ok(Released::Held),
             Verdict::Discard => {
                 self.forget(key);
@@ -1113,7 +1201,7 @@ impl Desk {
                 self.send_refusals(world.time, outbox).await;
                 return Ok(Released::Refused);
             }
-            Verdict::Send => {}
+            Verdict::Send | Verdict::SendUnasked => {}
         }
         // The reply leaves the desk for the hand-over. It comes back only if the
         // transport never took its bytes.
@@ -1163,6 +1251,9 @@ impl Desk {
             .take();
         handover.reported = true;
         handover.desk.finish(key, released);
+        if unasked && released == Released::Sent {
+            handover.desk.unasked.insert(key.clone());
+        }
         Ok(released)
     }
 
@@ -1225,6 +1316,7 @@ mod tests {
                 project: project.into(),
                 decision: self.0,
                 require_reviewed: false,
+                without_asking: None,
             })
         }
     }

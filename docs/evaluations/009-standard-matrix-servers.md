@@ -23,6 +23,7 @@ Read from the source at `ece8a7e`. Version discovery is unversioned
 | Account | `GET register/available`, `POST register` | registration with `m.login.dummy` (with the server's `session`, if it gives one) |
 | Login | `POST login` | `m.login.password` |
 | Device and keys | `keys/upload`, `keys/query`, `keys/claim` | standard end-to-end key handling |
+| An inbox from an existing account (Decision 009, PR 2; added after this run) | `GET devices`, `POST logout` | the account's own device list; logging out the one device the program made, when it does not make the inbox |
 | Cross-signing | `keys/device_signing/upload`, `keys/signatures/upload` | user-interactive auth with `m.login.password` |
 | Pairing room | `createRoom` (`private_chat`, `m.room.encryption` in its initial state, one invite), `rooms/{id}/join` | creating an encrypted private room and inviting one user |
 | Messages | `rooms/{id}/send/m.room.encrypted/{txn}`, `sendToDevice/{type}/{txn}`, `sync` | encrypted room events, to-device messages, long-poll sync |

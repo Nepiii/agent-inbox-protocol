@@ -64,13 +64,12 @@ $edit")
 }
 
 C=docs/cli.md
-Q=docs/guide/quickstart.md
 run 0 "documented exactly" "pass"
 # Documented things the program does not have.
 run 1 "has no option --hours" "doc('$C', 'pair invite [--minutes <n>]', 'pair invite [--hours <n>]')"
 run 1 "no command 'pair revoke'" "doc('$C', 'pair confirm [<file>]  ', 'pair revoke            ')"
 run 1 "'bridge' must be the first word after the program" "doc('$C', 'agent-inbox bridge --socket', 'agent-inbox --dir <d> bridge --socket')"
-run 1 "needs --dir" "doc('$Q', '--dir <dir-a> init', 'init')"
+run 1 "needs --dir" "doc('$C', '--dir <directory> init --relay <relay>', 'init --relay <relay>')"
 run 1 "'run' has no option --json" "prog(lambda d: [c.update(modes=False) for c in d['commands'] if c['path'] == ['run']]); doc('$C', 'run [--agent-endpoint <dir>]', 'run [--agent-endpoint <dir>] [--json]')"
 run 1 "run has no command 'unpair'" "doc('$C', '| \`quit\` |', '| \`unpair <peer>\` | x |\n| \`quit\` |')"
 # Invocations the program's parser refuses.

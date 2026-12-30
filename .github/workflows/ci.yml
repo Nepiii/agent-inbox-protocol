@@ -101,7 +101,7 @@ jobs:
     # Built only after the dependency audit passed; skipped when it failed, which fails ci.
     if: needs.changes.outputs.rust == 'true' && needs.audit.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,9 +119,7 @@ jobs:
       # are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
@@ -247,7 +245,7 @@ jobs:
     needs: audit
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: The dependency audit passed (nothing is built before it has)
         env:
@@ -270,9 +268,7 @@ jobs:
       # are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
@@ -316,9 +312,7 @@ jobs:
       # are printed below.
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
@@ -378,9 +372,7 @@ jobs:
       # As in the acceptance job: the test relay runs in a bubblewrap sandbox (#47).
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          apt-cache policy bubblewrap
+          scripts/ubuntu-archive-install.sh bubblewrap
           bwrap --version
           if ! bwrap --unshare-all --ro-bind / / true; then
             # This runner only, which is discarded after the job: see the acceptance job.

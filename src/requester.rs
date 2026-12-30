@@ -728,7 +728,7 @@ impl Requester {
                 spec.peer, first.request_type, first.project, spec.max_asks, spec.minutes
             ),
             format!(
-                "Purpose (shown to you and in your agent's grant listing, never sent to the peer): {}",
+                "Purpose (shown to you and in your agent's grant listing, never sent to the other person): {}",
                 spec.purpose
             ),
         ];
@@ -742,7 +742,7 @@ impl Requester {
             }
         }
         lines.push(
-            "Every input value your agent chooses is sent to the peer, encrypted. An input's form does not limit what it means."
+            "Every input value your agent chooses is sent to the other person, encrypted. An input's form does not limit what it means."
                 .into(),
         );
         Ok(lines)
@@ -1394,6 +1394,14 @@ fn stamp(t: OffsetDateTime) -> String {
 
 /// 128 bits from the operating system's random source, as hex.
 pub fn os_random() -> String {
+    os_random_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 128 bits from the operating system's random source.
+pub fn os_random_bytes() -> [u8; 16] {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -1401,7 +1409,7 @@ pub fn os_random() -> String {
         // Without a random source no identifier is safe to hand out: stop.
         panic!("the system's random source could not be read");
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes
 }
 
 #[cfg(test)]
@@ -1717,10 +1725,11 @@ mod tests {
             .join("\n");
         assert!(lines.contains("Has invoice <invoice> from <date> been paid"));
         assert!(lines.contains("a whole number from 1 to 3"));
-        assert!(lines.contains("Every input value your agent chooses is sent to the peer"));
+        assert!(lines.contains("Every input value your agent chooses is sent to the other person"));
+        assert!(!lines.contains("peer"), "{lines}");
         // The purpose reaches the agent's grant listing (AR5.2); only the peer never gets it.
         assert!(lines.contains(
-            "Purpose (shown to you and in your agent's grant listing, never sent to the peer): "
+            "Purpose (shown to you and in your agent's grant listing, never sent to the other person): "
         ));
         assert!(!lines.contains("kept here"));
     }

@@ -1,5 +1,10 @@
 # Evaluation 004: can an AI agent script the owner command line, and does it keep to the owner's terminal?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 > **Later change (2026-12-06, Decision 002).** Scripted pairing now needs one more
 > step. Without an owner terminal, `pair accept` and `pair confirm` require `--code` (the
 > code the sender's agent printed, from a channel that authenticates the sender) or

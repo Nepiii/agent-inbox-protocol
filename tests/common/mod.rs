@@ -3,6 +3,7 @@
 //! Everything here is synthetic: accounts, passwords and content are made up per run.
 #![allow(dead_code)]
 
+pub mod front;
 pub mod process;
 #[path = "../support/spawn_guard.rs"]
 pub mod spawn_guard;
@@ -15,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use agent_inbox::share::record::How;
 use agent_inbox::{
     transport::{Method, Transport, TransportError},
     Agent, HttpTransport, PairingState,
@@ -420,6 +423,99 @@ pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
     }
 }
 
+/// Registers `name` with `password` and no device at all (`inhibit_login`): an account as
+/// a relay's operator makes one for an inbox, with nothing on it (Decision 009, 2b).
+/// Returns its user ID.
+pub async fn register_without_device(base: &str, name: &str, password: &str) -> String {
+    let anonymous = HttpTransport::new(base.to_owned(), "").unwrap();
+    let mut body = json!({ "username": name, "password": password, "inhibit_login": true, "auth": { "type": "m.login.dummy" } });
+    let path = "/_matrix/client/v3/register";
+    let v = match anonymous.call(Method::Post, path, Some(body.clone())).await {
+        Ok(v) => v,
+        Err(TransportError::Status {
+            status: 401,
+            body: challenge,
+        }) => {
+            body["auth"]["session"] = challenge["session"].clone();
+            anonymous
+                .call(Method::Post, path, Some(body))
+                .await
+                .unwrap()
+        }
+        Err(e) => panic!("registration failed: {e:?}"),
+    };
+    // No login: no token. (The pinned relay's answer still names a device ID, but makes
+    // no device: the account's device list is empty, as the tests that use this show.)
+    assert!(
+        v.get("access_token").is_none(),
+        "the relay logged in an account registered without a login"
+    );
+    v["user_id"].as_str().unwrap().to_owned()
+}
+
+/// Logs `name` in with its password, as another client of the account would: a new device
+/// the relay names. Returns that device's token and ID.
+pub async fn login_as_another_client(base: &str, name: &str, password: &str) -> (String, String) {
+    let v = post(
+        base,
+        "/_matrix/client/v3/login",
+        json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": name },
+            "password": password,
+        }),
+    )
+    .await;
+    (
+        v["access_token"].as_str().unwrap().to_owned(),
+        v["device_id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The IDs of the devices the relay lists for the account of `token`, sorted.
+pub async fn devices_of(base: &str, token: &str) -> Vec<String> {
+    let v = HttpTransport::new(base.to_owned(), token)
+        .unwrap()
+        .call(Method::Get, "/_matrix/client/v3/devices", None)
+        .await
+        .unwrap();
+    let mut ids: Vec<String> = v["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["device_id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Logs out every device of the account of `token`, as its owner could from any client.
+/// The account's cross-signing keys stay.
+pub async fn logout_all(base: &str, token: &str) {
+    HttpTransport::new(base.to_owned(), token)
+        .unwrap()
+        .call(
+            Method::Post,
+            "/_matrix/client/v3/logout/all",
+            Some(json!({})),
+        )
+        .await
+        .unwrap();
+}
+
+/// The relay's keys/query answer about `user_id`, asked with `token`.
+pub async fn keys_of(base: &str, token: &str, user_id: &str) -> Value {
+    HttpTransport::new(base.to_owned(), token)
+        .unwrap()
+        .call(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { user_id: [] } })),
+        )
+        .await
+        .unwrap()
+}
+
 /// Logs the same user in on a second device.
 pub async fn login_second_device(account: &Account, device_id: &str) -> Account {
     let v = post(
@@ -471,6 +567,8 @@ pub struct Tap {
     hang_when: Arc<Mutex<Option<HangWhen>>>,
     /// Requests whose path contains the fragment wait this long before they are sent.
     delay: Arc<Mutex<Option<(String, Duration)>>>,
+    /// Requests whose path contains the fragment are refused with this status and code.
+    refuse: Arc<Mutex<Option<(String, u16, String)>>>,
 }
 
 impl Tap {
@@ -487,6 +585,7 @@ impl Tap {
             hung: Arc::default(),
             hang_when: Arc::default(),
             delay: Arc::default(),
+            refuse: Arc::default(),
         }
     }
 
@@ -516,6 +615,12 @@ impl Tap {
     /// as over a slow relay. `None` restores normal service.
     pub fn delay(&self, slow: Option<(&str, Duration)>) {
         *self.delay.lock().unwrap() = slow.map(|(f, d)| (f.to_owned(), d));
+    }
+
+    /// Every later request whose path contains the fragment gets this refusal, and is noted
+    /// among those cut off. `None` restores normal service.
+    pub fn refuse(&self, with: Option<(&str, u16, &str)>) {
+        *self.refuse.lock().unwrap() = with.map(|(f, s, c)| (f.to_owned(), s, c.to_owned()));
     }
 
     pub fn clear_rewrite(&self) {
@@ -554,6 +659,12 @@ impl Transport for Tap {
             return Err(TransportError::Unreachable(
                 "interrupted by the test".into(),
             ));
+        }
+        let refused = self.refuse.lock().unwrap().clone();
+        if let Some((_, status, code)) = refused.filter(|(f, _, _)| path.contains(f.as_str())) {
+            self.cut_off.lock().unwrap().push(path.to_owned());
+            let body = json!({ "errcode": code });
+            return Err(TransportError::Status { status, body });
         }
         let hangs = self
             .hang
@@ -705,7 +816,7 @@ impl RawDevice {
         this
     }
 
-    async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
+    pub async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
         use ruma::api::IncomingResponseExt;
         let bytes = serde_json::to_vec(v).unwrap();
         let r = http::Response::builder()
@@ -982,4 +1093,171 @@ pub fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w == needle.as_bytes())
+}
+
+/// Creates and publishes a cross-signing identity on this device, with its signature
+/// over this device.
+pub async fn publish_identity(device: &RawDevice) {
+    let b = device.machine.bootstrap_cross_signing(false).await.unwrap();
+    let k = &b.upload_signing_keys_req;
+    let mut body = json!({ "master_key": k.master_key, "self_signing_key": k.self_signing_key, "user_signing_key": k.user_signing_key });
+    let path = "/_matrix/client/v3/keys/device_signing/upload";
+    if let Err(TransportError::Status {
+        status: 401,
+        body: challenge,
+    }) = device
+        .tap
+        .call(Method::Post, path, Some(body.clone()))
+        .await
+    {
+        body["auth"] = json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": device.account.user_id },
+            "password": device.account.password,
+            "session": challenge["session"],
+        });
+        device
+            .tap
+            .call(Method::Post, path, Some(body))
+            .await
+            .unwrap();
+    }
+    let signatures = serde_json::to_value(&b.upload_signatures_req.signed_keys).unwrap();
+    device
+        .tap
+        .call(
+            Method::Post,
+            "/_matrix/client/v3/keys/signatures/upload",
+            Some(signatures),
+        )
+        .await
+        .unwrap();
+}
+
+/// `observer` asks the relay for this account's keys now.
+pub async fn follow(observer: &RawDevice, of: &Account) {
+    let them = ruma::UserId::parse(&of.user_id).unwrap();
+    observer
+        .machine
+        .update_tracked_users([them.as_ref()])
+        .await
+        .unwrap();
+    observer
+        .machine
+        .mark_all_tracked_users_as_dirty()
+        .await
+        .unwrap();
+    observer.drive().await;
+}
+
+pub async fn refresh(observer: &RawDevice, of: &RawDevice) {
+    follow(observer, &of.account).await;
+}
+
+/// Encrypts one message to `to`'s device outside any room and sends it.
+pub async fn send_direct(from: &RawDevice, to: &Account, kind: &str, content: &Value) {
+    use ruma::api::client::keys::claim_keys;
+    follow(from, to).await;
+    let them = ruma::UserId::parse(&to.user_id).unwrap();
+    let missing = from
+        .machine
+        .get_missing_sessions([them.as_ref()].into_iter());
+    if let Some((id, request)) = missing.await.unwrap() {
+        let body = json!({ "one_time_keys": request.one_time_keys });
+        let path = "/_matrix/client/v3/keys/claim";
+        let v = from.tap.call(Method::Post, path, Some(body)).await.unwrap();
+        let response: claim_keys::v3::Response = RawDevice::typed(&v).await;
+        from.machine
+            .mark_request_as_sent(&id, &response)
+            .await
+            .unwrap();
+    }
+    let device_id = to.device_id.as_str();
+    let device = from.machine.get_device(&them, device_id.into(), None);
+    let device = device.await.unwrap().unwrap();
+    let sealed = device
+        .encrypt_event_raw(
+            kind,
+            content,
+            matrix_sdk_crypto::CollectStrategy::AllDevices,
+        )
+        .await
+        .unwrap();
+    let path = format!(
+        "/_matrix/client/v3/sendToDevice/m.room.encrypted/{}",
+        ruma::TransactionId::new()
+    );
+    let body = json!({ "messages": { them.as_str(): { device_id: sealed } } });
+    from.tap.call(Method::Put, &path, Some(body)).await.unwrap();
+}
+
+/// One round with the relay, as the running inbox does it: an answer that has to wait until
+/// the history of a room is read is asked for once more. Any other failure is one.
+pub async fn look(of: &mut Party) -> Vec<agent_inbox::agent::Received> {
+    match of.agent.sync_once(0).await {
+        Err(agent_inbox::agent::AgentError::HistoryOpen) => of.agent.sync_once(0).await.unwrap(),
+        looked => looked.unwrap(),
+    }
+}
+
+/// How the inbox knows whom this name stands for, as `share` reads it.
+pub async fn known(of: &Party, name: &str) -> Option<How> {
+    use agent_inbox::share::acts::{Act, Done};
+    let now = time::OffsetDateTime::now_utc();
+    let Done::List { contacts, .. } = of.agent.share(Act::List, now).await.unwrap() else {
+        panic!("no list");
+    };
+    contacts.iter().find(|c| c.name == name).map(|c| c.how)
+}
+
+/// How many requests since `from` handed something over or changed something: all but reading,
+/// this account's own keys, and the sync.
+pub fn leaving(of: &Party, from: usize) -> usize {
+    let calls = of.tap.calls().split_off(from);
+    let own = ["/keys/query", "/keys/upload", "/login"];
+    let leaves = |c: &&Call| c.method != Method::Get && !own.iter().any(|o| c.path.contains(o));
+    calls.iter().filter(leaves).count()
+}
+
+/// Keeps the messages that carry room keys away from this inbox, as a relay may that gives a
+/// room's message first.
+#[derive(Clone, Default)]
+#[allow(dead_code)]
+pub struct Keys(Arc<Mutex<(bool, Vec<Value>)>>);
+
+#[allow(dead_code)]
+impl Keys {
+    pub fn held_from(party: &Party) -> Self {
+        let keys = Self(Arc::new(Mutex::new((true, Vec::new()))));
+        let of = keys.clone();
+        party.tap.rewrite(move |path, answer| {
+            if path.contains("/sync") {
+                of.pass(answer);
+            }
+        });
+        keys
+    }
+    pub fn pass(&self, answer: &mut Value) {
+        let (holding, held) = &mut *self.0.lock().unwrap();
+        if let Some(events) = answer["to_device"]["events"].as_array() {
+            held.extend(events.iter().cloned());
+        }
+        let now = if *holding {
+            Vec::new()
+        } else {
+            std::mem::take(held)
+        };
+        answer["to_device"] = serde_json::json!({ "events": now });
+    }
+    /// The next answer has them.
+    pub fn let_go(&self) {
+        self.0.lock().unwrap().0 = false;
+    }
+    pub fn hold(&self) {
+        self.0.lock().unwrap().0 = true;
+    }
+    /// How many are held now.
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap().1.len()
+    }
 }

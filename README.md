@@ -5,7 +5,7 @@ different owners exchange authenticated, end-to-end encrypted requests and repli
 local rules deciding, for each request, what may be answered before anything private is
 looked up for it.
 
-**Status: 0.1 draft, local pilot only. The current release is [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1), of 2026-12-11.** The specification and a reviewed
+**Status: 0.1 draft, local pilot only. The current release is [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2).** The specification and a reviewed
 implementation are on the main branch: pairing, the encrypted exchange, the rule check
 before retrieval, exact-reply approval, and the `agent-inbox` command, each independently
 reviewed. The pilot acceptance was verified by its tests, with synthetic data on a local
@@ -52,8 +52,7 @@ Rust toolchain itself; the clone and the build took about 1.9 GB of disk in
 
 ## Platforms
 
-No release has been published. The release workflow's dry runs build and test the program
-for:
+Each release has the program for:
 
 - Linux x86_64, linked against glibc 2.35 or newer;
 - Linux x86_64, static with musl (no dynamic loader or shared library);
@@ -61,7 +60,7 @@ for:
 - macOS 14 or later on Apple silicon (the owner's commands and the agent bridge; not signed
   or notarized).
 
-The local test relay runs on Linux only. How a release will be checked and installed:
+The local test relay runs on Linux only. How to install a release, and check it:
 [Install from a release](docs/install.md).
 
 ## Specification and limits

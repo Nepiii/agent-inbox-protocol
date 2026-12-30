@@ -55,8 +55,14 @@ root-owned program, `/usr/local/bin/aip-gh-review` (`scripts/aip-gh-review.py`),
 policy may let run outside it. It does three things with the review App and nothing else: read a pull
 request's live head, author and state; read a commit's statuses and check runs; and post the
 `independent-review` status, only on the commit that is still the head of that open, non-draft pull
-request into `main`, with a description that names the review row. It gets the token from the broker
-itself, keeps it in memory, and never prints or stores it.
+request into `main`, with a description that names the review row. For a pull request into the 0.2
+maintenance branch the poster names that branch, `post … --base release/0.2`; then it is refused for
+one into `main`, and without it for one into `release/0.2`. No other branch can be named. It gets the
+token from the broker itself, keeps it in memory, and never prints or stores it.
+
+A status belongs to the commit, whatever its pull request's base is. So a verdict names the base branch
+and its tip besides the head; whoever merges reads the base again just before; and a pull request that
+was given another base gets a new review and a new status.
 
 The policy that lets it run outside the sandbox must start that literal root path itself, with a
 clean environment at that first start: no `env` or shell wrapper, which would start with the caller's

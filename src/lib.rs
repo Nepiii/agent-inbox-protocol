@@ -47,24 +47,33 @@ pub mod digest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod endpoint;
 pub mod envelope;
+mod forkguard;
 pub mod guided;
+mod history;
 pub mod inbox;
 pub mod lines;
 /// The seeded mutation generator of the parser tests (#49), shared with tests/.
 #[cfg(test)]
 #[path = "../tests/support/mutate.rs"]
 pub(crate) mod mutate;
+pub mod names;
 pub mod owner;
 pub(crate) mod ownerfile;
 pub mod pairfile;
 pub mod pairing;
+pub mod pairtext;
 mod queue;
 pub mod relay;
 pub mod release;
 pub mod requester;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod selfinstall;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod share;
 mod shown;
 mod storedir;
 pub mod transport;
+pub mod unasked;
 
 pub use agent::{Agent, AgentError, DropReason, Received};
 pub use envelope::{Envelope, Parsed, AIP_VERSION, EVENT_TYPE};

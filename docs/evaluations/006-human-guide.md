@@ -1,5 +1,10 @@
 # Evaluation 006: can a person follow "Your inbox, step by step"?
 
+> **Correction, 2026-12-24.** The agent was started from inside a project session, which may also
+> have given it project material. "No project context", as written below, is not established, and
+> what this evaluation says about guessing is weaker evidence than it reads. The recorded steps and
+> results are unchanged.
+
 Status: done for steps 3 to 5, 2026-12-07, one run. Result: **yes, for those steps**. A fresh
 agent acting as a non-expert person followed [the guide](../guide/start.md) on its own and
 used nothing else. It set up two inboxes, paired them by files with their codes compared, and
