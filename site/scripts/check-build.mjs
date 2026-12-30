@@ -88,18 +88,20 @@ for (const f of walk(dist)) {
   // Every built file, as bytes: pages, styles, scripts, images, data.
   if (fs.readFileSync(f).includes(placeholder)) fail(f, 'contains a TODO(release) placeholder');
 }
-if (fs.readFileSync(path.resolve('..', 'README.md')).includes(placeholder)) {
-  errors.push('README.md: contains a TODO(release) placeholder');
+// The sources too: one in a comment may not reach any built file.
+for (const f of ['README.md', 'SECURITY.md', 'docs/install.md', ...['docs/guide', 'site/src'].flatMap(d => walk(path.resolve('..', d)).map(p => path.relative(path.resolve('..'), p)))]) {
+  if (fs.readFileSync(path.resolve('..', f)).includes(placeholder)) errors.push(`${f}: contains a TODO(release) placeholder`);
 }
 for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {
   if (!fs.existsSync(path.join(dist, name))) errors.push(`missing ${name}`);
 }
 const sitemap = fs.existsSync(path.join(dist, 'sitemap-0.xml')) ? fs.readFileSync(path.join(dist, 'sitemap-0.xml'), 'utf8') : '';
 if (/\/404\//.test(sitemap)) errors.push('sitemap lists the 404 page');
-// The page a shared link's message leads to, until 0.3 is released: no script, no input, nothing
-// loaded but the site's icon, left out of search, one link (home), and no install step.
+// The welcome page (Decision 017, amendment 1): no script, no input, nothing loaded but the site's
+// icon, and left out of search. The places on the install page that it and the program's private
+// message lead to exist on that page, once each.
 const joinPage = path.join(dist, 'join', 'index.html');
-if (!fs.existsSync(joinPage)) errors.push('the page /join/ is missing');
+if (!fs.existsSync(joinPage)) errors.push('the welcome page /join/ is missing');
 else {
   const src = fs.readFileSync(joinPage, 'utf8');
   if (/<(script|form|input|textarea|button|iframe|img|object|embed|video|audio)\b|\son[a-z]+=|javascript:|@import|url\(/i.test(src)) fail(joinPage, 'has a script, an input or something it loads');
@@ -107,9 +109,16 @@ else {
   if (links !== `<link rel="canonical" href="${origin}/join/">\n<link rel="icon" href="/favicon.svg" type="image/svg+xml">`) fail(joinPage, `loads or names something else: ${links}`);
   if (!src.includes('<meta name="robots" content="noindex">')) fail(joinPage, 'is not marked noindex');
   if (sitemap.includes('/join')) errors.push('sitemap lists /join/');
-  if ([...src.matchAll(/<a\b[^>]*>/g)].map(m => m[0]).join() !== '<a href="/">') fail(joinPage, 'needs one link, to the home page');
-  if (/curl|install-v|\.txt|https?:\/\/github/i.test(src)) fail(joinPage, 'gives an install step');
-  if (!src.includes('The current public release, v0.2.2, cannot use them.')) fail(joinPage, 'does not say that the released version cannot use a link');
+  const page = 'https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md';
+  const slug = h => h.toLowerCase().replace(/[^\w\- ]/g, '').replace(/ /g, '-');
+  const headings = [...fs.readFileSync(path.resolve('..', 'docs/install.md'), 'utf8').matchAll(/^#{1,6} (.+)$/gm)].map(m => slug(m[1]));
+  // Exactly these links, all of them: the three sections on GitHub, and the home page.
+  const anchors = ['install', 'how-to-upgrade-from-01x', 'remove-it'];
+  const wanted = ['<a href="/">', ...anchors.map(a => `href="${page}#${a}" rel="noreferrer">`)];
+  const tags = [...src.matchAll(/<a\b[^>]*>/g)].map(m => m[0]);
+  for (const end of wanted) if (tags.filter(t => t.endsWith(end)).length !== 1) fail(joinPage, `needs one link ${end}`);
+  if (tags.length !== wanted.length) fail(joinPage, `has ${tags.length} links, needs ${wanted.length}`);
+  for (const a of anchors) if (headings.filter(h => h === a).length !== 1) fail(joinPage, `docs/install.md has no single heading for #${a}`);
 }
 for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blog/']) {
   if (!sitemap.includes(`${origin}${page}<`)) errors.push(`sitemap is missing ${page}`);

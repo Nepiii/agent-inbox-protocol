@@ -18,19 +18,59 @@ right.
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Two-machine pilot (#48) | **Reported by the pilot's operator, not independently checked**: on 2026-12-06, at `2b2e64e`, a Linux machine ran the relay, one owner and an AI agent; the other owner, on a Mac, reached the relay through an SSH tunnel over gcloud IAP; all four pilot scenarios reported as passed with synthetic data ([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)). An independently checked two-owner pilot follows the release |
-| Release | **[v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2)**, for the local pilot ([install](../install.md)) |
+| Release | **[v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0)**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to
 127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
 the built program; one walkthrough by hand of an earlier revision of the command-line
 path during #35; and, separately, a hand check of the final relay start and stop. No use
-with real data has been verified. [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) is released for this local pilot.
+with real data has been verified. [v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0) is released for this local pilot.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
 46251392741; #29: run 46254395336; #35: run 46261908798; #54: run 46318136646; #47: run 46403235367); the
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
+
+## What you may share and ask
+
+**Made-up names and content only.** That holds for pairing two inboxes by codes, as in
+[your inbox, step by step](start.md), and for sharing a project by link.
+
+**Sharing by link is a preview. Nobody has walked it on a real Mac yet.** So:
+
+- share made-up files only;
+- ask made-up questions only.
+
+The program itself says it more loosely, for later: `Share only material you have permission to publish.` and
+`Ask only what you could publish.` During the preview, keep to made-up material. No confidential, personal, credential or
+customer material, also not between friends. The link itself is a secret: send it privately, to that one person, and
+never publish it.
+
+Why:
+
+- The protocol is a draft, and nobody outside the project has reviewed its security.
+- The relay sees accounts, times and sizes: which accounts exchange messages, when, and how much.
+- Whoever receives a question or an answer can keep it, and pass it on.
+- An agent you use, and the company that runs its model, may see what it works with: for example the files it
+  prepares answers from, or an answer you paste into it.
+- No filter and no prompt of ours enforces confidentiality. Leaving out hidden files, and names like those of
+  secrets, is a help and not a guarantee: a secret written inside another file is not noticed. Before
+  you say yes, read the list, and read each file you chose.
+
+**When it works.** An inbox works while its window is open and the computer is awake and online. You can minimize
+the window. If it is closed, a question waits until its owner opens it again, for up to 7 days. After a restart or a
+log-out it has to be opened again too. Every answer from a shared project needs its owner's yes.
+
+**The 4 digits** catch a mix-up between two people or two links. They do not prove who somebody is. They
+work for up to 24 hours after the owner's inbox first asks for them, and never longer than the link.
+
+## Known issue in v0.3.0
+
+For an ordinary question, `Sent to NAME.` and `Your reply to NAME was sent.` mean that the inbox encrypted the reply and saved
+it for sending. It can still expire without the relay accepting it or the inbox warning you ([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)).
+For anything important, check with the other person before deciding whether to send again. For a shared project, `Sent`
+means that the relay confirmed the answer. Neither message proves that the other person read it.
 
 ## Fixed in v0.1.1
 
@@ -64,8 +104,9 @@ left registering the account without making an inbox, is fixed in v0.1.1.
   - The optional developer cross-check with Synapse does not use the sandbox.
 
   Source: decision 001, section 5c.
-- **Synthetic data only.** Every test, example and capture uses synthetic accounts and
-  content. Nothing has been tried with real records.
+- **Tested with synthetic data only.** Every test, example and capture uses synthetic accounts and
+  content. Nothing has been tried with real records. What a person may use it for is
+  [above](#what-you-may-share-and-ask).
 - **One device per agent, two parties per pairing.** A second device on an account is
   refused even when the account's own identity signed it. No attachments, no streaming,
   no public discovery, no federation between unrelated relays (protocol sections 1
@@ -283,7 +324,7 @@ Source: threat model, section 4.
 
 ## Release assurance
 
-Release [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) is the 0.1 draft for a local pilot. Which versions receive
+Release [v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
-software is fit for use with real data. Vulnerability reports go through the private route in
+software is fit for confidential or personal data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).

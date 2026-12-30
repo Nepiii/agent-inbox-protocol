@@ -921,6 +921,8 @@ def a11y_page(pipe, session, url, label, hero):
     if evaluate(pipe, session, "location.href", label) != url:
         # A page that ends elsewhere is already a finding of the ordinary load (its title).
         return found, {"measured": 0, "unmeasured": 0, "stops": 0}
+    # A closed fold-out hides what it holds from everybody. Opened, that is checked like the rest.
+    evaluate(pipe, session, "for (const d of document.querySelectorAll('details')) d.open = true; true", label)
     if hero and not wait_for(pipe, session, "(() => { const h = document.querySelector('.ether');"
                              " return !h || h.dataset.ready === 'true' || h.dataset.scene === 'none'; })()", label, 40):
         found["keyboard"].append(f"{label}: the hero's scene never drew or gave way to the flat mark")
@@ -1154,7 +1156,9 @@ def run_a11y_control(chrome, work):
         '<button><span style="visibility: hidden">Invisible label</span></button>'
         '<a class="bare" href="#x">A link without a focus ring</a>'
         '<a class="always" href="#y">A link whose ring is always there</a>'
-        '<a class="ring" href="#z">A link with a working focus ring</a></body></html>')
+        '<a class="ring" href="#z">A link with a working focus ring</a>'
+        '<details><summary>A closed fold-out</summary><p class="faint">Folded faint text</p>'
+        '<a class="bare" href="#w">A folded link with no ring</a></details></body></html>')
     server, origin = serve(control)
     pipe, session = a11y_session(chrome, work)
     try:
@@ -1163,8 +1167,8 @@ def run_a11y_control(chrome, work):
         pipe.close()
         server.shutdown()
     expected = {"images": ["no alt attribute", "neither aria-hidden"], "headings": ["h1 is followed by h3"],
-                "contrast": ["Faint text"], "names": ["button: no accessible name", "Invisible label"],
-                "focus": ["without a focus ring", "always there"]}
+                "contrast": ["Faint text", "Folded faint text"], "names": ["button: no accessible name", "Invisible label"],
+                "focus": ["without a focus ring", "always there", "folded link"]}
     missing = [f"{c}: {needle}" for c, needles in expected.items() for needle in needles
                if not any(needle in p for p in found[c])]
     if any("working focus ring" in p for p in found["focus"]):
@@ -1174,7 +1178,7 @@ def run_a11y_control(chrome, work):
                                 + "; ".join(missing))
     print("site browser check: accessibility control page: a missing alt, an unhidden SVG, a skipped heading level, "
           "low contrast, an unnamed button, a button whose only label is invisible, no focus ring and a ring that is "
-          "always there each reported; a working focus ring passed")
+          "always there each reported, also inside a closed fold-out; a working focus ring passed")
 
 
 def check_a11y(chrome, origin, work, dist, pages):

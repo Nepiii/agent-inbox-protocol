@@ -125,7 +125,13 @@ class Step1(unittest.TestCase):
         self.assertIn("  /Users/sam/aip/agent-inbox", screen)
         first = blocks(step2())[0].splitlines()
         self.assertEqual(first[:len(said) - gap - 1], said[gap + 1:])
-        self.assertTrue(first[len(said) - gap - 1].startswith("Where should your inbox keep its files?"))
+        using = (ROOT / "src/share/using.rs").read_text()
+        asked = re.search(r'pub const ASK_FIRST: &str =\s*"([^"]*)"', using).group(1).replace("\\n", "\n").splitlines()
+        self.assertEqual(len(asked), 2)
+        second = blocks(PAGE[PAGE.index("### A second inbox"):])[1].splitlines()
+        for screen in (first[len(said) - gap - 1:], second):
+            self.assertEqual(screen[:2], asked)
+            self.assertTrue(screen[2].startswith("Where should your inbox keep its files?"))
         self.assertRegex(INSTALLER, r'(?m)^"\$dest/agent-inbox" first-start$')
         self.assertIn('dest="$HOME/aip"', INSTALLER)
 
@@ -217,9 +223,9 @@ class Step1(unittest.TestCase):
             part = text[text.index(start):]
             return re.findall(r"(?ms)^   ```\n(.*?)^   ```$", part[:part.index(end)])
         own = code(INSTALL, "## How to upgrade from 0.1.x", "## 1. Download")
-        self.assertEqual(own, code(notes, "**How to upgrade**", "**What we checked**"))
+        self.assertEqual(own, code(notes, "**How to upgrade**", "**For relay operators.**"))
         self.assertTrue(own)
-        said = notes[notes.index("**How to upgrade**"):notes.index("**What we checked**")].split("\n", 1)[1].strip()
+        said = notes[notes.index("**How to upgrade**"):notes.index("**For relay operators.**")].split("\n", 1)[1].strip()
         self.assertIn("**After opening your inbox**", said)
         self.assertEqual(INSTALL.count(said), 1, "the upgrade steps are not the notes', word for word")
 
