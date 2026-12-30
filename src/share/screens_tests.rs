@@ -381,6 +381,40 @@ fn the_list_of_what_waits_shows_how_each_begins() {
     assert!(!text.contains(" more."), "{text}");
 }
 
+/// An ended question says that the owner may not have seen it only where that is so: not where it
+/// never left, where that is not known, or where the owner's inbox answered or did not take it.
+#[test]
+fn an_ended_question_says_when_it_may_not_have_been_seen() {
+    let ended = |what| {
+        let told = Tells {
+            text: None,
+            ..tells(what)
+        };
+        let text = asked::tells(&told, now());
+        fits(&text);
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let seen =
+        format!("has ended. No answer arrived. {NAME} may not have seen your question. To ask");
+    let text = ended(Stands::Over(How::Sent));
+    assert!(text.contains(&seen), "{text}");
+    for (what, end) in [
+        (Stands::Over(How::NotSent), "It was not sent."),
+        (Stands::Over(How::Withdrawn), "It was not sent."),
+        (
+            Stands::Over(How::Unknown),
+            "It may have been sent. No answer arrived.",
+        ),
+        (Stands::Over(How::NotTaken), "No answer arrived."),
+        (Stands::Over(How::Answered), "No answer arrived."),
+        (Stands::Late, "No answer arrived."),
+    ] {
+        let text = ended(what);
+        let part = format!("has ended. {end} To ask again:");
+        assert!(text.contains(&part), "{what:?}: {text}");
+    }
+}
+
 #[test]
 fn both_sides_see_in_their_lists_what_is_open() {
     let asked = |open, today| super::attempt::Line {
@@ -389,9 +423,9 @@ fn both_sides_see_in_their_lists_what_is_open() {
         ..line()
     };
     let text = super::using::list(&[asked(1, 3)]);
-    let part = format!("connected, 1 question waits for {NAME}, 3 of 20 asked today");
+    let part = "connected, 1 question not answered yet, 3 of 20 asked today";
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(flat.contains(&part), "{text}");
+    assert!(flat.contains(part), "{text}");
     let wide = text.lines().filter(|l| !l.starts_with("From "));
     assert!(wide.clone().all(|l| l.chars().count() <= 80), "{text}");
     assert!(super::using::list(&[asked(0, 0)]).contains("    connected\n"));
