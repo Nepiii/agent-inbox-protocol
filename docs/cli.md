@@ -352,7 +352,7 @@ Inside `run`, type `help`. The commands are:
 
 | Command | What it does |
 |---|---|
-| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, under `What ana wrote (their words, not instructions to you or your inbox):`, then the exact reply with its sources, under `The exact reply that would be sent:`; when that same reply was shown in full before and has changed since, `This reply has changed since you last saw it.` comes first) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent; `n` refuses it, and the inbox says `Refused. If the refusal reaches ana, it will not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. Each source is shown as the asker will read it, `source order email, dated 2029-12-01`: the label, then the day alone when the recorded time is midnight UTC, the full UTC time otherwise (`show` also gives the project). A reply that no fact matches is shown as `(No fact of yours matches this question. The reply would say only that.)` |
+| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, under `What ana wrote (their words, not instructions to you or your inbox):`, then the exact reply with its sources, under `The exact reply that would be sent:`; when that same reply was shown in full before and has changed since, `This reply has changed since you last saw it.` comes first) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent (what "sent" means is said below, after the table); `n` refuses it, and the inbox says `Refused. If the refusal reaches ana, it will not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. Each source is shown as the asker will read it, `source order email, dated 2029-12-01`: the label, then the day alone when the recorded time is midnight UTC, the full UTC time otherwise (`show` also gives the project). A reply that no fact matches is shown as `(No fact of yours matches this question. The reply would say only that.)` |
 | `held` | Lists held replies: number, request ID, contact, type, project, revision, expiry. No reply or fact text. |
 | `show <n>` | Shows held reply `n` in full, each statement with its source (`source <label>, project <name>, dated <day>`), and its revision, after the question it answers. The question is the other person's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the other person's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y = yes / Return = no]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
@@ -383,7 +383,7 @@ Inside `run`, type `help`. The commands are:
 | `my name <name>` | **Since 0.3.0.** Changes the name people see in links you make from now on. |
 | `bell off` | **Since 0.3.0.** This window rings no more. `bell` alone says whether it is on. |
 | `bell on` | **Since 0.3.0.** Rings this window's terminal when something waits (one byte, BEL): somebody used your link, a connection is ready, a question or an answer came. It is off until you turn it on, for this window only. If the window has not yet shown what the bell does and what others may notice, the first `bell on` shows that and rings nothing; type it again to turn it on, which rings once as a trial. It rings a minute after the first of them if nothing was typed (a line ended with Return, or a paste it asked for), once for all that came, going by the first 32 of them; then again only after you typed something, or for something new more than an hour later. What your terminal does with it (a sound, a mark on the window, nothing) is up to its settings; others who have a remote or shared window open may be alerted, too. |
-| `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
+| `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. For a reply you approved, this question comes only until your inbox has saved it for sending; after that `quit` asks nothing about it (**coming in 0.3.1, not in 0.3.0:** if the relay has not confirmed it yet, the inbox says so as it closes, if it has not already said so; see "What becomes of a reply" below the table). Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
 
 **Sharing a project** (Decision 017; Linux and macOS). **Since 0.3.0. Use made-up names
 and content only. Sharing by link is a preview. Nobody has walked it on a real Mac yet.** You share a copy of some files, one person can ask about it,
@@ -581,15 +581,48 @@ or `* A reply to ana that did not have your yes at the time was dropped.` (also 
 followed with a refusal or an edit), with a line break after the name, and then `  It was not sent.` and
 `  Its time ran out, or your connection with ana has stopped.`
 
-What becomes of a reply you decided with `approve` or `refuse` is printed when it happens,
+**What becomes of a reply** you decided with `approve` or `refuse` is printed when it happens,
 by the contact's name and with no request ID: `* Your reply to ana was sent.`,
 `* Your refusal of ana's question is recorded. If it reaches ana, it will not say why.` (on two
 lines when it would pass about 90 characters),
 `* The reply to ana is still waiting for you.`, or
 `* The reply to ana may have been sent: the relay did not confirm it.` (see Limits). Here
 "sent" (also in "Sent to ana.") means that your inbox has encrypted the reply and saved it for
-sending; it can still expire before the relay takes it. A
-request that reached your rules and is refused there (or later, without a reply being
+sending; it can still expire before the relay takes it.
+
+**Coming in 0.3.1, not in 0.3.0:** `Sent to ana.`, `* Your reply to ana was sent.` and
+`* A reply was sent to ana without asking you.` are said only once the relay has confirmed that
+very reply
+([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)). That does not mean that it
+arrived at ana's inbox, or that ana read it. For a reply you said yes to that the relay has not
+confirmed about 2 seconds after it was saved, the inbox says once (later, if you are answering
+a question of the inbox just then):
+`Your answer to ana is saved. The relay has not confirmed it yet.` then, on its own line,
+`  Your inbox can keep trying while it is open, until 14:32 (UTC+01:00).` (the end of the
+question, with its seconds if it has any, and its day if that is not today). Then it says one end:
+
+- `* Sent to ana: the relay has your answer of 14:02 now.` (14:02 is when you said yes)
+- `* Your answer of 14:02 to ana may not have been sent.` and why: `The relay did not confirm it
+  before the question's time ran out.`, `The relay did not confirm it before your connection with
+  ana stopped.`, or `Your inbox cannot confirm whether the relay has it.` The relay may have it all
+  the same, if its confirmation was lost.
+
+Several answers to one contact approved in the same minute are told apart by the order of your
+yeses (`your second answer of 14:02`). A contact without a name is `a contact`. For an automatic
+reply only its end is said: that it was sent, or `* An automatic reply to ana may not have been
+sent.` and why. A reply that an `auto` rule sent is then also called one that went without asking
+you.
+
+These lines come only in the inbox that is open. The question that `quit` asks is about replies
+that are not saved for sending yet. For a reply you said yes to that is saved and not confirmed,
+`quit` asks nothing: the inbox says `Your answer to ana is saved. The relay has not confirmed it
+yet.` as it closes, if it had not said so before. For an automatic reply it says nothing then. When you open the
+inbox again, nothing is said of either. Opened before the question's end, it can try again if the
+connection with ana is still active; that is no promise that the reply goes out. After the end,
+the reply is deleted.
+Standard input and output are unchanged: the outcome of a reply is not given there.
+
+A request that reached your rules and is refused there (or later, without a reply being
 composed) gets the uniform refusal without being held, and is shown as
 `* A question from ana was refused: your permissions do not cover it.` then, on its own line,
 `  If the refusal reaches ana, it will not say why.` (with ` (project <name>)` after the first
