@@ -10089,7 +10089,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // A reply decided by `review`: its outcome in the review's words (golden path,
         // step 6), when it is one of the two the decision asked for.
         let decided = self.reviewed.remove(key);
-        self.approved.remove(key);
+        // Whether an approval stands now: a recorded refusal or edit after a yes ended it.
+        let approved = self.approved.remove(key).is_some();
         if decided {
             let who = self.who(&key.pairing_id);
             match released {
@@ -10103,12 +10104,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 _ => {}
             }
         }
-        // A reply dropped unsent. The release layer does not say why (its question ran out
-        // of time, or its pairing went), so neither does this line; no request ID.
+        // A reply dropped unsent. The release layer does not say why, so this names both
+        // reasons; no request ID. It can come right after a yes to another reply, so it must
+        // never sound like that one. It says how the reply stood when it was dropped, not what
+        // was decided before: a yes may have been followed by a refusal or an edit. Approvals
+        // come from this terminal only, and a held reply does not outlive the program, so for
+        // one not noted here no approval stood.
         if released == Released::Discarded {
             let who = self.who(&key.pairing_id);
+            let stood = if approved { "had" } else { "did not have" };
             return self.say(format!(
-                "* The reply to {who} was dropped. Nothing was sent."
+                "* A reply to {who}\n  that {stood} your yes at the time was dropped.\n  It was not sent.\n  Its time ran out, or your connection with {who} has stopped."
             ));
         }
         // Who, and what became of the reply; no request ID (v0.2.1).
@@ -10125,7 +10131,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Released::Uncertain => {
                 format!("* The reply to {who} may have been sent: the relay did not confirm it.")
             }
-            Released::Discarded => format!("* The reply to {who} was dropped. Nothing was sent."),
+            Released::Discarded => return, // said above
         });
     }
 
@@ -10569,12 +10575,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         let who = self.who(pairing_id);
         let line = match kept {
             Some((text, minutes)) => format!(
-                "* Your question to {who} \"{}\" got no answer before\n  its time ran out ({}).\n  Ask again if you still need it.",
+                "* Your question to {who} \"{}\" got no answer before\n  its time ran out ({}).\n  {who} may not have seen it. Ask again if you still need it.",
                 inert(&text),
                 minutes_said(minutes)
             ),
             None => format!(
-                "* Your question to {who} got no answer before\n  its time ran out.\n  Ask again if you still need it."
+                "* Your question to {who} got no answer before\n  its time ran out.\n  {who} may not have seen it. Ask again if you still need it."
             ),
         };
         self.say(line);
@@ -12702,7 +12708,7 @@ mod tests {
         assert!(t.asked_order.is_empty());
         assert_eq!(
             printed(&t),
-            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before\n  its time ran out (60 minutes).\n  Ask again if you still need it.\n"
+            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before\n  its time ran out (60 minutes).\n  sam may not have seen it. Ask again if you still need it.\n"
         );
 
         // Its text not kept (forgotten past the bound): said without it.
@@ -12711,7 +12717,7 @@ mod tests {
         Console::question_closed(&mut t, "pairing-0001", "req-q7", true);
         assert_eq!(
             printed(&t),
-            "* Your question to sam got no answer before\n  its time ran out.\n  Ask again if you still need it.\n"
+            "* Your question to sam got no answer before\n  its time ran out.\n  sam may not have seen it. Ask again if you still need it.\n"
         );
     }
 
@@ -14679,7 +14685,7 @@ mod tests {
             Console::question_closed(&mut t, "pairing-0001", &id, true);
             assert!(
                 printed(&t).ends_with(&format!(
-                    "* Your question to sam \"When is the seed order due?\" got no answer before\n  its time ran out ({minutes}).\n  Ask again if you still need it.\n"
+                    "* Your question to sam \"When is the seed order due?\" got no answer before\n  its time ran out ({minutes}).\n  sam may not have seen it. Ask again if you still need it.\n"
                 )),
                 "{}",
                 printed(&t)
@@ -14733,25 +14739,63 @@ mod tests {
     /// the release layer did not give.
     #[test]
     fn a_dropped_reply_says_so_in_plain_words() {
-        let key = ItemKey::new("pairing-0001", "req-0001");
-        let mut t = Terminal::new(&b""[..], Vec::new());
-        t.contacts = vec![Peer {
-            projects: None,
-            pairing_id: "pairing-0001".into(),
-            name: Some("ana".into()),
-            user_id: "@ana:relay.test".into(),
-            state: "active",
-            paired_on: None,
-        }];
-        t.contacts_known = true;
-        t.settled(&key, Released::Discarded);
-        t.reviewed.insert(key.clone());
-        t.settled(&key, Released::Discarded);
+        let mut t = named("", "ana");
+        let gone = "  It was not sent.\n  \
+                    Its time ran out, or your connection with ana has stopped.\n";
+        macro_rules! said {
+            ($t:ident) => {
+                String::from_utf8(std::mem::take(&mut $t.out)).unwrap()
+            };
+        }
+        macro_rules! approve {
+            ($t:ident, $key:expr) => {
+                $t.changing = Some(($key.clone(), Change::Approve));
+                $t.deciding = Some($key.clone());
+                $t.answer(Outcome::Decided);
+                assert_eq!(said!($t), "");
+            };
+        }
+        // Two wait. A yes to one; just then the other's time runs out.
+        let yes = ItemKey::new("pairing-0001", "req-0001");
+        let other = ItemKey::new("pairing-0001", "req-0002");
+        approve!(t, &yes);
+        t.settled(&other, Released::Discarded);
+        t.settled(&yes, Released::Sent);
         assert_eq!(
-            String::from_utf8(t.out.clone()).unwrap(),
-            "* The reply to ana was dropped. Nothing was sent.\n\
-             * The reply to ana was dropped. Nothing was sent.\n"
+            said!(t),
+            format!("* A reply to ana\n  that did not have your yes at the time was dropped.\n{gone}Sent to ana.\n")
         );
+        // The approved one itself.
+        approve!(t, &yes);
+        t.settled(&yes, Released::Discarded);
+        assert_eq!(
+            said!(t),
+            format!("* A reply to ana\n  that had your yes at the time was dropped.\n{gone}")
+        );
+        // After a yes: a refusal or an edit that was recorded ended it; one that failed did not.
+        let failed = || Outcome::Failed("synthetic".into());
+        for (change, outcome, stood) in [
+            (Change::Decline, Outcome::Decided, "did not have"),
+            (Change::Decline, failed(), "had"),
+            (
+                Change::Edit,
+                Outcome::Edited { revision: 8 },
+                "did not have",
+            ),
+            (Change::Edit, failed(), "had"),
+        ] {
+            approve!(t, &yes);
+            t.changing = Some((yes.clone(), change));
+            t.answer(outcome);
+            said!(t);
+            t.settled(&yes, Released::Discarded);
+            assert_eq!(
+                said!(t),
+                format!(
+                    "* A reply to ana\n  that {stood} your yes at the time was dropped.\n{gone}"
+                )
+            );
+        }
     }
 
     /// v0.2.1, D(e): the review heading has no revision number. The change notice shows
@@ -16610,7 +16654,7 @@ mod tests {
         }
         assert_eq!(
             printed(&t),
-            "* Your reply to ana was sent.\n* Your refusal of ana's question is recorded.\n  If it reaches ana, it will not say why.\n* The reply to ana is still waiting for you.\n* The reply to ana may have been sent: the relay did not confirm it.\n* The reply to ana was dropped. Nothing was sent.\n"
+            "* Your reply to ana was sent.\n* Your refusal of ana's question is recorded.\n  If it reaches ana, it will not say why.\n* The reply to ana is still waiting for you.\n* The reply to ana may have been sent: the relay did not confirm it.\n* A reply to ana\n  that did not have your yes at the time was dropped.\n  It was not sent.\n  Its time ran out, or your connection with ana has stopped.\n"
         );
     }
 
