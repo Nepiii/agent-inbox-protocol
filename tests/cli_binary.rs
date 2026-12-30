@@ -3942,7 +3942,12 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         )
         .1;
     at = a.wait_for(at, "  its time ran out (1 minute).").1;
-    at = a.wait_for(at, "  Ask again if you still need it.").1;
+    at = a
+        .wait_for(
+            at,
+            "  bob may not have seen it. Ask again if you still need it.",
+        )
+        .1;
 
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");

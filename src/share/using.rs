@@ -446,8 +446,8 @@ pub fn list(mine: &[Line]) -> String {
             (_, true) => {
                 let waits = match line.open {
                     0 => None,
-                    1 => Some(format!("1 question waits for {name}")),
-                    n => Some(format!("{n} questions wait for {name}")),
+                    1 => Some("1 question not answered yet".to_owned()),
+                    n => Some(format!("{n} questions not answered yet")),
                 };
                 let today = match line.today {
                     0 => None,

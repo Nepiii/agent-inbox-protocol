@@ -417,7 +417,7 @@ about why (not opened, not approved and closed look the same to her, and should)
 ```
 * Your question to sam "When is the seed order due?" got no answer before
   its time ran out (60 minutes).
-  Ask again if you still need it.
+  sam may not have seen it. Ask again if you still need it.
 ```
 
 If Ana asks before Sam has allowed her, she gets the refusal above, and Sam's window says
@@ -487,8 +487,10 @@ After `n`: `Refused. If the refusal reaches ana, it will not say why.` After Ret
 - When no fact matches the question, the owner is still asked, and the reply shown is
   `(No fact of yours matches this question. The reply would say only that.)`
 - A reply that waited and can no longer be sent (its question's time ran out, or the contact
-  is gone) leaves one line, with no reason, since the program cannot always tell which:
-  `* The reply to ana was dropped. Nothing was sent.`
+  is gone) says so and names both reasons, since the program cannot always tell which:
+  `* A reply to ana that did not have your yes at the time was dropped.` then `  It was not sent.` and
+  `  Its time ran out, or your connection with ana has stopped.` One with a yes is told apart,
+  so that neither is taken for the other: `* A reply to ana that had your yes at the time was dropped.`
 - A person who has closed the window answers nothing, and is not told that someone asked.
   That is the cost of this gate's choice.
 

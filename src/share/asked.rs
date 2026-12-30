@@ -389,6 +389,10 @@ fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
             let end = match t.what {
                 Stands::Over(How::NotSent | How::Withdrawn) => "It was not sent.",
                 Stands::Over(How::Unknown) => "It may have been sent. No answer arrived.",
+                // The relay had it. Whether the other person ever saw it is not known here.
+                Stands::Over(How::Sent) => {
+                    &format!("No answer arrived. {name} may not have seen your question.")
+                }
                 _ => "No answer arrived.",
             };
             let chat = match t.what {
