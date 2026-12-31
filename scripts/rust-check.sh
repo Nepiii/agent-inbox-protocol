@@ -100,6 +100,19 @@ scripts/test-relay.sh
 echo "== runner"
 echo "test process: uid $(id -u), gid $(id -g); $(uname -sm)"
 echo "test target: ${RUST_CHECK_TARGET:-the host default}"
+# Most of the relay tests' time is waiting, so twice as many run at once as this process has
+# cores (its affinity; OMP_* would change what nproc says). A value set by the caller stays.
+cores="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
+if [ -n "${RUST_TEST_THREADS+set}" ]; then
+  chosen="set by the caller"
+else
+  chosen="twice the cores"; RUST_TEST_THREADS=$((2 * cores))
+fi
+# Also an empty value is refused. The value itself is not printed.
+[[ "$RUST_TEST_THREADS" =~ ^[1-9][0-9]{0,3}$ ]] \
+  || { echo "RUST_TEST_THREADS is set, but not to a whole number from 1 to 9999" >&2; exit 1; }
+export RUST_TEST_THREADS
+echo "cores for this process: $cores; tests at once: $RUST_TEST_THREADS ($chosen)"
 scripts/cargo.sh --version
 echo "== directories above the test stores (owner:group mode path)"
 scratch="$CARGO_TARGET_DIR${RUST_CHECK_TARGET:+/$RUST_CHECK_TARGET}/tmp"  # CARGO_TARGET_TMPDIR
