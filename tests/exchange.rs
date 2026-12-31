@@ -5298,96 +5298,105 @@ async fn held_for_a_yes(
 /// served, although neither write is confirmed. The queue forgets nothing that the disk still
 /// has. A program that starts from that disk deletes what is due before it asks the relay. And
 /// when the disk answers again, what was due is not delivered; the reply's stored copy is.
+///
+/// The two are tests of their own, not two futures of one: what one of them does after its
+/// measurement (it copies the disk and opens the store) must not hold up the other's owner.
+async fn quit_while_the_disk_does_not_answer(fails: bool) {
+    use agent_inbox::{owner::Command, release::Released};
+    let name = format!("disk-{fails}");
+    let mut alice = party(&name, "alice").await;
+    let mut bob = party(&name, "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let Desked {
+        mut owner,
+        tap,
+        account,
+        dir,
+    } = desked_live(bob, &pb);
+    let approve = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, 3600).await;
+    // A refusal that the relay does not take: in the store, due in a few seconds.
+    tap.interrupt(Some("/send/m.room.encrypted/"));
+    let refused = request_now("req-r1", "activity.query", time::Duration::seconds(6));
+    let due = agent_inbox::inbox::expiry_of(&refused).unwrap();
+    ask(&mut alice, &pa, &mut owner, refused).await;
+    assert_eq!(owner.channel().pending_outgoing(), 1);
+
+    let gate = owner.channel().store_gate();
+    gate.hold(true);
+    let mut typing = Typing::new(vec![(0, approve), (1, Command::Stop)]);
+    let running = owner.run(&mut typing, real_sleep);
+    let limit = due + time::Duration::seconds(10);
+    let ended = tokio::time::timeout(Duration::from_secs(25), running).await;
+    assert!(ended.is_ok(), "{name}: quit waited for the disk");
+    let late = time::OffsetDateTime::now_utc() - limit;
+    assert!(late >= time::Duration::ZERO, "{name}: {late}");
+    assert!(late < time::Duration::seconds(3), "{name}: {late}");
+    let uncertain = ("req-b1".to_owned(), Released::Uncertain);
+    assert_eq!(typing.settled, [uncertain], "{name}: told before the end");
+    assert_eq!(owner.held().count(), 0);
+    assert_eq!(
+        owner.channel().pending_outgoing(),
+        2,
+        "{name}: forgotten before the disk confirmed it"
+    );
+
+    // A program that starts from the disk as it is now.
+    let copy = dir.with_extension("copy");
+    std::fs::create_dir(&copy).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(dir.join("."))
+        .arg(&copy)
+        .status();
+    assert!(copied.unwrap().success());
+    assert_eq!(in_store(&copy).await, 1, "positive control: still there");
+    tap.interrupt(None);
+    let mut again = open(&account, &tap, &copy).await;
+    assert_eq!(
+        again.pending_outgoing(),
+        0,
+        "{name}: due, kept at the start"
+    );
+    again.flush_outgoing().await.unwrap();
+    drop(again);
+    assert_eq!(in_store(&copy).await, 0);
+
+    // The disk answers, or fails.
+    if fails {
+        gate.fail();
+    }
+    gate.hold(false);
+    let left = usize::from(!fails) + 2 * usize::from(fails);
+    for _ in 0..100 {
+        if owner.channel().pending_outgoing() == left {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(owner.channel().pending_outgoing(), left, "{name}");
+    let delivered = owner.deliver().await;
+    assert_eq!(delivered.is_err(), fails, "{name}");
+    drop(owner);
+    let got = alice.agent.sync_once(500).await.unwrap();
+    let got: Vec<_> = got.iter().map(|m| format!("{:?}", m.parsed)).collect();
+    assert_eq!(got.len(), usize::from(!fails), "{name}: {got:?}");
+    assert!(got.iter().all(|m| m.contains("req-b1")), "{name}: {got:?}");
+    if fails {
+        // The failed queue is still on the disk; the next start deletes what is due.
+        assert_eq!(in_store(&dir).await, 1);
+        let agent = open(&account, &tap, &dir).await;
+        assert_eq!(agent.pending_outgoing(), 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_that_does_not_answer_holds_up_neither_the_owner_nor_quit() {
-    use agent_inbox::{owner::Command, release::Released};
-    let one = |fails: bool| async move {
-        let name = format!("disk-{fails}");
-        let mut alice = party(&name, "alice").await;
-        let mut bob = party(&name, "bob").await;
-        let (pa, pb) = pair(&mut alice, &mut bob).await;
-        let Desked {
-            mut owner,
-            tap,
-            account,
-            dir,
-        } = desked_live(bob, &pb);
-        let approve = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, 3600).await;
-        // A refusal that the relay does not take: in the store, due in a few seconds.
-        tap.interrupt(Some("/send/m.room.encrypted/"));
-        let refused = request_now("req-r1", "activity.query", time::Duration::seconds(6));
-        let due = agent_inbox::inbox::expiry_of(&refused).unwrap();
-        ask(&mut alice, &pa, &mut owner, refused).await;
-        assert_eq!(owner.channel().pending_outgoing(), 1);
+    quit_while_the_disk_does_not_answer(false).await;
+}
 
-        let gate = owner.channel().store_gate();
-        gate.hold(true);
-        let mut typing = Typing::new(vec![(0, approve), (1, Command::Stop)]);
-        let running = owner.run(&mut typing, real_sleep);
-        let limit = due + time::Duration::seconds(10);
-        let ended = tokio::time::timeout(Duration::from_secs(25), running).await;
-        assert!(ended.is_ok(), "{name}: quit waited for the disk");
-        let late = time::OffsetDateTime::now_utc() - limit;
-        assert!(late >= time::Duration::ZERO, "{name}: {late}");
-        assert!(late < time::Duration::seconds(3), "{name}: {late}");
-        let uncertain = ("req-b1".to_owned(), Released::Uncertain);
-        assert_eq!(typing.settled, [uncertain], "{name}: told before the end");
-        assert_eq!(owner.held().count(), 0);
-        assert_eq!(
-            owner.channel().pending_outgoing(),
-            2,
-            "{name}: forgotten before the disk confirmed it"
-        );
-
-        // A program that starts from the disk as it is now.
-        let copy = dir.with_extension("copy");
-        std::fs::create_dir(&copy).unwrap();
-        let copied = std::process::Command::new("cp")
-            .arg("-a")
-            .arg(dir.join("."))
-            .arg(&copy)
-            .status();
-        assert!(copied.unwrap().success());
-        assert_eq!(in_store(&copy).await, 1, "positive control: still there");
-        tap.interrupt(None);
-        let mut again = open(&account, &tap, &copy).await;
-        assert_eq!(
-            again.pending_outgoing(),
-            0,
-            "{name}: due, kept at the start"
-        );
-        again.flush_outgoing().await.unwrap();
-        drop(again);
-        assert_eq!(in_store(&copy).await, 0);
-
-        // The disk answers, or fails.
-        if fails {
-            gate.fail();
-        }
-        gate.hold(false);
-        let left = usize::from(!fails) + 2 * usize::from(fails);
-        for _ in 0..100 {
-            if owner.channel().pending_outgoing() == left {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(owner.channel().pending_outgoing(), left, "{name}");
-        let delivered = owner.deliver().await;
-        assert_eq!(delivered.is_err(), fails, "{name}");
-        drop(owner);
-        let got = alice.agent.sync_once(500).await.unwrap();
-        let got: Vec<_> = got.iter().map(|m| format!("{:?}", m.parsed)).collect();
-        assert_eq!(got.len(), usize::from(!fails), "{name}: {got:?}");
-        assert!(got.iter().all(|m| m.contains("req-b1")), "{name}: {got:?}");
-        if fails {
-            // The failed queue is still on the disk; the next start deletes what is due.
-            assert_eq!(in_store(&dir).await, 1);
-            let agent = open(&account, &tap, &dir).await;
-            assert_eq!(agent.pending_outgoing(), 0);
-        }
-    };
-    tokio::join!(one(false), one(true));
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_does_not_answer_and_then_fails_holds_up_neither_the_owner_nor_quit() {
+    quit_while_the_disk_does_not_answer(true).await;
 }
 
 /// The disk is slow, and the reply's own deadline passes while its ciphertext is written. It is
