@@ -223,9 +223,9 @@ class Step1(unittest.TestCase):
             part = text[text.index(start):]
             return re.findall(r"(?ms)^   ```\n(.*?)^   ```$", part[:part.index(end)])
         own = code(INSTALL, "## How to upgrade from 0.1.x", "## 1. Download")
-        self.assertEqual(own, code(notes, "**How to upgrade**", "**For relay operators.**"))
+        self.assertEqual(own, code(notes, "**How to upgrade**", "**How it was checked.**"))
         self.assertTrue(own)
-        said = notes[notes.index("**How to upgrade**"):notes.index("**For relay operators.**")].split("\n", 1)[1].strip()
+        said = notes[notes.index("**How to upgrade**"):notes.index("**How it was checked.**")].split("\n", 1)[1].strip()
         self.assertIn("**After opening your inbox**", said)
         self.assertEqual(INSTALL.count(said), 1, "the upgrade steps are not the notes', word for word")
 

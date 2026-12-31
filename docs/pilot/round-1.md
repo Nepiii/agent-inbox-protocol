@@ -1,6 +1,9 @@
 # The first invited pilot round
 
-Status: **plan**, for the Product Lead, review-security and the owner. Issue #219; roadmap 0.2.
+> **Do not follow this page.** It is an old plan from December 2026, written for v0.1.1. It never ran as written, and its steps
+> no longer fit. To install or upgrade, use [the install page](../install.md).
+
+Status: **outdated plan**, for the Product Lead, review-security and the owner. Issue #219; roadmap 0.2.
 It runs only after its preconditions below hold, and each gate stops the round if it fails.
 Made-up content only: 0.1 is not for real data.
 
