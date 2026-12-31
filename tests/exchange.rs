@@ -5555,7 +5555,8 @@ async fn a_reply_is_told_as_sent_only_when_the_relay_has_it() {
 
 /// What became of an approved reply is told once, also if the inbox was closed meanwhile (#363):
 /// Bob says yes, closes the inbox, and opens it again, three times. `refuses`: the relay takes no
-/// message while the first is open. Returns what each start told, and how many Alice got.
+/// message while the first is open. `away`: the next start is a caller's own, see
+/// [`at_a_callers_writer`]. Returns what each start told, and how many Alice got.
 async fn told_after_reopening(
     name: &str,
     valid: i64,
@@ -5597,11 +5598,12 @@ async fn told_after_reopening(
             agent,
             time::OffsetDateTime::now_utc,
         );
-        // The relay may take 5 seconds for its first answer; nothing leaves before.
-        let mut typing = Typing::new(vec![(9, Command::Stop)]);
-        if !(away && start == 0) {
-            typing = typing.at_a_terminal();
+        if away && start == 0 {
+            starts.push(at_a_callers_writer(&mut owner).await);
+            continue;
         }
+        // The relay may take 5 seconds for its first answer; nothing leaves before.
+        let mut typing = Typing::new(vec![(9, Command::Stop)]).at_a_terminal();
         owner.run(&mut typing, real_sleep).await;
         let mut told = typing.saved;
         told.extend(typing.settled.iter().map(|(_, end)| format!("{end:?}")));
@@ -5613,12 +5615,62 @@ async fn told_after_reopening(
     (starts, got)
 }
 
-/// The relay had confirmed it, and the line never reached the owner. A start without a terminal
-/// of its own says nothing of it and leaves it for the next.
+/// Runs the owner for 9 seconds with the library's own terminal as any caller can make it: blocks
+/// can be pasted, and what is said goes to a writer of the caller's. Returns the lines it said
+/// after the ones about the contacts, which show that the writer is used.
+async fn at_a_callers_writer(owner: &mut RelayOwner) -> Vec<String> {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (_typed, input) = tokio::io::duplex(64);
+    let said = Said::default();
+    let mut terminal =
+        agent_inbox::cli::Terminal::new(tokio::io::BufReader::new(input), said.clone())
+            .with_paste_terminal(-1)
+            .with_stop(stopped);
+    let stopping = async {
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        stop.send(()).unwrap();
+    };
+    tokio::join!(owner.run(&mut terminal, real_sleep), stopping);
+    let said = String::from_utf8(said.0.lock().unwrap().clone()).unwrap();
+    let lines = said.lines().map(|l| l.replace("inbox> ", ""));
+    let mut lines: Vec<String> = lines.filter(|l| !l.trim().is_empty()).collect();
+    assert!(lines.len() >= 2, "{lines:?}");
+    let contacts: String = lines.drain(..2).collect();
+    assert!(contacts.starts_with("Your contacts: 1 "), "{contacts}");
+    lines
+}
+
+/// A caller's own writer.
+#[derive(Clone, Default)]
+struct Said(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Said {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The relay had confirmed it, and the line never reached the owner. A start that writes
+/// elsewhere than to the owner's own terminal says nothing of it and leaves it for the next.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confirmed_reply_nobody_was_told_of_is_told_at_the_next_start() {
     let calm = async |_: &Tap| {};
     let (starts, got) = told_after_reopening("again-sent", 3600, false, calm, true, false).await;
+    let told = vec!["earlier Relayed".to_owned()];
+    assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
+}
+
+/// It still waited, and went out while a caller's own writer was all there was: nothing is said
+/// there, and the next start at the owner's own terminal tells it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_ends_at_a_callers_writer_is_told_at_the_owners_terminal() {
+    let recovers = async |tap: &Tap| tap.refuse(None);
+    let (starts, got) =
+        told_after_reopening("again-caller", 3600, true, recovers, true, false).await;
     let told = vec!["earlier Relayed".to_owned()];
     assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
 }

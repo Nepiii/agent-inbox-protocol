@@ -102,7 +102,47 @@ pub struct Staged {
 
 /// Copies what `choice` takes from `folder` into the inbox folder `inbox`.
 pub fn stage(folder: &Path, choice: &Choice, inbox: &Path) -> Result<Staged, StageError> {
-    stage_watched(folder, choice, inbox, &mut |_, _| {})
+    stage_watched(folder, choice, inbox, None, &mut |_, _| {})
+}
+
+/// What README and docs leaves out of the chosen folder itself, for one line on the owner's
+/// screen: it is in no copy, no list and no log, so it has no `Debug`.
+#[derive(Default)]
+pub(super) struct Beside {
+    /// Regular files with an ending of text whose names can be shown as they are. Whether they
+    /// are text, or could be shared, is not known: none was opened.
+    pub count: usize,
+    /// The first of those names that are clear in a list, at most [`Beside::NAMED`].
+    pub names: Vec<String>,
+}
+
+impl Beside {
+    pub const NAMED: usize = 3;
+
+    fn note(&mut self, dir: &OwnedFd, name: &str) {
+        if never_offered(name).is_some()
+            || !is_text_name(name)
+            || !valid_path(name)
+            || crate::cli::inert_text(name) != name
+            || !matches!(fs::type_at(dir, name.as_ref()), Ok(libc::S_IFREG))
+        {
+            return;
+        }
+        self.count += 1;
+        if !name.contains([',', ':', ';', '"']) && name.trim() == name && !name.contains("  ") {
+            self.names.push(name.to_owned());
+            self.names.sort_unstable();
+            self.names.truncate(Self::NAMED);
+        }
+    }
+}
+
+/// [`stage`] for README and docs, and what is beside them.
+pub(super) fn stage_docs(folder: &Path, inbox: &Path) -> Result<(Staged, Beside), StageError> {
+    let mut beside = Beside::default();
+    let choice = Choice::ReadmeAndDocs;
+    let staged = stage_watched(folder, &choice, inbox, Some(&mut beside), &mut |_, _| {})?;
+    Ok((staged, beside))
 }
 
 /// A moment inside the copying of one file, for the tests that change it just then.
@@ -120,6 +160,7 @@ fn stage_watched(
     folder: &Path,
     choice: &Choice,
     inbox: &Path,
+    beside: Option<&mut Beside>,
     watch: &mut dyn FnMut(Step, &str),
 ) -> Result<Staged, StageError> {
     let source = fs::open_folder(folder).map_err(StageError::Folder)?;
@@ -140,6 +181,7 @@ fn stage_watched(
         other_names: Vec::new(),
         total: 0,
         names: 0,
+        beside,
         watch,
     };
     match choice {
@@ -325,6 +367,7 @@ struct Import<'a> {
     other_names: Vec<String>,
     total: u64,
     names: usize,
+    beside: Option<&'a mut Beside>,
     watch: &'a mut dyn FnMut(Step, &str),
 }
 
@@ -352,6 +395,9 @@ impl Import<'_> {
             let Some(text) = name.to_str() else { continue };
             let (readme, docs) = (is_readme(text), is_docs_folder(text));
             if !readme && !docs {
+                if let Some(beside) = self.beside.as_mut() {
+                    beside.note(source, text);
+                }
                 continue;
             }
             match self.offered(source, &name, text) {

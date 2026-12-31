@@ -361,7 +361,7 @@ async fn run_session(
         // shown. Standard output then carries the machine input's answers only.
         Some((input, output)) => {
             let mut said = output.clone();
-            cli::run_program(dir, secrets, input, output, endpoint, extras).await?;
+            cli::run_on_own_terminal(dir, secrets, input, output, endpoint, extras).await?;
             // On the owner's terminal only, once run has stopped: never on
             // standard output, with or without a terminal.
             let _ = std::io::Write::write_all(&mut said, b"agent-inbox stopped.\n");

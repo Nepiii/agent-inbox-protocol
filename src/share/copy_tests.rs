@@ -57,6 +57,7 @@ impl Place {
             &self.project(),
             &Choice::ReadmeAndDocs,
             &self.inbox(),
+            None,
             watch,
         )
     }
@@ -276,6 +277,7 @@ fn a_device_is_not_a_file() {
         entries: Vec::new(),
         left_out: Vec::new(),
         other_names: Vec::new(),
+        beside: None,
         total: 0,
         names: 0,
         watch: &mut watch,
@@ -750,4 +752,71 @@ fn the_inbox_s_folder_can_be_deleted_with_its_copies() {
     // What `rm -rf` does: no mode is changed first.
     std::fs::remove_dir_all(p.inbox()).unwrap();
     assert!(!p.inbox().exists());
+}
+
+/// What is beside README and docs is counted by its name and kind alone, and named only if the
+/// name is clear in a list. None of it is opened: a file that cannot be read counts as well.
+#[test]
+fn what_is_beside_the_docs_is_counted_and_never_taken() {
+    let p = Place::new("beside");
+    p.put("README.md", "Read me.");
+    p.put("docs/setup.md", "Set up.");
+    let alone = p.docs().unwrap();
+    let (_, none) = stage_docs(&p.project(), &p.inbox()).unwrap();
+    assert_eq!((none.count, none.names.len()), (0, 0));
+
+    let closed = p.put("tools.md", "Tools.");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    p.put("seeds.txt", [0xff, 0x00]);
+    for not_told in [
+        ".hidden.md",
+        "secrets.md",
+        "id_rsa.txt",
+        "picture.png",
+        "run.sh",
+        "Makefile",
+        "two\nlines.md",
+        "turn\u{202e}ed.md",
+        "sub/below.md",
+    ] {
+        p.put(not_told, "Not told.");
+    }
+    std::fs::create_dir(p.project().join("folder.md")).unwrap();
+    symlink(&closed, p.project().join("link.md")).unwrap();
+    let mut pipe = std::process::Command::new("mkfifo");
+    let pipe = crate::forkguard::output(pipe.arg(p.project().join("pipe.md")));
+    assert!(pipe.unwrap().status.success());
+    std::fs::write(
+        p.project().join(OsStr::from_bytes(b"odd\xff.md")),
+        "Not told.",
+    )
+    // Not every file system takes such a name.
+    .ok();
+    let told = |p: &Place| {
+        let (staged, beside) = stage_docs(&p.project(), &p.inbox()).unwrap();
+        let paths = |s: &Staged| {
+            let all = s.left_out.iter().map(|l| l.path.clone());
+            (s.snapshot.digest().to_owned(), all.collect::<Vec<_>>())
+        };
+        // The same copy, and the same as from `stage`, which has nothing to say of them.
+        assert_eq!(staged.snapshot.digest(), alone.snapshot.digest());
+        assert_eq!(paths(&staged), paths(&p.docs().unwrap()));
+        assert!(!format!("{staged:?}").contains("tools"));
+        (beside.count, beside.names)
+    };
+    assert_eq!(told(&p), (2, vec!["seeds.txt".into(), "tools.md".into()]));
+    // Counted, but not clear in a list.
+    p.put("a, b.md", "Beside.");
+    assert_eq!(told(&p), (3, vec!["seeds.txt".into(), "tools.md".into()]));
+    for more in ["b.md", "a.md", "z.md"] {
+        p.put(more, "Beside.");
+    }
+    let first = ["a.md", "b.md", "seeds.txt"].map(str::to_owned).to_vec();
+    assert_eq!(told(&p), (6, first));
+
+    // Gone between the listing and the look at what it is.
+    let mut beside = Beside::default();
+    let folder = fs::open_folder(&p.project()).unwrap();
+    beside.note(&folder, "gone.md");
+    assert_eq!(beside.count, 0);
 }

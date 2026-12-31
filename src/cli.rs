@@ -5004,7 +5004,21 @@ pub async fn run_program<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     endpoint: Option<&Path>,
     extras: RunExtras,
 ) -> Result<(), Failure> {
-    run_with_extras(dir, secrets, owner, output, None, endpoint, extras).await
+    run_with_extras(dir, secrets, owner, output, None, endpoint, extras, false).await
+}
+
+/// [`run_program`] with `owner` and `output` both the owner's own controlling terminal, which
+/// nothing redirects. Only then does `run` say what is meant for the owner alone: the names of
+/// files that are not shared, and what became of the replies of an earlier session.
+pub async fn run_on_own_terminal<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    owner: R,
+    output: W,
+    endpoint: Option<&Path>,
+    extras: RunExtras,
+) -> Result<(), Failure> {
+    run_with_extras(dir, secrets, owner, output, None, endpoint, extras, true).await
 }
 
 async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
@@ -5023,10 +5037,12 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         read,
         endpoint,
         RunExtras::default(),
+        false,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     dir: &Path,
     secrets: &mut impl Secrets,
@@ -5035,6 +5051,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     read: Option<crate::inbox::ReadLog>,
     endpoint: Option<&Path>,
     extras: RunExtras,
+    own_terminal: bool,
 ) -> Result<(), Failure> {
     // An agent endpoint that could not be served is refused first, before the store is
     // opened or any secret is asked for.
@@ -5252,6 +5269,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     };
     owner.start().await;
     let mut terminal = Terminal::new(input, output).with_prompt_on_screen(on_screen);
+    terminal.own_terminal = own_terminal;
     if let Some((machine, machine_out)) = extras.machine {
         terminal = if extras.machine_json {
             terminal.with_json_machine_input(machine, machine_out)
@@ -5429,6 +5447,9 @@ pub struct Terminal<R, W> {
     /// The owner's controlling terminal, read directly for a pasted block (`accept`,
     /// `confirm`). Without it, those commands are refused.
     paste_terminal: Option<std::os::fd::RawFd>,
+    /// The output is the owner's own terminal and nothing else: see [`run_on_own_terminal`].
+    /// A terminal to paste from does not say that.
+    own_terminal: bool,
     /// `accept` or `confirm` under way, read from [`Terminal::paste_terminal`].
     pairing: Option<PairStep>,
     /// Ends that step's wait for input, when the session stops meanwhile.
@@ -6436,6 +6457,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             put_back: None,
             previewing: None,
             paste_terminal: None,
+            own_terminal: false,
             pairing: None,
             pairing_cancel: None,
             contacts: Vec::new(),
@@ -8356,7 +8378,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 let until = OffsetDateTime::now_utc()
                     + time::Duration::days(crate::share::record::SHARE_DAYS);
-                let (talk, next) = crate::share::talk::Talk::start(&folder, inbox, until, &known);
+                let own = self.own_terminal;
+                let (talk, next) =
+                    crate::share::talk::Talk::begin(&folder, inbox, until, &known, own);
                 if let Some(talk) = talk {
                     self.sharing = Some(Sharing::Talk(Box::new(talk), known));
                 }
@@ -10531,7 +10555,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     /// Only at the owner's own terminal, which nothing redirects.
     fn shows_earlier(&self) -> bool {
-        self.paste_terminal.is_some()
+        self.own_terminal
     }
 
     fn earlier(&mut self, all: &[crate::owner::Earlier]) {
@@ -16074,15 +16098,22 @@ mod tests {
             }
         }
         let key = ItemKey::new("pairing-0001", "a");
-        let mut t = Terminal::new(&b""[..], Broken).with_paste_terminal(-1);
+        let mut t = Terminal::new(&b""[..], Broken);
+        t.own_terminal = true;
         assert!(t.all_written());
         t.settled(&key, Released::Sent);
         assert!(!t.all_written());
         assert!(t.all_written(), "asked anew each time");
-        // Nor one that went to a file or another program.
-        let mut t = Terminal::new(&b""[..], Vec::new());
-        t.settled(&key, Released::Sent);
-        assert!(printed(&t).contains("sent") && !t.all_written());
+        // Nor one that went to a file or another program, also where blocks can be pasted.
+        for pasting in [false, true] {
+            let mut t = Terminal::new(&b""[..], Vec::new());
+            if pasting {
+                t = t.with_paste_terminal(-1);
+            }
+            assert!(!t.shows_earlier());
+            t.settled(&key, Released::Sent);
+            assert!(printed(&t).contains("sent") && !t.all_written());
+        }
     }
 
     /// A reply nobody said yes to here is always called automatic, and only its end is said.
@@ -16766,6 +16797,11 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&inbox).unwrap();
         std::fs::write(folder.join("README.md"), "Amounts are in cents.\n").unwrap();
+        if name.starts_with("beside") {
+            std::fs::write(folder.join("seeds.md"), "Synthetic.\n").unwrap();
+            // A second name of README: only then are the files offered again.
+            std::fs::hard_link(folder.join("README.md"), root.join("other-name")).unwrap();
+        }
         let input = input.replace("FOLDER", folder.to_str().unwrap());
         let relay = crate::relay::Origin::parse("https://relay.example.org").unwrap();
         let mut t = terminal(Box::leak(input.into_boxed_str())).with_sharing(
@@ -16773,6 +16809,10 @@ mod tests {
             relay,
             "@sam:relay.example.org",
         );
+        if name == "beside-paste" {
+            t = t.with_paste_terminal(-1);
+        }
+        t.own_terminal = name == "beside-own";
         let key = "A".repeat(43);
         let coded = crate::share::record::Contact {
             name: "coded".into(),
@@ -16827,6 +16867,26 @@ mod tests {
             .add_guests(&names, until, OffsetDateTime::now_utc())
             .unwrap();
         shares
+    }
+
+    /// The files beside README are named only on the owner's own terminal, there also when the
+    /// files are chosen again. A caller's own writer gets no names, with pasting on or off.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn files_beside_the_docs_are_named_on_the_own_terminal_only() {
+        for (name, times) in [("beside-own", 2), ("beside-other", 0), ("beside-paste", 0)] {
+            let typed = "share FOLDER\n1\nc\n1\n\n\n";
+            let mut shares = shares_with_guests(1);
+            let text = share_session(name, typed, &mut shares).await;
+            assert_eq!(
+                text.matches("What may they ask about?").count(),
+                2,
+                "{text}"
+            );
+            let line = "Outside choice 1 in this folder: seeds.md.";
+            assert_eq!(text.matches(line).count(), times, "{text}");
+            assert_eq!(text.matches("seeds").count(), times, "{text}");
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
