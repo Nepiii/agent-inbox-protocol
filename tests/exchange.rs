@@ -2566,10 +2566,16 @@ fn owner_for(
         rule.peer = pairing.to_owned();
     }
     let mut n = 0;
+    // An inbox that is opened again has its marks already.
+    let marks = dir.join("markers.json");
+    let markers = common::spawn_guard::quietly(|| match marks.exists() {
+        true => MarkerStore::open(&marks),
+        false => MarkerStore::create(&marks),
+    });
     agent_inbox::owner::Owner::new(
         RuleTable::new(rules).unwrap(),
         MemoryFacts::new(facts).observed(read),
-        common::spawn_guard::quietly(|| MarkerStore::create(&dir.join("markers.json"))).unwrap(),
+        markers.unwrap(),
         RelayAlerts::default(),
         agent,
         clock,
@@ -5223,6 +5229,8 @@ struct Typing {
     settled: Vec<(String, agent_inbox::release::Released)>,
     /// What was told of replies that were stored and not confirmed by the relay.
     saved: Vec<String>,
+    /// Whether what it writes reaches the owner's own terminal.
+    at_terminal: bool,
 }
 
 impl Typing {
@@ -5233,8 +5241,18 @@ impl Typing {
             todo: todo.collect(),
             settled: Vec::new(),
             saved: Vec::new(),
+            at_terminal: false,
         }
     }
+    fn at_a_terminal(mut self) -> Self {
+        self.at_terminal = true;
+        self
+    }
+}
+
+/// When the owner of these tests says yes, as its console names it.
+fn synthetic_yes() -> time::OffsetDateTime {
+    time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000)
 }
 
 impl agent_inbox::owner::Console for Typing {
@@ -5248,6 +5266,28 @@ impl agent_inbox::owner::Console for Typing {
         _: bool,
     ) {
         self.saved.push(format!("{} {why:?}", key.request_id));
+    }
+    fn shows_earlier(&self) -> bool {
+        self.at_terminal
+    }
+    fn all_written(&mut self) -> bool {
+        self.at_terminal
+    }
+    fn yes_to(&self, _: &agent_inbox::release::ItemKey) -> Option<(time::OffsetDateTime, u32)> {
+        Some((synthetic_yes(), 2))
+    }
+    fn earlier_waits(&mut self, earlier: &agent_inbox::owner::Earlier, _: time::OffsetDateTime) {
+        assert_eq!((earlier.note.at, earlier.note.nth), (synthetic_yes(), 2));
+        assert_ne!(earlier.key.request_id, "req-b1");
+        self.saved.push("earlier waits".into());
+    }
+    fn earlier_ended(
+        &mut self,
+        earlier: &agent_inbox::owner::Earlier,
+        why: agent_inbox::owner::ReplyEnd,
+    ) {
+        assert_eq!((earlier.note.at, earlier.note.nth), (synthetic_yes(), 2));
+        self.saved.push(format!("earlier {why:?}"));
     }
     async fn next(&mut self) -> Option<agent_inbox::owner::Command> {
         let Some((after, _)) = self.todo.front() else {
@@ -5511,4 +5551,107 @@ async fn a_reply_is_told_as_sent_only_when_the_relay_has_it() {
     // The relay may be so quick that nothing is on its way when the owner is told.
     assert_eq!((calm.0, calm.2), (sent(), Some(1)));
     assert!(calm.1.iter().all(|said| *said == waits), "{:?}", calm.1);
+}
+
+/// What became of an approved reply is told once, also if the inbox was closed meanwhile (#363):
+/// Bob says yes, closes the inbox, and opens it again, three times. `refuses`: the relay takes no
+/// message while the first is open. Returns what each start told, and how many Alice got.
+async fn told_after_reopening(
+    name: &str,
+    valid: i64,
+    refuses: bool,
+    between: impl AsyncFnOnce(&Tap),
+    away: bool,
+    revokes: bool,
+) -> (Vec<Vec<String>>, usize) {
+    use agent_inbox::owner::Command;
+    let mut alice = party(name, "alice").await;
+    let mut bob = party(name, "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let Desked {
+        mut owner,
+        tap,
+        account,
+        dir,
+    } = desked_live(bob, &pb);
+    let approve = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, valid).await;
+    if refuses {
+        tap.refuse(Some(("/send/m.room.encrypted/", 503, "M_UNKNOWN")));
+    }
+    // What this one is told does not reach a terminal: it counts as not told.
+    let mut todo = vec![(0, approve), (4, Command::Stop)];
+    if revokes {
+        todo.insert(1, (3, Command::Revoke(pb.clone())));
+    }
+    let mut typing = Typing::new(todo);
+    owner.run(&mut typing, real_sleep).await;
+    drop(owner);
+    between(&tap).await;
+    let mut starts = Vec::new();
+    for start in 0..3 {
+        let agent = open(&account, &tap, &dir).await;
+        let mut owner = owner_for(
+            &pb,
+            &dir,
+            Default::default(),
+            agent,
+            time::OffsetDateTime::now_utc,
+        );
+        // The relay may take 5 seconds for its first answer; nothing leaves before.
+        let mut typing = Typing::new(vec![(9, Command::Stop)]);
+        if !(away && start == 0) {
+            typing = typing.at_a_terminal();
+        }
+        owner.run(&mut typing, real_sleep).await;
+        let mut told = typing.saved;
+        told.extend(typing.settled.iter().map(|(_, end)| format!("{end:?}")));
+        starts.push(told);
+    }
+    assert_eq!(in_store(&dir).await, 0, "{name}: {starts:?}");
+    tap.refuse(None);
+    let got = alice.agent.sync_once(500).await.unwrap().len();
+    (starts, got)
+}
+
+/// The relay had confirmed it, and the line never reached the owner. A start without a terminal
+/// of its own says nothing of it and leaves it for the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_reply_nobody_was_told_of_is_told_at_the_next_start() {
+    let calm = async |_: &Tap| {};
+    let (starts, got) = told_after_reopening("again-sent", 3600, false, calm, true, false).await;
+    let told = vec!["earlier Relayed".to_owned()];
+    assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
+}
+
+/// It still waited: its end is told in the session in which it comes, and she has it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_still_waits_is_told_at_the_next_start_and_so_is_its_end() {
+    let recovers = async |tap: &Tap| tap.refuse(None);
+    let (starts, got) =
+        told_after_reopening("again-waits", 3600, true, recovers, false, false).await;
+    let told = vec!["earlier waits".to_owned(), "Sent".to_owned()];
+    assert_eq!((starts, got), (vec![told, vec![], vec![]], 1));
+}
+
+/// Its time ran out while the inbox was closed: she has nothing, and the owner knows why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_ran_out_while_closed_is_told_at_the_next_start() {
+    let later = async |tap: &Tap| {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        tap.refuse(None);
+    };
+    let (starts, got) = told_after_reopening("again-over", 14, true, later, false, false).await;
+    let told = vec!["earlier TimeOver".to_owned()];
+    assert_eq!((starts, got), (vec![told, vec![], vec![]], 0));
+}
+
+/// The contact was revoked, and the line about it never reached the owner. Nothing of that reply
+/// goes out later, although the relay would take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_stopped_by_a_revocation_is_told_at_the_next_start() {
+    let recovers = async |tap: &Tap| tap.refuse(None);
+    let (starts, _) =
+        told_after_reopening("again-stopped", 3600, true, recovers, false, true).await;
+    let told = vec!["earlier Stopped".to_owned()];
+    assert_eq!(starts, [told, vec![], vec![]]);
 }

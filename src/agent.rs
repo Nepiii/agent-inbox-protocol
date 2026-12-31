@@ -63,7 +63,7 @@ use crate::{
         Acceptance, AcceptanceKind, Covered, Invite, InviteKind, IssuedInvite, Pairing,
         PairingState, Pin, Unread,
     },
-    queue::{Outgoing, Queue, QueueStore, Undelivered, MAX_QUEUED},
+    queue::{Outgoing, Queue, QueueStore, Stored, Undelivered, MAX_QUEUED},
     transport::{Method, Transport, TransportError},
 };
 
@@ -314,7 +314,7 @@ impl StoreGate {
 }
 
 impl QueueStore for StoredQueue {
-    async fn write(&self, entries: Vec<Outgoing>) -> Result<(), String> {
+    async fn write(&self, entries: Vec<Stored>) -> Result<(), String> {
         #[cfg(feature = "test-support")]
         self.gate.pass().await?;
         let bytes = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
@@ -334,11 +334,11 @@ pub async fn stored_ciphertext_in(dir: &Path, passphrase: &str) -> Result<usize,
         .await
         .map_err(crypto_err)?
         .into_crypto_store();
-    let stored: Vec<Outgoing> = match store.get_custom_value(OUTGOING).await.map_err(crypto_err)? {
+    let stored: Vec<Stored> = match store.get_custom_value(OUTGOING).await.map_err(crypto_err)? {
         Some(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
         None => Vec::new(),
     };
-    Ok(stored.len())
+    Ok(Stored::apart(stored).0.len())
 }
 
 /// For tests: adds one synthetic undelivered event for `pairing_id` to the encrypted
@@ -355,18 +355,19 @@ pub async fn plant_stored_ciphertext(
         .await
         .map_err(crypto_err)?
         .into_crypto_store();
-    let mut stored: Vec<Outgoing> =
+    let mut stored: Vec<Stored> =
         match store.get_custom_value(OUTGOING).await.map_err(crypto_err)? {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
             None => Vec::new(),
         };
-    stored.push(Outgoing {
+    stored.push(Stored::waiting(Outgoing {
         pairing_id: pairing_id.to_owned(),
         room_id: "!synthetic:relay.test".into(),
         txn_id: format!("synthetic-{}", stored.len()),
         content: "{}".into(),
         keep_until,
-    });
+        owner: None,
+    }));
     let bytes = serde_json::to_vec(&stored).map_err(state_err)?;
     store
         .set_custom_value(OUTGOING, bytes)
@@ -627,6 +628,20 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     }
     fn forget_reply(&self, key: &crate::release::ItemKey) {
         self.queue.forget_reply((&key.pairing_id, &key.request_id));
+    }
+    fn told_reply(&self, key: &crate::release::ItemKey) {
+        self.queue.told_reply((&key.pairing_id, &key.request_id));
+    }
+    fn earlier(&self) -> Vec<crate::owner::Earlier> {
+        self.queue.earlier()
+    }
+    fn told_earlier(&self, told: &crate::owner::Earlier) {
+        self.queue.told_earlier(told);
+    }
+    async fn told_is_stored(&self) {
+        // Not longer than this for a disk that does not answer: then it is told twice.
+        let wait = std::time::Duration::from_secs(1);
+        let _ = tokio::time::timeout(wait, self.queue.told_is_stored()).await;
     }
 }
 
@@ -1405,7 +1420,7 @@ impl<T: Transport> Agent<T> {
             }
             Err(e) => return Err(state_err(e)),
         };
-        let stored: Vec<Outgoing> = match machine
+        let stored: Vec<Stored> = match machine
             .store()
             .get_custom_value(OUTGOING)
             .await
@@ -1494,6 +1509,9 @@ impl<T: Transport> Agent<T> {
         // Before anything else, and before the relay is asked anything: ciphertext that
         // fell due, or whose pairing went, while no agent was running is deleted.
         agent.prune_outgoing().await?;
+        let old_ends = agent.outgoing.forget_old_ends(OffsetDateTime::now_utc());
+        old_ends.await.map_err(AgentError::State)?;
+        agent.outgoing.tidy();
         agent.end_unread(OffsetDateTime::now_utc());
         // The state file exists from the first moment the key store does.
         agent.save()?;
@@ -2827,6 +2845,7 @@ impl<T: Transport> Agent<T> {
             content,
             not_after,
             TransactionId::new().to_string(),
+            None,
         )
         .await
     }
@@ -2849,6 +2868,7 @@ impl<T: Transport> Agent<T> {
         content: impl FnOnce() -> Option<String>,
         not_after: Option<OffsetDateTime>,
         txn_id: String,
+        note: Option<crate::owner::ReplyNote>,
     ) -> Result<Queued, NotQueued> {
         self.ensure_running()?;
         if self.outgoing.len() >= MAX_QUEUED {
@@ -2885,6 +2905,7 @@ impl<T: Transport> Agent<T> {
             txn_id: txn_id.clone(),
             content: ciphertext,
             keep_until: not_after.unwrap_or_else(|| OffsetDateTime::now_utc() + UNDELIVERED_GRACE),
+            owner: note,
         };
         // Commit point: the ciphertext is in memory at once and then in the encrypted
         // store; the state file follows.
@@ -4420,7 +4441,7 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
         reply: crate::release::Approved<'_>,
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         let pairing_id = reply.pairing_id().to_owned();
-        let not_after = reply.not_after();
+        let (not_after, note) = (reply.not_after(), reply.note());
         // What becomes of it is noted from before it can be delivered.
         let txn_id = TransactionId::new().to_string();
         self.outgoing
@@ -4434,7 +4455,7 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
                 reply.take()
             )
         };
-        self.commit_for_release(&pairing_id, content, not_after, txn_id)
+        self.commit_for_release(&pairing_id, content, not_after, txn_id, Some(note))
             .await
     }
 
@@ -4458,7 +4479,7 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
             envelope.content().to_string()
         };
         let txn_id = TransactionId::new().to_string();
-        self.commit_for_release(&pairing_id, content, not_after, txn_id)
+        self.commit_for_release(&pairing_id, content, not_after, txn_id, None)
             .await
     }
 }
@@ -4472,10 +4493,17 @@ impl<T: Transport> Agent<T> {
         content: impl FnOnce() -> String,
         not_after: OffsetDateTime,
         txn_id: String,
+        note: Option<crate::owner::ReplyNote>,
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         use crate::release::{Handoff, NotCommitted};
         match self
-            .commit_as(pairing_id, || Some(content()), Some(not_after), txn_id)
+            .commit_as(
+                pairing_id,
+                || Some(content()),
+                Some(not_after),
+                txn_id,
+                note,
+            )
             .await
         {
             Ok(Queued::Stored(_)) => Ok(Handoff::Committed),
@@ -4728,6 +4756,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 },
                 deadline,
                 txn_id.clone(),
+                None,
             )
             .await;
         if taken.get() {

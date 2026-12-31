@@ -743,6 +743,22 @@ state, in this order, and yields exactly one result:
   (64 in the reference implementation); at the bound nothing further is handed over,
   and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
   the agent from receiving.
+- G10c. **The end of a released reply.** So that the owner can be told after a restart what
+  became of a released reply, its entry MAY also hold: the minute of the owner's approval and the
+  place of that approval among those of the same minute, or, if it was released without an
+  approval, that fact, the minute of the release and the placeholder 1. When such an entry is
+  deleted before the owner was told its end, the same write MAY leave a record of that end in the
+  same encrypted store: the pairing, those three values, the reason (confirmed, deadline, pairing
+  ended, not known) and the time of the end. The record holds no ciphertext, room, transaction ID,
+  request ID, name or text, is never an entry (no delivery, retry, deadline or bound of G10b
+  applies to it), and says only what the agent knows: without a confirmation it is not evidence
+  that the relay lacks the event. A complete write of the line to the owner's own terminal starts
+  its deletion; it does not prove that the owner read it. A crash, a failed write or a deletion not
+  confirmed when the program ends (the reference implementation waits up to 1 second) can repeat
+  the notice. The number of records is bounded: the reference implementation keeps the 64 newest
+  by the time of the end. Deletion of a record begins 30 days after the end: the reference
+  implementation looks once a minute while the store is open, and at the next opening if it is
+  closed then; the disk and the machine's scheduling (a computer that sleeps) can delay it. The record is told to the owner only, never to a requester or on a machine channel.
 - G11. The bytes encrypted are the snapshot that was checked, for the pairing G1
   checked. The reply is not re-serialised, re-composed or re-read from an editable
   store between the check and the hand-over.
@@ -779,11 +795,12 @@ state, in this order, and yields exactly one result:
     answer and has to ask again with a new request, and after a restart the owner has
     no record of what was held. There is nothing held to restore or to delete at
     start. This states a limit; it does not permit running without the timer. The
-    one thing that outlasts the process is undelivered ciphertext (G10b): an agent
+    only things that outlast the process are undelivered ciphertext (G10b) and the
+    records of ends not told yet (G10c): an agent
     that starts MUST delete every entry that is due or whose pairing is no longer
     active before it asks the relay anything, so that this happens with the relay
     unreachable. If the agent stops between a hand-over and its report to the owner,
-    the owner does not learn whether that reply was sent; the agent MUST NOT infer it
+    the owner learns no more of that reply than G10b and G10c hold; the agent MUST NOT infer it
     and MUST NOT compose the reply again from a repeated request (R6, R9).
 
 Once a reply is released it cannot be recalled; revocation stops everything after the
