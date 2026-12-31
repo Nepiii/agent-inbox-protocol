@@ -513,15 +513,30 @@ impl<T: Transport> RelayLine<T> {
             0
         };
         let mut path = format!("{CS}/sync?timeout={timeout_ms}");
+        let mut whole = false;
         let since = self.since.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(since) = &since {
             path.push_str(&format!("&since={}", enc(since)));
+            // The relay we measured keeps even an answer without a timeout for seconds if
+            // nothing is new, and gives it at once with the whole state of the rooms. The state
+            // has no order and says nothing that could stand for what happened in between: the
+            // same checks as for any answer decide, and nothing leaves before they did.
+            whole = self.history.ask_at_once();
+            if whole {
+                path.push_str("&full_state=true");
+            }
         }
         let mut answer = self.transport.call(Method::Get, &path, None).await?;
         check_sync(&answer)?;
-        self.history
-            .complete(relay, since.as_deref(), &mut answer)
-            .await?;
+        // What only the whole state says may not be said again. If something was left out of
+        // this answer, what the state says of the members is judged before any page is asked
+        // for, and the ordinary answer comes next, from the same position.
+        if !whole {
+            self.history
+                .complete(relay, since.as_deref(), &mut answer)
+                .await?;
+        }
+        self.history.answered(whole);
         Ok(answer)
     }
 
@@ -1079,6 +1094,11 @@ pub struct Agent<T: Transport> {
     dir: PathBuf,
     state: State,
     dropped: DropLog,
+    /// The answer that [`Agent::sync_apply`] was last given was looked through and no more,
+    /// because something was left out of it; what it said of the members is written.
+    looked_through: bool,
+    /// The same, of the news of this turn, if it was the answer with the whole state.
+    again_now: bool,
     /// The kept message that is tried again now ([`Agent::read_again`]).
     trying: Option<unread::Trying>,
     /// When the owner was last told of messages that were given up.
@@ -1467,6 +1487,8 @@ impl<T: Transport> Agent<T> {
             arrived: Vec::new(),
             suspensions,
             join_seen: Vec::new(),
+            looked_through: false,
+            again_now: false,
             joined: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             arrivals: Default::default(),
@@ -3217,6 +3239,11 @@ impl<T: Transport> Agent<T> {
 
     /// One `/sync` round: feeds key material to the library, joins the room of a
     /// pairing that is waiting for it, and returns the authenticated envelopes.
+    ///
+    /// The first call after an opening, with a saved position, can end in
+    /// [`AgentError::HistoryOpen`]: the relay left something out of its answer, which was then
+    /// only looked through. The position has not moved, and nothing has left. The next call asks
+    /// the ordinary question from there.
     pub async fn sync_once(&mut self, timeout_ms: u32) -> Result<Vec<Received>, AgentError> {
         self.ensure_running()?;
         // Committed ciphertext that the relay has not taken yet is offered first. If it
@@ -3502,6 +3529,8 @@ impl<T: Transport> Agent<T> {
     /// is saved, and the next sync asks again from the same one (what the relay returns
     /// then is up to the relay).
     pub async fn sync_apply(&mut self, v: Value) -> Result<Vec<Received>, AgentError> {
+        // Whoever may ask again at once has asked for this before; it is of no later answer.
+        self.history.take_whole();
         self.ensure_running()?;
         check_sync(&v)?;
         let next_batch = v
@@ -3516,7 +3545,8 @@ impl<T: Transport> Agent<T> {
         }
         // First of all what was found of the rooms' past, and who was in them since: nothing
         // of this answer is used, and no room is joined, before that.
-        self.judge_history()?;
+        self.looked_through = false;
+        let whole = self.judge_history()?;
         let joined = v
             .pointer("/rooms/join")
             .and_then(Value::as_object)
@@ -3530,21 +3560,30 @@ impl<T: Transport> Agent<T> {
                 Some((room.clone(), pairing.id.clone()))
             })
             .collect();
-        for (room_id, pairing_id) in &paired {
-            // Only of a pairing that is over: for any other one the line completed it.
-            let cut_off = joined[room_id].pointer("/timeline/limited") == Some(&Value::Bool(true));
-            let used =
-                |s: &PairingState| matches!(s, PairingState::Active | PairingState::AwaitingRoom);
-            if cut_off && self.pairing_state(pairing_id).is_some_and(used) {
-                self.history.hold();
-                return Err(AgentError::HistoryOpen);
-            }
+        // Something was left out in the room of a pairing in use: of any other one the line
+        // completed it, except in the first answer after an opening.
+        let left_out = paired.iter().any(|(room_id, pairing_id)| {
+            let limited = joined[room_id].pointer("/timeline/limited");
+            limited == Some(&Value::Bool(true)) && self.in_use(pairing_id)
+        });
+        if left_out || !whole {
+            let judged = self.judge_unordered(&v, &paired, &joined)?;
+            self.looked_through = left_out && whole && judged;
+            return Err(AgentError::HistoryOpen);
         }
         self.check_departures(&v)?;
         let mut peers_joined = Vec::new();
         for (room_id, pairing_id) in &paired {
-            if self.check_members(pairing_id, &joined[room_id])? {
-                peers_joined.push(pairing_id.clone());
+            match self.check_members(pairing_id, &joined[room_id]) {
+                Ok(true) => peers_joined.push(pairing_id.clone()),
+                Ok(false) => {}
+                // The relay contradicts itself about one room: what it says of the others is
+                // not passed over.
+                Err(AgentError::HistoryOpen) => {
+                    self.judge_unordered(&v, &paired, &joined)?;
+                    return Err(AgentError::HistoryOpen);
+                }
+                Err(e) => return Err(e),
             }
         }
         self.departures_named(&paired, &joined)?;
@@ -3732,9 +3771,61 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
+    /// Whether a pairing is used or about to be.
+    fn in_use(&self, pairing_id: &str) -> bool {
+        let used =
+            |s: &PairingState| matches!(s, PairingState::Active | PairingState::AwaitingRoom);
+        self.pairing_state(pairing_id).is_some_and(used)
+    }
+
+    /// Of an answer that can't be taken in: only what it says of the members without an order,
+    /// for every pairing's room, each event by itself and by the same rules as ever. It is
+    /// written at once, because the relay may not say it again. Nothing else of the answer is
+    /// used: no order, no message, no key, and no join is told from it. The position stays, and
+    /// nothing leaves before a whole answer is taken in: the caller ends with
+    /// [`AgentError::HistoryOpen`]. Returns whether the relay did not contradict itself.
+    fn judge_unordered(
+        &mut self,
+        v: &Value,
+        paired: &[(String, String)],
+        joined: &serde_json::Map<String, Value>,
+    ) -> Result<bool, AgentError> {
+        let mut agrees = true;
+        self.history.hold();
+        self.check_departures(v)?;
+        for (room_id, pairing_id) in paired {
+            let events = joined[room_id].pointer("/state/events");
+            for event in events.and_then(Value::as_array).into_iter().flatten() {
+                let Some(pairing) = self.state.pairings.get(pairing_id) else {
+                    continue;
+                };
+                if !self.in_use(pairing_id) || event["type"] != "m.room.member" {
+                    continue;
+                }
+                let peer = &pairing.pin.user_id;
+                if pairing.hears_out() && history::leaves_itself(event, peer) {
+                    match self.depart(pairing_id, event) {
+                        Ok(()) => {}
+                        // Another leaving than before: held already. The rest is judged too.
+                        Err(AgentError::HistoryOpen) => agrees = false,
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+                let breach = Members::default().see(event, self.user_id.as_str(), peer);
+                if let Some(breach) = breach {
+                    self.suspend(pairing_id, &breach.reason())?;
+                }
+            }
+        }
+        Ok(agrees)
+    }
+
     /// Acts on what was read of the rooms' past, each for the very pairing, room and pin it
-    /// was read for. A pairing that is suspended or revoked by now stays as it is.
-    fn judge_history(&mut self) -> Result<(), AgentError> {
+    /// was read for. A pairing that is suspended or revoked by now stays as it is. Returns
+    /// whether that is all of it, or one of them waits for a page that is missing.
+    fn judge_history(&mut self) -> Result<bool, AgentError> {
+        let mut whole = true;
         for found in self.history.take_found() {
             let Some(pairing) = self.state.pairings.get_mut(&found.pairing_id) else {
                 continue;
@@ -3751,7 +3842,8 @@ impl<T: Transport> Agent<T> {
             if pairing.departed.is_some() && matches!(found.verdict, Verdict::NotWhole(_)) {
                 let project = pairing.linked.as_ref().map_or("", |l| &l.project);
                 self.history.wait_for_leaving(&found.pairing_id, project);
-                return Err(AgentError::HistoryOpen);
+                whole = false;
+                continue;
             }
             match found.verdict {
                 Verdict::Clean(covered) => {
@@ -3775,7 +3867,7 @@ impl<T: Transport> Agent<T> {
                 }
             }
         }
-        Ok(())
+        Ok(whole)
     }
 
     /// The relay says that this account is no longer in a pairing's room, or was asked in
@@ -4645,8 +4737,16 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         Agent::line(self)
     }
 
+    fn asks_again_now(&mut self) -> bool {
+        std::mem::take(&mut self.again_now)
+    }
+
     async fn take_in(&mut self, news: Value) -> Result<Vec<crate::owner::Incoming>, String> {
+        let whole = self.history.take_whole();
         let applied = self.sync_apply(news).await;
+        // Of this very news, and written: not of anything that failed.
+        self.again_now =
+            whole && self.looked_through && matches!(applied, Err(AgentError::HistoryOpen));
         // A pairing that was halted by this news loses its stored ciphertext now, in
         // the same call, whatever else went wrong. The store finishes that by itself.
         self.begin_prune_outgoing();

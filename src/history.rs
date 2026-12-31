@@ -439,6 +439,10 @@ struct Known {
     found: Vec<Found>,
     /// A sync answer was taken in whole since the store was opened, and none was cut off since.
     settled: bool,
+    /// The relay was asked, since the store was opened, for an answer that it gives at once.
+    asked_at_once: bool,
+    /// The last answer that was given back is the one to that question.
+    whole: bool,
     /// The pairing whose history could not be read just now.
     waits: Option<String>,
     /// The project it is for, if the other side's leaving was shown and is missing now.
@@ -467,11 +471,32 @@ impl History {
     pub(crate) fn settle(&self) {
         let mut known = self.known();
         known.settled = true;
+        // Also for a new inbox, whose first answer was whole anyway.
+        known.asked_at_once = true;
         (known.waits, known.left) = (None, None);
     }
 
     pub(crate) fn hold(&self) {
         self.known().settled = false;
+    }
+
+    /// Whether to ask for an answer that the relay gives at once although nothing is new: once
+    /// after the opening. Later there is something new whenever everything is held, and the
+    /// ordinary answer comes at once. Whether something waits to be sent makes no difference, so
+    /// that the relay does not learn it from this. After a failure the relay is asked as always.
+    pub(crate) fn ask_at_once(&self) -> bool {
+        let mut known = self.known();
+        !std::mem::replace(&mut known.asked_at_once, true)
+    }
+
+    /// Whether the last answer that was given back is the one with the whole state.
+    pub(crate) fn answered(&self, whole: bool) {
+        self.known().whole = whole;
+    }
+
+    /// The same, asked by whoever takes that answer in; true once.
+    pub(crate) fn take_whole(&self) -> bool {
+        std::mem::take(&mut self.known().whole)
     }
 
     pub(crate) fn take_found(&self) -> Vec<Found> {
