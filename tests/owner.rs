@@ -93,6 +93,8 @@ async fn while_stalled(stalled: impl Fn() -> bool) {
 #[derive(Default)]
 struct Wire {
     out: Vec<Out>,
+    /// Replies the owner is said to have been told of.
+    told: Vec<ItemKey>,
     /// Suspended pairings the owner has not been told of yet, with their reasons.
     suspensions: Vec<(String, String)>,
     revoked: bool,
@@ -382,6 +384,10 @@ struct Kept {
 
 impl Line for Kept {
     type News = (Vec<Value>, bool);
+
+    fn told_reply(&self, key: &ItemKey) {
+        self.wire.borrow_mut().told.push(key.clone());
+    }
 
     fn waits_for(&self) -> Option<String> {
         self.wire.borrow().leaving_missing.then(|| PEER.to_owned())
@@ -865,6 +871,8 @@ async fn a_running_owner_serves_commands_and_destroys_at_the_deadline() {
             (at(DEADLINE), key("req-b2"), Released::Discarded),
         ]
     );
+    // This console does not say that a line reached the owner: the end is kept as not told.
+    assert_eq!(b.wire.borrow().told, []);
     let Outcome::Held(before) = &answers[2].1 else {
         panic!("{answers:?}")
     };

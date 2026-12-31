@@ -616,11 +616,40 @@ you.
 These lines come only in the inbox that is open. The question that `quit` asks is about replies
 that are not saved for sending yet. For a reply you said yes to that is saved and not confirmed,
 `quit` asks nothing: the inbox says `Your answer to ana is saved. The relay has not confirmed it
-yet.` as it closes, if it had not said so before. For an automatic reply it says nothing then. When you open the
-inbox again, nothing is said of either. Opened before the question's end, it can try again if the
+yet.` as it closes, if it had not said so before. For an automatic reply it says nothing then. Up to
+0.3.1, nothing is said of either when you open the inbox again. Opened before the question's end, it can try again if the
 connection with ana is still active; that is no promise that the reply goes out. After the end,
 the reply is deleted.
 Standard input and output are unchanged: the outcome of a reply is not given there.
+
+**Coming in 0.3.2, not in 0.3.1:** when you open the inbox again on your own terminal, it says what
+became of each such reply, under the line with your contacts:
+
+- `* Sent to ana: the relay has your answer of 14:02.` This also comes if the relay had confirmed it
+  before the inbox closed and you were not told.
+- `Your answer of 14:02 to ana is still waiting. The relay has not confirmed it yet.`, after about 8
+  seconds, and until when your inbox can keep trying. Its end follows while the inbox is open.
+- `* Your answer of 14:02 to ana may not have been sent.` and why: `Your inbox has no record that the
+  relay confirmed it before the question's time ran out.` or `… before your connection with ana
+  stopped.`
+
+Of an automatic reply only the end is said, and nothing while it waits. A contact that is no longer
+in your list is `a contact you no longer have`.
+
+To say this, your inbox keeps in its encrypted store, for each such reply: which connection it was
+for; the minute of your yes and its place among the yeses of that minute (for an automatic reply the
+minute in which it was released, and always place 1); whether it was automatic; and how and when it
+ended. It does not keep the question, the reply or a name there. Once the line was written to your
+terminal, this is deleted; that says nothing of whether you read it. The line can come again at the
+next start if the program is stopped just then, if the store could not be written, or if it did not
+confirm the deletion within a second as the inbox closed.
+
+Only the 64 ends that are newest by when they ended are kept. 30 days after the end the deletion
+begins: an open inbox looks once a minute, a closed one at its next opening; a slow disk or a computer
+that sleeps can make it later. So if you open your inbox more than 30 days after such a reply ended, or if more than
+64 are waiting to be told, it may say nothing about it. An older version of the program loses these
+notices, and nothing is said of a reply that an older version saved. Without a terminal of its own the
+inbox says none of this and keeps the notices; other commands never say it.
 
 A request that reached your rules and is refused there (or later, without a reply being
 composed) gets the uniform refusal without being held, and is shown as

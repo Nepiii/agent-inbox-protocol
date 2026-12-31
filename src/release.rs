@@ -64,6 +64,7 @@ pub struct Approved<'a> {
     pairing_id: &'a str,
     request_id: &'a str,
     not_after: OffsetDateTime,
+    note: crate::owner::ReplyNote,
     parcel: &'a Parcel,
     committing: &'a AtomicBool,
 }
@@ -92,6 +93,10 @@ impl<'a> Approved<'a> {
     /// judged on its own clock at the moment of encryption (G2).
     pub fn not_after(&self) -> OffsetDateTime {
         self.not_after
+    }
+    /// By what its end is told to the owner; kept with it until then.
+    pub fn note(&self) -> crate::owner::ReplyNote {
+        self.note
     }
     pub fn witness(&self) -> Witness<'a> {
         Witness(self.parcel)
@@ -392,6 +397,8 @@ pub struct Desk {
     passes: u64,
     /// Counts recorded outcomes, for whoever reports them.
     outcomes: tokio::sync::watch::Sender<u64>,
+    /// When the owner said yes to a held reply, and which yes of that minute it was.
+    yeses: BTreeMap<ItemKey, (OffsetDateTime, u32)>,
     /// Replies among `finished` that were sent without asking the owner, under a binding of
     /// their facts; bounded with `finished`.
     unasked: std::collections::BTreeSet<ItemKey>,
@@ -476,6 +483,7 @@ impl Default for Desk {
             last_tried: None,
             passes: 0,
             outcomes: tokio::sync::watch::Sender::new(0),
+            yeses: BTreeMap::new(),
             unasked: std::collections::BTreeSet::new(),
         }
     }
@@ -865,6 +873,7 @@ impl Desk {
             self.unasked.remove(&dropped);
         }
         self.unasked.remove(key);
+        self.yeses.remove(key);
         self.finished.push((key.clone(), released));
         self.outcomes.send_modify(|n| *n += 1);
     }
@@ -1209,6 +1218,13 @@ impl Desk {
             return Err(ReleaseError::NotHeld);
         };
         let record = self.records.remove(key);
+        // By the owner's yes as the console named it (kept if the reply comes back). Without
+        // an approval, as by a plain `auto` rule, nobody was asked.
+        let note = match (&record, self.yeses.get(key)) {
+            (Some(_), Some(&(at, nth))) if !unasked => crate::owner::ReplyNote::new(at, nth, false),
+            (Some(_), None) if !unasked => crate::owner::ReplyNote::new(world.time, 1, false),
+            _ => crate::owner::ReplyNote::new(world.time, 1, true),
+        };
         self.in_hand = Some(not_after);
         let committing = self.committing.clone();
         let mut handover = Handover {
@@ -1222,6 +1238,7 @@ impl Desk {
                 pairing_id: &key.pairing_id,
                 request_id: &key.request_id,
                 not_after,
+                note,
                 parcel: &handover.parcel,
                 committing: &committing,
             };
@@ -1255,6 +1272,13 @@ impl Desk {
             handover.desk.unasked.insert(key.clone());
         }
         Ok(released)
+    }
+
+    /// Notes by what the owner's yes to a held reply is called.
+    pub(crate) fn note_yes(&mut self, key: &ItemKey, at: OffsetDateTime, nth: u32) {
+        if self.held.contains_key(key) {
+            self.yeses.insert(key.clone(), (at, nth));
+        }
     }
 
     /// G12: puts every held reply through the gate again, each on its own: a failure for
@@ -1295,6 +1319,7 @@ impl Desk {
     fn forget(&mut self, key: &ItemKey) {
         self.held.remove(key);
         self.records.remove(key);
+        self.yeses.remove(key);
         self.announce();
     }
 }

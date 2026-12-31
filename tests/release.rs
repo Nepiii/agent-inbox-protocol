@@ -75,6 +75,8 @@ struct Recorder {
     out: Vec<Out>,
     /// The exact bytes of each committed reply, as the transport would encrypt them.
     committed_bytes: Vec<String>,
+    /// Whether each was committed as one that nobody was asked about.
+    unasked: Vec<bool>,
     revoked: Vec<String>,
     fail: bool,
     /// Fails for this request only.
@@ -103,6 +105,7 @@ impl Outbox for Recorder {
             return Err(why);
         }
         let pairing = reply.pairing_id().to_owned();
+        self.unasked.push(reply.note().unasked);
         let bytes = reply.take();
         self.out.push(Out::Reply {
             pairing,
@@ -1609,4 +1612,21 @@ fn owed_answers_are_bounded() {
     let owed = desk.owed();
     assert_eq!(owed.len(), MAX_OWED);
     assert_eq!(owed[0].0, key("req-0"));
+}
+
+/// Whether anybody was asked goes with the reply to the transport, for what its end is called:
+/// one by a plain `auto` rule was sent without asking, one that waited for a yes was not, also
+/// if it was handed over only at the second try.
+#[tokio::test]
+async fn a_reply_says_whether_the_owner_was_asked() {
+    let mut owner = Owner::new("asked");
+    let question = "When is the seed order due?";
+    let sent = owner.receive("req-f1", "fact.lookup", question).await;
+    assert_eq!(sent, Released::Sent);
+    let question = "What is the invoice amount for the seed order?";
+    let held = owner.receive("req-b1", "billing.question", question).await;
+    assert_eq!(held, Released::Held);
+    owner.approve_but_do_not_send(&key("req-b1")).await;
+    assert_eq!(owner.release(&key("req-b1")).await, Released::Sent);
+    assert_eq!(owner.outbox.unasked, [true, false]);
 }

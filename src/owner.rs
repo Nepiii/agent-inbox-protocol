@@ -209,6 +209,40 @@ pub enum ReplyEnd {
     Unknown,
 }
 
+/// By what a released reply is called when its end is told, also after a restart: kept with
+/// it in the encrypted store. No name, no content, no request ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplyNote {
+    /// The minute of the owner's yes; without one, of the release.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// The how-many-th yes to this contact in that minute, from 1.
+    pub nth: u32,
+    /// It went without asking the owner.
+    pub unasked: bool,
+}
+
+impl ReplyNote {
+    /// To the minute: more is not stored.
+    pub fn new(at: OffsetDateTime, nth: u32, unasked: bool) -> Self {
+        let past = at.unix_timestamp().rem_euclid(60);
+        let whole = at.unix_timestamp() - past;
+        let at = OffsetDateTime::from_unix_timestamp(whole).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        Self { at, nth, unasked }
+    }
+}
+
+/// A reply that was stored before the inbox was opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Earlier {
+    /// Its pairing, and a name for it that is not its request's: that one is not stored.
+    pub key: ItemKey,
+    pub note: ReplyNote,
+    pub fate: ReplyFate,
+    /// When it ended; for one that waits, the time until which it can be tried.
+    pub at: OffsetDateTime,
+}
+
 /// What is known of a stored reply. Unless the relay confirmed it, it may still have it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplyFate {
@@ -325,6 +359,20 @@ pub trait Line: Clone {
     }
     /// Nothing more is asked about the reply to this request.
     fn forget_reply(&self, _key: &ItemKey) {}
+    /// The owner was told what became of the reply to this request: its end is not kept for
+    /// the next start. Asked before [`Line::forget_reply`].
+    fn told_reply(&self, _key: &ItemKey) {}
+    /// Replies of an earlier run whose end was not told yet, or that still wait, in the order
+    /// of the yeses. From here on the ends of those that wait are known by [`Earlier::key`].
+    fn earlier(&self) -> Vec<Earlier> {
+        Vec::new()
+    }
+    /// The owner was told this end of an earlier run.
+    fn told_earlier(&self, _told: &Earlier) {}
+    /// For the end of the loop: waits a moment until what was told is not kept any longer.
+    fn told_is_stored(&self) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
 }
 
 /// What [`Owner::admit`] made of a request, before anything is handed over.
@@ -914,6 +962,27 @@ pub trait Console {
     fn may_not_be_sent(&mut self, key: &ItemKey, _why: ReplyEnd, _unasked: bool) {
         self.settled(key, Released::Uncertain);
     }
+    /// Whether this console shows the owner, and nobody else, what became of the replies of an
+    /// earlier run. Without it they are kept untold.
+    fn shows_earlier(&self) -> bool {
+        false
+    }
+    /// The replies of an earlier run, all at once, before each is told.
+    fn earlier(&mut self, _all: &[Earlier]) {}
+    /// A reply of an earlier run that still waits. Its end is told as for any other.
+    fn earlier_waits(&mut self, _earlier: &Earlier, _until: OffsetDateTime) {}
+    /// A reply of an earlier run that ended before this one began.
+    fn earlier_ended(&mut self, _earlier: &Earlier, _why: ReplyEnd) {}
+    /// Whether every line since this was last asked was written to the owner's own terminal. Only
+    /// a console that knows says so: for any other, what became of a reply is kept as not told.
+    fn all_written(&mut self) -> bool {
+        false
+    }
+    /// The time of the owner's yes that stands for this reply, and which yes to this contact
+    /// in that minute it was.
+    fn yes_to(&self, _key: &ItemKey) -> Option<(OffsetDateTime, u32)> {
+        None
+    }
     /// The loop ends now; nothing more is told after this.
     fn closing(&mut self) {}
     /// The contacts and projects whose replies go out without asking now, as (pairing,
@@ -932,8 +1001,13 @@ fn tell_settled(
     tell_ended(on_way, line, console);
     for (key, released, unasked) in desk.take_finished_marked() {
         if released != Released::Sent {
-            line.forget_reply(&key);
+            let _ = console.all_written();
             console.settled(&key, released);
+            // Also where it is not known whether the relay has it: that was the one end told.
+            if console.all_written() {
+                line.told_reply(&key);
+            }
+            line.forget_reply(&key);
             continue;
         }
         match line.reply_fate(&key) {
@@ -970,11 +1044,40 @@ fn tell_end(
     line: &impl Line,
     console: &mut impl Console,
 ) {
-    line.forget_reply(key);
+    let _ = console.all_written();
     match end {
         ReplyEnd::Relayed if unasked => console.sent_without_asking(key),
         ReplyEnd::Relayed => console.settled(key, Released::Sent),
         why => console.may_not_be_sent(key, why, unasked),
+    }
+    // Kept for the next start until the line is out: told twice rather than never.
+    if console.all_written() {
+        line.told_reply(key);
+    }
+    line.forget_reply(key);
+}
+
+/// Tells, at the start, what became of the replies of an earlier run.
+fn tell_earlier(on_way: &mut Vec<(ItemKey, bool)>, line: &impl Line, console: &mut impl Console) {
+    if !console.shows_earlier() {
+        return;
+    }
+    let all = line.earlier();
+    console.earlier(&all);
+    for earlier in all {
+        match earlier.fate {
+            ReplyFate::OnItsWay(until) => {
+                console.earlier_waits(&earlier, until);
+                on_way.push((earlier.key, earlier.note.unasked));
+            }
+            ReplyFate::Ended(why) => {
+                let _ = console.all_written();
+                console.earlier_ended(&earlier, why);
+                if console.all_written() {
+                    line.told_earlier(&earlier);
+                }
+            }
+        }
     }
 }
 
@@ -1645,6 +1748,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         console.without_asking(&self.bound_without_asking());
         console.may_ask(&self.askers());
         let line = self.line.clone();
+        tell_earlier(&mut self.on_way, &line, console);
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
         let committing = self.desk.committing();
@@ -1897,6 +2001,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         console.agent_event(event);
                     }
                     console.closing();
+                    line.told_is_stored().await;
                     // The endpoint's calls stay with the owner, for a later loop.
                     self.agent_calls = calls;
                     return;
@@ -1910,6 +2015,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // first: a command's answer (quit's warning) may speak of what is not.
                     tell_settled(&mut self.desk, &mut self.on_way, &line, console);
                     self.tell_asks(console);
+                    let approved = match &command {
+                        Command::Approve { key, .. } => Some(key.clone()),
+                        _ => None,
+                    };
                     let outcome = self.execute(command).await;
                     // It may have ended just what everything waits for.
                     if missed > 0 {
@@ -1919,7 +2028,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     }
                     console.names(&self.channel.peers());
                     console.without_asking(&self.bound_without_asking());
+                    let approved = approved.filter(|_| matches!(outcome, Outcome::Decided));
                     console.answer(outcome);
+                    if let Some(key) = approved {
+                        if let Some((at, nth)) = console.yes_to(&key) {
+                            self.desk.note_yes(&key, at, nth);
+                        }
+                    }
                 }
                 Woke::News(Err(_)) => {
                     missed = missed_again(&line, missed);

@@ -27,7 +27,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::owner::{ReplyEnd, ReplyFate};
+use crate::owner::{Earlier, ReplyEnd, ReplyFate, ReplyNote};
+use crate::release::ItemKey;
 
 /// The most encrypted events that may wait for the relay at one time.
 pub(crate) const MAX_QUEUED: usize = 64;
@@ -44,6 +45,128 @@ pub(crate) struct Outgoing {
     /// At this time the event is deleted instead of delivered.
     #[serde(with = "time::serde::rfc3339")]
     pub keep_until: OffsetDateTime,
+    /// Only for a reply released to a contact: what its end is told by, also after a restart
+    /// (#363). An entry without it (a refusal, a question, one that an older version stored)
+    /// ends without a word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ReplyNote>,
+}
+
+/// The end of a reply that the owner has not been told yet. It holds nothing that could be
+/// sent, and is kept apart from the entries: no delivery, deadline or limit of theirs sees it.
+#[derive(Clone, Debug)]
+pub(crate) struct Untold {
+    pub pairing_id: String,
+    pub note: ReplyNote,
+    pub why: ReplyEnd,
+    /// When it ended: its own deadline if that was reached.
+    pub at: OffsetDateTime,
+    /// In memory only: the entry it was, if its end is told as that of a watched reply. Every
+    /// other one is told as of an earlier run ([`Queue::earlier`]).
+    txn_id: Option<String>,
+}
+
+impl Untold {
+    /// Whether it is kept no longer.
+    fn over(&self, now: OffsetDateTime) -> bool {
+        now - self.at >= UNTOLD_KEPT
+    }
+}
+
+/// How often an open inbox looks for ends that are kept no longer.
+const TIDIED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most ends that are kept untold, and for how long after the end.
+pub(crate) const MAX_UNTOLD: usize = 64;
+pub(crate) const UNTOLD_KEPT: time::Duration = time::Duration::days(30);
+
+/// Before any time that a clock shows.
+const DUE_LONG_AGO: OffsetDateTime = match time::Date::from_ordinal_date(1, 1) {
+    Ok(day) => day.midnight().assume_utc(),
+    Err(_) => OffsetDateTime::UNIX_EPOCH,
+};
+
+/// One element of the stored list: an entry, or an end that was not told yet. The end is
+/// written in the form of an entry that was due in the year 1 and has no room, no transaction
+/// ID and no content: v0.2.2, v0.3.0 and v0.3.1 were seen to delete it when they open the store,
+/// before any delivery, with a clock that works. This version tells it by its form, whatever the
+/// clock says.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Stored {
+    #[serde(flatten)]
+    event: Outgoing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<Ended>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Ended {
+    why: StoredEnd,
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StoredEnd {
+    Confirmed,
+    TimeOver,
+    Stopped,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Stored {
+    pub fn waiting(event: Outgoing) -> Self {
+        Self { event, ended: None }
+    }
+
+    fn untold(untold: &Untold) -> Self {
+        let why = match untold.why {
+            ReplyEnd::Relayed => StoredEnd::Confirmed,
+            ReplyEnd::TimeOver => StoredEnd::TimeOver,
+            ReplyEnd::Stopped => StoredEnd::Stopped,
+            ReplyEnd::Unknown => StoredEnd::Unknown,
+        };
+        Self {
+            event: Outgoing {
+                pairing_id: untold.pairing_id.clone(),
+                room_id: String::new(),
+                txn_id: String::new(),
+                content: String::new(),
+                keep_until: DUE_LONG_AGO,
+                owner: Some(untold.note),
+            },
+            ended: Some(Ended { why, at: untold.at }),
+        }
+    }
+
+    /// Takes the stored list apart. What is marked as ended, or could not be sent, is never an
+    /// entry, whatever else it says.
+    pub fn apart(stored: Vec<Self>) -> (Vec<Outgoing>, Vec<Untold>) {
+        let (mut waiting, mut untold) = (Vec::new(), Vec::new());
+        for Self { event, ended } in stored {
+            match (ended, event.owner) {
+                (Some(ended), Some(note)) => untold.push(Untold {
+                    pairing_id: event.pairing_id,
+                    note,
+                    why: match ended.why {
+                        StoredEnd::Confirmed => ReplyEnd::Relayed,
+                        StoredEnd::TimeOver => ReplyEnd::TimeOver,
+                        StoredEnd::Stopped => ReplyEnd::Stopped,
+                        StoredEnd::Unknown => ReplyEnd::Unknown,
+                    },
+                    at: ended.at,
+                    txn_id: None,
+                }),
+                (None, _) if !event.txn_id.is_empty() && !event.content.is_empty() => {
+                    waiting.push(event);
+                }
+                _ => {}
+            }
+        }
+        (waiting, untold)
+    }
 }
 
 /// Why [`Queue::deliver`] stopped.
@@ -68,7 +191,7 @@ struct Watched {
 
 /// Where the queue is kept at rest. A write replaces everything stored before.
 pub(crate) trait QueueStore: Send + 'static {
-    fn write(&self, entries: Vec<Outgoing>) -> impl Future<Output = Result<(), String>> + Send;
+    fn write(&self, entries: Vec<Stored>) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 struct Entry {
@@ -88,7 +211,7 @@ type HeldOpen = Arc<dyn std::any::Any + Send + Sync>;
 
 type Job = (
     u64,
-    Vec<Outgoing>,
+    Vec<Stored>,
     tokio::sync::oneshot::Sender<Result<(), String>>,
     HeldOpen,
 );
@@ -99,6 +222,9 @@ struct Inner {
     writer: tokio::sync::mpsc::UnboundedSender<Job>,
     /// Shared with the writing task, which forgets what the store has confirmed as gone.
     entries: Arc<Mutex<Vec<Entry>>>,
+    /// The ends that the owner was not told yet, oldest first. Changed only with the entries
+    /// locked, and then written in the same write as they are.
+    untold: Mutex<Vec<Untold>>,
     /// Pairings that are revoked or halted. Their entries are due at once.
     gone: Mutex<BTreeSet<String>>,
     /// The replies being watched. Locked after the entries, never before.
@@ -112,6 +238,8 @@ struct Inner {
     /// The number of the last write sent to the writing task. Only changed with the
     /// entries locked, so the numbers are in the order of the writes.
     writes: std::sync::atomic::AtomicU64,
+    /// The last of them that forgets an end because the owner was told.
+    told_in: std::sync::atomic::AtomicU64,
     held_open: HeldOpen,
 }
 
@@ -127,7 +255,7 @@ impl Queue {
     /// runtime: the writing task is started here.
     pub fn new<S: QueueStore>(
         store: S,
-        stored: Vec<Outgoing>,
+        stored: Vec<Stored>,
         held_open: impl Send + Sync + 'static,
     ) -> Self {
         let (writer, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Job>();
@@ -136,6 +264,7 @@ impl Queue {
         let version = Arc::new(tokio::sync::watch::Sender::new(0));
         let confirmed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (announce, confirm) = (version.clone(), confirmed.clone());
+        let (stored, untold) = Stored::apart(stored);
         let stored = stored.into_iter().map(|event| Entry {
             event,
             added_in: 0,
@@ -173,12 +302,14 @@ impl Queue {
         Self(Arc::new(Inner {
             writer,
             entries,
+            untold: Mutex::new(untold),
             gone: Mutex::default(),
             watched: Mutex::default(),
             failed,
             version,
             confirmed,
             writes: std::sync::atomic::AtomicU64::new(0),
+            told_in: std::sync::atomic::AtomicU64::new(0),
             held_open: Arc::new(held_open),
         }))
     }
@@ -307,7 +438,9 @@ impl Queue {
             // Only here: the relay answered this very event with success. Known whatever
             // becomes of the removal.
             self.ended(&txn_id, ReplyEnd::Relayed);
-            self.remove(&txn_id).await.map_err(Undelivered::Store)?;
+            self.remove_as(&txn_id, ReplyEnd::Relayed, clock())
+                .await
+                .map_err(Undelivered::Store)?;
         }
     }
 
@@ -388,9 +521,174 @@ impl Queue {
     }
 
     /// Deletes the entry with this transaction ID: from the store, then from memory.
+    #[cfg(test)]
     pub async fn remove(&self, txn_id: &str) -> Result<(), String> {
-        self.remove_where(|e| (e.txn_id == txn_id).then_some(ReplyEnd::Unknown))
+        self.remove_as(txn_id, ReplyEnd::Unknown, OffsetDateTime::now_utc())
             .await
+    }
+
+    /// The same, for this reason.
+    async fn remove_as(
+        &self,
+        txn_id: &str,
+        end: ReplyEnd,
+        now: OffsetDateTime,
+    ) -> Result<(), String> {
+        self.remove_where(now, |e| (e.txn_id == txn_id).then_some(end))
+            .await
+    }
+
+    /// The replies of an earlier run: their untold ends, and those that still wait, which are
+    /// watched from now on. In the order of the yeses.
+    pub fn earlier(&self) -> Vec<Earlier> {
+        let entries = self.entries();
+        let mut earlier: Vec<Earlier> = Vec::new();
+        for u in self.untold().iter().filter(|u| u.txn_id.is_none()) {
+            earlier.push(Earlier {
+                key: ItemKey {
+                    pairing_id: u.pairing_id.clone(),
+                    request_id: String::new(),
+                },
+                note: u.note,
+                fate: ReplyFate::Ended(u.why),
+                at: u.at,
+            });
+        }
+        let before = entries
+            .iter()
+            .filter(|e| e.added_in == 0 && e.leaving.is_none());
+        for e in before {
+            let Some(note) = e.event.owner else { continue };
+            let (key, until) = (
+                ItemKey {
+                    pairing_id: e.event.pairing_id.clone(),
+                    request_id: e.event.txn_id.clone(),
+                },
+                e.event.keep_until,
+            );
+            self.watch_reply((&key.pairing_id, &key.request_id), &key.request_id, until);
+            earlier.push(Earlier {
+                key,
+                note,
+                fate: ReplyFate::OnItsWay(until),
+                at: until,
+            });
+        }
+        earlier.sort_by_key(|e| (e.note.at, e.note.nth));
+        earlier
+    }
+
+    /// The owner was told this end of an earlier run: it is not kept any longer. Only after the
+    /// line was written to the owner without an error. Of two that say the same, one goes.
+    pub fn told_earlier(&self, told: &Earlier) {
+        let mut one = false;
+        let write = self.forget_untold(|u| {
+            let this = !one
+                && u.txn_id.is_none()
+                && u.pairing_id == told.key.pairing_id
+                && (u.note, ReplyFate::Ended(u.why), u.at) == (told.note, told.fate, told.at);
+            one |= this;
+            this
+        });
+        self.told_in(write);
+    }
+
+    /// The same for an end of this process, by the watched reply.
+    pub fn told_reply(&self, key: (&str, &str)) {
+        let txn_id = self
+            .watched()
+            .iter()
+            .find(|w| w.key.0 == key.0 && w.key.1 == key.1)
+            .map(|w| w.txn_id.clone());
+        let Some(txn_id) = txn_id else { return };
+        // Told although it is still here (it was not known whether it was stored): no second
+        // end is told of it.
+        let mut noted = false;
+        for entry in self.entries().iter_mut() {
+            if entry.event.txn_id == txn_id {
+                noted |= entry.leaving.is_none() && entry.event.owner.take().is_some();
+            }
+        }
+        let ends = self.forget_untold(|u| u.txn_id.as_ref() == Some(&txn_id));
+        self.told_in(ends);
+        if noted && !self.failed() {
+            let write = self.submit(&self.entries()).0;
+            self.told_in(Some(write));
+        }
+    }
+
+    /// Forgets what ended [`UNTOLD_KEPT`] ago or longer, and waits until the store has
+    /// confirmed it. For the opening of the store, before [`Queue::tidy`].
+    pub async fn forget_old_ends(&self, now: OffsetDateTime) -> Result<(), String> {
+        match self.forget_untold(|u| u.over(now)) {
+            Some(until) => self.confirmed_until(until).await,
+            None if self.failed() => Err("the store was not written".into()),
+            None => Ok(()),
+        }
+    }
+
+    /// While the store is open, looks every minute for what ended [`UNTOLD_KEPT`] ago or longer.
+    /// In a task of its own, and no deadline of whoever delivers or listens: nothing they do is
+    /// cut short for it. It ends with the queue. Begun once the opening's own cleanup is
+    /// confirmed: before that it could take an end away whose deletion the opening would then
+    /// neither wait for nor see fail.
+    pub fn tidy(&self) {
+        let queue = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(TIDIED_EVERY).await;
+                let Some(inner) = queue.upgrade() else { return };
+                let now = OffsetDateTime::now_utc();
+                let _ = Queue(inner).forget_untold(|u| u.over(now));
+            }
+        });
+    }
+
+    /// Returns the number of the write that leaves them out, if there were any.
+    fn forget_untold(&self, mut goes: impl FnMut(&Untold) -> bool) -> Option<u64> {
+        if self.failed() {
+            return None;
+        }
+        let entries = self.entries();
+        let some = {
+            let mut untold = self.untold();
+            let before = untold.len();
+            untold.retain(|u| !goes(u));
+            untold.len() != before
+        };
+        // Nobody waits for it: if it fails, the queue stops as after every failed write, and
+        // the end is told again at the next start.
+        some.then(|| self.submit(&entries).0)
+    }
+
+    /// `write`: the one that forgets what was told.
+    fn told_in(&self, write: Option<u64>) {
+        if let Some(number) = write {
+            self.0.told_in.fetch_max(number, Ordering::SeqCst);
+        }
+    }
+
+    /// Waits until the store has confirmed that what was told is not kept any longer, or has
+    /// failed. For the end of the program: else the owner would be told again.
+    pub async fn told_is_stored(&self) {
+        let _ = self
+            .confirmed_until(self.0.told_in.load(Ordering::SeqCst))
+            .await;
+    }
+
+    /// Waits until the store has confirmed this write.
+    async fn confirmed_until(&self, until: u64) -> Result<(), String> {
+        let mut version = self.0.version.subscribe();
+        let ended = |_: &u64| self.failed() || self.0.confirmed.load(Ordering::SeqCst) >= until;
+        let _ = version.wait_for(ended).await;
+        match self.0.confirmed.load(Ordering::SeqCst) >= until {
+            true => Ok(()),
+            false => Err("the store was not written".into()),
+        }
+    }
+
+    fn untold(&self) -> std::sync::MutexGuard<'_, Vec<Untold>> {
+        self.0.untold.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Deletes every entry whose deadline is reached at `now`, whose pairing is gone,
@@ -398,7 +696,7 @@ impl Queue {
     /// Needs nothing but the store.
     pub async fn prune(&self, now: OffsetDateTime) -> Result<(), String> {
         let gone = self.gone();
-        self.remove_where(|e| due(e, now, gone.contains(&e.pairing_id)))
+        self.remove_where(now, |e| due(e, now, gone.contains(&e.pairing_id)))
             .await
     }
 
@@ -411,7 +709,7 @@ impl Queue {
         active: &BTreeSet<String>,
     ) -> Result<(), String> {
         let gone = self.gone();
-        self.remove_where(|e| {
+        self.remove_where(now, |e| {
             let ended = gone.contains(&e.pairing_id) || !active.contains(&e.pairing_id);
             due(e, now, ended)
         })
@@ -425,25 +723,20 @@ impl Queue {
     pub fn begin_prune(&self, now: OffsetDateTime) {
         let gone = self.gone();
         // An error means that the queue has stopped already.
-        let _ = self.begin_removal(|e| due(e, now, gone.contains(&e.pairing_id)));
+        let _ = self.begin_removal(now, |e| due(e, now, gone.contains(&e.pairing_id)));
     }
 
     async fn remove_where(
         &self,
+        now: OffsetDateTime,
         goes: impl Fn(&Outgoing) -> Option<ReplyEnd>,
     ) -> Result<(), String> {
-        let Some(until) = self.begin_removal(goes)? else {
+        let Some(until) = self.begin_removal(now, goes)? else {
             return Ok(());
         };
         // If this wait is dropped, the write still happens, and the writing task forgets
         // the entries once the store has confirmed it.
-        let mut version = self.0.version.subscribe();
-        let ended = |_: &u64| self.failed() || self.0.confirmed.load(Ordering::SeqCst) >= until;
-        let _ = version.wait_for(ended).await;
-        match self.0.confirmed.load(Ordering::SeqCst) >= until {
-            true => Ok(()),
-            false => Err("the store was not written".into()),
-        }
+        self.confirmed_until(until).await
     }
 
     /// Marks what goes and sends the write without it to the writing task. Returns the number
@@ -452,6 +745,7 @@ impl Queue {
     /// says which go, and what that means for a watched reply.
     fn begin_removal(
         &self,
+        now: OffsetDateTime,
         goes: impl Fn(&Outgoing) -> Option<ReplyEnd>,
     ) -> Result<Option<u64>, String> {
         if self.failed() {
@@ -470,6 +764,7 @@ impl Queue {
                 if let Some(end) = goes(&entry.event) {
                     entry.leaving = Some(number);
                     self.ended(&entry.event.txn_id, end);
+                    self.keep_untold(&entry.event, end, now);
                     new = true;
                 }
             }
@@ -484,19 +779,47 @@ impl Queue {
         Ok(until)
     }
 
-    /// Sends what the store should hold now to the writing task: every entry that is
-    /// not leaving. Called with the entries locked, so writes are sent in the order of
-    /// the changes they record.
+    /// Keeps the end of a released reply until the owner is told. Called with the entries
+    /// locked, right before the write that leaves the entry out.
+    fn keep_untold(&self, event: &Outgoing, why: ReplyEnd, now: OffsetDateTime) {
+        let Some(note) = event.owner else { return };
+        let watched = {
+            let watched = self.watched();
+            let this = watched.iter().find(|w| w.txn_id == event.txn_id);
+            this.map(|w| w.end)
+        };
+        // The first end stands, as for a watched reply: it may have been confirmed just before.
+        let why = watched.flatten().unwrap_or(why);
+        let mut untold = self.untold();
+        untold.push(Untold {
+            pairing_id: event.pairing_id.clone(),
+            note,
+            why,
+            at: match why {
+                ReplyEnd::TimeOver => event.keep_until,
+                _ => now,
+            },
+            txn_id: watched.is_some().then(|| event.txn_id.clone()),
+        });
+        // The bounds hold for this one as for the others: an old end that is noticed late takes
+        // no place from a newer one.
+        untold.retain(|u| !u.over(now));
+        untold.sort_by_key(|u| u.at);
+        let more = untold.len().saturating_sub(MAX_UNTOLD);
+        untold.drain(..more);
+    }
+
+    /// Sends what the store should hold now to the writing task: every end that was not told
+    /// yet, and every entry that is not leaving. Called with the entries locked, so writes are
+    /// sent in the order of the changes they record.
     fn submit(
         &self,
         entries: &[Entry],
     ) -> (u64, tokio::sync::oneshot::Receiver<Result<(), String>>) {
         let number = self.0.writes.fetch_add(1, Ordering::SeqCst) + 1;
-        let snapshot = entries
-            .iter()
-            .filter(|e| e.leaving.is_none())
-            .map(|e| e.event.clone())
-            .collect();
+        let mut snapshot: Vec<Stored> = self.untold().iter().map(Stored::untold).collect();
+        let waiting = entries.iter().filter(|e| e.leaving.is_none());
+        snapshot.extend(waiting.map(|e| Stored::waiting(e.event.clone())));
         let (done, written) = tokio::sync::oneshot::channel();
         if self
             .0
@@ -560,6 +883,8 @@ mod tests {
     #[derive(Clone)]
     struct Disk {
         disk: Arc<Mutex<Vec<Outgoing>>>,
+        /// The same with the untold ends: everything that was written.
+        all: Arc<Mutex<Vec<Stored>>>,
         started: Arc<Mutex<usize>>,
         gate: Arc<tokio::sync::Semaphore>,
         /// The write with this number (counted from 1) fails.
@@ -570,6 +895,7 @@ mod tests {
         fn holding(entries: &[Outgoing]) -> Self {
             Self {
                 disk: Arc::new(Mutex::new(entries.to_vec())),
+                all: Arc::new(Mutex::new(waiting(entries))),
                 started: Arc::default(),
                 gate: Arc::new(tokio::sync::Semaphore::new(0)),
                 fails: Arc::default(),
@@ -585,7 +911,7 @@ mod tests {
     }
 
     impl QueueStore for Disk {
-        async fn write(&self, entries: Vec<Outgoing>) -> Result<(), String> {
+        async fn write(&self, entries: Vec<Stored>) -> Result<(), String> {
             let number = {
                 let mut started = self.started.lock().unwrap();
                 *started += 1;
@@ -595,9 +921,14 @@ mod tests {
             if *self.fails.lock().unwrap() == Some(number) {
                 return Err("disk full".into());
             }
-            *self.disk.lock().unwrap() = entries;
+            *self.all.lock().unwrap() = entries.clone();
+            *self.disk.lock().unwrap() = Stored::apart(entries).0;
             Ok(())
         }
+    }
+
+    fn waiting(entries: &[Outgoing]) -> Vec<Stored> {
+        entries.iter().cloned().map(Stored::waiting).collect()
     }
 
     fn entry(txn: &str, pairing: &str, keep_until: i64) -> Outgoing {
@@ -607,6 +938,7 @@ mod tests {
             txn_id: txn.into(),
             content: "{}".into(),
             keep_until: at(keep_until),
+            owner: None,
         }
     }
 
@@ -635,7 +967,7 @@ mod tests {
             entry("stays", "pairing-0001", 900),
         ];
         let disk = Disk::holding(&all);
-        let queue = Queue::new(disk.clone(), all.to_vec(), ());
+        let queue = Queue::new(disk.clone(), waiting(&all), ());
         queue.mark_gone("pairing-0002");
         (queue, disk)
     }
@@ -779,7 +1111,7 @@ mod tests {
             if second_write_fails {
                 *disk.fails.lock().unwrap() = Some(2);
             }
-            let queue = Queue::new(disk.clone(), all.to_vec(), ());
+            let queue = Queue::new(disk.clone(), waiting(&all), ());
             let (one, two) = (queue.clone(), queue.clone());
             let removing_first = tokio::spawn(async move { one.remove("first").await });
             settle().await;
@@ -879,7 +1211,7 @@ mod tests {
             entry("valid", "pairing-0001", 900),
         ];
         let disk = Disk::holding(&all);
-        let queue = Queue::new(disk.clone(), all.to_vec(), ());
+        let queue = Queue::new(disk.clone(), waiting(&all), ());
         let now = Arc::new(Mutex::new(at(100)));
         let sent = Arc::new(Mutex::new(Vec::<String>::new()));
         let (clock, log) = (now.clone(), sent.clone());
@@ -982,7 +1314,7 @@ mod tests {
             .await
             .is_err());
         assert!(queue.first(at(100)).is_none());
-        let restarted = Queue::new(disk.clone(), disk.disk.lock().unwrap().clone(), ());
+        let restarted = Queue::new(disk.clone(), disk.all.lock().unwrap().clone(), ());
         assert!(restarted.first(at(100)).is_none() && disk.ids().is_empty());
     }
 
@@ -1128,7 +1460,7 @@ mod tests {
             let queue = match write {
                 "works, restart" => {
                     let kept = disk.disk.lock().unwrap().clone();
-                    Queue::new(disk.clone(), kept, ())
+                    Queue::new(disk.clone(), waiting(&kept), ())
                 }
                 _ => queue,
             };
@@ -1274,5 +1606,380 @@ mod tests {
         queue.watch_reply(first, "and-again", at(900));
         let of_first = |w: &&Watched| w.key.1 == ids[0];
         assert_eq!(queue.watched().iter().filter(of_first).count(), 1);
+    }
+
+    // ---- the ends that were not told yet (#363) ----
+
+    /// A released reply: the `nth` yes of the minute of `yes`.
+    fn reply(txn: &str, pairing: &str, keep_until: i64, yes: i64, nth: u32) -> Outgoing {
+        Outgoing {
+            owner: Some(ReplyNote::new(at(yes), nth, false)),
+            ..entry(txn, pairing, keep_until)
+        }
+    }
+
+    impl Disk {
+        /// What a restart finds.
+        fn reopened(&self) -> Queue {
+            // Through the stored bytes, as the program does.
+            let bytes = serde_json::to_vec(&*self.all.lock().unwrap()).unwrap();
+            Queue::new(self.clone(), serde_json::from_slice(&bytes).unwrap(), ())
+        }
+        fn writes(&self) -> usize {
+            *self.started.lock().unwrap()
+        }
+    }
+
+    fn ends(queue: &Queue) -> Vec<(u32, ReplyFate, OffsetDateTime)> {
+        let earlier = queue.earlier();
+        earlier.iter().map(|e| (e.note.nth, e.fate, e.at)).collect()
+    }
+
+    fn sent() -> impl Fn(Outgoing) -> std::future::Ready<Result<(), ()>> {
+        |_| std::future::ready(Ok(()))
+    }
+
+    #[tokio::test]
+    async fn an_end_is_kept_in_the_write_that_deletes_the_reply_until_it_is_told() {
+        let all = [
+            reply("a", "p1", 900, 65, 1),
+            reply("b", "p1", 300, 65, 2),
+            reply("c", "p2", 900, 65, 3),
+            entry("refusal", "p1", 900),
+        ];
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let queue = Queue::new(disk.clone(), waiting(&all), ());
+        queue.mark_gone("p2");
+        let before = disk.writes();
+        queue.prune(at(400)).await.unwrap();
+        assert_eq!(disk.writes(), before + 1, "one write for both");
+        assert_eq!(disk.ids(), ["a", "refusal"]);
+        queue.deliver(|| at(500), sent()).await.unwrap();
+        assert_eq!(queue.len(), 0);
+        let all_ends = [
+            (1, ReplyFate::Ended(ReplyEnd::Relayed), at(500)),
+            // By its own deadline, not by when it was noticed.
+            (2, ReplyFate::Ended(ReplyEnd::TimeOver), at(300)),
+            (3, ReplyFate::Ended(ReplyEnd::Stopped), at(400)),
+        ];
+        let reopened = disk.reopened();
+        assert_eq!(ends(&reopened), all_ends);
+        // Another command opened the store and closed it: still there.
+        assert_eq!(ends(&disk.reopened()), all_ends);
+        // The first is told, the program ends, and only the others are told again.
+        reopened.told_earlier(&reopened.earlier()[0]);
+        reopened.told_is_stored().await;
+        assert_eq!(ends(&disk.reopened()), all_ends[1..]);
+    }
+
+    #[tokio::test]
+    async fn an_untold_end_holds_nothing_that_could_be_sent() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let all = [reply("txn-secret", "p1", 900, 119, 2)];
+        let queue = Queue::new(disk.clone(), waiting(&all), ());
+        queue.deliver(|| at(500), sent()).await.unwrap();
+        let stored = serde_json::to_value(&*disk.all.lock().unwrap()).unwrap();
+        // Exactly this. The first five are what older versions read: due since the year 1.
+        assert_eq!(
+            stored,
+            serde_json::json!([{
+                "pairing_id": "p1",
+                "room_id": "",
+                "txn_id": "",
+                "content": "",
+                "keep_until": "0001-01-01T00:00:00Z",
+                "owner": { "at": rfc3339(at(60)), "nth": 2, "unasked": false },
+                "ended": { "why": "confirmed", "at": rfc3339(at(500)) },
+            }])
+        );
+        // Whatever the clock says, it is no entry: not delivered, not due, not counted.
+        let queue = disk.reopened();
+        assert_eq!((queue.len(), queue.next_deadline()), (0, None));
+        for now in [at(-9_999), OffsetDateTime::UNIX_EPOCH, at(500)] {
+            assert_eq!(queue.first(now), None);
+        }
+        // Nor is one that was tampered with, or that a later version would write.
+        let mut odd = stored[0].clone();
+        odd["content"] = "{}".into();
+        odd["txn_id"] = "x".into();
+        odd["room_id"] = "!r:relay.example".into();
+        odd["keep_until"] = rfc3339(at(9_999)).into();
+        odd["ended"]["why"] = "somethingNew".into();
+        let mut bare = stored[0].clone();
+        bare.as_object_mut().unwrap().remove("ended");
+        let odd = serde_json::from_value(serde_json::json!([odd, bare])).unwrap();
+        let queue = Queue::new(Disk::holding(&[]), odd, ());
+        assert_eq!((queue.len(), queue.first(at(0))), (0, None));
+        assert_eq!(ends(&queue)[0].1, ReplyFate::Ended(ReplyEnd::Unknown));
+    }
+
+    fn rfc3339(at: OffsetDateTime) -> String {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_an_older_version_stored_ends_without_a_word() {
+        let old = serde_json::json!([{
+            "pairing_id": "p1", "room_id": "!r:relay.example", "txn_id": "a",
+            "content": "{}", "keep_until": rfc3339(at(900)),
+        }]);
+        let disk = Disk::holding(&[]);
+        disk.let_through(10);
+        let queue = Queue::new(disk.clone(), serde_json::from_value(old).unwrap(), ());
+        assert_eq!((queue.len(), queue.earlier()), (1, vec![]));
+        queue.prune(at(900)).await.unwrap();
+        assert!(disk.all.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn untold_ends_are_bounded_in_number_and_time() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(1000);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let all = MAX_UNTOLD as i64 + 3;
+        for n in 0..all {
+            let id = n.to_string();
+            let one = reply(&id, "p1", 1000 + n, 60 * n, 1);
+            queue.push(one).await.unwrap();
+            queue.prune(at(1000 + n)).await.unwrap();
+        }
+        let kept = disk.reopened();
+        let oldest = kept.earlier().iter().map(|e| e.at).min();
+        assert_eq!((kept.earlier().len(), oldest), (MAX_UNTOLD, Some(at(1003))));
+        // From the end itself, however often the store was opened since.
+        let (last, days) = (at(1000 + all - 1), UNTOLD_KEPT);
+        let second = time::Duration::SECOND;
+        kept.forget_old_ends(last + days - second).await.unwrap();
+        assert_eq!(kept.earlier().len(), 1);
+        // Gone from the disk when this returns, without another write.
+        kept.forget_old_ends(last + days).await.unwrap();
+        assert!(disk.all.lock().unwrap().is_empty());
+        let writes = disk.writes();
+        kept.forget_old_ends(last + days).await.unwrap();
+        assert_eq!(disk.writes(), writes, "nothing to write");
+    }
+
+    /// A deadline that is noticed late, after newer ends: by the time of the end, not by when it
+    /// was noticed, the newest are kept, and one that is over already is not kept at all.
+    #[tokio::test]
+    async fn an_old_end_noticed_late_takes_no_place_from_a_newer_one() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(1000);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let most = MAX_UNTOLD as i64;
+        let far = 100 * 86_400;
+        // Due long before, and not looked at until the end.
+        for (id, due) in [("late", 9_000), ("over", 10)] {
+            let old = reply(id, "p1", due, 0, 1);
+            queue.push(old).await.unwrap();
+        }
+        let times = |queue: &Queue| {
+            let mut at: Vec<_> = queue.earlier().iter().map(|e| e.at).collect();
+            at.sort();
+            at
+        };
+        // The newest ends first, the older after them.
+        for n in (0..most).rev() {
+            let id = n.to_string();
+            queue.push(reply(&id, "p1", far, 60 * n, 1)).await.unwrap();
+            let one = queue.remove_as(&id, ReplyEnd::Relayed, at(10_000 + n));
+            one.await.unwrap();
+        }
+        let newest: Vec<_> = (0..most).map(|n| at(10_000 + n)).collect();
+        assert_eq!(times(&queue), newest);
+        queue.prune(at(10) + UNTOLD_KEPT).await.unwrap();
+        assert_eq!((queue.len(), times(&queue)), (0, newest.clone()));
+        assert_eq!(times(&disk.reopened()), newest);
+
+        // With room for it, one that is over already is not kept, and takes along what is.
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        for (id, due) in [("late", 9_000), ("over", 10)] {
+            queue.push(reply(id, "p1", due, 0, 1)).await.unwrap();
+        }
+        queue.prune(at(10) + UNTOLD_KEPT).await.unwrap();
+        assert_eq!(times(&disk.reopened()), [at(9_000)]);
+    }
+
+    /// The deletion of an old end that fails is said to whoever opens the store.
+    #[tokio::test]
+    async fn an_old_end_that_cannot_be_deleted_is_a_failure() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let queue = Queue::new(disk.clone(), waiting(&[reply("a", "p1", 900, 60, 1)]), ());
+        queue.prune(at(900)).await.unwrap();
+        let reopened = disk.reopened();
+        *disk.fails.lock().unwrap() = Some(disk.writes() + 1);
+        let over = at(900) + UNTOLD_KEPT;
+        assert!(reopened.forget_old_ends(over).await.is_err());
+        assert!(reopened.forget_old_ends(over).await.is_err());
+        assert_eq!(disk.all.lock().unwrap().len(), 1, "still there");
+    }
+
+    /// The first cleanup of an opening takes minutes on a slow disk: until it is over nothing
+    /// else takes an old end away, so the opening waits for that deletion too, and sees it fail.
+    #[tokio::test(start_paused = true)]
+    async fn an_opening_sees_its_own_cleanup_fail_however_slow_the_disk_is() {
+        for fails in [false, true] {
+            let now = OffsetDateTime::now_utc();
+            let old = Stored::untold(&Untold {
+                pairing_id: "p1".into(),
+                note: ReplyNote::new(now, 1, false),
+                why: ReplyEnd::Stopped,
+                at: now - UNTOLD_KEPT - time::Duration::DAY,
+                txn_id: None,
+            });
+            let disk = Disk::holding(&[]);
+            let mut stored = waiting(&[entry("due", "p1", 900)]);
+            stored.push(old);
+            *disk.all.lock().unwrap() = stored.clone();
+            *disk.fails.lock().unwrap() = fails.then_some(2);
+            let queue = Queue::new(disk.clone(), stored, ());
+            // As the agent opens its store.
+            let opened = tokio::spawn({
+                let queue = queue.clone();
+                async move {
+                    queue.prune(now).await?;
+                    queue.forget_old_ends(now).await?;
+                    queue.tidy();
+                    Ok::<_, String>(())
+                }
+            });
+            tokio::time::sleep(TIDIED_EVERY * 5).await;
+            assert_eq!((disk.writes(), queue.earlier().len()), (1, 1), "{fails}");
+            disk.let_through(1);
+            tokio::time::sleep(TIDIED_EVERY * 5).await;
+            assert!(!opened.is_finished(), "{fails}: the deletion is not stored");
+            assert_eq!(disk.all.lock().unwrap().len(), 1, "{fails}");
+            disk.let_through(1);
+            assert_eq!(opened.await.unwrap().is_err(), fails);
+            let left = disk.all.lock().unwrap().len();
+            assert_eq!(left, usize::from(fails));
+        }
+    }
+
+    /// An inbox that stays open deletes it by itself, and nothing that delivers is woken for it
+    /// or has it as a deadline.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_inbox_forgets_an_old_end_by_itself() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let now = OffsetDateTime::now_utc();
+        let soon = now - UNTOLD_KEPT + time::Duration::milliseconds(300);
+        let ended = |at| {
+            Stored::untold(&Untold {
+                pairing_id: "p1".into(),
+                note: ReplyNote::new(at, 1, false),
+                why: ReplyEnd::Stopped,
+                at,
+                txn_id: None,
+            })
+        };
+        let queue = Queue::new(disk.clone(), vec![ended(soon), ended(now)], ());
+        queue.forget_old_ends(now).await.unwrap();
+        queue.tidy();
+        assert_eq!((queue.earlier().len(), queue.next_deadline()), (2, None));
+        // The clock of the machine, which this test cannot move.
+        std::thread::sleep(Duration::from_millis(400));
+        tokio::time::sleep(TIDIED_EVERY + Duration::from_secs(1)).await;
+        assert_eq!(disk.all.lock().unwrap().len(), 1);
+        assert_eq!(disk.reopened().earlier()[0].at, now);
+    }
+
+    #[tokio::test]
+    async fn a_reply_has_one_end_whatever_comes_later() {
+        const KEY: (&str, &str) = ("p1", "request");
+        // Its time runs out while the relay is asked; then the relay confirms it.
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        queue.watch_reply(KEY, "a", at(900));
+        queue.push(reply("a", "p1", 900, 60, 1)).await.unwrap();
+        let inner = queue.clone();
+        let late = move |_| {
+            inner.begin_prune(at(900));
+            std::future::ready(Ok::<_, ()>(()))
+        };
+        queue.deliver(|| at(500), late).await.unwrap();
+        let end = ReplyEnd::TimeOver;
+        assert_eq!(queue.reply_fate(KEY), ReplyFate::Ended(end));
+        let reopened = disk.reopened();
+        assert_eq!(ends(&reopened), [(1, ReplyFate::Ended(end), at(900))]);
+        // Told in this process, it is not told again; until then it is not "earlier" here.
+        assert_eq!(queue.earlier(), vec![]);
+        queue.told_reply(KEY);
+        queue.forget_reply(KEY);
+        queue.push(entry("x", "p1", 9_000)).await.unwrap();
+        assert_eq!(ends(&disk.reopened()), []);
+
+        // Confirmed, and its time is over before the entry is removed: confirmed.
+        queue.watch_reply(KEY, "c", at(900));
+        queue.push(reply("c", "p1", 900, 60, 3)).await.unwrap();
+        queue.ended("c", ReplyEnd::Relayed);
+        queue.prune(at(901)).await.unwrap();
+        let end = ReplyFate::Ended(ReplyEnd::Relayed);
+        assert_eq!(disk.reopened().earlier()[0].fate, end);
+        queue.told_reply(KEY);
+        queue.forget_reply(KEY);
+        queue.told_is_stored().await;
+        assert_eq!(ends(&disk.reopened()), []);
+
+        // Told as "not known" while it is still stored: it ends without a second word.
+        queue.watch_reply(KEY, "b", at(900));
+        queue.push(reply("b", "p1", 900, 60, 1)).await.unwrap();
+        queue.told_reply(KEY);
+        queue.forget_reply(KEY);
+        assert!(queue.holds("b"));
+        queue.prune(at(900)).await.unwrap();
+        assert_eq!(ends(&disk.reopened()), []);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_waited_from_before_is_watched_and_ends_once() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let all = [reply("a", "p1", 900, 60, 1), reply("b", "p1", 900, 60, 2)];
+        let queue = Queue::new(disk.clone(), waiting(&all), ());
+        // Confirmed before anybody asked: told as an end of an earlier run.
+        let first = queue.clone();
+        let only_a = move |e: Outgoing| {
+            let ok = e.txn_id == "a" && first.len() == 2;
+            std::future::ready(ok.then_some(()).ok_or(()))
+        };
+        assert!(queue.deliver(|| at(500), only_a).await.is_err());
+        let earlier = queue.earlier();
+        assert_eq!(earlier[0].fate, ReplyFate::Ended(ReplyEnd::Relayed));
+        assert_eq!(earlier[1].fate, ReplyFate::OnItsWay(at(900)));
+        queue.told_earlier(&earlier[0]);
+        // The other is watched from now on, by a key that is not its request.
+        let key = (&*earlier[1].key.pairing_id, &*earlier[1].key.request_id);
+        queue.deliver(|| at(600), sent()).await.unwrap();
+        assert_eq!(queue.reply_fate(key), ReplyFate::Ended(ReplyEnd::Relayed));
+        assert_eq!(queue.earlier(), vec![]);
+        // The program ends before the line is out: told at the next start.
+        let end = (2, ReplyFate::Ended(ReplyEnd::Relayed), at(600));
+        assert_eq!(ends(&disk.reopened()), [end]);
+        queue.told_reply(key);
+        queue.push(entry("x", "p1", 9_000)).await.unwrap();
+        assert_eq!(ends(&disk.reopened()), []);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_loses_no_end_that_was_stored() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let queue = Queue::new(disk.clone(), waiting(&[reply("a", "p1", 900, 60, 1)]), ());
+        queue.prune(at(900)).await.unwrap();
+        let reopened = disk.reopened();
+        *disk.fails.lock().unwrap() = Some(disk.writes() + 1);
+        reopened.told_earlier(&reopened.earlier()[0]);
+        while !reopened.failed() {
+            tokio::task::yield_now().await;
+        }
+        // Told twice rather than never.
+        let end = (1, ReplyFate::Ended(ReplyEnd::TimeOver), at(900));
+        assert_eq!(ends(&disk.reopened()), [end]);
     }
 }
