@@ -393,6 +393,11 @@ and you answer each question yourself.
   files under `docs`; or you name the files, one on each line. Hidden files, links to other
   files, and names that look like those of secrets (`.env`, `*.pem`, `id_rsa` and the like) are never copied. A
   secret written inside another file is not noticed: read the list. At most 500 files and 20 MB.
+  **Coming in 0.3.2, not in 0.3.1:** where the first question offers README and docs, on
+  your own terminal, it also names up to three other files in the folder itself, or says how many
+  there are: regular files with the same endings, whose names pass the same checks. It goes by name
+  and kind and reads none of them: whether such a file is text, or can be shared, shows when you
+  choose it.
 - **Files with more than one name.** If your computer reports that a chosen file has another
   name (a hard link), the file is named before you go on. It cannot say where the other name
   is. No such notice proves nothing: some file systems do not count names.

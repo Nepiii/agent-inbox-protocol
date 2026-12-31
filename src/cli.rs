@@ -8356,7 +8356,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 let until = OffsetDateTime::now_utc()
                     + time::Duration::days(crate::share::record::SHARE_DAYS);
-                let (talk, next) = crate::share::talk::Talk::start(&folder, inbox, until, &known);
+                let own_terminal = self.paste_terminal.is_some();
+                let (talk, next) =
+                    crate::share::talk::Talk::begin(&folder, inbox, until, &known, own_terminal);
                 if let Some(talk) = talk {
                     self.sharing = Some(Sharing::Talk(Box::new(talk), known));
                 }
@@ -16766,6 +16768,11 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&inbox).unwrap();
         std::fs::write(folder.join("README.md"), "Amounts are in cents.\n").unwrap();
+        if name.starts_with("beside") {
+            std::fs::write(folder.join("seeds.md"), "Synthetic.\n").unwrap();
+            // A second name of README: only then are the files offered again.
+            std::fs::hard_link(folder.join("README.md"), root.join("other-name")).unwrap();
+        }
         let input = input.replace("FOLDER", folder.to_str().unwrap());
         let relay = crate::relay::Origin::parse("https://relay.example.org").unwrap();
         let mut t = terminal(Box::leak(input.into_boxed_str())).with_sharing(
@@ -16773,6 +16780,9 @@ mod tests {
             relay,
             "@sam:relay.example.org",
         );
+        if name == "beside-own" {
+            t = t.with_paste_terminal(-1);
+        }
         let key = "A".repeat(43);
         let coded = crate::share::record::Contact {
             name: "coded".into(),
@@ -16827,6 +16837,26 @@ mod tests {
             .add_guests(&names, until, OffsetDateTime::now_utc())
             .unwrap();
         shares
+    }
+
+    /// The files beside README are named only on the owner's own terminal, there also when the
+    /// files are chosen again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn files_beside_the_docs_are_named_on_the_own_terminal_only() {
+        for (name, times) in [("beside-own", 2), ("beside-other", 0)] {
+            let typed = "share FOLDER\n1\nc\n1\n\n\n";
+            let mut shares = shares_with_guests(1);
+            let text = share_session(name, typed, &mut shares).await;
+            assert_eq!(
+                text.matches("What may they ask about?").count(),
+                2,
+                "{text}"
+            );
+            let line = "Outside choice 1 in this folder: seeds.md.";
+            assert_eq!(text.matches(line).count(), times, "{text}");
+            assert_eq!(text.matches("seeds").count(), times, "{text}");
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
