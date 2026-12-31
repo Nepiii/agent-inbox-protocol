@@ -743,7 +743,8 @@ state, in this order, and yields exactly one result:
   (64 in the reference implementation); at the bound nothing further is handed over,
   and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
   the agent from receiving.
-- G10c. **The end of a released reply.** So that the owner can be told after a restart what
+- G10c. **The end of a released reply.** (Coming in 0.3.2, not in 0.3.1.)
+  So that the owner can be told after a restart what
   became of a released reply, its entry MAY also hold: the minute of the owner's approval and the
   place of that approval among those of the same minute, or, if it was released without an
   approval, that fact, the minute of the release and the placeholder 1. When such an entry is
@@ -796,7 +797,7 @@ state, in this order, and yields exactly one result:
     no record of what was held. There is nothing held to restore or to delete at
     start. This states a limit; it does not permit running without the timer. The
     only things that outlast the process are undelivered ciphertext (G10b) and the
-    records of ends not told yet (G10c): an agent
+    records of ends not told yet (G10c, coming in 0.3.2, not in 0.3.1): an agent
     that starts MUST delete every entry that is due or whose pairing is no longer
     active before it asks the relay anything, so that this happens with the relay
     unreachable. If the agent stops between a hand-over and its report to the owner,

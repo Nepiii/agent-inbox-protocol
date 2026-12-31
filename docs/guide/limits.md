@@ -18,13 +18,13 @@ right.
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Two-machine pilot (#48) | **Reported by the pilot's operator, not independently checked**: on 2026-12-06, at `2b2e64e`, a Linux machine ran the relay, one owner and an AI agent; the other owner, on a Mac, reached the relay through an SSH tunnel over gcloud IAP; all four pilot scenarios reported as passed with synthetic data ([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)). An independently checked two-owner pilot follows the release |
-| Release | **[v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0)**, for the local pilot ([install](../install.md)) |
+| Release | **[v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1)**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to
 127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
 the built program; one walkthrough by hand of an earlier revision of the command-line
 path during #35; and, separately, a hand check of the final relay start and stop. No use
-with real data has been verified. [v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0) is released for this local pilot.
+with real data has been verified. [v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1) is released for this local pilot.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
@@ -65,12 +65,15 @@ log-out it has to be opened again too. Every answer from a shared project needs 
 **The 4 digits** catch a mix-up between two people or two links. They do not prove who somebody is. They
 work for up to 24 hours after the owner's inbox first asks for them, and never longer than the link.
 
-## Known issue in v0.3.0
+## Known issue in v0.3.1
 
-For an ordinary question, `Sent to NAME.` and `Your reply to NAME was sent.` mean that the inbox encrypted the reply and saved
-it for sending. It can still expire without the relay accepting it or the inbox warning you ([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)).
-For anything important, check with the other person before deciding whether to send again. For a shared project, `Sent`
-means that the relay confirmed the answer. Neither message proves that the other person read it.
+If you quit with a reply you approved already saved for sending but not confirmed by the relay, your inbox can try it again when
+you open it, if the question has not expired and the connection is still active. It does not tell you what became of that reply
+([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)). A reply you approved that is not saved for sending yet can be lost when you quit; `quit` asks first. For anything
+important, check with the other person before deciding whether to send again.
+
+`Sent` means that the relay has confirmed the reply. It does not mean that the other person's inbox received it, or that they
+read it. A refusal can still expire without a warning before it reaches the other person.
 
 ## Fixed in v0.1.1
 
@@ -324,7 +327,7 @@ Source: threat model, section 4.
 
 ## Release assurance
 
-Release [v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0) is the 0.1 draft for a local pilot. Which versions receive
+Release [v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
 software is fit for confidential or personal data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).
