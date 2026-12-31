@@ -569,6 +569,8 @@ pub struct Tap {
     delay: Arc<Mutex<Option<(String, Duration)>>>,
     /// Requests whose path contains the fragment are refused with this status and code.
     refuse: Arc<Mutex<Option<(String, u16, String)>>>,
+    /// Answers to requests whose path contains the fragment are over this side's own limit.
+    too_large: Arc<Mutex<Option<String>>>,
 }
 
 impl Tap {
@@ -586,6 +588,7 @@ impl Tap {
             hang_when: Arc::default(),
             delay: Arc::default(),
             refuse: Arc::default(),
+            too_large: Arc::default(),
         }
     }
 
@@ -621,6 +624,12 @@ impl Tap {
     /// among those cut off. `None` restores normal service.
     pub fn refuse(&self, with: Option<(&str, u16, &str)>) {
         *self.refuse.lock().unwrap() = with.map(|(f, s, c)| (f.to_owned(), s, c.to_owned()));
+    }
+
+    /// The answer to every later request whose path contains the fragment is larger than this side
+    /// takes, and is noted among those cut off. `None` restores normal service.
+    pub fn too_large(&self, fragment: Option<&str>) {
+        *self.too_large.lock().unwrap() = fragment.map(str::to_owned);
     }
 
     pub fn clear_rewrite(&self) {
@@ -665,6 +674,11 @@ impl Transport for Tap {
             self.cut_off.lock().unwrap().push(path.to_owned());
             let body = json!({ "errcode": code });
             return Err(TransportError::Status { status, body });
+        }
+        let too_large = self.too_large.lock().unwrap().clone();
+        if too_large.is_some_and(|fragment| path.contains(&fragment)) {
+            self.cut_off.lock().unwrap().push(path.to_owned());
+            return Err(TransportError::TooLarge);
         }
         let hangs = self
             .hang

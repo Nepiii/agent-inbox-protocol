@@ -106,6 +106,11 @@ struct Wire {
     stalled_for: Option<String>,
     /// While set: taking in news does not finish.
     take_in_stalled: bool,
+    /// The next news are not taken in; whether the relay is then asked again at once.
+    not_taken_in: VecDeque<bool>,
+    again_now: bool,
+    /// When news was taken in, or was not.
+    news_at: Vec<OffsetDateTime>,
     /// While set: a hand-over reads the reply's bytes and then does not finish.
     stalled_after_reading: bool,
     /// If set: after reading the reply's bytes, the hand-over's local work takes this
@@ -251,10 +256,21 @@ impl Channel for Recorder {
             clock: self.clock,
         }
     }
+    fn asks_again_now(&mut self) -> bool {
+        std::mem::take(&mut self.wire.borrow_mut().again_now)
+    }
     async fn take_in(
         &mut self,
         (requests, halts): (Vec<Value>, bool),
     ) -> Result<Vec<Incoming>, String> {
+        {
+            let (mut wire, now) = (self.wire.borrow_mut(), self.clock.now());
+            wire.news_at.push(now);
+            if let Some(again_now) = wire.not_taken_in.pop_front() {
+                wire.again_now = again_now;
+                return Err("not taken in".into());
+            }
+        }
         // A halt takes effect at once, before anything else is asked of the relay.
         if halts {
             let mut wire = self.wire.borrow_mut();
@@ -827,6 +843,31 @@ async fn a_leaving_that_stays_missing_does_not_keep_the_relay_busy() {
     let rare = [0, 5, 15, 35, 75, 155, 315, 615, 915, 1215, 1515, 1815];
     assert_eq!(asked[..12], rare, "{asked:?}");
     assert_eq!(asked[12..], [2005, 2010, 2020, 2040, 2080], "{asked:?}");
+}
+
+/// News that was only looked through is followed by the next question at once. What fails after it
+/// pauses as ever, and so does everything else that is not taken in.
+#[tokio::test(start_paused = true)]
+async fn only_an_answer_that_was_looked_through_is_followed_at_once() {
+    for (not_taken_in, asked) in [
+        (vec![true, false, false], vec![0, 0, 5, 10]),
+        (vec![false, false], vec![0, 5, 10]),
+    ] {
+        let mut b = bench(&format!("looked-through-{}", asked.len()));
+        b.wire.borrow_mut().news = vec![(Vec::new(), false); asked.len()].into();
+        b.wire.borrow_mut().not_taken_in = not_taken_in.into();
+        let start = b.clock.now();
+        let clock = b.clock;
+        let mut script = script(clock);
+        script.todo = [(start + time::Duration::seconds(60), Command::Stop)].into();
+        b.owner
+            .run(&mut script, |when| clock.sleep_until(when))
+            .await;
+        let at: Vec<i64> = (b.wire.borrow().news_at.iter())
+            .map(|t| (*t - start).whole_seconds())
+            .collect();
+        assert_eq!(at, asked);
+    }
 }
 
 /// One running owner, two held replies. The owner looks at one and approves it: it goes

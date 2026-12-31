@@ -53,6 +53,11 @@ pub trait Channel: Outbox {
         &mut self,
         news: <Self::Line as Line>::News,
     ) -> impl Future<Output = Result<Vec<Incoming>, String>>;
+    /// Asked right after news that [`Channel::take_in`] did not take in: whether nothing failed,
+    /// and the relay is asked again without a pause. Only of that very news.
+    fn asks_again_now(&mut self) -> bool {
+        false
+    }
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
     /// Retires a revoked pairing (T4.5): its record and replay marks go, its room stays
@@ -2156,7 +2161,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     tell_waits(&line, &mut waits, console);
                     missed = missed_again(&line, missed);
                     let Ok(requests) = taken else {
-                        listen_after = Some((self.clock)() + relay_pause(missed));
+                        if !self.channel.asks_again_now() {
+                            listen_after = Some((self.clock)() + relay_pause(missed));
+                        }
                         continue;
                     };
                     // Admitting is local: rules, facts, the desk. What has to be sent
