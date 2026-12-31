@@ -9,7 +9,7 @@ draft: false
 ---
 
 **Newer version:** this article is about v0.2.2. The current release is
-[v0.3.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.0). Take that one, and follow
+[v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1). Take that one, and follow
 [its upgrade steps](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x), not the ones below.
 
 Agent Inbox [v0.2.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.2) is a security

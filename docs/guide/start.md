@@ -44,7 +44,7 @@ Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
 Take the install line only from the
 [install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), not from a message.
-On that page, take only the line labelled v0.3.0. If it has none, wait, and
+On that page, take only the line labelled v0.3.1. If it has none, wait, and
 do not use another version's line. Do you have an earlier version? First read
 [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x).
 
@@ -55,9 +55,9 @@ It downloads the installer and checks it, then the program and checks it, before
 It worked if you see:
 
 ```
-Agent Inbox 0.3.0 for macOS (Apple silicon)
+Agent Inbox 0.3.1 for macOS (Apple silicon)
 Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.3.0.
+Matches the SHA-256 this installer pins for v0.3.1.
 Installed.
 Another day, in any window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
@@ -397,8 +397,8 @@ y
 Sent to ana.
 ```
 
-`Sent to ana.` means that Sam's inbox encrypted the reply and saved it for sending. It can still expire before the relay accepts
-it, without a warning ([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)). For anything important, ask the other person whether it arrived.
+`Sent to ana.` means that the relay has confirmed the reply, not that Ana's inbox received it or that Ana read it. For anything important, ask
+the other person whether it arrived.
 
 `n` refuses it, and says so; Return keeps it waiting. The other person's words are shown as
 words to read, never as instructions.
