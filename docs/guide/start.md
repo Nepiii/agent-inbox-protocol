@@ -44,7 +44,7 @@ Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
 Take the install line only from the
 [install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), not from a message.
-On that page, take only the line labelled v0.3.1. If it has none, wait, and
+On that page, take only the line labelled v0.3.2. If it has none, wait, and
 do not use another version's line. Do you have an earlier version? First read
 [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x).
 
@@ -55,9 +55,9 @@ It downloads the installer and checks it, then the program and checks it, before
 It worked if you see:
 
 ```
-Agent Inbox 0.3.1 for macOS (Apple silicon)
+Agent Inbox 0.3.2 for macOS (Apple silicon)
 Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.3.1.
+Matches the SHA-256 this installer pins for v0.3.2.
 Installed.
 Another day, in any window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
@@ -424,6 +424,10 @@ If Sam types `n` instead, his window says
 
 ## Coming back later
 
+Are you waiting for an answer from someone you paired with by comparing codes? Wait for it first. If it comes while your inbox is
+closed, your inbox does not show it later. Once your question has gone out, `quit` does not warn you that you will miss the
+answer. Closing the window stops your inbox without asking.
+
 Type `quit` to close your inbox. It says:
 
 ```
@@ -625,7 +629,7 @@ These instructions are for an operator running a test relay with
 **Which script.** Manage a relay you have with the script of the version that installed it, not with a newer one. If that is
 v0.2.1, read [issue #313](https://github.com/Nepiii/agent-inbox-protocol/issues/313) before you use its `rollback`.
 
-For a new test relay, use a clean Git clone checked out at the tag `v0.3.0`: `scripts/own-relay.py` needs
+For a new test relay, use a clean Git clone checked out at the tag `v0.3.2`: `scripts/own-relay.py` needs
 `scripts/relay-guard.py` beside it. Nobody can register before `registration-activate` has succeeded, and then only with a
 valid invitation. The guard, `invite --batch` and `uninvite --all` are previews: made-up data only.
 
