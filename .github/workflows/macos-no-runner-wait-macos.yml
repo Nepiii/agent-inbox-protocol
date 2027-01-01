@@ -1,0 +1,48 @@
+name: macos-no-runner-wait-macos
+run-name: "macos run ${{ github.event.workflow_run.id }}"
+
+# The wait before a run of macos.yml that got no Mac is asked for again (Decision 012). The same
+# as macos-no-runner-wait.yml, which waits for release runs, and kept apart from it, so that
+# nothing here can touch a release.
+#
+# The first two retries of such a run are asked for at once, without this. So this waits only
+# from the third attempt on, and not after the 20th, which is the last one looked at. It cannot see
+# whether a retry will follow: it also waits after a real failure, after the last retry, and with
+# the switch off. It does nothing else: it holds no token, reads nothing and decides
+# nothing. Its end starts macos-no-runner.yml, which reads the retry switch as it is then, looks
+# at everything afresh, and asks or does not.
+#
+# The run's name and the job's name carry two numbers, the run's and its attempt's, both from
+# GitHub; macos-no-runner.yml reads them back through the API.
+#
+# A later attempt of the same run, whoever asked for it, ends an older wait. Nothing relies on
+# that: a wait that went on would find another attempt, and nothing would be asked.
+#
+# To stop a retry that is waiting: cancel this workflow's run.
+
+on:
+  workflow_run:
+    workflows: [macos]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: macos-no-runner-wait-macos-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+jobs:
+  wait:
+    name: wait (after attempt ${{ github.event.workflow_run.run_attempt }})
+    if: >-
+      github.event.workflow_run.run_attempt > 2
+      && github.event.workflow_run.run_attempt <= 20
+      && github.event.workflow_run.conclusion != 'success'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    permissions: {}
+    steps:
+      - name: Wait 40 minutes
+        run: sleep 2400
