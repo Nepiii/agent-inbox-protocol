@@ -914,6 +914,12 @@ pub trait Console {
     /// finishes, and must not lose a command when that happens.
     fn next(&mut self) -> impl Future<Output = Option<Command>>;
     fn answer(&mut self, outcome: Outcome);
+    /// The answer to [`Command::Summary`]. `open` gives, as (pairing, question ID), the questions
+    /// this owner asked that can still be answered now: what closing the inbox would lose. It is
+    /// looked up only by a console that calls it.
+    fn summary(&mut self, held: Vec<HeldSummary>, _open: &dyn Fn() -> Vec<(String, String)>) {
+        self.answer(Outcome::Summary(held));
+    }
     /// What became of a reply: sent, refused, discarded (expired, or its pairing is
     /// gone), or uncertain (handed over, outcome not confirmed). Called once for each.
     fn settled(&mut self, _key: &ItemKey, _released: Released) {}
@@ -2068,7 +2074,18 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     console.names(&self.channel.peers());
                     console.without_asking(&self.bound_without_asking());
                     let approved = approved.filter(|_| matches!(outcome, Outcome::Decided));
-                    console.answer(outcome);
+                    match outcome {
+                        Outcome::Summary(held) => {
+                            console.summary(held, &|| {
+                                let now = (self.clock)();
+                                let open = self.asked.iter().filter(|((pairing, _), until)| {
+                                    now < **until && !self.line.gone(pairing)
+                                });
+                                open.map(|(key, _)| key.clone()).collect()
+                            });
+                        }
+                        outcome => console.answer(outcome),
+                    }
                     if let Some(key) = approved {
                         if let Some((at, nth)) = console.yes_to(&key) {
                             self.desk.note_yes(&key, at, nth);

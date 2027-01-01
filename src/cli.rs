@@ -7867,13 +7867,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         })
     }
 
-    /// `quit`, once the held list is known: with no reply waiting for review, the inbox
-    /// closes; otherwise the owner is asked first, as the replies would be dropped and the
-    /// contacts not told.
-    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
+    /// `quit`, once it is known what closing would lose: with nothing, the inbox closes;
+    /// otherwise the owner is asked first. Replies that wait for review would be dropped and the
+    /// contacts not told; the answer to an open question of the owner's own would not be shown.
+    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary], open: &[(String, String)]) {
         let waiting: Vec<&crate::release::HeldSummary> =
             held.iter().filter(|h| !h.decided).collect();
-        let unconfirmed = self.unconfirmed_at_quit(held);
+        let mut unconfirmed = self.unconfirmed_at_quit(held);
+        unconfirmed.extend(self.open_at_quit(open));
         if waiting.is_empty() {
             if unconfirmed.is_empty() {
                 self.pending.push_back(Command::Stop);
@@ -8503,6 +8504,57 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
         }
         said
+    }
+
+    /// The owner's own questions that can still be answered, in one statement: an answer that
+    /// comes while the inbox is closed is not shown later. Those of [`Self::unconfirmed_at_quit`]
+    /// are left out: that they may be lost is said there.
+    fn open_at_quit(&self, open: &[(String, String)]) -> Option<String> {
+        let open: Vec<_> = open
+            .iter()
+            .filter(|(_, request_id)| !self.asks_pending.contains_key(request_id))
+            .collect();
+        // Each contact once, by its name; those without one are only counted.
+        let mut whos: Vec<String> = Vec::new();
+        let mut nameless = std::collections::BTreeSet::new();
+        for (pairing_id, _) in &open {
+            match self.whom(pairing_id) {
+                NAMELESS => drop(nameless.insert(pairing_id)),
+                name if whos.iter().any(|who| who == name) => {}
+                name => whos.push(name.to_owned()),
+            }
+        }
+        match (whos.is_empty(), nameless.len()) {
+            (_, 0) => {}
+            (true, 1) => whos.push(NAMELESS.to_owned()),
+            (true, n) => whos.push(format!("{n} contacts")),
+            (false, 1) => whos.push("another contact".to_owned()),
+            (false, n) => whos.push(format!("{n} other contacts")),
+        }
+        let (last, rest) = whos.split_last()?;
+        let whom = match rest {
+            [] => last.clone(),
+            rest => format!("{} and {last}", rest.join(", ")),
+        };
+        let (what, answer, it) = match open.len() {
+            1 => ("a question that is".to_owned(), "the answer", "it"),
+            n => (format!("{n} questions that are"), "the answers", "them"),
+        };
+        let mut first = "You asked".to_owned();
+        let mut width = first.len();
+        for word in format!("{whom} {what} still open.").split(' ') {
+            let long = word.chars().count();
+            let (between, new) = match width + 1 + long {
+                fits if fits <= 80 => (" ", fits),
+                _ => ("\n  ", 2 + long),
+            };
+            first.push_str(between);
+            first.push_str(word);
+            width = new;
+        }
+        Some(format!(
+            "{first}\n  If you quit now, you will not see {answer}.\n  To get {it}, you would have to ask again."
+        ))
     }
 
     /// Whether the prompt waits now: a result line is on its way and its time is not up.
@@ -9823,7 +9875,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.list(held);
                     self.listed = listed;
                 } else if std::mem::take(&mut self.quitting) {
-                    self.quit_or_ask(&held);
+                    self.quit_or_ask(&held, &[]);
                 } else if std::mem::take(&mut self.reviewing) {
                     // The oldest waiting reply, shown next in the review's form.
                     // The earliest reply still waiting for a decision, by when it was taken,
@@ -10401,6 +10453,13 @@ pub const PEER_FIELDS: [&str; 2] = ["pairing", "state"];
 pub const GRANT_FIELDS: [&str; 4] = ["templates", "requestType", "project", "expiresAt"];
 
 impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
+    fn summary(&mut self, held: Vec<HeldSummary>, open: &dyn Fn() -> Vec<(String, String)>) {
+        if self.quitting && !self.machine_listing {
+            self.quitting = false;
+            return self.quit_or_ask(&held, &open());
+        }
+        self.answer(Outcome::Summary(held));
+    }
     async fn next(&mut self) -> Option<Command> {
         if let Some(command) = self.pending.pop_front() {
             return Some(command);
@@ -11287,7 +11346,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             None => String::new(),
         };
         self.say(format!(
-            "Asked {who}. No answer yet: {who} may need to approve it.{open}\n  The answer will appear here."
+            "Asked {who}. No answer yet: {who} may need to approve it.{open}\n  The answer will appear here. If you close this inbox first,\n  you will not see it."
         ));
     }
 
@@ -15424,7 +15483,7 @@ mod tests {
             Console::committed(&mut t, "pairing-0001", &id);
             assert_eq!(
                 printed(&t),
-                format!("Asked sam. No answer yet: sam may need to approve it.\n  It stays open for {minutes}.\n  The answer will appear here.\n")
+                format!("Asked sam. No answer yet: sam may need to approve it.\n  It stays open for {minutes}.\n  The answer will appear here. If you close this inbox first,\n  you will not see it.\n")
             );
             // It closes unanswered: said with the question and the same validity.
             Console::question_closed(&mut t, "pairing-0001", &id, true);
@@ -16701,6 +16760,133 @@ mod tests {
             unconfirmed("* ", "question", "annamariabee-garden", 1),
             "* Your inbox cannot yet confirm whether\n  your question to annamariabee-garden was sent."
         );
+    }
+
+    /// `quit` asks while a question of the owner's own can still be answered, and says what is
+    /// lost; one that is not confirmed as sent is named as that only.
+    #[tokio::test]
+    async fn quit_asks_first_while_an_own_question_is_open() {
+        const ASK: &str = "\n  Quit anyway? [y = quit / Return = stay]\n";
+        let one = "You asked ana a question that is still open.\n  If you quit now, you will not see the answer.\n  To get it, you would have to ask again.";
+        let two = "You asked ana 2 questions that are still open.\n  If you quit now, you will not see the answers.\n  To get them, you would have to ask again.";
+        let three = "You asked ana and sam 3 questions that are still open.\n  If you quit now, you will not see the answers.\n  To get them, you would have to ask again.";
+        let unsure = "Your inbox cannot yet confirm whether your question to ana was sent.\n  If you quit now, it may be lost.\n  Quitting cannot recall a question already sent.";
+        let waits = "A reply to ana is waiting and will be dropped;\n  ana will not be told.\n  Review it first.";
+        let (ana, sam) = ("pairing-0001", "pairing-0002");
+        for (open, pending, held, said) in [
+            (vec![(ana, "q1")], None, vec![], vec![one]),
+            (vec![(ana, "q1"), (ana, "q2")], None, vec![], vec![two]),
+            (
+                vec![(ana, "q1"), (ana, "q2"), (sam, "q3")],
+                None,
+                vec![],
+                vec![three],
+            ),
+            (vec![(ana, "q1")], Some("q1"), vec![], vec![unsure]),
+            (
+                vec![(ana, "q1"), (ana, "q2")],
+                Some("q2"),
+                vec![summary("req-w")],
+                vec![waits, unsure, one],
+            ),
+            (vec![], None, vec![], vec![]),
+        ] {
+            let mut t = named("quit\n\nquit\ny\n", "ana");
+            t.contacts.push(Peer {
+                projects: None,
+                pairing_id: sam.into(),
+                name: Some("sam".into()),
+                user_id: "@sam:relay.test".into(),
+                state: "active",
+                paired_on: None,
+            });
+            if let Some(id) = pending {
+                t.asks_pending.insert(id.into(), OnTheWay::now(ana));
+            }
+            let open = || {
+                let open = open.iter().map(|(p, q)| ((*p).into(), (*q).into()));
+                open.collect()
+            };
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.summary(held.clone(), &open);
+            if !said.is_empty() {
+                assert_eq!(printed(&t), format!("{}{ASK}", said.join("\n")));
+                // Return stays; asked again, y quits.
+                assert!(matches!(t.next().await, Some(Command::Summary)));
+                t.summary(held.clone(), &open);
+            }
+            assert!(matches!(t.next().await, Some(Command::Stop)));
+        }
+        // The terminal goes while `quit` asks: nothing waits for an answer, it ends.
+        let mut t = named("quit\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.summary(vec![], &|| vec![(ana.into(), "q1".into())]);
+        assert_eq!(printed(&t), format!("{one}{ASK}"));
+        assert!(t.next().await.is_none());
+        // Only `quit` looks them up.
+        let mut t = named("held\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.summary(vec![], &|| panic!("a listing looked up the questions"));
+        assert!(!printed(&t).contains("You asked"), "{}", printed(&t));
+        // The answer comes while `quit` asks: Return stays, and the next `quit` closes.
+        let mut t = named("quit\n\nquit\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.summary(vec![], &|| vec![(ana.into(), "q1".into())]);
+        assert_eq!(printed(&t), format!("{one}{ASK}"));
+        t.arrived(Arrival {
+            pairing_id: ana.into(),
+            in_reply_to: "q1".into(),
+            task: Some(json!({ "metadata": { REPLY_EXT: { "outcome": "refused" } } })),
+        });
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.summary(vec![], &Vec::new);
+        assert!(matches!(t.next().await, Some(Command::Stop)));
+        assert_eq!(printed(&t).matches("Quit anyway?").count(), 1);
+        // Contacts without a name are counted, never shown by their ID or as one person.
+        for (asked, whom) in [
+            (vec!["p-7"], "a contact a question that is"),
+            (vec!["p-7", "p-7"], "a contact 2 questions that are"),
+            (vec!["p-7", "p-8"], "2 contacts 2 questions that are"),
+            (
+                vec![ana, "p-7"],
+                "ana and another contact 2 questions that are",
+            ),
+            (
+                vec!["p-7", ana, "p-8"],
+                "ana and 2 other contacts 3 questions that are",
+            ),
+        ] {
+            let open: Vec<_> = asked
+                .iter()
+                .enumerate()
+                .map(|(n, pairing)| (pairing.to_string(), format!("q{n}")))
+                .collect();
+            let said = named("", "ana").open_at_quit(&open).unwrap();
+            assert_eq!(
+                said.lines().next(),
+                Some(&*format!("You asked {whom} still open."))
+            );
+        }
+        // Long names, and many: every line fits.
+        let mut t = named("", "ana");
+        let open: Vec<(String, String)> = (0..9)
+            .map(|n| (format!("pairing-{n:04}"), format!("q{n}")))
+            .collect();
+        t.contacts = open
+            .iter()
+            .enumerate()
+            .map(|(n, (pairing_id, _))| Peer {
+                projects: None,
+                pairing_id: pairing_id.clone(),
+                name: Some(format!("{}{n}", "a".repeat(31))),
+                user_id: format!("@a{n}:relay.test"),
+                state: "active",
+                paired_on: None,
+            })
+            .collect();
+        for many in 1..=open.len() {
+            within_80(t.open_at_quit(&open[..many]).unwrap());
+        }
     }
 
     /// `quit` with a reply waiting for review asks first: Return stays, `y` quits. With
