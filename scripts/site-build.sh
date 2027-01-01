@@ -45,6 +45,14 @@ env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
   "$TOOLS_DIR/node" --import ./scripts/forbid-sharp.mjs node_modules/astro/bin/astro.mjs build
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
   "$TOOLS_DIR/node" scripts/check-build.mjs
+# The same pages on any day: a second build, its clock 400 days ahead, gives the same files.
+env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
+  ASTRO_TELEMETRY_DISABLED=1 \
+  "$TOOLS_DIR/node" --import ./scripts/another-day.mjs --import ./scripts/forbid-sharp.mjs \
+  node_modules/astro/bin/astro.mjs build --outDir "$TOOLS_DIR/another-day" >/dev/null
+diff -rq dist "$TOOLS_DIR/another-day" || {
+  echo "site build: these files change with the date of the build" >&2; exit 1; }
+echo "site build: the same files with the clock 400 days ahead"
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
   "$TOOLS_DIR/node" --test scripts/provenance.test.mjs scripts/worker.test.mjs
 cd ..
