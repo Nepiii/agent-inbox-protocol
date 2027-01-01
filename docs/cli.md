@@ -393,7 +393,7 @@ and you answer each question yourself.
   files under `docs`; or you name the files, one on each line. Hidden files, links to other
   files, and names that look like those of secrets (`.env`, `*.pem`, `id_rsa` and the like) are never copied. A
   secret written inside another file is not noticed: read the list. At most 500 files and 20 MB.
-  **Coming in 0.3.2, not in 0.3.1:** where the first question offers README and docs, on
+  **Since 0.3.2:** where the first question offers README and docs, on
   your own terminal, it also names up to three other files in the folder itself, or says how many
   there are: regular files with the same endings, whose names pass the same checks. It goes by name
   and kind and reads none of them: whether such a file is text, or can be shared, shows when you
@@ -627,7 +627,7 @@ connection with ana is still active; that is no promise that the reply goes out.
 the reply is deleted.
 Standard input and output are unchanged: the outcome of a reply is not given there.
 
-**Coming in 0.3.2, not in 0.3.1:** when you open the inbox again on your own terminal, it says what
+**Since 0.3.2:** when you open the inbox again on your own terminal, it says what
 became of each such reply, under the line with your contacts:
 
 - `* Sent to ana: the relay has your answer of 14:02.` This also comes if the relay had confirmed it
@@ -651,7 +651,7 @@ confirm the deletion within a second as the inbox closed.
 
 Only the 64 ends that are newest by when they ended are kept. 30 days after the end the deletion
 begins: an open inbox looks once a minute, a closed one at its next opening; a slow disk or a computer
-that sleeps can make it later. So if you open your inbox more than 30 days after such a reply ended, or if more than
+that sleeps can make it later. So if you open your inbox 30 days or more after such a reply ended, or if more than
 64 are waiting to be told, it may say nothing about it. An older version of the program loses these
 notices, and nothing is said of a reply that an older version saved. Without a terminal of its own the
 inbox says none of this and keeps the notices; other commands never say it.
