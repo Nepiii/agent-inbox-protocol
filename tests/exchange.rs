@@ -5993,11 +5993,12 @@ async fn quit_while_the_disk_does_not_answer(fails: bool) {
     // A program that starts from the disk as it is now.
     let copy = dir.with_extension("copy");
     std::fs::create_dir(&copy).unwrap();
-    let copied = std::process::Command::new("cp")
-        .arg("-a")
-        .arg(dir.join("."))
-        .arg(&copy)
-        .status();
+    let copied = spawn_guard::status(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .arg(dir.join("."))
+            .arg(&copy),
+    );
     assert!(copied.unwrap().success());
     assert_eq!(in_store(&copy).await, 1, "positive control: still there");
     tap.interrupt(None);
