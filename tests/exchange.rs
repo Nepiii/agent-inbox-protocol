@@ -414,8 +414,18 @@ async fn hidden_extra_device_cannot_speak() {
 /// is sent, no room key reaches the new device, and nothing more is accepted.
 #[tokio::test(flavor = "multi_thread")]
 async fn visible_extra_device_halts_pairing() {
-    let mut alice = party("visible", "alice").await;
-    let mut bob = party("visible", "bob").await;
+    extra_device_halts_pairing("visible", false).await;
+}
+
+/// The same when it appears while the inbox is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extra_device_halts_the_pairing_after_an_opening_too() {
+    extra_device_halts_pairing("visible-later", true).await;
+}
+
+async fn extra_device_halts_pairing(test: &str, opened_again: bool) {
+    let mut alice = party(test, "alice").await;
+    let mut bob = party(test, "bob").await;
     let (pa, pb) = pair(&mut alice, &mut bob).await;
     assert_eq!(
         deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
@@ -425,6 +435,9 @@ async fn visible_extra_device_halts_pairing() {
     );
 
     let _evil = RawDevice::new(login_second_device(&alice.account, "EVILDEVICE").await).await;
+    if opened_again {
+        bob = with_state(bob, |_| {}).await;
+    }
     // Bob learns of the change either from sync or from the re-check before sending.
     bob.agent.sync_once(500).await.unwrap();
     let sent = bob
@@ -3041,16 +3054,14 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
         &passphrase,
         Some(&account.password),
     )));
-    // The lock is taken (under the guard) before the time limit starts.
+    // The lock is taken under the guard.
     assert!(common::spawn_guard::first_step(starting.as_mut())
         .await
         .is_pending());
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3), starting)
-            .await
-            .is_err(),
-        "the start finished without the relay"
-    );
+    tokio::select! {
+        _ = starting => panic!("the start finished without the relay"),
+        () = tap.until_hung(0) => {}
+    }
     assert_eq!(
         tap.hung.lock().unwrap().len(),
         1,
@@ -3170,13 +3181,14 @@ async fn a_start_discards_stored_ciphertext_that_has_no_active_pairing() {
         &passphrase,
         Some(&account.password),
     )));
-    // The lock is taken (under the guard) before the time limit starts.
+    // The lock is taken under the guard.
     assert!(common::spawn_guard::first_step(starting.as_mut())
         .await
         .is_pending());
-    assert!(tokio::time::timeout(Duration::from_secs(3), starting)
-        .await
-        .is_err());
+    tokio::select! {
+        _ = starting => panic!("the start finished without the relay"),
+        () = tap.until_hung(0) => {}
+    }
     let attempted = tap.hung.lock().unwrap().clone();
     assert_eq!(attempted.len(), 1, "{attempted:?}");
     assert!(
@@ -3198,6 +3210,17 @@ impl agent_inbox::owner::Console for Quiet {
         std::future::pending().await
     }
     fn answer(&mut self, _: agent_inbox::owner::Outcome) {}
+}
+
+/// Until the relay has taken a message, of the calls after the first `from`; and a moment more,
+/// for the owner to take that in.
+async fn until_sent(tap: &common::Tap, from: usize) {
+    let sent = |c: &common::Call| c.path.contains("/send/m.room.encrypted/");
+    common::until("a message at the relay", || {
+        tap.calls().iter().skip(from).any(sent)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
 async fn real_sleep(when: time::OffsetDateTime) {
@@ -3362,7 +3385,8 @@ async fn a_running_owner_answers_an_unsupported_request_with_unsupported() {
     let mut alice = party("unsup-ok", "alice").await;
     let mut bob = party("unsup-ok", "bob").await;
     let (pa, pb) = pair(&mut alice, &mut bob).await;
-    let Desked { mut owner, .. } = desked_live(bob, &pb);
+    let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+    let from = tap.calls().len();
     let mut future = Envelope::request(request_now(
         "req-v1",
         "fact.lookup",
@@ -3377,8 +3401,10 @@ async fn a_running_owner_answers_an_unsupported_request_with_unsupported() {
         .await
         .unwrap();
     let mut quiet = Quiet;
-    let running = tokio::time::timeout(Duration::from_secs(4), owner.run(&mut quiet, real_sleep));
-    assert!(running.await.is_err(), "the loop ended by itself");
+    tokio::select! {
+        _ = owner.run(&mut quiet, real_sleep) => panic!("the loop ended by itself"),
+        () = until_sent(&tap, from) => {}
+    }
     let (in_reply_to, task) = one_reply(&mut alice).await;
     assert_eq!(in_reply_to, "req-v1");
     let mut expected = Envelope::unsupported("any", "req-v1").content()["body"]["task"].clone();
@@ -3426,15 +3452,10 @@ async fn a_stuck_unsupported_answer_does_not_stop_receiving() {
     });
 
     let mut quiet = Quiet;
-    let running = tokio::time::timeout(Duration::from_secs(8), owner.run(&mut quiet, real_sleep));
     let asking = async {
         // Once Carol's answer is stuck, Alice asks.
-        for _ in 0..40 {
-            if !tap.hung.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        tap.until_hung(0).await;
+        let from = tap.calls().len();
         let mut question = request_now("req-a1", "fact.lookup", time::Duration::hours(1));
         question["parts"] = json!([{ "text": "What deadline did we agree for the seed order?" }]);
         alice
@@ -3442,13 +3463,12 @@ async fn a_stuck_unsupported_answer_does_not_stop_receiving() {
             .send_unguarded(&pa, &Envelope::request(question))
             .await
             .unwrap();
+        until_sent(&tap, from).await;
     };
-    let (stopped, ()) = tokio::join!(running, asking);
-    assert!(stopped.is_err(), "the loop ended by itself");
-    assert!(
-        !tap.hung.lock().unwrap().is_empty(),
-        "no room key for Carol was sent: the stall was not exercised"
-    );
+    tokio::select! {
+        _ = owner.run(&mut quiet, real_sleep) => panic!("the loop ended by itself"),
+        () = asking => {}
+    }
     let (in_reply_to, task) = one_reply(&mut alice).await;
     assert_eq!(in_reply_to, "req-a1");
     assert_eq!(
@@ -3545,12 +3565,11 @@ async fn a_halt_during_taking_in_clears_desk_and_store_while_the_relay_hangs() {
     });
 
     let mut quiet = Quiet;
-    let stopped = tokio::time::timeout(Duration::from_secs(5), owner.run(&mut quiet, real_sleep));
-    assert!(stopped.await.is_err(), "the loop ended by itself");
-    assert!(
-        !tap.hung.lock().unwrap().is_empty(),
-        "no relay call hung after the halt: the case was not exercised"
-    );
+    tokio::select! {
+        _ = owner.run(&mut quiet, real_sleep) => panic!("the loop ended by itself"),
+        // A relay call that hangs after the halt.
+        () = tap.until_hung(0) => {}
+    }
     assert!(
         matches!(
             owner.channel().pairing_state(&pb),
@@ -4086,7 +4105,7 @@ async fn next_message_in_a_new_session(party: Party, pairing: &str) -> Party {
         state["pairings"][&pairing]["key_share_open"] = json!(true);
     })
     .await;
-    party.agent.sync_once(0).await.unwrap();
+    common::look(&mut party).await;
     party
 }
 
@@ -4744,6 +4763,599 @@ async fn a_member_who_was_away_in_between_stops_the_pairing() {
     }
 }
 
+/// What was asked of the relay's news since then: whether each time with the whole state.
+fn whole_state_asked(party: &Party, from: usize) -> Vec<bool> {
+    let calls = party.tap.calls().split_off(from);
+    let syncs = calls.iter().filter(|c| c.path.contains("/sync?"));
+    syncs.map(|c| c.path.contains("full_state=true")).collect()
+}
+
+/// After an opening the whole state is asked for once, the same whether or not something waits to
+/// be sent; and not when everything is held anew later.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_state_is_asked_for_once_after_an_opening() {
+    for waits in [false, true] {
+        let test = format!("once-{waits}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        // A new inbox has no position: its first answer is whole anyway.
+        assert!(!whole_state_asked(&bob, 0).contains(&true));
+        if waits {
+            bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+            let queued = Envelope::request(request_with_id("queued"));
+            assert!(bob.agent.send_unguarded(&pb, &queued).await.is_err());
+            bob.tap.interrupt(None);
+        }
+        let from = bob.tap.calls().len();
+        let mut bob = with_state(bob, |_| {}).await;
+        for _ in 0..3 {
+            bob.agent.sync_once(0).await.unwrap();
+        }
+        assert_eq!(whole_state_asked(&bob, from), [true, false, false]);
+        let got = alice.agent.sync_once(300).await.unwrap();
+        assert_eq!(got.len(), usize::from(waits));
+
+        // A gap whose pages do not come holds everything anew: the ordinary answer has news.
+        let sent = send_requests(&mut alice, &pa, "gap", 14).await;
+        bob.tap.interrupt(Some("/messages?"));
+        let from = bob.tap.calls().len();
+        for _ in 0..3 {
+            assert!(bob.agent.sync_once(0).await.is_err());
+        }
+        bob.tap.interrupt(None);
+        assert_eq!(request_ids(&bob.agent.sync_once(0).await.unwrap()), sent);
+        assert_eq!(whole_state_asked(&bob, from), [false; 4]);
+    }
+}
+
+/// The answer with the whole state does not come, is refused, or is no answer: nothing is sent,
+/// the position stays, and the next question is the ordinary one, which is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_whole_state_the_ordinary_answer_is_enough() {
+    for case in ["cut", "unknown", "refused-large", "too-large", "no-answer"] {
+        let test = format!("ordinary-{case}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+        let queued = Envelope::request(request_with_id("queued"));
+        assert!(bob.agent.send_unguarded(&pb, &queued).await.is_err());
+        bob.tap.interrupt(None);
+        let sent = send_requests(&mut alice, &pa, "away", 3).await;
+        let position = stored(&bob)["since"].clone();
+        let from = bob.tap.calls().len();
+        let mut bob = with_state(bob, |_| {}).await;
+        match case {
+            "cut" => bob.tap.interrupt(Some("full_state")),
+            "unknown" => bob.tap.refuse(Some(("full_state", 400, "M_INVALID_PARAM"))),
+            "refused-large" => bob.tap.refuse(Some(("full_state", 413, "M_TOO_LARGE"))),
+            "too-large" => bob.tap.too_large(Some("full_state")),
+            _ => bob.tap.rewrite(|path, answer| {
+                if path.contains("full_state") {
+                    *answer = json!({});
+                }
+            }),
+        }
+        assert!(bob.agent.sync_once(0).await.is_err(), "{case}");
+        assert!(bob.agent.flush_outgoing().await.is_err(), "{case}");
+        assert_eq!(bob.agent.pending_outgoing(), 1, "{case}");
+        assert_eq!(stored(&bob)["since"], position, "{case}");
+        // What fails goes on failing: it is not asked for again.
+        let got = bob.agent.sync_once(0).await.unwrap();
+        assert_eq!(request_ids(&got), sent, "{case}");
+        assert_eq!(bob.agent.pending_outgoing(), 0, "{case}");
+        let mut asked = whole_state_asked(&bob, from);
+        if asked.len() == 2 {
+            assert!(asked.remove(0), "{case}");
+        }
+        assert_eq!(asked, [false], "{case}");
+        let arrived = alice.agent.sync_once(300).await.unwrap();
+        assert_eq!(request_ids(&arrived), ["queued"], "{case}");
+    }
+}
+
+/// The answer with the whole state and the ordinary one, after the same absence: the same
+/// messages, once and in order, as many keys claimed and given, and a room of nobody is left
+/// alone. The whole state names each account of a room, so its keys are looked at once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_state_takes_in_the_same_as_the_ordinary_answer() {
+    for n in [0usize, 3, 14] {
+        let (mut both, mut looks) = (Vec::new(), Vec::new());
+        for whole in [true, false] {
+            let test = format!("same-{n}-{whole}");
+            let mut alice = party(&test, "alice").await;
+            let mut bob = party(&test, "bob").await;
+            let (pa, pb) = pair(&mut alice, &mut bob).await;
+            let path = "/_matrix/client/v3/createRoom";
+            let made = bob.tap.raw(Method::Post, path, Some(json!({}))).await;
+            let nobodys = made.unwrap()["room_id"].as_str().unwrap().to_owned();
+            bob.agent.sync_once(0).await.unwrap();
+            let sent = send_requests(&mut alice, &pa, "away", n).await;
+            let mut bob = with_state(bob, |_| {}).await;
+            if !whole {
+                bob.tap.interrupt(Some("full_state"));
+                assert!(bob.agent.sync_once(0).await.is_err());
+                bob.tap.interrupt(None);
+            }
+            let from = bob.tap.calls().len();
+            let got = look(&mut bob).await;
+            assert_eq!(request_ids(&got), sent, "{n} {whole}");
+            let calls = bob.tap.calls().split_off(from);
+            let named = calls.iter().any(|c| {
+                let joined = c.response.pointer("/rooms/join");
+                c.path.contains("/sync?") && joined.is_some_and(|j| j.get(&nobodys).is_some())
+            });
+            assert_eq!(named, whole, "positive control");
+            let of_nobody = |c: &&common::Call| c.path.contains(&nobodys[1..]);
+            assert_eq!(calls.iter().filter(of_nobody).count(), 0);
+            let reply = Envelope::request(request_with_id("after"));
+            bob.agent.send_unguarded(&pb, &reply).await.unwrap();
+            assert_eq!(alice.agent.sync_once(300).await.unwrap().len(), 1);
+            // Opened again: nothing comes a second time.
+            let mut bob = with_state(bob, |_| {}).await;
+            assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+            assert_eq!(bob.agent.dropped_total(), 0);
+            assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+            let calls = bob.tap.calls().split_off(from);
+            let count = |what: &str| calls.iter().filter(|c| c.path.contains(what)).count();
+            both.push(
+                [
+                    "/keys/upload",
+                    "/keys/claim",
+                    "/sendToDevice/",
+                    "/messages?",
+                    "/send/m.room",
+                ]
+                .map(count),
+            );
+            looks.push(count("/keys/query"));
+        }
+        assert_eq!(both[0], both[1], "{n}");
+        assert!((looks[1]..=looks[1] + 2).contains(&looks[0]), "{looks:?}");
+    }
+}
+
+/// A third account in the room while this inbox was closed: there still, or gone again, before
+/// any number of messages, and also if only the unordered state names it. The contact stops at
+/// the first answer, nothing is sent, and the next openings change nothing of it; also if the
+/// pages of what was left out do not come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_member_is_found_in_the_first_answer_after_an_opening() {
+    for (gone, n, case) in [
+        (true, 0usize, "whole"),
+        (true, 14, "whole"),
+        (false, 0, "whole"),
+        (false, 14, "whole"),
+        (false, 2, "state"),
+        (true, 2, "state"),
+        (true, 14, "pages"),
+        (false, 14, "pages"),
+    ] {
+        let test = format!("opened-{gone}-{n}-{case}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let carol = party(&test, "carol").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+        let queued = Envelope::request(request_with_id("queued"));
+        assert!(bob.agent.send_unguarded(&pb, &queued).await.is_err());
+        bob.tap.interrupt(None);
+        if gone {
+            passes_through(&alice, &carol, &room).await;
+        } else {
+            let path = |what: &str| format!("/_matrix/client/v3/rooms/{room}/{what}");
+            let carols = json!({ "user_id": carol.account.user_id });
+            for (who, what, body) in [(&alice, "invite", carols), (&carol, "join", json!({}))] {
+                let done = who.tap.raw(Method::Post, &path(what), Some(body)).await;
+                done.unwrap();
+            }
+        }
+        send_requests(&mut alice, &pa, "after", n).await;
+        if case == "state" {
+            let (of, who) = (room.clone(), carol.account.user_id.clone());
+            let membership = if gone { "leave" } else { "join" };
+            bob.tap.rewrite(move |path, answer| {
+                let place = answer.pointer_mut("/rooms/join");
+                let Some(room) = place.and_then(|j| j.get_mut(&of)) else {
+                    return;
+                };
+                assert!(path.contains("full_state"));
+                let events = room["timeline"]["events"].as_array_mut().unwrap();
+                events.retain(|e| e["type"] != "m.room.member");
+                room["state"] = json!({ "events": [{ "type": "m.room.member",
+                    "event_id": "$synthetic", "sender": who, "state_key": who,
+                    "content": { "membership": membership } }] });
+            });
+        }
+        let read = reads_of_history(&bob);
+        let from = bob.tap.calls().len();
+        let mut bob = with_state(bob, |_| {}).await;
+        if n == 14 {
+            // Looked through only, and no page is asked for; the ordinary answer reads them.
+            assert!(bob.agent.sync_once(0).await.is_err());
+            assert_eq!(whole_state_asked(&bob, from), [true]);
+            assert_eq!(reads_of_history(&bob), read);
+        }
+        if case == "pages" {
+            bob.tap.interrupt(Some("/messages?"));
+            let _ = bob.agent.sync_once(0).await;
+            bob.tap.interrupt(None);
+        }
+        for _ in 0..2 {
+            assert!(look(&mut bob).await.is_empty(), "{test}");
+            let Some(PairingState::Suspended(why)) = bob.agent.pairing_state(&pb) else {
+                panic!("{test}: not suspended")
+            };
+            assert_eq!(why, "a third member appeared in the pairing room");
+            bob.tap.clear_rewrite();
+            bob = with_state(bob, |_| {}).await;
+        }
+        let calls = bob.tap.calls().split_off(from);
+        assert!(calls[..].iter().any(|c| c.path.contains("full_state")));
+        for never in ["/sendToDevice/", "/send/m.room", "/keys/claim"] {
+            let sent = calls.iter().filter(|c| c.path.contains(never)).count();
+            assert_eq!(sent, 0, "{test}: {never}");
+        }
+    }
+}
+
+/// What only the state of the first answer says, while something was left out of it, is written
+/// at once, also of a room where nothing was left out. The ordinary answer does not say it again:
+/// that changes nothing, and neither does another opening. The other contact goes on, and
+/// everything it sent arrives once and in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_the_first_answer_says_is_kept() {
+    const THIRD: &str = "a third member appeared in the pairing room";
+    const LEFT: &str = "one of you left the pairing room or was removed from it";
+    for (i, (who, membership, why, in_the_gap)) in [
+        ("carol", json!("join"), THIRD, false),
+        ("carol", json!("leave"), THIRD, false),
+        ("carol", json!("invite"), THIRD, true),
+        ("carol", json!(7), "unreadably", false),
+        ("dave", json!("leave"), LEFT, false),
+        ("bob", json!("leave"), LEFT, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let test = format!("observed-{i}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let mut dave = party(&test, "dave").await;
+        let (pa, pb_alice) = pair(&mut alice, &mut bob).await;
+        let (_, pb_dave) = pair(&mut dave, &mut bob).await;
+        for pairing in [&pb_alice, &pb_dave] {
+            bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+            let queued = Envelope::request(request_with_id("queued"));
+            assert!(bob.agent.send_unguarded(pairing, &queued).await.is_err());
+            bob.tap.interrupt(None);
+        }
+        let sent = send_requests(&mut alice, &pa, "gap", 14).await;
+        // The one it is said of, and the other one.
+        let (of, other) = match in_the_gap {
+            true => (&pb_alice, &pb_dave),
+            false => (&pb_dave, &pb_alice),
+        };
+        let room = bob.agent.pairing_room(of).unwrap().to_owned();
+        let member = match who {
+            "dave" => dave.account.user_id.clone(),
+            "bob" => bob.account.user_id.clone(),
+            _ => "@carol:relay.test".to_owned(),
+        };
+        bob.tap.rewrite(move |path, answer| {
+            if path.contains("full_state") {
+                answer["rooms"]["join"][&room]["state"]["events"] = json!([{
+                    "type": "m.room.member", "event_id": "$synthetic", "sender": member,
+                    "state_key": member, "content": { "membership": membership } }]);
+            }
+        });
+        let position = stored(&bob)["since"].clone();
+        let read = reads_of_history(&bob);
+        let from = bob.tap.calls().len();
+        let mut bob = with_state(bob, |_| {}).await;
+        let first = bob.agent.sync_once(0).await;
+        assert!(matches!(first, Err(AgentError::HistoryOpen)), "{i}");
+        let judged = |bob: &Party| {
+            let Some(PairingState::Suspended(is)) = bob.agent.pairing_state(of) else {
+                panic!("{i}: not suspended")
+            };
+            assert!(is.contains(why), "{i}: {is}");
+            assert_eq!(bob.agent.pairing_state(other), Some(&PairingState::Active));
+        };
+        judged(&bob);
+        assert_eq!(stored(&bob)["since"], position);
+        assert_eq!(reads_of_history(&bob), read, "judged before any page");
+        assert!(bob.agent.flush_outgoing().await.is_err(), "still held");
+        bob.tap.clear_rewrite();
+        // What waited for that contact is deleted before the store can be opened again.
+        bob.agent.prune_outgoing().await.unwrap();
+        // The next opening does not even get the whole state.
+        let mut bob = with_state(bob, |_| {}).await;
+        judged(&bob);
+        bob.tap.interrupt(Some("full_state"));
+        assert!(bob.agent.sync_once(0).await.is_err());
+        bob.tap.interrupt(None);
+        assert_eq!(whole_state_asked(&bob, from), [true]);
+        let calls = bob.tap.calls().split_off(from);
+        assert!(!calls.iter().any(|c| c.path.contains("/send")), "{i}");
+        let got = bob.agent.sync_once(0).await.unwrap();
+        let there = if in_the_gap { Vec::new() } else { sent };
+        assert_eq!(request_ids(&got), there, "{i}");
+        judged(&bob);
+        assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+        for (party, pairing) in [(&mut alice, &pb_alice), (&mut dave, &pb_dave)] {
+            let got = party.agent.sync_once(300).await.unwrap();
+            assert_eq!(got.len(), usize::from(pairing == other), "{i}");
+        }
+    }
+}
+
+/// The same handed over directly: for a pairing that still waits for its room or for the other
+/// side, and with a join, which is neither told nor remembered from an answer that is not whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_not_whole_judges_every_room_and_tells_no_join() {
+    use agent_inbox::owner::Channel;
+    let mut alice = party("direct", "alice").await;
+    let mut bob = party("direct", "bob").await;
+    let mut dave = party("direct", "dave").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let life = Duration::from_secs(600);
+    // Alice waits for Dave to come in; Bob waits for the room of his second pairing.
+    let invite = dave.agent.create_invite(life).await.unwrap();
+    let (pa_dave, acceptance) = alice.agent.accept_invite(&invite).await.unwrap();
+    dave.agent.confirm(&acceptance).await.unwrap();
+    let invite = bob.agent.create_invite(life).await.unwrap();
+    let (_, acceptance) = dave.agent.accept_invite(&invite).await.unwrap();
+    let pb_dave = bob.agent.confirm(&acceptance).await.unwrap();
+    assert_eq!(
+        bob.agent.pairing_state(&pb_dave),
+        Some(&PairingState::AwaitingRoom)
+    );
+    let member = |who: &str, membership: &str| {
+        json!({ "state": { "events": [{ "type": "m.room.member", "event_id": "$synthetic",
+            "sender": who, "state_key": who, "content": { "membership": membership } }] } })
+    };
+    let not_whole = |gap: &str, room: &str, said: Value| {
+        let limited = json!({ "timeline": { "limited": true, "events": [] } });
+        json!({ "next_batch": "synthetic", "rooms": { "join": { gap: limited, room: said } } })
+    };
+
+    let position = stored(&alice)["since"].clone();
+    let gap = alice.agent.pairing_room(&pa).unwrap().to_owned();
+    let room = alice.agent.pairing_room(&pa_dave).unwrap().to_owned();
+    let before = stored(&alice);
+    let joins = member(&dave.account.user_id, "join");
+    let news = not_whole(&gap, &room, joins);
+    assert!(alice.agent.sync_apply(news.clone()).await.is_err());
+    assert!(Channel::take_in(&mut alice.agent, news).await.is_err());
+    assert_eq!(stored(&alice), before, "nothing is written of a join");
+    assert_eq!(Channel::joined(&mut alice.agent), Vec::<String>::new());
+    // Then the answer that is whole tells it, once.
+    dave.agent.sync_once(0).await.unwrap();
+    alice.agent.sync_once(0).await.unwrap();
+    assert_eq!(Channel::joined(&mut alice.agent), [pa_dave]);
+    assert_ne!(stored(&alice)["since"], position);
+
+    // Malformed anywhere: nothing of it is judged.
+    let room = bob.agent.pairing_room(&pb_dave).unwrap().to_owned();
+    let gap = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let third = not_whole(&gap, &room, member("@carol:relay.test", "join"));
+    let mut malformed = third.clone();
+    malformed["to_device"] = json!("synthetic");
+    let before = stored(&bob);
+    assert!(bob.agent.sync_apply(malformed).await.is_err());
+    assert_eq!(stored(&bob), before);
+    assert!(bob.agent.sync_apply(third).await.is_err());
+    assert!(is_suspended(bob.agent.pairing_state(&pb_dave)));
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+}
+
+/// The same through the open inbox, with a timer that never comes: more than one answer holds was
+/// sent while it was closed. All of it is answered, once, after one question more and no pause. If
+/// a page fails then, or the first answer is too large, the inbox pauses as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_inbox_takes_in_a_long_absence_with_one_question_more() {
+    use agent_inbox::owner::Command;
+    for case in ["whole", "pages", "too-large"] {
+        let test = format!("open-gap-{case}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        for i in 0..14 {
+            let id = format!("req-m{i}");
+            let more = request_now(&id, "activity.query", time::Duration::hours(1));
+            let more = Envelope::request(more);
+            alice.agent.send_unguarded(&pa, &more).await.unwrap();
+        }
+        let from = bob.tap.calls().len();
+        let bob = with_state(bob, |_| {}).await;
+        match case {
+            "pages" => bob.tap.interrupt(Some("/messages?")),
+            "too-large" => bob.tap.too_large(Some("full_state")),
+            _ => {}
+        }
+        let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+        let seconds = if case == "whole" { 15 } else { 7 };
+        let mut console = Typing::new(vec![(seconds, Command::Stop)]);
+        let _ = owner.run(&mut console, |_| std::future::pending()).await;
+        let calls = tap.calls().split_off(from);
+        let syncs: Vec<_> = calls.iter().filter(|c| c.path.contains("/sync?")).collect();
+        let cut_off = tap.cut_off.lock().unwrap().len();
+        let sent = calls.iter().filter(|c| c.path.contains("/send/m.room"));
+        let sent = sent.count();
+        if case == "too-large" {
+            assert_eq!((syncs.len(), cut_off, sent), (0, 1, 0));
+            continue;
+        }
+        let whole = |c: &common::Call| c.path.contains("full_state");
+        assert!(whole(syncs[0]) && !syncs[1..].iter().any(|c| whole(c)));
+        // Both from the same position.
+        let since = |c: &common::Call| {
+            let at = c.path.split("since=").nth(1).unwrap().to_owned();
+            at.split('&').next().unwrap().to_owned()
+        };
+        assert_eq!(since(syncs[0]), since(syncs[1]));
+        if case == "pages" {
+            assert_eq!((syncs.len(), cut_off, sent), (2, 1, 0));
+            continue;
+        }
+        assert_eq!(sent, 14);
+        let mut back = 0;
+        for _ in 0..3 {
+            back += alice.agent.sync_once(300).await.unwrap().len();
+        }
+        assert_eq!(back, 14);
+    }
+}
+
+/// Asking again at once belongs to the turn that looked through the first answer after an
+/// opening: not to calls beside the open inbox, not to another answer, and not to a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_again_at_once_belongs_to_that_answer_alone() {
+    use agent_inbox::owner::Channel;
+    let mut alice = party("again", "alice").await;
+    let mut bob = party("again", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let sent = send_requests(&mut alice, &pa, "gap", 14).await;
+    let gap = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let limited = json!({ "timeline": { "limited": true, "events": [] } });
+    let limited = json!({ "next_batch": "synthetic", "rooms": { "join": { gap: limited } } });
+
+    // Taken in beside the open inbox: nothing is left for a later failure.
+    let mut bob = with_state(bob, |_| {}).await;
+    let first = bob.agent.sync_once(0).await;
+    assert!(matches!(first, Err(AgentError::HistoryOpen)));
+    assert!(bob.agent.take_in(limited.clone()).await.is_err());
+    assert!(!bob.agent.asks_again_now());
+    // The same if it was asked for and taken in by two calls.
+    let mut bob = with_state(bob, |_| {}).await;
+    let news = bob.agent.sync_wait(0).await.unwrap();
+    let first = bob.agent.sync_apply(news).await;
+    assert!(matches!(first, Err(AgentError::HistoryOpen)));
+    assert!(bob.agent.take_in(limited.clone()).await.is_err());
+    assert!(!bob.agent.asks_again_now());
+
+    // The first answer in its turn: once.
+    let mut bob = with_state(bob, |_| {}).await;
+    let news = bob.agent.sync_wait(0).await.unwrap();
+    assert!(bob.agent.take_in(news.clone()).await.is_err());
+    assert!(bob.agent.asks_again_now());
+    assert!(!bob.agent.asks_again_now());
+    // The same news once more, and others that are not whole, are not that answer.
+    for news in [news, limited] {
+        assert!(bob.agent.take_in(news).await.is_err());
+        assert!(!bob.agent.asks_again_now());
+    }
+    assert_eq!(request_ids(&bob.agent.sync_once(0).await.unwrap()), sent);
+
+    // What it says cannot be written: that is a failure.
+    send_requests(&mut alice, &pa, "more", 14).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let mut bob = with_state(bob, |_| {}).await;
+    let mut news = bob.agent.sync_wait(0).await.unwrap();
+    assert_eq!(news["rooms"]["join"][&room]["timeline"]["limited"], true);
+    news["rooms"]["join"][&room]["state"]["events"] = json!([{ "type": "m.room.member",
+        "event_id": "$synthetic", "sender": "@carol:relay.test",
+        "state_key": "@carol:relay.test", "content": { "membership": "join" } }]);
+    std::fs::create_dir(bob.dir.join("state.json.tmp")).unwrap();
+    assert!(bob.agent.take_in(news).await.is_err());
+    assert!(!bob.agent.asks_again_now());
+}
+
+/// One of the two was away and is back while this inbox was closed. The whole state says only
+/// that both are there now: the contact stops all the same, and a state that shows both does
+/// not bring it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_there_now_does_not_hide_that_one_was_away() {
+    for more in [0usize, 14] {
+        let test = format!("opened-away-{more}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        let path = |what: &str| format!("/_matrix/client/v3/rooms/{room}/{what}");
+        let member = json!({ "user_id": alice.account.user_id });
+        for (who, what, body) in [
+            (&bob, "kick", member.clone()),
+            (&bob, "invite", member),
+            (&alice, "join", json!({})),
+        ] {
+            let done = who.tap.raw(Method::Post, &path(what), Some(body)).await;
+            done.unwrap();
+        }
+        send_requests(&mut alice, &pa, "after", more).await;
+        for (mut party, pairing) in [(bob, &pb), (alice, &pa)] {
+            for _ in 0..2 {
+                party = with_state(party, |_| {}).await;
+                assert!(look(&mut party).await.is_empty());
+                assert!(is_suspended(party.agent.pairing_state(pairing)), "{test}");
+            }
+        }
+    }
+}
+
+/// While the answer with the whole state does not come, a reply that waits to be sent is still
+/// deleted at its deadline, and the inbox stops at once. Then it goes on with the ordinary
+/// question.
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlines_and_quit_are_served_while_the_whole_state_does_not_come() {
+    use agent_inbox::owner::Command;
+    let mut alice = party("first-hangs", "alice").await;
+    let mut bob = party("first-hangs", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let desk = desked_live(bob, &pb);
+    let (mut owner, tap, account, dir) = (desk.owner, desk.tap, desk.account, desk.dir);
+    let yes = held_for_a_yes(&mut alice, &pa, &pb, &mut owner, 12).await;
+    let asked = std::time::Instant::now();
+    tap.interrupt(Some("/send/m.room.encrypted/"));
+    let mut console = Typing::new(vec![(0, yes), (2, Command::Stop)]);
+    let _ = owner.run(&mut console, real_sleep).await;
+    drop(owner);
+    tap.interrupt(None);
+    let agent = open(&account, &tap, &dir).await;
+    assert_eq!(agent.pending_outgoing(), 1);
+    let bob = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+    tap.hang(Some("full_state"));
+    let from = tap.calls().len();
+    let left = Duration::from_secs(14).saturating_sub(asked.elapsed());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut console = Waiting {
+        stop: Some(stopped),
+        ..Default::default()
+    };
+    let stopping = async {
+        tokio::time::sleep(left).await;
+        stop.send(()).unwrap();
+        std::time::Instant::now()
+    };
+    let (_, stopped) = tokio::join!(owner.run(&mut console, real_sleep), stopping);
+    assert!(stopped.elapsed() < Duration::from_secs(1));
+    assert_eq!(owner.channel().pending_outgoing(), 0, "past its deadline");
+    assert_eq!(tap.hung.lock().unwrap().len(), 1, "positive control");
+    let sent = |calls: &[common::Call]| calls.iter().any(|c| c.path.contains("/send/m.room"));
+    assert!(!sent(&tap.calls()[from..]));
+
+    // It would still not come, and is not asked for again.
+    let next = Envelope::request(request_now(
+        "req-next",
+        "activity.query",
+        time::Duration::hours(1),
+    ));
+    alice.agent.send_unguarded(&pa, &next).await.unwrap();
+    let mut console = Typing::new(vec![(5, Command::Stop)]);
+    let _ = owner.run(&mut console, real_sleep).await;
+    assert_eq!(tap.hung.lock().unwrap().len(), 1);
+    assert!(sent(&tap.calls()[from..]), "the answer to it has left");
+}
+
 /// This account is out of the room, and stays out: the relay names it among the rooms left.
 #[tokio::test(flavor = "multi_thread")]
 async fn being_out_of_the_room_stops_the_pairing() {
@@ -4888,6 +5500,10 @@ async fn a_broken_reading_loses_nothing_and_takes_nothing_in() {
         bob.tap.clear_rewrite();
         if page == 1 {
             bob = with_state(bob, |_| {}).await;
+            // The first answer after an opening asks for no page, and is not taken in either.
+            let first = bob.agent.sync_once(0).await;
+            assert!(matches!(first, Err(AgentError::HistoryOpen)));
+            assert_eq!(stored(&bob)["since"], position);
         }
     }
     let left = bob.tap.calls().split_off(prepared);
@@ -4920,7 +5536,7 @@ async fn a_failed_write_after_the_reading_does_not_move_the_position() {
     assert_eq!(stored(&bob)["since"], position);
     std::fs::remove_dir(&obstacle).unwrap();
     let mut bob = with_state(bob, |_| {}).await;
-    assert_eq!(request_ids(&bob.agent.sync_once(0).await.unwrap()), sent);
+    assert_eq!(request_ids(&common::look(&mut bob).await), sent);
 }
 
 /// An inbox from an older version: its room is read once from the creation before anything
@@ -4952,7 +5568,7 @@ async fn an_older_inbox_with_a_clean_past_goes_on() {
             1,
             "nothing is even prepared"
         );
-        party.agent.sync_once(0).await.unwrap();
+        common::look(party).await;
         assert_eq!(party.agent.pending_outgoing(), 0);
         let covered = &stored(party)["pairings"][pairing]["covered"];
         assert!(covered["boundary"].as_str().unwrap().starts_with('$'));
@@ -5383,11 +5999,12 @@ async fn quit_while_the_disk_does_not_answer(fails: bool) {
     // A program that starts from the disk as it is now.
     let copy = dir.with_extension("copy");
     std::fs::create_dir(&copy).unwrap();
-    let copied = std::process::Command::new("cp")
-        .arg("-a")
-        .arg(dir.join("."))
-        .arg(&copy)
-        .status();
+    let copied = spawn_guard::status(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .arg(dir.join("."))
+            .arg(&copy),
+    );
     assert!(copied.unwrap().success());
     assert_eq!(in_store(&copy).await, 1, "positive control: still there");
     tap.interrupt(None);
@@ -5555,7 +6172,8 @@ async fn a_reply_is_told_as_sent_only_when_the_relay_has_it() {
 
 /// What became of an approved reply is told once, also if the inbox was closed meanwhile (#363):
 /// Bob says yes, closes the inbox, and opens it again, three times. `refuses`: the relay takes no
-/// message while the first is open. Returns what each start told, and how many Alice got.
+/// message while the first is open. `away`: the next start is a caller's own, see
+/// [`at_a_callers_writer`]. Returns what each start told, and how many Alice got.
 async fn told_after_reopening(
     name: &str,
     valid: i64,
@@ -5597,11 +6215,12 @@ async fn told_after_reopening(
             agent,
             time::OffsetDateTime::now_utc,
         );
-        // The relay may take 5 seconds for its first answer; nothing leaves before.
-        let mut typing = Typing::new(vec![(9, Command::Stop)]);
-        if !(away && start == 0) {
-            typing = typing.at_a_terminal();
+        if away && start == 0 {
+            starts.push(at_a_callers_writer(&mut owner).await);
+            continue;
         }
+        // The relay may take 5 seconds for its first answer; nothing leaves before.
+        let mut typing = Typing::new(vec![(9, Command::Stop)]).at_a_terminal();
         owner.run(&mut typing, real_sleep).await;
         let mut told = typing.saved;
         told.extend(typing.settled.iter().map(|(_, end)| format!("{end:?}")));
@@ -5613,12 +6232,62 @@ async fn told_after_reopening(
     (starts, got)
 }
 
-/// The relay had confirmed it, and the line never reached the owner. A start without a terminal
-/// of its own says nothing of it and leaves it for the next.
+/// Runs the owner for 9 seconds with the library's own terminal as any caller can make it: blocks
+/// can be pasted, and what is said goes to a writer of the caller's. Returns the lines it said
+/// after the ones about the contacts, which show that the writer is used.
+async fn at_a_callers_writer(owner: &mut RelayOwner) -> Vec<String> {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (_typed, input) = tokio::io::duplex(64);
+    let said = Said::default();
+    let mut terminal =
+        agent_inbox::cli::Terminal::new(tokio::io::BufReader::new(input), said.clone())
+            .with_paste_terminal(-1)
+            .with_stop(stopped);
+    let stopping = async {
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        stop.send(()).unwrap();
+    };
+    tokio::join!(owner.run(&mut terminal, real_sleep), stopping);
+    let said = String::from_utf8(said.0.lock().unwrap().clone()).unwrap();
+    let lines = said.lines().map(|l| l.replace("inbox> ", ""));
+    let mut lines: Vec<String> = lines.filter(|l| !l.trim().is_empty()).collect();
+    assert!(lines.len() >= 2, "{lines:?}");
+    let contacts: String = lines.drain(..2).collect();
+    assert!(contacts.starts_with("Your contacts: 1 "), "{contacts}");
+    lines
+}
+
+/// A caller's own writer.
+#[derive(Clone, Default)]
+struct Said(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Said {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The relay had confirmed it, and the line never reached the owner. A start that writes
+/// elsewhere than to the owner's own terminal says nothing of it and leaves it for the next.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confirmed_reply_nobody_was_told_of_is_told_at_the_next_start() {
     let calm = async |_: &Tap| {};
     let (starts, got) = told_after_reopening("again-sent", 3600, false, calm, true, false).await;
+    let told = vec!["earlier Relayed".to_owned()];
+    assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
+}
+
+/// It still waited, and went out while a caller's own writer was all there was: nothing is said
+/// there, and the next start at the owner's own terminal tells it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_ends_at_a_callers_writer_is_told_at_the_owners_terminal() {
+    let recovers = async |tap: &Tap| tap.refuse(None);
+    let (starts, got) =
+        told_after_reopening("again-caller", 3600, true, recovers, true, false).await;
     let told = vec!["earlier Relayed".to_owned()];
     assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
 }

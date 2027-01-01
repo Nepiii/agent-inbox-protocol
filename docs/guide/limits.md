@@ -18,13 +18,13 @@ right.
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Two-machine pilot (#48) | **Reported by the pilot's operator, not independently checked**: on 2026-12-06, at `2b2e64e`, a Linux machine ran the relay, one owner and an AI agent; the other owner, on a Mac, reached the relay through an SSH tunnel over gcloud IAP; all four pilot scenarios reported as passed with synthetic data ([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)). An independently checked two-owner pilot follows the release |
-| Release | **[v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1)**, for the local pilot ([install](../install.md)) |
+| Release | **[v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2)**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to
 127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
 the built program; one walkthrough by hand of an earlier revision of the command-line
 path during #35; and, separately, a hand check of the final relay start and stop. No use
-with real data has been verified. [v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1) is released for this local pilot.
+with real data has been verified. [v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2) is released for this local pilot.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
@@ -59,21 +59,39 @@ Why:
   you say yes, read the list, and read each file you chose.
 
 **When it works.** An inbox works while its window is open and the computer is awake and online. You can minimize
-the window. If it is closed, a question waits until its owner opens it again, for up to 7 days. After a restart or a
-log-out it has to be opened again too. Every answer from a shared project needs its owner's yes.
+the window. After a restart or a log-out it has to be opened again.
+
+**What closing it loses.** Closing the window stops your inbox without asking.
+
+- **A shared project** keeps a waiting question across closing and reopening, for up to 7 days from when it was asked or until the
+  share ends, whichever comes first. Your inbox can show an answer after you reopen it and reconnect. Every answer needs the
+  owner's yes.
+- **A contact you paired by comparing codes:** a reply waiting for your approval is dropped. The other person gets no notice of the
+  drop. If you asked a question yourself and the answer comes while your inbox is closed, you never see it. Wait for the answer, or
+  ask again.
+
+We tried this with a local build on Linux only, with made-up people.
 
 **The 4 digits** catch a mix-up between two people or two links. They do not prove who somebody is. They
 work for up to 24 hours after the owner's inbox first asks for them, and never longer than the link.
 
-## Known issue in v0.3.1
+## What `Sent` tells you, and what it does not
 
-If you quit with a reply you approved already saved for sending but not confirmed by the relay, your inbox can try it again when
-you open it, if the question has not expired and the connection is still active. It does not tell you what became of that reply
-([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)). A reply you approved that is not saved for sending yet can be lost when you quit; `quit` asks first. For anything
-important, check with the other person before deciding whether to send again.
+For an ordinary question, `Sent` means that the relay has confirmed the reply. It does not mean that the other person's inbox
+received it, or that they read it. For anything important, ask them.
 
-`Sent` means that the relay has confirmed the reply. It does not mean that the other person's inbox received it, or that they
-read it. A refusal can still expire without a warning before it reaches the other person.
+- Did your inbox close after v0.3.2 or later had saved your reply to an ordinary question for sending, but before it told you what
+  became of it? Then it tells you when you open it again on your own terminal
+  ([#363](https://github.com/Nepiii/agent-inbox-protocol/issues/363)): that the relay has the reply, that it may not have been
+  sent, or that it is still waiting; then the end follows while the inbox is open. Of an automatic reply it tells only the end. This
+  does not cover answers from a shared project.
+- It can repeat a notice if the inbox stopped just as it showed it or could not confirm deletion.
+- It says nothing of a reply that an older version saved, and opening the inbox with an older version loses these notices. Once 30
+  days have passed since the reply ended, or if more than 64 notices are waiting, you might not see it.
+- "May not have been sent" is not a no: the relay may have the reply all the same.
+- To a contact you paired by comparing codes, a reply you approved that is not saved for sending yet can be lost when your inbox
+  closes. If that happens, your inbox won't tell you when you reopen it. `quit` asks first; closing the window can't.
+- A refusal can still expire without a warning before it reaches the other person.
 
 ## Fixed in v0.1.1
 
@@ -327,7 +345,7 @@ Source: threat model, section 4.
 
 ## Release assurance
 
-Release [v0.3.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.1) is the 0.1 draft for a local pilot. Which versions receive
+Release [v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
 software is fit for confidential or personal data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).

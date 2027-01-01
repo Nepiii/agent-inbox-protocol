@@ -35,8 +35,17 @@ impl Place {
     }
 
     fn start(&self) -> (Talk, String) {
+        self.begin(false)
+    }
+
+    fn begin(&self, own_terminal: bool) -> (Talk, String) {
         let until = OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap();
-        match Talk::start(&self.project(), &self.inbox(), until, &nobody()) {
+        let (project, inbox) = (self.project(), self.inbox());
+        let begun = match own_terminal {
+            true => Talk::begin(&project, &inbox, until, &nobody(), true),
+            false => Talk::start(&project, &inbox, until, &nobody()),
+        };
+        match begun {
             (Some(talk), Next::Ask(text)) => (talk, text),
             (_, other) => panic!("{other:?}"),
         }
@@ -346,6 +355,30 @@ fn a_folder_name_becomes_one_word() {
     }
 }
 
+/// The project and the folder a screen begins with, on one line or on two.
+fn first_line(screen: &str) -> (String, String) {
+    let (project, rest) = screen
+        .strip_prefix("Share ")
+        .unwrap()
+        .split_once(' ')
+        .unwrap();
+    let from = rest.trim_start().strip_prefix("from").unwrap().trim_start();
+    let project = project.trim_end_matches(',');
+    (project.into(), from.lines().next().unwrap().into())
+}
+
+#[test]
+fn the_title_is_on_one_line_up_to_the_width() {
+    let long = |n: usize| format!("/{}", "a".repeat(n - "Share notes      from /".len()));
+    let one = title("notes", &long(WIDTH));
+    assert_eq!(one, format!("Share notes      from {}\n", long(WIDTH)));
+    assert_eq!(one.lines().next().unwrap().len(), 80);
+    let two = title("notes", &long(WIDTH + 1));
+    assert_eq!(two, format!("Share notes, from\n  {}\n", long(WIDTH + 1)));
+    assert_eq!(first_line(&one), ("notes".into(), long(WIDTH)));
+    assert_eq!(first_line(&two), ("notes".into(), long(WIDTH + 1)));
+}
+
 #[test]
 fn the_name_is_asked_only_when_the_folder_s_does_not_do() {
     let p = Place::new("name");
@@ -356,6 +389,11 @@ fn the_name_is_asked_only_when_the_folder_s_does_not_do() {
         let (talk, next) = Talk::start(&p.0.join(folder), &p.inbox(), until, inbox);
         (talk.unwrap(), text(next))
     };
+    // The title is on one line or on two, by how long the folder's path is on this machine.
+    let titled = |project: &str, folder: &str| {
+        let from = p.0.join(folder).to_str().unwrap().to_owned();
+        (project.to_owned(), from)
+    };
     let (mut talk, first) = begin("My Project", &nobody());
     assert!(
         first.contains("will see this name:  My-Project\n"),
@@ -365,13 +403,19 @@ fn the_name_is_asked_only_when_the_folder_s_does_not_do() {
     // After a refused name, Return no longer stands for the first suggestion.
     assert!(matches!(talk.answer("", &nobody()), Next::Over(_)));
     let (mut talk, _) = begin("My Project", &nobody());
-    assert!(text(talk.answer("", &nobody())).starts_with("Share My-Project, from\n"));
+    assert_eq!(
+        first_line(&text(talk.answer("", &nobody()))),
+        titled("My-Project", "My Project")
+    );
     let (mut talk, first) = begin("(!)", &nobody());
     assert!(
         first.starts_with("This project needs a short name"),
         "{first}"
     );
-    assert!(text(talk.answer("notes", &nobody())).starts_with("Share notes, from\n"));
+    assert_eq!(
+        first_line(&text(talk.answer("notes", &nobody()))),
+        titled("notes", "(!)")
+    );
     // Another folder has the name: nothing is copied before there is a name of its own.
     drop(talk);
     let kept = p.copies();
@@ -380,7 +424,10 @@ fn the_name_is_asked_only_when_the_folder_s_does_not_do() {
     assert!(first.contains("another folder as payments-api:\n  /synthetic/old/payments-api\n"));
     assert_eq!(p.copies(), kept);
     assert!(text(talk.answer("Payments-API", &taken)).contains("another folder"));
-    assert!(text(talk.answer("payments-new", &taken)).starts_with("Share payments-new, from\n"));
+    assert_eq!(
+        first_line(&text(talk.answer("payments-new", &taken))),
+        titled("payments-new", "payments-api")
+    );
 }
 
 #[test]
@@ -431,4 +478,56 @@ fn a_new_person_needs_an_invitation_and_the_owner_a_name() {
     );
     assert!(screen.contains("stop payments-api ana"), "{screen}");
     assert!(matches!(talk.answer("y", &First(1)), Next::Agreed(a) if a.from == "Sam R"));
+}
+
+/// The agreed lines for what choice 1 does not take, word for word.
+#[test]
+fn the_files_beside_the_docs_are_told_on_the_first_screen() {
+    let said = |count: usize, names: &[&str]| {
+        let names = names.iter().map(|n| n.to_string()).collect();
+        outside(&copy::Beside { count, names })
+    };
+    const HOW: &str = "To choose files by name, use 2. Name every file you want,\nincluding the README if you want it.\n";
+    let long = format!("{}.md", "n".repeat(60));
+    assert_eq!(said(0, &[]), "");
+    for (count, names, what) in [
+        (1, &["seeds.md"][..], "seeds.md"),
+        (3, &["a.md", "b c.md", "d.md"], "a.md, b c.md, d.md"),
+        (4, &["a.md", "b.md", "d.md"], "4 files, like a.md"),
+        (14, &["seeds.md"], "14 files, like seeds.md"),
+        // One of them is not clear in a list, or too long for the line.
+        (2, &["seeds.md"], "2 files"),
+        (1, &[], "1 file"),
+        (5, &[], "5 files"),
+        (2, &["a.md", &long], "2 files"),
+        (4, &[&long], "4 files"),
+    ] {
+        let line = format!("Outside choice 1 in this folder: {what}.\n{HOW}");
+        assert_eq!(said(count, names), line);
+    }
+
+    let p = Place::new("beside");
+    let (_, before) = p.begin(true);
+    assert!(!before.contains("Outside choice 1"), "{before}");
+    assert_eq!(p.start().1, before);
+    std::fs::write(p.project().join("seeds.md"), "Seeds.").unwrap();
+    // Whoever starts it otherwise gets the text as it was, at every step.
+    let (mut public, first) = p.start();
+    assert_eq!(first, before);
+    for answer in ["2", "README.md", "", "ana"] {
+        let next = format!("{:?}", public.answer(answer, &nobody()));
+        assert!(
+            !next.contains("seeds") && !next.contains("Outside"),
+            "{next}"
+        );
+    }
+    let (mut talk, first) = p.begin(true);
+    let line = "choose files by name\nOutside choice 1 in this folder: seeds.md.\nTo choose";
+    assert!(first.contains(line), "{first}");
+    // Nothing else of what is asked and shown knows of it.
+    let list = text(say(&mut talk, &["", "ana"]));
+    assert!(
+        list.contains("these 3 files") && !list.contains("seeds"),
+        "{list}"
+    );
 }

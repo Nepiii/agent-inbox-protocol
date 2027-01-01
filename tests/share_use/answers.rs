@@ -255,9 +255,11 @@ async fn what_may_have_been_sent_is_looked_for_and_never_sent_again() {
     // The turn is dropped while the relay does not answer.
     let other = say(&t.sam, &t.share, &second, Says::NoAnswer {}).await;
     t.sam.tap.hang(Some(SENT));
-    let turn = t.sam.agent.send_for_shares();
-    let turn = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
-    assert!(turn.is_err());
+    let before = t.sam.tap.hung.lock().unwrap().len();
+    tokio::select! {
+        _ = t.sam.agent.send_for_shares() => panic!("it did not wait for the relay"),
+        () = t.sam.tap.until_hung(before) => {}
+    }
     t.sam.tap.hang(None);
     assert_eq!(became(&t.sam, &t.share, &other).await, Became::Handed);
     for _ in 0..2 {
@@ -1591,13 +1593,16 @@ async fn a_slow_look_hides_neither_a_hit_nor_a_miss() {
     answered(&mut t.sam).await;
 
     let look_once = async |sam: &mut Party| {
-        let look = sam.agent.look_for_sent();
-        tokio::time::timeout(std::time::Duration::from_secs(3), look).await
+        let (tap, before) = (sam.tap.clone(), sam.tap.hung.lock().unwrap().len());
+        tokio::select! {
+            _ = sam.agent.look_for_sent() => panic!("it did not wait for the relay"),
+            () = tap.until_hung(before) => {}
+        }
     };
     // The one that is not there is slow: at the latest the second look finds the other.
     t.sam.tap.hang(Some(&path(&other)));
     for _ in 0..2 {
-        assert!(look_once(&mut t.sam).await.is_err());
+        look_once(&mut t.sam).await;
     }
     assert_eq!(became(&t.sam, &t.share, &hit).await, Became::Confirmed);
     assert_eq!(answered(&mut t.sam).await.len(), 1);
@@ -1609,7 +1614,7 @@ async fn a_slow_look_hides_neither_a_hit_nor_a_miss() {
     t.sam.tap.hang(Some(&path(&t.share)));
     let mut told = Vec::new();
     for _ in 0..2 {
-        assert!(look_once(&mut t.sam).await.is_err());
+        look_once(&mut t.sam).await;
         let news = Channel::link_news(&mut t.sam.agent).into_iter();
         told.extend(news.filter_map(|n| match n {
             LinkNews::Unsettled(u) => Some((u.share, u.answer)),
@@ -2058,7 +2063,10 @@ fn told_of(ana: &Party, room: &str, change: impl Fn(&mut Vec<Value>) + Send + 's
     ana.tap.rewrite(move |path, answer| {
         if path.contains("/sync") {
             if let Some(room) = answer["rooms"]["join"].get_mut(&room) {
-                change(room["timeline"]["events"].as_array_mut().unwrap());
+                // Without anything new the relay may leave the list out.
+                if let Some(events) = room.pointer_mut("/timeline/events") {
+                    change(events.as_array_mut().unwrap());
+                }
             }
         }
     });
@@ -2095,11 +2103,79 @@ async fn an_answer_pages_before_a_leaving_arrives_once_every_page_is_there() {
     let (t, _) = answered_then_stopped("stop-pages", 70, true).await;
     let mut ana = restart(t.ana).await;
     ana.tap.interrupt(Some("/messages"));
+    // Without a page, the first answer is only looked through.
+    assert!(ana.agent.sync_once(0).await.is_err());
+    assert!(ana.tap.cut_off.lock().unwrap().is_empty());
     assert!(ana.agent.sync_once(0).await.is_err());
     assert!(!ana.tap.cut_off.lock().unwrap().is_empty(), "it is paged");
     assert_eq!(answer(&ana, &t.id, &t.question).await, None);
     assert_eq!(pairing(&ana)["state"], "active");
     ana.tap.interrupt(None);
+    arrived_and_over(ana, &t.id, &t.question).await;
+}
+
+/// His leaving is first seen in the state of the first answer, without a place, while messages were
+/// left out of it. Its ID is written at once. The relay does not say it again: everything waits,
+/// also over a restart, until that very event stands in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaving_first_seen_without_a_place_waits_for_that_very_event() {
+    let (t, room) = answered_then_stopped("stop-unordered", 70, true).await;
+    let (tap, seen) = (t.ana.tap.clone(), Arc::new(Mutex::new(None)));
+    let mut ana = restart(t.ana).await;
+    let before = pairing(&ana);
+    assert!(before["departed"].is_null());
+    // Only the first answer has it, and only in the state.
+    let (noted, of) = (seen.clone(), room.clone());
+    tap.rewrite(move |path, answer| {
+        if !path.contains("/sync") && !path.contains("/messages") {
+            return;
+        }
+        if path.contains("/messages") {
+            let events = answer["chunk"].as_array_mut().unwrap();
+            return events.retain(|e| !is_leave(e));
+        }
+        let Some(room) = answer["rooms"]["join"].get_mut(&of) else {
+            return;
+        };
+        let mut leave = None;
+        for part in ["/timeline/events", "/state/events"] {
+            if let Some(events) = room.pointer_mut(part).and_then(Value::as_array_mut) {
+                leave = events.iter().find(|e| is_leave(e)).cloned().or(leave);
+                events.retain(|e| !is_leave(e));
+            }
+        }
+        let mut noted = noted.lock().unwrap();
+        if noted.is_none() {
+            assert!(path.contains("full_state"));
+            assert_eq!(room["timeline"]["limited"], true);
+            let leave = leave.unwrap();
+            *noted = Some(leave["event_id"].clone());
+            room["state"] = serde_json::json!({ "events": [leave] });
+        }
+    });
+    let since = |ana: &Party| {
+        let state = std::fs::read(ana.dir.join("state.json")).unwrap();
+        serde_json::from_slice::<Value>(&state).unwrap()["since"].clone()
+    };
+    let position = since(&ana);
+    assert!(ana.agent.sync_once(0).await.is_err());
+    let held = pairing(&ana);
+    let id = seen.lock().unwrap().clone().unwrap();
+    assert_eq!((&held["departed"], &held["state"]), (&id, &before["state"]));
+    for _ in 0..2 {
+        for _ in 0..2 {
+            assert!(ana.agent.sync_once(0).await.is_err());
+            assert_eq!(
+                (pairing(&ana), since(&ana)),
+                (held.clone(), position.clone())
+            );
+            assert_eq!(answer(&ana, &t.id, &t.question).await, None);
+            assert_eq!(sends(&ana), 0);
+        }
+        ana = restart(ana).await;
+        assert_eq!(pairing(&ana)["departed"], id);
+    }
+    ana.tap.clear_rewrite();
     arrived_and_over(ana, &t.id, &t.question).await;
 }
 
@@ -2361,6 +2437,95 @@ async fn refused(ana: &mut Party, id: &str) -> bool {
     )
 }
 
+/// Two projects of one person, and he stopped one: that is written down on her side. The room of
+/// that one, and of the other its share, connection and question, which was answered.
+async fn one_of_two_left(test: &str) -> (Two, String, String, Question) {
+    let (mut t, room) = answered_then_stopped(test, 0, false).await;
+    let link = super::share(&t.sam, "design-notes", "ana-m").await;
+    let other = use_link(&mut t.ana, &link).await.unwrap();
+    look(&mut t.sam).await;
+    digits(&mut t.sam, "design-notes", &t.ana, &other).await;
+    for _ in 0..2 {
+        look(&mut t.ana).await;
+        look(&mut t.sam).await;
+    }
+    let shares = t.sam.agent.shares().await.unwrap();
+    let share = shares.all().iter().find(|s| s.project() == "design-notes");
+    let share = share.unwrap();
+    let question = share.waiting().questions().next().unwrap();
+    let path = format!(
+        "/_matrix/client/v3/rooms/{}/leave",
+        room.replace(':', "%3A")
+    );
+    let body = Some(serde_json::json!({}));
+    t.sam.tap.raw(Method::Post, &path, body).await.unwrap();
+    // Written down by her asking; then the relay leaves it out.
+    ask(&t.ana, &t.id, "Synthetic second?").await;
+    t.ana.agent.send_for_shares().await.unwrap();
+    say(&t.sam, share.id(), &question, line("Over there.")).await;
+    t.sam.agent.send_for_shares().await.unwrap();
+    (t, room, other, question)
+}
+
+/// The relay contradicts itself about the room he left, or a page of it can't be had, and the same
+/// answer names a third member in the other room: that one is over at once, and written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_that_is_held_hides_nothing_of_another() {
+    for page in [false, true] {
+        let (t, room, ..) = one_of_two_left(&format!("stop-hides-{page}")).await;
+        let mut ana = t.ana;
+        let pairings = |ana: &Party| {
+            let state = std::fs::read(ana.dir.join("state.json")).unwrap();
+            let state: Value = serde_json::from_slice(&state).unwrap();
+            let all: Vec<Value> = state["pairings"]
+                .as_object()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            let (left, other): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|p| p["room_id"] == *room);
+            (left[0].clone(), other[0].clone())
+        };
+        let (left, other) = pairings(&ana);
+        assert!(left["departed"].is_string());
+        let member = |who: &str, membership: &str| {
+            serde_json::json!([{ "type": "m.room.member", "event_id": "$synthetic", "sender": who,
+                "state_key": who, "content": { "membership": membership } }])
+        };
+        let mut news = if page {
+            ana.tap.refuse(Some(("/messages", 403, "M_FORBIDDEN")));
+            let gone = room.clone();
+            ana.tap.rewrite(move |path, answer| {
+                if path.contains("/sync") {
+                    answer["rooms"]["join"][&gone] = serde_json::json!({ "timeline": {
+                        "limited": true, "events": [{ "event_id": "$synthetic" }] } });
+                }
+            });
+            ana.agent.sync_wait(0).await.unwrap()
+        } else {
+            let peer = left["pin"]["userId"].as_str().unwrap();
+            serde_json::json!({ "next_batch": "synthetic", "rooms": { "join": { &room: {
+                "state": { "events": member(peer, "leave") } } } } })
+        };
+        let of_other = other["room_id"].as_str().unwrap();
+        news["rooms"]["join"][of_other] = serde_json::json!({ "state": { "events": member("@other:relay.example.org", "join") } });
+        let applied = ana.agent.sync_apply(news).await;
+        assert!(
+            matches!(applied, Err(agent_inbox::agent::AgentError::HistoryOpen)),
+            "{page}"
+        );
+        let after = pairings(&ana);
+        assert_eq!(after.0, left, "{page}: held as before");
+        assert_eq!(other["state"], "active");
+        assert!(
+            after.1.to_string().contains("third member"),
+            "{page}: {}",
+            after.1
+        );
+    }
+}
+
 /// Two projects of one person, and he stops one. While the relay contradicts itself about that
 /// one, nothing of the other is taken in either. It arrives once the relay tells the leaving
 /// again, or once she ends that one connection, also without the relay and over a restart. The
@@ -2369,30 +2534,7 @@ async fn refused(ana: &mut Party, id: &str) -> bool {
 async fn a_held_leaving_ends_no_other_connection_and_what_waited_there_arrives() {
     for stops in [false, true] {
         let test = format!("stop-two-{stops}");
-        let (mut t, room) = answered_then_stopped(&test, 0, false).await;
-        let link = super::share(&t.sam, "design-notes", "ana-m").await;
-        let other = use_link(&mut t.ana, &link).await.unwrap();
-        look(&mut t.sam).await;
-        digits(&mut t.sam, "design-notes", &t.ana, &other).await;
-        for _ in 0..2 {
-            look(&mut t.ana).await;
-            look(&mut t.sam).await;
-        }
-        let shares = t.sam.agent.shares().await.unwrap();
-        let share = shares.all().iter().find(|s| s.project() == "design-notes");
-        let share = share.unwrap();
-        let question = share.waiting().questions().next().unwrap();
-        let path = format!(
-            "/_matrix/client/v3/rooms/{}/leave",
-            room.replace(':', "%3A")
-        );
-        let body = Some(serde_json::json!({}));
-        t.sam.tap.raw(Method::Post, &path, body).await.unwrap();
-        // Written down by her asking; then the relay leaves it out.
-        ask(&t.ana, &t.id, "Synthetic second?").await;
-        t.ana.agent.send_for_shares().await.unwrap();
-        say(&t.sam, share.id(), &question, line("Over there.")).await;
-        t.sam.agent.send_for_shares().await.unwrap();
+        let (t, room, other, question) = one_of_two_left(&test).await;
         told_of(&t.ana, &room, |events| events.retain(|e| !is_leave(e)));
         let mut ana = restart(t.ana).await;
         assert!(ana.agent.sync_once(0).await.is_err());
@@ -2462,8 +2604,10 @@ async fn a_page_that_never_comes_holds_a_leaving_until_she_ends_it() {
     ana.tap.refuse(Some(("/messages", 403, "M_FORBIDDEN")));
     for _ in 0..3 {
         ana = restart(ana).await;
-        assert!(ana.agent.sync_once(0).await.is_err());
-        assert_eq!(pairing(&ana), held);
+        for _ in 0..2 {
+            assert!(ana.agent.sync_once(0).await.is_err());
+            assert_eq!(pairing(&ana), held);
+        }
         assert_eq!(
             ana.agent.waits_for_history().as_deref(),
             Some("pairing-0001")

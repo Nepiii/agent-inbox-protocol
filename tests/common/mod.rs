@@ -569,6 +569,8 @@ pub struct Tap {
     delay: Arc<Mutex<Option<(String, Duration)>>>,
     /// Requests whose path contains the fragment are refused with this status and code.
     refuse: Arc<Mutex<Option<(String, u16, String)>>>,
+    /// Answers to requests whose path contains the fragment are over this side's own limit.
+    too_large: Arc<Mutex<Option<String>>>,
 }
 
 impl Tap {
@@ -586,6 +588,7 @@ impl Tap {
             hang_when: Arc::default(),
             delay: Arc::default(),
             refuse: Arc::default(),
+            too_large: Arc::default(),
         }
     }
 
@@ -606,6 +609,17 @@ impl Tap {
         *self.hang.lock().unwrap() = fragment.map(str::to_owned);
     }
 
+    /// Comes back when more than `before` requests hang, and a moment later, in which one more
+    /// would have been noted. How long that takes is up to the machine: only a request that
+    /// never comes fails here.
+    pub async fn until_hung(&self, before: usize) {
+        until("a request that hangs", || {
+            self.hung.lock().unwrap().len() > before
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
     /// Like [`Tap::hang`], decided by path and request body.
     pub fn hang_when(&self, f: impl Fn(&str, Option<&Value>) -> bool + Send + 'static) {
         *self.hang_when.lock().unwrap() = Some(Box::new(f));
@@ -621,6 +635,12 @@ impl Tap {
     /// among those cut off. `None` restores normal service.
     pub fn refuse(&self, with: Option<(&str, u16, &str)>) {
         *self.refuse.lock().unwrap() = with.map(|(f, s, c)| (f.to_owned(), s, c.to_owned()));
+    }
+
+    /// The answer to every later request whose path contains the fragment is larger than this side
+    /// takes, and is noted among those cut off. `None` restores normal service.
+    pub fn too_large(&self, fragment: Option<&str>) {
+        *self.too_large.lock().unwrap() = fragment.map(str::to_owned);
     }
 
     pub fn clear_rewrite(&self) {
@@ -665,6 +685,11 @@ impl Transport for Tap {
             self.cut_off.lock().unwrap().push(path.to_owned());
             let body = json!({ "errcode": code });
             return Err(TransportError::Status { status, body });
+        }
+        let too_large = self.too_large.lock().unwrap().clone();
+        if too_large.is_some_and(|fragment| path.contains(&fragment)) {
+            self.cut_off.lock().unwrap().push(path.to_owned());
+            return Err(TransportError::TooLarge);
         }
         let hangs = self
             .hang
@@ -1189,6 +1214,17 @@ pub async fn send_direct(from: &RawDevice, to: &Account, kind: &str, content: &V
     );
     let body = json!({ "messages": { them.as_str(): { device_id: sealed } } });
     from.tap.call(Method::Put, &path, Some(body)).await.unwrap();
+}
+
+/// Waits until it is so, for as long as a busy machine may need.
+pub async fn until(what: &str, so: impl Fn() -> bool) {
+    let waiting = async {
+        while !so() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(60), waiting).await;
+    assert!(waited.is_ok(), "it did not come: {what}");
 }
 
 /// One round with the relay, as the running inbox does it: an answer that has to wait until

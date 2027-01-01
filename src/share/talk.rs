@@ -107,6 +107,9 @@ pub struct Talk {
     whom: Option<(String, Option<bool>)>,
     both: bool,
     from: String,
+    /// What is asked goes to the owner's own terminal and nowhere else: only there are names
+    /// said of files that are not shared.
+    own_terminal: bool,
 }
 
 impl Drop for Talk {
@@ -143,6 +146,18 @@ impl Talk {
         until: OffsetDateTime,
         known: &dyn Known,
     ) -> (Option<Talk>, Next) {
+        Talk::begin(folder, inbox, until, known, false)
+    }
+
+    /// [`Talk::start`], for the program. `own_terminal`: whether all of it is shown on the
+    /// owner's own terminal only.
+    pub(crate) fn begin(
+        folder: &Path,
+        inbox: &Path,
+        until: OffsetDateTime,
+        known: &dyn Known,
+        own_terminal: bool,
+    ) -> (Option<Talk>, Next) {
         let mut talk = Talk {
             folder: folder.to_owned(),
             inbox: inbox.to_owned(),
@@ -153,6 +168,7 @@ impl Talk {
             whom: None,
             both: false,
             from: String::new(),
+            own_terminal,
         };
         let own = folder.file_name().map(|n| n.to_string_lossy().into_owned());
         let next = match own.as_deref().map(|n| (n, project_name(n))) {
@@ -210,21 +226,15 @@ impl Talk {
     fn files(&mut self) -> Next {
         self.forget();
         let from = inert_text(&self.folder.to_string_lossy());
-        let mut title = format!(
-            "Share {}      from {from}
-",
-            self.project
-        );
-        if title.chars().count() > WIDTH + 1 {
-            title = format!(
-                "Share {}, from
-  {from}
-",
-                self.project
-            );
-        }
-        match copy::stage(&self.folder, &Choice::ReadmeAndDocs, &self.inbox) {
-            Ok(staged) => {
+        let title = title(&self.project, &from);
+        let copied = match self.own_terminal {
+            true => copy::stage_docs(&self.folder, &self.inbox)
+                .map(|(staged, beside)| (staged, outside(&beside))),
+            false => copy::stage(&self.folder, &Choice::ReadmeAndDocs, &self.inbox)
+                .map(|staged| (staged, String::new())),
+        };
+        match copied {
+            Ok((staged, beside)) => {
                 let count = files(staged.snapshot.len());
                 let rest = left_out(&staged);
                 self.staged = Some(staged);
@@ -233,6 +243,7 @@ impl Talk {
                     "{title}\nWhat may they ask about?\n  \
                      1  README and docs      {count}   (most people start here)\n  \
                      2  let me choose files by name\n\
+                     {beside}\
                      Left out: hidden files, and names that look like secrets (.env, *.pem).\n\
                      {rest}A secret written inside another file is not noticed: read the list.\n\
                      [Return = 1] "
@@ -589,6 +600,15 @@ fn reason(why: Why) -> &'static str {
     }
 }
 
+/// Which project from which folder: on one line, or on two if that is too wide.
+fn title(project: &str, from: &str) -> String {
+    let title = format!("Share {project}      from {from}\n");
+    if title.chars().count() > WIDTH + 1 {
+        return format!("Share {project}, from\n  {from}\n");
+    }
+    title
+}
+
 /// What else was met and not copied: counted, as there may be many pictures.
 fn left_out(staged: &Staged) -> String {
     let count = |which: &[Why]| {
@@ -608,6 +628,27 @@ fn left_out(staged: &Staged) -> String {
         }
     }
     text
+}
+
+/// The files beside README and docs, which choice 1 does not take: up to three by name.
+fn outside(beside: &copy::Beside) -> String {
+    let (count, names) = (beside.count, &beside.names);
+    if count == 0 {
+        return String::new();
+    }
+    let line = |what: String| format!("Outside choice 1 in this folder: {what}.");
+    let named = match (count > copy::Beside::NAMED, names.first()) {
+        (true, Some(one)) => Some(line(format!("{}, like {one}", files(count)))),
+        (false, _) if names.len() == count => Some(line(names.join(", "))),
+        _ => None,
+    };
+    let first = named
+        .filter(|l| l.chars().count() <= WIDTH)
+        .unwrap_or_else(|| line(files(count)));
+    format!(
+        "{first}\nTo choose files by name, use 2. Name every file you want,\n\
+         including the README if you want it.\n"
+    )
 }
 
 fn files(n: usize) -> String {

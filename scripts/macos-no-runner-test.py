@@ -1,5 +1,5 @@
-"""Tests of .github/workflows/macos-no-runner.yml and macos-no-runner-wait.yml (Decision 012):
-the script that both jobs of the first run, taken from the workflow file itself, against a local
+"""Tests of .github/workflows/macos-no-runner.yml and its two waits, macos-no-runner-wait.yml and
+macos-no-runner-wait-macos.yml (Decision 012): the script that both jobs of the first run, taken from the workflow file itself, against a local
 stand-in for GitHub's API that serves synthetic records shaped like the API's. Nothing here
 reaches GitHub.
 
@@ -19,15 +19,18 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILES = ROOT / ".github/workflows"
 WORKFLOW = (FILES / "macos-no-runner.yml").read_text()
 WAITING = (FILES / "macos-no-runner-wait.yml").read_text()
+WAITING_MACOS = (FILES / "macos-no-runner-wait-macos.yml").read_text()
 REPO = "example-owner/example-repo"
 BASE = f"/repos/{REPO}/actions"
 RUN, WAIT = 1000001, 2000002
-IDS = {"macos.yml": 4242, "release.yml": 4343, "macos-no-runner-wait.yml": 4444}
+IDS = {"macos.yml": 4242, "release.yml": 4343, "macos-no-runner-wait.yml": 4444, "macos-no-runner-wait-macos.yml": 4545}
+PULLS = f"/repos/{REPO}/pulls?state=open&head=example-owner%3A"
 TAG, COMMIT, TAG_OBJECT, OTHER = "v0.1.2", "c" * 40, "d" * 40, "e" * 40
 BOT, PERSON = "github-actions[bot]", "a-person"
 MINUTE = 60
@@ -65,6 +68,13 @@ RELEASE_JOB = "release (checksums, provenance attestation, draft release)"
 DRAFT_MAC = "draft check on hosted macOS (the draft's Mac program starts)"
 
 
+def pull(name, **changes):
+    """An open pull request of this repository, as the list of them gives it."""
+    ours = {"full_name": REPO}
+    return {"number": 77, "state": "open", "draft": False, "head": {"ref": name, "sha": COMMIT, "repo": ours}, "base": {"ref": "main", "repo": ours},
+            "created_at": ago(3 * 24 * 60 * MINUTE), **changes}
+
+
 def release_jobs(macos=None, release=None):
     """The jobs of a release run whose macOS job got no runner."""
     return [job("plan (exact commit; tag checks)"), job("linux x86_64 (tests, release build, checks, tar)"),
@@ -77,24 +87,27 @@ def release_jobs(macos=None, release=None):
 def record(file, **changes):
     return {"id": RUN, "run_attempt": 1, "status": "completed", "conclusion": "failure", "event": "push",
             "head_branch": "main", "head_sha": COMMIT, "path": ".github/workflows/" + file, "workflow_id": IDS[file],
-            "created_at": ago(90 * MINUTE), "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **changes}
+            "created_at": ago(90 * MINUTE), "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
+            "pull_requests": [], **changes}
 
 
 class World:
     """What GitHub would answer: one run, its attempts, the wait for it, and the refs."""
 
     def __init__(self, file="release.yml", name=TAG, attempts=(PERSON,), jobs=None, run=None, ref=None, target=None,
-                 earlier=None, wait=None, wait_jobs=None, trigger=None, page_size=100, count=lambda page, real: real, put=None):
+                 earlier=None, wait=None, wait_jobs=None, trigger=None, waited=None, pulls=None, page_size=100, count=lambda page, real: real, put=None):
         self.release = file == "release.yml"
         self.page_size, self.count, self.log, self.after = page_size, count, [], None
         self.attempt = len(attempts)
-        self.trigger = trigger or (str(WAIT) if self.release else str(RUN), "1" if self.release else str(self.attempt))
+        waited = self.release if waited is None else waited
+        self.trigger = trigger or (str(WAIT) if waited else str(RUN), "1" if waited else str(self.attempt))
         if jobs is None:
             jobs = release_jobs() if self.release else [lost(MAC)]
         self.answers = {f"{BASE}/workflows/{f}": {"id": i, "path": ".github/workflows/" + f} for f, i in IDS.items()}
         self.answers[f"{BASE}/runs/{RUN}"] = record(file, **{"head_branch": name, "run_attempt": self.attempt, **(run or {})})
-        self.answers[f"{BASE}/runs/{WAIT}"] = record("macos-no-runner-wait.yml", **{
-            "id": WAIT, "event": "workflow_run", "conclusion": "success", "display_title": f"release run {RUN}", **(wait or {})})
+        self.answers[f"{BASE}/runs/{WAIT}"] = record("macos-no-runner-wait.yml" if self.release else "macos-no-runner-wait-macos.yml", **{
+            "id": WAIT, "event": "workflow_run", "conclusion": "success", "display_title": f"{'release' if self.release else 'macos'} run {RUN}", **(wait or {})})
+        self.answers[PULLS + urllib.parse.quote(str(name), safe="") + "&per_page=100"] = [pull(name)] if pulls is None else pulls
         self.jobs = {(RUN, n): release_jobs() for n in range(1, self.attempt)}
         self.jobs.update({(RUN, n): listed for n, listed in (earlier or {}).items()})
         self.jobs[RUN, self.attempt] = jobs
@@ -116,7 +129,7 @@ class World:
         path, _, query = full.partition("?")
         found = re.fullmatch(re.escape(BASE) + r"/runs/([0-9]+)/attempts/([0-9]+)/jobs", path)
         if not found:
-            return copy.deepcopy(self.answers.get(path))
+            return copy.deepcopy(self.answers.get(full, self.answers.get(path)))
         jobs = self.jobs.get((int(found[1]), int(found[2])))
         if jobs is None:
             return None
@@ -144,7 +157,7 @@ class World:
                 body = world.get(self.path)
                 if world.after:
                     world.after(self.path)
-                self.answer(404 if body is None else 200, body or {"message": "Not Found"})
+                self.answer(404 if body is None else 200, {"message": "Not Found"} if body is None else body)
 
             def do_POST(self):
                 world.log.append(("POST", self.path))
@@ -200,13 +213,20 @@ class Cases(unittest.TestCase):
                 self.assertIn(words, text, case)
 
 
+MAIN = {"file": "macos.yml", "name": "main"}
+PULL = {"file": "macos.yml", "name": "some-branch", "run": {"event": "pull_request"}}
+
+
 class Decide(Cases):
     def test_what_is_eligible(self):
         many = [lost(MAC)] + [job(f"other {n}", "skipped" if n % 2 else "success") for n in range(5)]
         self.every({
-            "a pull request": ({"file": "macos.yml", "name": "some-branch", "run": {"event": "pull_request"}}, "0 of 2 retries used"),
-            "a push to main": ({"file": "macos.yml", "name": "main"}, "0 of 2 retries used"),
-            "its second attempt": ({"file": "macos.yml", "name": "main", "attempts": (PERSON, BOT)}, "1 of 2 retries used"),
+            "a pull request": (PULL, "0 of 8 retries used"),
+            "a branch with other signs in its name": ({**PULL, "name": "a/b&state=all#%41 +é"}, "0 of 8 retries used"),
+            "a push to main": (MAIN, "0 of 8 retries used"),
+            "its second attempt": ({**MAIN, "attempts": (PERSON, BOT)}, "1 of 8 retries used"),
+            "its third, after a wait": ({**MAIN, "attempts": (PERSON, BOT, BOT), "waited": True}, "2 of 8 retries used"),
+            "a pull request's third, after a wait": ({**PULL, "attempts": (PERSON, BOT, BOT), "waited": True}, "2 of 8 retries used"),
             "a run that ended as cancelled, of macos.yml": ({"file": "macos.yml", "name": "main", "run": {"conclusion": "cancelled"}}, ""),
             "other jobs, read over three pages": ({"file": "macos.yml", "name": "main", "jobs": many, "page_size": 2}, ""),
             "a version tag's release": ({}, "0 of 8 retries used"),
@@ -216,14 +236,17 @@ class Decide(Cases):
 
     def test_what_is_agreed_on_is_the_run_the_attempt_the_commit_and_the_tag_object(self):
         _, _, outputs = self.decide(World(attempts=(PERSON, BOT)))
-        whole = {"run": RUN, "attempt": 2, "commit": COMMIT, "tag_object": TAG_OBJECT}
+        whole = {"run": RUN, "attempt": 2, "commit": COMMIT, "tag_object": TAG_OBJECT, "pull": 0}
         agreed = json.loads(outputs["agreed"])
         self.assertAlmostEqual(agreed.pop("deadline"), time.time() + (8 * 60 - 90) * MINUTE, delta=30)
         self.assertEqual(agreed, whole)
         _, _, outputs = self.decide(World(name="main"))
         self.assertEqual({k: v for k, v in json.loads(outputs["agreed"]).items() if k != "deadline"}, {**whole, "attempt": 1, "tag_object": ""})
-        _, _, outputs = self.decide(World(file="macos.yml", name="main"))
-        self.assertEqual(json.loads(outputs["agreed"]), {"run": RUN, "attempt": 1, "commit": "", "tag_object": "", "deadline": 0})
+        for arguments, number in ((MAIN, 0), (PULL, 77)):
+            _, _, outputs = self.decide(World(**arguments))
+            agreed = json.loads(outputs["agreed"])
+            self.assertAlmostEqual(agreed.pop("deadline"), time.time() + (8 * 60 - 90) * MINUTE, delta=30)
+            self.assertEqual(agreed, {"run": RUN, "attempt": 1, "commit": COMMIT, "tag_object": "", "pull": number})
 
     def test_the_switch_is_on_only_when_it_is_exactly_on(self):
         for value in ("on", "", "On", "ON", "true", "on "):
@@ -233,12 +256,9 @@ class Decide(Cases):
             self.assertIn("a retry is asked for (retry switch on)" if value == "on" else "a person should re-run its failed jobs (retry switch off)", text)
 
     def test_macos_runs_that_are_not_retried(self):
-        pull = {"file": "macos.yml", "name": "some-branch", "run": {"event": "pull_request"}}
-        main = {"file": "macos.yml", "name": "main"}
+        main = MAIN
         self.every({
-            "the third attempt": ({**main, "attempts": (PERSON, BOT, BOT)}, "no retry after 2"),
-            "a person's third, too": ({**main, "attempts": (PERSON,) * 3}, "no retry after 2"),
-            "a fork's pull request": ({**pull, "run": {"event": "pull_request", "head_repository": {"full_name": "someone/fork"}}}, "not from a branch"),
+            "a fork's pull request": ({**PULL, "run": {"event": "pull_request", "head_repository": {"full_name": "someone/fork"}}}, "not from a branch"),
             **{f"the answer's ID is {i!r}": ({**main, "run": {"id": i}}, "the answer is for another run") for i in (None, RUN + 1, str(RUN), float(RUN))},
             "another repository": ({**main, "run": {"repository": {"full_name": "someone/other"}}}, "not this repository's"),
             "another workflow file": ({**main, "run": {"path": ".github/workflows/ci.yml"}}, "not of a workflow"),
@@ -258,6 +278,93 @@ class Decide(Cases):
             "not a number": ({**main, "trigger": ("1; echo x", "1")}, "not a number"),
             "no attempt": ({**main, "trigger": (str(RUN), "")}, "not a number"),
         }, False)
+
+    def test_two_at_once_then_six_after_a_wait_whoever_pressed_between(self):
+        """Every attempt is asked for on one way only: at once, or after its wait."""
+        for run in (MAIN, PULL):
+            for attempts, at_once in {
+                (PERSON,): True, (PERSON, BOT): True, (PERSON, PERSON): True, (PERSON,) * 20: True,
+                (PERSON, PERSON, BOT, PERSON): True, (BOT, BOT): True,  # the first attempt is no retry
+                (PERSON, BOT, BOT): False, (PERSON, BOT, BOT, PERSON): False, (PERSON, BOT, PERSON, BOT): False,
+                (PERSON,) + (BOT,) * 7: False, (PERSON, BOT, BOT, PERSON, BOT, BOT, PERSON, BOT, BOT, BOT): False,
+            }.items():
+                arguments = {**run, "attempts": attempts}
+                self.every({f"at once, {attempts}": ({**arguments, "waited": False}, "of 8 retries used")}, at_once)
+                self.every({f"after a wait, {attempts}": ({**arguments, "waited": True}, "of 8 retries used")}, not at_once)
+            self.every({f"{case}, waited {waited}": ({**run, "attempts": attempts, "waited": waited}, words)
+                        for waited in (False, True) for case, attempts, words in (
+                            ("eight", (PERSON,) + (BOT,) * 8, "no retry after 8"),
+                            ("eight, then a person's", (PERSON,) + (BOT,) * 8 + (PERSON,), "no retry after 8"),
+                            ("attempt 21", (PERSON,) * 21, "no retry after attempt 20"),
+                            ("nobody named for an attempt", (PERSON, None, BOT), "who asked for attempt 2 is not known"),
+                            ("an empty name", (PERSON, ""), "who asked for attempt 2 is not known"))}, False)
+
+    def test_a_macos_wait_speaks_for_macos_alone_and_was_long_enough(self):
+        third = {"attempts": (PERSON, BOT, BOT), "waited": True}
+
+        def after(seconds):
+            return {**third, "jobs": [lost(MAC, completed_at=ago(seconds))]}
+        for run in (MAIN, PULL):
+            self.every({"30 minutes (control)": ({**run, **after(30 * MINUTE)}, "")}, True)
+            self.every({
+                "just under 30 minutes": ({**run, **after(30 * MINUTE - 20)}, "seconds since the Mac was lost"),
+                "a time to come": ({**run, **after(-MINUTE)}, "seconds since the Mac was lost"),
+                "an older attempt's wait": ({**run, **third, "wait_jobs": [job("wait (after attempt 2)")]}, "attempt 2 is no longer the latest"),
+                "the release's wait": ({**run, **third, "wait": {"path": ".github/workflows/macos-no-runner-wait.yml", "workflow_id": IDS["macos-no-runner-wait.yml"]}}, "does not say which attempt"),
+                "the release's wait, named as this one": ({**run, **third, "wait": {"path": ".github/workflows/macos-no-runner-wait.yml", "workflow_id": IDS["macos-no-runner-wait.yml"], "display_title": f"release run {RUN}"}}, "not of a workflow"),
+                "named as the release's": ({**run, **third, "wait": {"display_title": f"release run {RUN}"}}, "does not say which attempt"),
+                "it was cancelled": ({**run, **third, "wait": {"conclusion": "cancelled"}}, "there was no wait"),
+                "from another branch": ({**run, **third, "wait": {"head_branch": "feature"}}, "not started by a run that ended"),
+            }, False)
+        # And this wait cannot lead to a release.
+        mine = {"path": ".github/workflows/macos-no-runner-wait-macos.yml", "workflow_id": IDS["macos-no-runner-wait-macos.yml"]}
+        for name in (TAG, "main"):
+            self.every({"macos' wait for a release run": ({"name": name, "wait": {**mine, "display_title": f"macos run {RUN}"}}, "not of a workflow"),
+                        "named as a release's": ({"name": name, "wait": mine}, "does not say which attempt")}, False)
+
+    def test_no_macos_retry_from_8_hours_on(self):
+        hours = 8 * 60 * MINUTE
+        for run in (MAIN, PULL):
+            for third in ({}, {"attempts": (PERSON, BOT, BOT), "waited": True}):
+                def began(value):
+                    return {**run, **third, "run": {**run.get("run", {}), "created_at": value}}
+                self.every({"a minute under": (began(ago(hours - MINUTE)), "")}, True)
+                self.every({"8 hours": (began(ago(hours)), "8 hours ago or more"), "a day": (began(ago(3 * hours)), "8 hours ago or more"),
+                            **{f"began {v!r}": (began(v), "is not known") for v in (None, "", "soon", 5)}}, False)
+
+    def test_the_pull_request_must_be_the_one_open_and_on_this_commit(self):
+        name, fork = "some-branch", {"full_name": "someone/fork"}
+        head = pull(name)["head"]
+        cases = {
+            "none": ([], "not one open pull request"), "two": ([pull(name), pull(name, number=78)], "but 2"),
+            "no record": (["x"], "not one open pull request"), "closed": ([pull(name, state="closed")], "not open, or is a draft"),
+            "no state": ([pull(name, state=None)], "not open, or is a draft"),
+            **{f"draft {v!r}": ([pull(name, draft=v)], "not open, or is a draft") for v in (True, None, 0, "false")},
+            "a newer commit": ([pull(name, head={**head, "sha": OTHER})], "has gone on to another commit"),
+            "no commit": ([pull(name, head={**head, "sha": None})], "has gone on to another commit"),
+            "a fork's": ([pull(name, head={**head, "repo": fork})], "not one of this repository's"),
+            "its fork was deleted": ([pull(name, head={**head, "repo": None})], "not one of this repository's"),
+            "into another repository": ([pull(name, base={"ref": "main", "repo": fork})], "not one of this repository's"),
+            "another branch": ([pull(name, head={**head, "ref": "other"})], "not one of this repository's"),
+            "no number": ([pull(name, number=None)], "not one of this repository's"),
+            "no list": ({"0": pull(name)}, "the pull request could not be read"),
+            "one made after the run began": ([pull(name, number=78, created_at=ago(MINUTE))], "younger than the run"),
+            **{f"made {v!r}": ([pull(name, created_at=v)], "is not known") for v in (None, "", "soon", 5)},
+        }
+        began = ago(90 * MINUTE)
+        # What GitHub names for the run itself, if anything.
+        named = {"another": [{"number": 78}], "two": [{"number": 77}, {"number": 78}], "the same twice": [{"number": 77}] * 2, "no number": [{}],
+                 "a number as text": [{"number": "77"}], "no record": ["x"], "nothing at all": None, "no list": {"number": 77}}
+        for third in ({}, {"attempts": (PERSON, BOT, BOT), "waited": True}):
+            self.every({case: ({**PULL, **third, "pulls": pulls}, words) for case, (pulls, words) in cases.items()}, False)
+            self.every({f"the run names {case}": ({**PULL, **third, "run": {"event": "pull_request", "pull_requests": of_run}}, "not of this pull request alone")
+                        for case, of_run in named.items()}, False)
+            self.every({"the run names this one (control)": ({**PULL, **third, "run": {"event": "pull_request", "pull_requests": [{"number": 77}]}}, ""),
+                        "made in the run's own second (control)": (
+                            {**PULL, **third, "run": {"event": "pull_request", "created_at": began}, "pulls": [pull(name, created_at=began)]}, "")}, True)
+            self.every({"main went on": ({**MAIN, **third, "ref": {"object": {"type": "commit", "sha": OTHER}}}, "main has gone on"),
+                        "the run has no commit": ({**PULL, **third, "run": {"event": "pull_request", "head_sha": None}}, "is not known"),
+                        "the run has no branch": ({**PULL, **third, "name": None}, "is not known")}, False)
 
     def test_only_a_job_that_shows_it_had_no_runner_counts(self):
         cases = {"it failed": job(MAC, "failure"), "it succeeded": job(MAC), "cancelled with a runner": lost(MAC, runner_id=7, runner_name="r"),
@@ -390,7 +497,7 @@ class Release(Cases):
             "from another branch": ({"wait": {"head_branch": "feature"}}, "not started by a run that ended"),
             "of a fork": ({"wait": {"head_repository": {"full_name": "someone/fork"}}}, "not from a branch"),
             "another file's ID": ({"wait": {"workflow_id": 9}}, "the run is not of"),
-            "for a run that is not a release": ({"file": "macos.yml", "name": "main", "trigger": (str(WAIT), "1")}, "not of a workflow"),
+            "for a run that is not a release": ({**MAIN, "waited": True, "wait": {"path": ".github/workflows/macos-no-runner-wait.yml", "workflow_id": IDS["macos-no-runner-wait.yml"], "display_title": f"release run {RUN}"}}, "not of a workflow"),
             **{f"named {t!r}": ({"wait": {"display_title": t}}, "does not say which attempt")
                for t in (None, "", "release run", "release run x", f"release run {RUN} ", f"xrelease run {RUN}", f"release run {RUN}\n", "release run 0")},
             **{f"its job named {n!r}": ({"wait_jobs": [job(n)]}, "does not say which attempt")
@@ -417,13 +524,16 @@ class Retry(Cases):
         return r, world
 
     def test_it_decides_again_then_asks_once(self):
-        for arguments in ({}, {"name": "main"}, {"file": "macos.yml", "name": "main"}, {"attempts": (PERSON, BOT, PERSON)}):
+        third = {"attempts": (PERSON, BOT, BOT), "waited": True}
+        for arguments in ({}, {"name": "main"}, MAIN, PULL, {**MAIN, **third}, {**PULL, **third}, {"attempts": (PERSON, BOT, PERSON)}):
             r, world = self.after_the_decision(**arguments)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("HTTP 201", r.stdout)
             self.assertEqual(posts(world), [f"{BASE}/runs/{RUN}/rerun-failed-jobs"])
             self.assertEqual(world.log[-2:], [("GET", f"{BASE}/runs/{RUN}"), ("POST", posts(world)[0])])
-            self.assertEqual(sum("/jobs?" in path for _, path in world.log[:-2]), len(arguments.get("attempts", "1")) + (arguments.get("file") is None), "it did not decide again")
+            # The jobs of every attempt and of the wait for a release; of the last one and of a wait, if any, for macos.yml.
+            read = 1 + bool(arguments.get("waited")) if arguments.get("file") else len(arguments.get("attempts", "1")) + 1
+            self.assertEqual(sum("/jobs?" in path for _, path in world.log[:-2]), read, "it did not decide again")
 
     def test_nothing_is_asked_when_something_changed_in_between(self):
         run, ref, tag = f"{BASE}/runs/{RUN}", f"/repos/{REPO}/git/ref/tags/{TAG}", f"/repos/{REPO}/git/tags/"
@@ -462,6 +572,36 @@ class Retry(Cases):
             r, world = self.after_the_decision(change)
             self.assertEqual((r.returncode, posts(world)), (0, []), f"{case}: {r.stdout}{r.stderr}")
             self.assertIn("nothing", r.stdout, case)
+
+    def test_a_macos_retry_is_not_asked_when_something_changed_in_between(self):
+        run, pulls = f"{BASE}/runs/{RUN}", PULLS + "some-branch&per_page=100"
+
+        def pressed(world):
+            n = world.answers[run]["run_attempt"] + 1
+            world.answers[run].update(run_attempt=n)
+            world.jobs[RUN, n] = [lost(MAC)]
+            world.answers[f"{BASE}/runs/{RUN}/attempts/{n}"] = {"run_attempt": n, "triggering_actor": {"login": PERSON}}
+
+        def ran(world):
+            world.jobs[RUN, world.attempt][0].update(steps=[{"name": "Set up job"}])
+        for third in ({}, {"attempts": (PERSON, BOT, BOT), "waited": True}):
+            for case, code, arguments, change in [
+                ("closed", 1, PULL, lambda world: world.answers.update({pulls: []})),
+                ("made a draft", 1, PULL, lambda world: world.answers[pulls][0].update(draft=True)),
+                ("a newer commit", 1, PULL, lambda world: world.answers[pulls][0]["head"].update(sha=OTHER)),
+                ("closed, and a new one on the same commit", 1, PULL, lambda world: world.answers.update({pulls: [pull("some-branch", number=78, created_at=ago(MINUTE))]})),
+                ("another, as old as it, on the same commit", 1, PULL, lambda world: world.answers[pulls][0].update(number=78)),
+                ("main went on", 1, MAIN, lambda world: world.answers[f"/repos/{REPO}/git/ref/heads/main"]["object"].update(sha=OTHER)),
+                ("the job has a step now", 1, MAIN, ran),
+                ("a person pressed: it runs", 0, PULL, lambda world: world.answers[run].update(run_attempt=9, status="queued", conclusion=None)),
+                ("a person pressed: lost again", 0, PULL, pressed),
+                ("a person pressed on main: lost again", 0, MAIN, pressed),
+            ]:
+                r, world = self.after_the_decision(change, **arguments, **third)
+                if case.endswith("lost again") and not third:
+                    # Started by the older attempt's end: that attempt is over. The new one has its own.
+                    self.assertIn("attempt 1 is no longer the latest", r.stdout)
+                self.assertEqual((r.returncode, posts(world)), (code, []), f"{case}: {r.stdout}{r.stderr}")
 
     def test_the_last_look_sees_what_changed_while_it_decided_again(self):
         """The tag or main is read last, then the run once more: the change comes in between."""
@@ -536,6 +676,8 @@ class Files(unittest.TestCase):
         self.assertIn("\n    needs: decide\n", retry)
         self.assertIn("\npermissions: {}\n", WORKFLOW)
         self.assertEqual(re.findall(r"^ +[a-z-]+: write$", WORKFLOW, re.M), ["      actions: write"])
+        for one, actions in ((decide, "read"), (retry, "write")):
+            self.assertIn(f"\n    permissions:\n      actions: {actions}\n      contents: read\n      pull-requests: read\n    ", one)
         self.assertIn("\n      actions: write\n", retry)
         # Both jobs run one script; only the second may ask.
         self.assertIn("\n        run: &policy |\n", decide)
@@ -548,21 +690,39 @@ class Files(unittest.TestCase):
         used = set(re.findall(r"github\.event\.workflow_run\.(\w+)", WORKFLOW.split("\njobs:\n")[1]))
         self.assertEqual(used, {"id", "run_attempt"})
 
-    def test_the_wait_holds_nothing_and_is_long_enough(self):
-        self.assertEqual(re.findall(r"^ *permissions:.*$", WAITING, re.M), ["permissions: {}", "    permissions: {}"])
-        for word in ("secrets", "vars.", "token", "uses:", "write"):
-            self.assertNotIn(word, "\n".join(l for l in WAITING.splitlines() if not l.startswith("#")))
-        slept = int(re.search(r"\n        run: sleep ([0-9]+)\n$", WAITING)[1])
-        limit = int(re.search(r"\n    timeout-minutes: ([0-9]+)\n", WAITING)[1])
-        self.assertGreaterEqual(slept, 30 * MINUTE + 5 * MINUTE)
-        self.assertGreater(limit * MINUTE, slept)
-        # Eight of them fit: 25 minutes for the first attempt, 15 for each that is lost after it.
-        self.assertLess(25 * MINUTE + 8 * slept + 7 * 15 * MINUTE, 8 * 60 * MINUTE)
-        # Its own names are the ones that the script reads back.
-        self.assertIn('\nrun-name: "release run ${{ github.event.workflow_run.id }}"\n', WAITING)
-        self.assertIn("\n    name: wait (after attempt ${{ github.event.workflow_run.run_attempt }})\n", WAITING)
-        self.assertEqual(len(re.findall(r"^  [a-z-]+:$", WAITING.split("\njobs:\n")[1], re.M)), 1, "one job")
-        self.assertIn("github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'success'", WAITING)
+    def test_a_wait_holds_nothing_and_is_long_enough(self):
+        ended = "github.event.workflow_run.conclusion != 'success'"
+        for waiting, word, condition, before, waits in (
+            (WAITING, "release", f"    if: github.event.workflow_run.event == 'push' && {ended}\n", 0, 8),
+            (WAITING_MACOS, "macos", f"""    if: >-
+      github.event.workflow_run.run_attempt > 2
+      && github.event.workflow_run.run_attempt <= 20
+      && {ended}
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+""", 2, 6)):
+            self.assertEqual(re.findall(r"^ *permissions:.*$", waiting, re.M), ["permissions: {}", "    permissions: {}"])
+            for no in ("secrets", "vars.", "token", "uses:", "write"):
+                self.assertNotIn(no, "\n".join(l for l in waiting.splitlines() if not l.startswith("#")))
+            slept = int(re.search(r"\n        run: sleep ([0-9]+)\n$", waiting)[1])
+            limit = int(re.search(r"\n    timeout-minutes: ([0-9]+)\n", waiting)[1])
+            self.assertGreaterEqual(slept, 30 * MINUTE + 5 * MINUTE)
+            self.assertGreater(limit * MINUTE, slept)
+            # All of them fit: 25 minutes for the first attempt, 15 for each that is lost after it.
+            self.assertLess(25 * MINUTE + waits * slept + (before + waits - 1) * 15 * MINUTE, 8 * 60 * MINUTE)
+            # Its own names are the ones that the script reads back.
+            self.assertIn(f'\nrun-name: "{word} run ${{{{ github.event.workflow_run.id }}}}"\n', waiting)
+            self.assertIn("\n    name: wait (after attempt ${{ github.event.workflow_run.run_attempt }})\n", waiting)
+            self.assertEqual(len(re.findall(r"^  [a-z-]+:$", waiting.split("\njobs:\n")[1], re.M)), 1, "one job")
+            self.assertIn("\n" + condition, waiting)
+            # A later attempt of the same run, and nothing else, ends it.
+            name = re.match("name: (.*)\n", waiting)[1]
+            self.assertIn(f"\n  group: {name}-${{{{ github.event.workflow_run.id }}}}\n  cancel-in-progress: true\n", waiting)
+
+    def test_one_at_a_time_per_run_on_both_ways(self):
+        # The wait's name and the name made for a run that ended are the same text.
+        group = "macos-no-runner-${{ github.event.workflow_run.event == 'workflow_run' && github.event.workflow_run.display_title || format('macos run {0}', github.event.workflow_run.id) }}"
+        self.assertIn(f"\n  group: {group}\n  cancel-in-progress: false\n", WORKFLOW)
 
     def test_the_names_they_look_for_are_the_workflows_own(self):
         """A renamed job or workflow would silently stop the retry, or its release check."""
@@ -570,7 +730,9 @@ class Files(unittest.TestCase):
         self.assertTrue(release.startswith("name: release\n"))
         self.assertTrue(macos.startswith("name: macos\n"))
         self.assertTrue(WAITING.startswith("name: macos-no-runner-wait\n"))
-        self.assertIn("\n    workflows: [macos, macos-no-runner-wait]\n", WORKFLOW)
+        self.assertTrue(WAITING_MACOS.startswith("name: macos-no-runner-wait-macos\n"))
+        self.assertIn("\n    workflows: [macos, macos-no-runner-wait, macos-no-runner-wait-macos]\n", WORKFLOW)
+        self.assertIn("\n    workflows: [macos]\n", WAITING_MACOS)
         self.assertIn("\n    workflows: [release]\n", WAITING)
         self.assertEqual(release.count("\n    name: macos arm64 ("), 1)
         self.assertEqual(release.count("\n    name: release ("), 1)
