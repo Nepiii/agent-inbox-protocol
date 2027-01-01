@@ -13,7 +13,10 @@ pub(crate) fn on_clock(test: &str, tz: &str) -> bool {
     }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", test]);
-    let out = child.env("TZ", tz).output().unwrap();
+    let stdio = std::process::Stdio::piped;
+    child.stdin(std::process::Stdio::null());
+    child.stdout(stdio()).stderr(stdio());
+    let out = crate::forkguard::output(child.env("TZ", tz)).unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && said.contains("1 passed"), "{said}");
     false
