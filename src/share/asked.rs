@@ -106,6 +106,12 @@ pub enum Done {
     Told,
 }
 
+/// Whether both are the same day and minute on this computer's clock, as [`tells`] names them.
+pub(crate) fn same_minute(a: OffsetDateTime, b: OffsetDateTime) -> bool {
+    let named = |t: OffsetDateTime| (crate::cli::local(t).date(), local_hh_mm(t));
+    named(a) == named(b)
+}
+
 /// How one question stands, for its person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tells {
@@ -318,12 +324,18 @@ fn not_sent(name: &str, why: Option<Why>) -> String {
 
 /// How a question stands, or what came for it.
 pub fn tells(t: &Tells, now: OffsetDateTime) -> String {
+    tells_which(t, None, now)
+}
+
+/// [`tells`], where one that ended is named as the how-many-th (`place`) of its minute:
+/// [`super::asking::Asking::place`].
+pub(crate) fn tells_which(t: &Tells, place: Option<usize>, now: OffsetDateTime) -> String {
     // The window can put a mark of two characters before it.
-    let text = fit(&format!("* {}", tells_text(t, now)));
+    let text = fit(&format!("* {}", tells_text(t, place, now)));
     text[2..].to_owned()
 }
 
-fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
+fn tells_text(t: &Tells, place: Option<usize>, now: OffsetDateTime) -> String {
     let (project, name) = (inert_text(&t.project), &t.name);
     let text = t.text.as_deref().map(marked).unwrap_or_default();
     let until = t.until.map(|u| local_exact(u, now)).unwrap_or_default();
@@ -386,6 +398,13 @@ fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
                 .asked
                 .map(|at| format!(" of {}, {}", day(crate::cli::local(at)), local_hh_mm(at)));
             let asked = asked.unwrap_or_default();
+            let which = match place {
+                None => "question".to_owned(),
+                Some(1) => "first question".to_owned(),
+                Some(2) => "second question".to_owned(),
+                Some(3) => "third question".to_owned(),
+                Some(n) => format!("question {n}"),
+            };
             let end = match t.what {
                 Stands::Over(How::NotSent | How::Withdrawn) => "It was not sent.",
                 Stands::Over(How::Unknown) => "It may have been sent. No answer arrived.",
@@ -400,7 +419,7 @@ fn tells_text(t: &Tells, now: OffsetDateTime) -> String {
                 _ => format!("\nOr ask {name} in your chat."),
             };
             format!(
-                "Your question to {project}{asked}, has ended. {end}\nTo ask again:\n  ask \
+                "Your {which} to {project}{asked}, has ended. {end}\nTo ask again:\n  ask \
                  {project}{chat}"
             )
         }

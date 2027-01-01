@@ -295,3 +295,48 @@ fn it_stops_at_twenty_a_day_and_forty_open() {
     assert_eq!(kept.answered(Some(&says(&first)), None), Came::Answered);
     assert_eq!(kept.may_ask(third), Ok(()));
 }
+
+/// Questions of one minute are told apart by their order, which outlives a restart and every end.
+#[test]
+fn questions_of_one_minute_have_their_places() {
+    let minute = |a: OffsetDateTime, b: OffsetDateTime| {
+        a.unix_timestamp().div_euclid(60) == b.unix_timestamp().div_euclid(60)
+    };
+    let mut kept = Asking::default();
+    let alone = ask(NOON - Duration::seconds(1));
+    // Two at the same moment, and one later in that minute.
+    let three = [ask(NOON), ask(NOON), ask(NOON + Duration::seconds(59))];
+    let next = ask(NOON + Duration::minutes(1));
+    for q in [&alone].into_iter().chain(&three).chain([&next]) {
+        kept.ask(q, q.asked_at()).unwrap();
+    }
+    let places = |kept: &Asking, now| {
+        let of = |q: &Question| kept.place(q.id(), now, minute);
+        (three.each_ref().map(of), of(&alone), of(&next))
+    };
+    let all = ([Some(1), Some(2), Some(3)], None, None);
+    assert_eq!(places(&kept, NOON), all);
+    // Whatever became of them: one not sent, one answered and shown, one ended and told.
+    assert!(kept.withdraw(three[0].id()));
+    assert!(kept.hand(three[1].id(), handing(), NOON));
+    assert_eq!(kept.answered(Some(&says(&three[1])), at(1)), Came::Answered);
+    assert!(kept.shown(three[1].id(), Stands::Answered));
+    let end = three[2].until();
+    assert!(kept.tidy(end));
+    assert!(kept.shown(three[2].id(), Stands::Over(How::NotSent)));
+    let mut kept = again(&kept);
+    assert_eq!(places(&kept, end), all);
+
+    // Never another number: before the first of them is forgotten, no number is said any more.
+    let forgotten = three[0].until() + KNOWN_AFTER;
+    let last = forgotten - Duration::days(1);
+    assert_eq!(places(&kept, last - Duration::seconds(1)), all);
+    assert_eq!(kept.place(three[0].id(), last, minute), None);
+    assert!(kept.tidy(forgotten));
+    assert_eq!(places(&kept, forgotten), ([None; 3], None, None));
+    assert!(
+        kept.asked_on(three[2].id()).is_some(),
+        "the last is still known"
+    );
+    assert_eq!(Asking::default().place(alone.id(), NOON, minute), None);
+}

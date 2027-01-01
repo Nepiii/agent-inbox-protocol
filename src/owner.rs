@@ -159,6 +159,12 @@ pub trait Channel: Outbox {
     fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
         Vec::new()
     }
+    /// For one of this owner's own questions to a share that [`Channel::link_news`] just gave as
+    /// ended: the how-many-th it is of those asked in the same minute, if there are several.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ended_place(&self, _share: &str, _question: &str) -> Option<usize> {
+        None
+    }
 }
 
 /// Why a request of this owner was not committed.
@@ -961,6 +967,11 @@ pub trait Console {
     /// Something happened to a link the owner made (Decision 017).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self, _news: crate::share::acts::LinkNews) {}
+    /// [`Console::link_news`], with [`Channel::ended_place`] of a question that ended.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news_of(&mut self, news: crate::share::acts::LinkNews, _place: Option<usize>) {
+        self.link_news(news);
+    }
     /// Nothing is sent to anybody or taken in, because the relay does not give the history of
     /// this pairing's room now. Told once; it is tried again by itself.
     fn waits_for(&mut self, _pairing_id: &str) {}
@@ -1825,7 +1836,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             self.channel.end_due((self.clock)()).await;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             for news in self.channel.link_news() {
-                console.link_news(news);
+                let place = match &news {
+                    crate::share::acts::LinkNews::Tells(t)
+                        if matches!(t.what, crate::share::asking::Stands::Over(_)) =>
+                    {
+                        self.channel.ended_place(&t.id, &t.question)
+                    }
+                    _ => None,
+                };
+                console.link_news_of(news, place);
             }
             self.tell_asks(console);
             for (key, scope, no_rule) in std::mem::take(&mut self.refused) {

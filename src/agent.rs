@@ -1174,6 +1174,10 @@ pub struct Agent<T: Transport> {
     /// The questions whose end was told in this window.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     told_asked: std::collections::BTreeSet<(String, String, String)>,
+    /// Of the ends in [`Agent::link_news`] or taken from it last, by share and question: the
+    /// how-many-th each is of its minute.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    places: std::collections::BTreeMap<(String, String), usize>,
     /// The answers of this inbox of which the last there is to say was said in this window.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     told_answers: std::collections::BTreeSet<(String, String)>,
@@ -1527,6 +1531,8 @@ impl<T: Transport> Agent<T> {
             asked_changed: AtomicBool::new(true),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             told_asked: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            places: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             told_answers: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4746,10 +4752,23 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ended_place(&self, share: &str, question: &str) -> Option<usize> {
+        let of = (share.to_owned(), question.to_owned());
+        self.places.get(&of).copied()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self) -> Vec<crate::share::acts::LinkNews> {
         let mut news = std::mem::take(&mut self.link_news);
         // What came through a connection is said before that it ended.
         news.sort_by_key(|n| matches!(n, crate::share::acts::LinkNews::NotConnected(_)));
+        self.places.retain(|(share, question), _| {
+            news.iter().any(|n| {
+                matches!(n, crate::share::acts::LinkNews::Tells(t)
+                    if matches!(t.what, crate::share::asking::Stands::Over(_))
+                        && t.id == *share && t.question == *question)
+            })
+        });
         news
     }
 
