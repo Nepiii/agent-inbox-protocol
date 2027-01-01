@@ -101,12 +101,14 @@ echo "== runner"
 echo "test process: uid $(id -u), gid $(id -g); $(uname -sm)"
 echo "test target: ${RUST_CHECK_TARGET:-the host default}"
 # Most of the relay tests' time is waiting, so twice as many run at once as this process has
-# cores (its affinity; OMP_* would change what nproc says). A value set by the caller stays.
+# cores (its affinity; OMP_* would change what nproc says), but 16 at most: the test relay's
+# forwarder takes 64 connections (scripts/relay-forward.py), and 16 tests have been seen to
+# need 53 of them, 32 more than all. A value set by the caller stays.
 cores="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
 if [ -n "${RUST_TEST_THREADS+set}" ]; then
   chosen="set by the caller"
 else
-  chosen="twice the cores"; RUST_TEST_THREADS=$((2 * cores))
+  chosen="twice the cores, 16 at most"; RUST_TEST_THREADS=$((cores < 8 ? 2 * cores : 16))
 fi
 # Also an empty value is refused. The value itself is not printed.
 [[ "$RUST_TEST_THREADS" =~ ^[1-9][0-9]{0,3}$ ]] \
