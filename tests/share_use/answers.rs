@@ -1044,6 +1044,73 @@ async fn an_answer_that_waited_past_the_end_is_late_until_thirty_days() {
     assert!(last(&mut ana).await.is_empty());
 }
 
+/// Two shares of one name, by two people, and three questions of one minute that ended while the inbox was
+/// closed: the two to one share are told apart, and the one to the other is not counted with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_questions_of_one_minute_are_counted_for_each_share() {
+    places("answers-places", Duration::days(8), true).await;
+}
+
+/// The number is said until 36 days after they were asked, a day before the first is forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_questions_lose_their_number_a_day_before_they_are_forgotten() {
+    let (last, hour) = (Duration::days(36), Duration::hours(1));
+    places("answers-places-last", last - hour, true).await;
+    places("answers-places-over", last + hour, false).await;
+}
+
+async fn places(name: &str, ago: Duration, said: bool) {
+    let mut t = two(name).await;
+    let mut bo = party(name, "bo").await;
+    let link = super::share(&bo, "payments-api", "ana").await;
+    let other = use_link(&mut t.ana, &link).await.unwrap();
+    look(&mut bo).await;
+    digits(&mut bo, "payments-api", &t.ana, &other).await;
+    for _ in 0..2 {
+        look(&mut t.ana).await;
+        look(&mut bo).await;
+    }
+    let then = OffsetDateTime::now_utc() - ago;
+    let minute = then.replace_second(0).unwrap();
+    let mut attempts = t.ana.agent.attempts().await.unwrap();
+    let mut ids = Vec::new();
+    // In turn, so that a count over both would show.
+    for (to, second) in [(&t.id, 7), (&other, 7), (&t.id, 7)] {
+        let at = minute + Duration::seconds(second);
+        let question = Question::ask("Synthetic over?", at).unwrap();
+        let asking = attempts.asking_of(to).unwrap();
+        asking.ask(&question, at).unwrap();
+        ids.push(question.id().to_owned());
+    }
+    attempts.forget(OffsetDateTime::now_utc());
+    t.ana.agent.set_attempts_bytes(&attempts.bytes()).await;
+    let mut ana = t.ana;
+    for round in 0..2 {
+        // Looked at twice before it is taken: still one notice of each.
+        Channel::end_due(&mut ana.agent, OffsetDateTime::now_utc()).await;
+        ana.agent.look_at_asked_again();
+        let told = last(&mut ana).await;
+        for id in &ids {
+            assert_eq!(told.iter().filter(|t| t.question == *id).count(), 1);
+        }
+        let place = |id: &String| {
+            let of = told.iter().find(|t| t.question == *id).unwrap();
+            assert_eq!(of.what, Stands::Over(How::NotSent));
+            assert_eq!((&*of.project, &of.text), ("payments-api", &None));
+            Channel::ended_place(&ana.agent, &of.id, id)
+        };
+        let places: Vec<_> = ids.iter().map(place).collect();
+        let numbered = [Some(1), None, Some(2)];
+        assert_eq!(places, if said { numbered } else { [None; 3] }, "{round}");
+        // In this window nothing is told again, and no number is kept once it was said.
+        ana.agent.look_at_asked_again();
+        assert!(last(&mut ana).await.is_empty());
+        assert_eq!(Channel::ended_place(&ana.agent, &t.id, &ids[0]), None);
+        // Nothing was shown: an opening tells them again, and the same.
+        ana = restart(ana).await;
+    }
+}
+
 /// What this inbox tells now of its own questions that came to an end.
 async fn last(ana: &mut Party) -> Vec<asked::Tells> {
     Channel::end_due(&mut ana.agent, OffsetDateTime::now_utc()).await;

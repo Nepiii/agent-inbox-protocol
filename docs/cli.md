@@ -510,7 +510,10 @@ and you answer each question yourself.
 - **Answers** are shown with your question above them: a quote with its file, lines and the day the
   copy was made, or a line that the person wrote themselves. A question ends after 7 days, and your
   inbox deletes its text then, or the next time you open it. An answer that comes later is shown
-  once, marked as late.
+  once, marked as late. **Coming in 0.3.3, not in 0.3.2:** if you asked several questions through the same share, at
+  times that show the same date and minute on your computer, the notice of an ended one says which it was, in the order you
+  asked: `Your second question to garden of 31 December, 14:02, has ended.` All of them count, also those that were answered
+  or not sent. From 36 days after you asked, a day before your inbox forgets the question, the number is left out.
 - **The project's name here** is one word. If the owner's name for it isn't, or you have a project of
   that name with them already, waiting or connected, you are asked for another. If you know that the owner ended
   the old one, it also says how to end it here and use the link then. The line to send with the 4 digits has the owner's name for it.
@@ -665,7 +668,8 @@ while the relay cannot take it, so these lines say only what it says if it arriv
 **Since 0.3.0:** if the inbox took a refusal for sending but cannot
 tell whether it finished preparing it, it says so once for all of them, without whose they were:
 `* One or more refusals may not have gone out.` then, on its own line,
-`  A saved refusal may still be delivered.` None of them is made a second time. The same saved
+`  A saved refusal may still be delivered.` **Coming in 0.3.3, not in 0.3.2:** the second line is
+`  If your inbox saved them and there is still time, it may send them later.` None of them is made a second time. The same saved
 copy may still be sent to the relay, subject to expiry and revocation; that the relay has it
 does not mean that it was received. (v0.2.2 and v0.3.0-rc.1 say nothing then.)
 A refusal can also expire without any warning: before it was taken for sending, for instance while the

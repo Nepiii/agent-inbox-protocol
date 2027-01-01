@@ -324,6 +324,26 @@ impl Asking {
         link::read_moment(&asked.asked)
     }
 
+    /// The how-many-th this question is of those asked at a time that reads the same (`same`), in
+    /// the order they were asked and whatever became of them; none if it is the only one. None as
+    /// well from a day before the first of them may be forgotten here: the count would then change.
+    pub(crate) fn place(
+        &self,
+        question: &str,
+        now: OffsetDateTime,
+        same: impl Fn(OffsetDateTime, OffsetDateTime) -> bool,
+    ) -> Option<usize> {
+        let this = self.asked.iter().find(|a| a.id == question)?;
+        if this.until()? + KNOWN_AFTER - Duration::days(1) <= now {
+            return None;
+        }
+        let at = link::read_moment(&this.asked)?;
+        let beside = |a: &&Asked| link::read_moment(&a.asked).is_some_and(|t| same(t, at));
+        let beside: Vec<&Asked> = self.asked.iter().filter(beside).collect();
+        let place = beside.iter().position(|a| a.id == question)? + 1;
+        (beside.len() > 1).then_some(place)
+    }
+
     /// The answers that came after their question's end and were not shown.
     pub fn late(&self) -> impl Iterator<Item = Answer> + '_ {
         self.asked.iter().filter_map(|a| match &a.fate {

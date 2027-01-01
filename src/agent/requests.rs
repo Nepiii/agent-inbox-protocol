@@ -32,6 +32,12 @@ impl<T: Transport> Agent<T> {
         set.unwrap();
     }
 
+    /// The next [`crate::owner::Channel::end_due`] looks at the record again, as after a change.
+    #[cfg(feature = "test-support")]
+    pub fn look_at_asked_again(&self) {
+        self.asked_changed.store(true, Ordering::Relaxed);
+    }
+
     /// The requests to connect made here. A record this version cannot read is an error.
     pub async fn attempts(&self) -> Result<Attempts, AgentError> {
         let stored = self.machine.store().get_custom_value(ATTEMPTS).await;
@@ -334,13 +340,15 @@ impl<T: Transport> Agent<T> {
         question: &str,
     ) -> Result<Option<Tells>, AgentError> {
         let all = self.all_tells().await?;
-        let of = |t: &Tells| t.id == id && t.question == question;
-        Ok(all.into_iter().find(of))
+        let mut all = all.into_iter().map(|(tells, _)| tells);
+        Ok(all.find(|t| t.id == id && t.question == question))
     }
 
-    /// Every question of this inbox that has something to be said of.
-    async fn all_tells(&self) -> Result<Vec<Tells>, AgentError> {
+    /// Every question of this inbox that has something to be said of; one that ended with the
+    /// how-many-th it is of its minute, from the same reading of the record.
+    async fn all_tells(&self) -> Result<Vec<(Tells, Option<usize>)>, AgentError> {
         let lines = self.lines().await?;
+        let now = OffsetDateTime::now_utc();
         let mut all = Vec::new();
         for asked in self.attempts().await?.all() {
             let line = lines.iter().find(|l| l.id == asked.id());
@@ -365,24 +373,31 @@ impl<T: Transport> Agent<T> {
                     .map(|(_, at)| *at),
             };
             for (what, question) in asking.questions() {
-                all.push(Tells {
+                let tells = Tells {
                     text: Some(question.text().to_owned()),
                     asked: Some(question.asked_at()),
                     until: Some(question.until()),
                     says: asking.answer(question.id()).map(|a| a.says().clone()),
                     ..base(question.id(), what)
-                });
+                };
+                all.push((tells, None));
             }
-            all.extend(asking.late().map(|answer| Tells {
-                says: Some(answer.says().clone()),
-                ..base(answer.question(), Stands::Late)
+            all.extend(asking.late().map(|answer| {
+                let tells = Tells {
+                    says: Some(answer.says().clone()),
+                    ..base(answer.question(), Stands::Late)
+                };
+                (tells, None)
             }));
             // What ended with its connection is said with that.
             if line.is_some_and(|l| l.connected) {
-                all.extend(asking.untold().map(|(id, how, until)| Tells {
-                    until: Some(until),
-                    asked: asking.asked_on(id),
-                    ..base(id, Stands::Over(how))
+                all.extend(asking.untold().map(|(id, how, until)| {
+                    let tells = Tells {
+                        until: Some(until),
+                        asked: asking.asked_on(id),
+                        ..base(id, Stands::Over(how))
+                    };
+                    (tells, asking.place(id, now, asked::same_minute))
                 }));
             }
         }
@@ -392,7 +407,8 @@ impl<T: Transport> Agent<T> {
     /// Tells the person each thing that came to an end, once in this window; it is forgotten
     /// once it was shown. An answer that comes after a question's end was told is another thing.
     pub(super) async fn tell_asked(&mut self) -> Result<(), AgentError> {
-        for tells in self.all_tells().await? {
+        // Nothing waits from here on: what is marked as told is also queued.
+        for (tells, place) in self.all_tells().await? {
             let last = matches!(
                 tells.what,
                 Stands::Answered
@@ -407,6 +423,8 @@ impl<T: Transport> Agent<T> {
                 format!("{:?}", tells.what),
             );
             if last && self.told_asked.insert(outcome) {
+                let of = (tells.id.clone(), tells.question.clone());
+                self.places.extend(place.map(|n| (of, n)));
                 self.link_news.push(LinkNews::Tells(Box::new(tells)));
             }
         }

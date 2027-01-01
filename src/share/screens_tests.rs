@@ -415,6 +415,31 @@ fn an_ended_question_says_when_it_may_not_have_been_seen() {
     }
 }
 
+/// Two of one minute that ended are told apart, without a word of either.
+#[test]
+fn an_ended_question_says_which_of_its_minute_it_was() {
+    for (place, which) in [
+        (None, "question"),
+        (Some(1), "first question"),
+        (Some(2), "second question"),
+        (Some(3), "third question"),
+        (Some(20), "question 20"),
+    ] {
+        let told = Tells {
+            text: None,
+            ..tells(Stands::Over(How::Sent))
+        };
+        let text = asked::tells_which(&told, place, now());
+        assert_eq!(asked::tells(&told, now()) == text, place.is_none());
+        fits(&text);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.starts_with(&format!("Your {which} to {PROJECT} of ")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn both_sides_see_in_their_lists_what_is_open() {
     let asked = |open, today| super::attempt::Line {

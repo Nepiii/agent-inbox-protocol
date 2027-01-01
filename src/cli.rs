@@ -8916,16 +8916,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 inert(&word)
             )),
             Done::Gone => self.say("That connection has ended.\nTo see yours:  links"),
-            Done::Sent(tells) => self.tell(&tells, ""),
+            Done::Sent(tells) => self.tell(&tells, None, ""),
             Done::Told => {}
         }
     }
 
     /// Says how a question stands. What is over is forgotten once it reached the terminal.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn tell(&mut self, tells: &crate::share::asked::Tells, mark: &str) {
+    fn tell(&mut self, tells: &crate::share::asked::Tells, place: Option<usize>, mark: &str) {
         use crate::share::{asked, asking::Stands};
-        let text = asked::tells(tells, OffsetDateTime::now_utc());
+        let text = asked::tells_which(tells, place, OffsetDateTime::now_utc());
         let goes_on = matches!(
             tells.what,
             Stands::Ready | Stands::Handed | Stands::Sent | Stands::Unknown
@@ -10874,7 +10874,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn refusals_uncertain(&mut self) {
         let line = "* One or more refusals may not have gone out.";
-        self.say(format!("{line}\n  A saved refusal may still be delivered."));
+        self.say(format!(
+            "{line}\n  If your inbox saved them and there is still time, it may send them later."
+        ));
     }
 
     /// The other place content is printed: the answer to the owner's own question.
@@ -11087,6 +11089,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn link_news(&mut self, news: crate::share::acts::LinkNews) {
+        self.link_news_of(news, None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_news_of(&mut self, news: crate::share::acts::LinkNews, place: Option<usize>) {
         if let Some(came) = crate::share::bell::arrival(&news) {
             self.bell.arrived(came, tokio::time::Instant::now());
         }
@@ -11149,7 +11156,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     self.pending.push_back(Command::Share(Box::new(told)));
                 }
             }
-            LinkNews::Tells(tells) => self.tell(&tells, "* "),
+            LinkNews::Tells(tells) => self.tell(&tells, place, "* "),
             LinkNews::Asked(waits) => {
                 let number = self.number(&waits.key);
                 self.say(format!("* {}", opened::arrived(&waits, number)));
@@ -15799,7 +15806,8 @@ mod tests {
         Console::refusals_uncertain(&mut t);
         assert_eq!(
             printed(&t),
-            "* One or more refusals may not have gone out.\n  A saved refusal may still be delivered.\n"
+            "* One or more refusals may not have gone out.\n  If your inbox saved them and there is \
+             still time, it may send them later.\n"
         );
     }
 
