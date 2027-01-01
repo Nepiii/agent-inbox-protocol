@@ -45,6 +45,8 @@ quiet github-app-test.py python3 -I "$here/github-app-test.py"
 quiet aip-gh-review-test.py python3 -I "$here/aip-gh-review-test.py"
 # Its reads as a socket service: the tests check the reads, and that every post is refused, for every caller.
 quiet aip-gh-review-service-test.py python3 -I "$here/aip-gh-review-service-test.py"
+# The owner's root steps for that service: install, check, rollback, in an isolated harness.
+quiet review-service-root-test.py python3 -I "$here/review-service-root-test.py"
 # The person's tunnel to the pilot relay: a verified host key, one loopback forward, no own SSH config.
 quiet relay-tunnel-test.py python3 -I "$here/relay-tunnel-test.py"
 # Installing from a release: one exact archive, its provenance, a fresh private folder.
