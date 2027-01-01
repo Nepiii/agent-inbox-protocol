@@ -255,9 +255,11 @@ async fn what_may_have_been_sent_is_looked_for_and_never_sent_again() {
     // The turn is dropped while the relay does not answer.
     let other = say(&t.sam, &t.share, &second, Says::NoAnswer {}).await;
     t.sam.tap.hang(Some(SENT));
-    let turn = t.sam.agent.send_for_shares();
-    let turn = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
-    assert!(turn.is_err());
+    let before = t.sam.tap.hung.lock().unwrap().len();
+    tokio::select! {
+        _ = t.sam.agent.send_for_shares() => panic!("it did not wait for the relay"),
+        () = t.sam.tap.until_hung(before) => {}
+    }
     t.sam.tap.hang(None);
     assert_eq!(became(&t.sam, &t.share, &other).await, Became::Handed);
     for _ in 0..2 {
@@ -1591,13 +1593,16 @@ async fn a_slow_look_hides_neither_a_hit_nor_a_miss() {
     answered(&mut t.sam).await;
 
     let look_once = async |sam: &mut Party| {
-        let look = sam.agent.look_for_sent();
-        tokio::time::timeout(std::time::Duration::from_secs(3), look).await
+        let (tap, before) = (sam.tap.clone(), sam.tap.hung.lock().unwrap().len());
+        tokio::select! {
+            _ = sam.agent.look_for_sent() => panic!("it did not wait for the relay"),
+            () = tap.until_hung(before) => {}
+        }
     };
     // The one that is not there is slow: at the latest the second look finds the other.
     t.sam.tap.hang(Some(&path(&other)));
     for _ in 0..2 {
-        assert!(look_once(&mut t.sam).await.is_err());
+        look_once(&mut t.sam).await;
     }
     assert_eq!(became(&t.sam, &t.share, &hit).await, Became::Confirmed);
     assert_eq!(answered(&mut t.sam).await.len(), 1);
@@ -1609,7 +1614,7 @@ async fn a_slow_look_hides_neither_a_hit_nor_a_miss() {
     t.sam.tap.hang(Some(&path(&t.share)));
     let mut told = Vec::new();
     for _ in 0..2 {
-        assert!(look_once(&mut t.sam).await.is_err());
+        look_once(&mut t.sam).await;
         let news = Channel::link_news(&mut t.sam.agent).into_iter();
         told.extend(news.filter_map(|n| match n {
             LinkNews::Unsettled(u) => Some((u.share, u.answer)),

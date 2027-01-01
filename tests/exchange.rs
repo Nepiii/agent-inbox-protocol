@@ -3054,16 +3054,14 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
         &passphrase,
         Some(&account.password),
     )));
-    // The lock is taken (under the guard) before the time limit starts.
+    // The lock is taken under the guard.
     assert!(common::spawn_guard::first_step(starting.as_mut())
         .await
         .is_pending());
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3), starting)
-            .await
-            .is_err(),
-        "the start finished without the relay"
-    );
+    tokio::select! {
+        _ = starting => panic!("the start finished without the relay"),
+        () = tap.until_hung(0) => {}
+    }
     assert_eq!(
         tap.hung.lock().unwrap().len(),
         1,
@@ -3183,13 +3181,14 @@ async fn a_start_discards_stored_ciphertext_that_has_no_active_pairing() {
         &passphrase,
         Some(&account.password),
     )));
-    // The lock is taken (under the guard) before the time limit starts.
+    // The lock is taken under the guard.
     assert!(common::spawn_guard::first_step(starting.as_mut())
         .await
         .is_pending());
-    assert!(tokio::time::timeout(Duration::from_secs(3), starting)
-        .await
-        .is_err());
+    tokio::select! {
+        _ = starting => panic!("the start finished without the relay"),
+        () = tap.until_hung(0) => {}
+    }
     let attempted = tap.hung.lock().unwrap().clone();
     assert_eq!(attempted.len(), 1, "{attempted:?}");
     assert!(
@@ -3211,6 +3210,17 @@ impl agent_inbox::owner::Console for Quiet {
         std::future::pending().await
     }
     fn answer(&mut self, _: agent_inbox::owner::Outcome) {}
+}
+
+/// Until the relay has taken a message, of the calls after the first `from`; and a moment more,
+/// for the owner to take that in.
+async fn until_sent(tap: &common::Tap, from: usize) {
+    let sent = |c: &common::Call| c.path.contains("/send/m.room.encrypted/");
+    common::until("a message at the relay", || {
+        tap.calls().iter().skip(from).any(sent)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
 async fn real_sleep(when: time::OffsetDateTime) {
@@ -3375,7 +3385,8 @@ async fn a_running_owner_answers_an_unsupported_request_with_unsupported() {
     let mut alice = party("unsup-ok", "alice").await;
     let mut bob = party("unsup-ok", "bob").await;
     let (pa, pb) = pair(&mut alice, &mut bob).await;
-    let Desked { mut owner, .. } = desked_live(bob, &pb);
+    let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+    let from = tap.calls().len();
     let mut future = Envelope::request(request_now(
         "req-v1",
         "fact.lookup",
@@ -3390,8 +3401,10 @@ async fn a_running_owner_answers_an_unsupported_request_with_unsupported() {
         .await
         .unwrap();
     let mut quiet = Quiet;
-    let running = tokio::time::timeout(Duration::from_secs(4), owner.run(&mut quiet, real_sleep));
-    assert!(running.await.is_err(), "the loop ended by itself");
+    tokio::select! {
+        _ = owner.run(&mut quiet, real_sleep) => panic!("the loop ended by itself"),
+        () = until_sent(&tap, from) => {}
+    }
     let (in_reply_to, task) = one_reply(&mut alice).await;
     assert_eq!(in_reply_to, "req-v1");
     let mut expected = Envelope::unsupported("any", "req-v1").content()["body"]["task"].clone();
@@ -3439,15 +3452,10 @@ async fn a_stuck_unsupported_answer_does_not_stop_receiving() {
     });
 
     let mut quiet = Quiet;
-    let running = tokio::time::timeout(Duration::from_secs(8), owner.run(&mut quiet, real_sleep));
     let asking = async {
         // Once Carol's answer is stuck, Alice asks.
-        for _ in 0..40 {
-            if !tap.hung.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        tap.until_hung(0).await;
+        let from = tap.calls().len();
         let mut question = request_now("req-a1", "fact.lookup", time::Duration::hours(1));
         question["parts"] = json!([{ "text": "What deadline did we agree for the seed order?" }]);
         alice
@@ -3455,13 +3463,12 @@ async fn a_stuck_unsupported_answer_does_not_stop_receiving() {
             .send_unguarded(&pa, &Envelope::request(question))
             .await
             .unwrap();
+        until_sent(&tap, from).await;
     };
-    let (stopped, ()) = tokio::join!(running, asking);
-    assert!(stopped.is_err(), "the loop ended by itself");
-    assert!(
-        !tap.hung.lock().unwrap().is_empty(),
-        "no room key for Carol was sent: the stall was not exercised"
-    );
+    tokio::select! {
+        _ = owner.run(&mut quiet, real_sleep) => panic!("the loop ended by itself"),
+        () = asking => {}
+    }
     let (in_reply_to, task) = one_reply(&mut alice).await;
     assert_eq!(in_reply_to, "req-a1");
     assert_eq!(
@@ -3558,12 +3565,11 @@ async fn a_halt_during_taking_in_clears_desk_and_store_while_the_relay_hangs() {
     });
 
     let mut quiet = Quiet;
-    let stopped = tokio::time::timeout(Duration::from_secs(5), owner.run(&mut quiet, real_sleep));
-    assert!(stopped.await.is_err(), "the loop ended by itself");
-    assert!(
-        !tap.hung.lock().unwrap().is_empty(),
-        "no relay call hung after the halt: the case was not exercised"
-    );
+    tokio::select! {
+        _ = owner.run(&mut quiet, real_sleep) => panic!("the loop ended by itself"),
+        // A relay call that hangs after the halt.
+        () = tap.until_hung(0) => {}
+    }
     assert!(
         matches!(
             owner.channel().pairing_state(&pb),
