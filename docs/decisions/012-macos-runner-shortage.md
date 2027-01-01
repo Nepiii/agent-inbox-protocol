@@ -1,7 +1,8 @@
 # Decision 012: a macOS job that gets no runner
 
 Status: **accepted**; this record describes what runs. First accepted on 2026-12-11, extended on
-2026-12-24 by the project's owner (#290, #291). Issue: #217.
+2026-12-24 by the project's owner (#290, #291), and on 2027-01-01 by the project's lead for
+`macos.yml` (see "Later retries for pull requests and `main`"). Issue: #217.
 
 ## The problem
 
@@ -23,21 +24,28 @@ No release comes out half-built: the job that attests and drafts needs all four 
 
 | Run | Automatic retries | When |
 |---|---|---|
-| `macos.yml`: pull requests from this repository, and pushes to `main` | at most 2 | at once |
+| `macos.yml`: pull requests from this repository, and pushes to `main` | at most 8 | the first 2 at once; the others after a wait of 40 minutes each (at least 30 since the Mac was lost, checked again); none 8 hours or more after the run began |
 | `release.yml`: pushes to `main` (dry runs), and version tags | at most 8 | after a wait of 40 minutes each (at least 30 since the Mac was lost, checked again), none 8 hours or more after the run began |
 | `release.yml` on a pull request; anything from a fork | none | a person decides |
 
 **It asks only if** the run's Mac build job was cancelled, had no runner and has no steps, each stated in
-GitHub's answer, and every other job succeeded or was skipped. For a release run also: it ended as
+GitHub's answer, and every other job succeeded or was skipped. So a Mac job that ran any step is never
+started again by this. A person's own re-runs are not counted, and no attempt after the 20th is looked at.
+For a run on `main`, its commit must still be the newest there. For a pull request, exactly one open pull
+request of this repository has the run's branch, it is not a draft, the run's commit is its newest, and
+it was there when the run began; if GitHub names a pull request for the run, it must be that one alone.
+GitHub often names none. Then another pull request of the same branch, closed since, may be the one the run
+was started for; the branch and the commit are the same.
+For a release run also: it ended as
 "failure"; its release job was skipped in every attempt so far; for a tag, the tag is still there,
-annotated and on the run's commit; for a dry run, its commit is still the newest on `main`. So a merge
-during the wait ends the retries of a dry run, and does not touch those of a tag.
+annotated and on the run's commit. So a merge during the wait ends the retries of a run on `main`, and
+does not touch those of a tag.
 
 **The separate check of the draft on a Mac is never retried automatically.** If it gets no runner, a person may
 re-run that check alone. Never re-run the release job once it has run.
 
-The conditions, and the reasons for each, are written in `.github/workflows/macos-no-runner.yml` and
-`macos-no-runner-wait.yml`. `scripts/macos-no-runner-test.py` tests them. If this page and the workflows
+The conditions, and the reasons for each, are written in `.github/workflows/macos-no-runner.yml`,
+`macos-no-runner-wait.yml` (for releases) and `macos-no-runner-wait-macos.yml`. `scripts/macos-no-runner-test.py` tests them. If this page and the workflows
 differ, the workflows are what runs.
 
 ## What the owner accepted (2026-12-24)
@@ -49,6 +57,27 @@ differ, the workflows are what runs.
 - **Stopping a release takes several steps:** turn the switch off; cancel the runs of both retry workflows
   that are queued or running; cancel the release run; then look for an attempt that started meanwhile, and
   for a draft release. No single step stops everything at once.
+
+## Later retries for pull requests and `main` (2027-01-01)
+
+Until then a run of `macos.yml` had two retries, both at once. Of the last 60 such runs on pull requests
+(26 to 31 December 2026), 28 got no Mac at first. 19 of the 28 got one with the two retries; 9 did not, and
+one of those 9 succeeded after a person pressed. How many of the 9 later retries would have saved is not
+known.
+
+- **A cancelled Mac job may be started again.** Cancelling the waiting job, or a whole run of `macos.yml`
+  while its Mac job waits, leaves the same signs as a missing runner.
+- **To stop it for one run:** cancel its run of `macos-no-runner-wait-macos`, and a run of `macos-no-runner`
+  that is queued or running. Closing the pull request or making it a draft stops what is checked after
+  that, not a request already made. For all runs: turn the switch off, and cancel what is queued or
+  running of these workflows. Each way, then look for an attempt that started meanwhile, and cancel it.
+- **A draft gets no automatic retry**, not even the first two.
+- **What it costs:** each wait holds one Linux runner for 40 minutes. If nobody else starts an attempt, a
+  run can have seven waits (after attempts 3 to 9), 280 minutes, of which six can lead to a retry; more if
+  somebody does. A wait also comes after a real failure, and with the switch off. A pull request can stay without a result for a little
+  more than 8 hours. The check is not a required one.
+- Nothing changes for releases: their wait, their conditions and their number of retries are as before, and
+  a release run on a pull request still gets none.
 
 ## What it replaces
 

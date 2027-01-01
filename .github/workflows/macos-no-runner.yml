@@ -5,12 +5,26 @@ name: macos-no-runner
 # times.
 #
 # - It acts on runs of these two files only (checked by path and workflow ID, not by name):
-#   - macos.yml: pull requests from branches of this repository, and pushes to main. At once,
-#     at most twice per run.
+#   - macos.yml: pull requests from branches of this repository, and pushes to main. At most 8
+#     times per run: the first two at once, the others like those of release.yml, each after a
+#     wait (macos-no-runner-wait-macos.yml).
 #   - release.yml: pushes to main (dry runs) and of version tags. At most 8 times per run, each
 #     at least 30 minutes after the attempt before it lost its Mac, and none 8 hours or more
 #     after the run began. macos-no-runner-wait.yml waits, and its end starts this workflow.
-#   Not forks.
+#   Not forks. For both files:
+#   - none is asked for 8 hours or more after the run began, whoever started its attempts;
+#   - the retries are counted by who asked for each attempt: a person's own re-runs neither use
+#     them up nor renew them;
+#   - a run on main must still be on the newest commit there.
+# - For a pull request's run: exactly one open pull request of this repository has the run's
+#   branch, it is not a draft, the run's commit is its newest, and it is not younger than the run.
+#   If GitHub's answer for the run names a pull request, it must be that one alone. Often it names
+#   none (seen on completed runs). Then this shows that the pull request was there when the run
+#   began and has the run's branch and commit now. It does not show that the run was started for
+#   it: another one of the same branch, closed since, may have been.
+# - Each wait speaks for its own file's runs only. A run of macos.yml itself is the sign for the
+#   first two retries only, and the end of a wait for the later ones only: no attempt is asked
+#   for on both ways.
 # - A tag's run can attest and create a draft release once all four programs are built, so a
 #   retry of one can lead to that with nobody pressing, also after those 8 hours, which bound
 #   the asking only. The owner accepted that; publishing the draft stays with a person. For
@@ -19,15 +33,13 @@ name: macos-no-runner
 #     was cancelled ends as "cancelled", and stays as it is;
 #   - the release job must have been skipped in every attempt so far: a run that may have
 #     attested or drafted anything is left to a person;
-#   - the retries are counted by who asked for each attempt: a person's own re-runs neither use
-#     them up nor renew them;
-#   - a tag must still be there, annotated, on the run's commit; a dry run's commit must still
-#     be the newest on main.
+#   - a tag must still be there, annotated, on the run's commit.
 # - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, an empty name) and
 #   an empty list of steps, each present in GitHub's answer: missing data shows nothing. That
 #   shows that no runner was given; it does not show who cancelled it: a person who cancels only
-#   the waiting job, not the run, leaves the same signs. The owner accepted that a retry may
-#   undo such a cancel (Decision 012).
+#   the waiting job, not the run, leaves the same signs, and so does one who cancels a run of
+#   macos.yml while its job waits. The owner accepted that a retry may undo such a cancel
+#   (Decision 012).
 # - Two jobs, one script. The decide job reads only. It authorizes a retry only if the run is
 #   eligible AND the repository variable MACOS_NO_RUNNER_RETRY is exactly "on" (compared in the
 #   script: an Actions expression would ignore case). The retry job, the only one with actions:
@@ -41,6 +53,11 @@ name: macos-no-runner
 #   from the API, as data. It is tested by scripts/macos-no-runner-test.py, which runs it, taken
 #   from this file, against synthetic answers.
 #
+# To stop the retries of a run of macos.yml: cancel its run of macos-no-runner-wait-macos, and
+# one of this workflow that is queued or running. Or turn the switch off, for all runs; or, for a
+# pull request, close it or make it a draft: these two are seen by the checks that come after.
+# Each way, then look for an attempt that started meanwhile, and cancel it.
+#
 # To stop a release: the switch stops only what is queued after it. So turn it off, cancel the
 # runs of macos-no-runner-wait and of this workflow that are queued or running, and cancel the
 # release run; then look for an attempt that started meanwhile, and for a draft release. No
@@ -51,15 +68,15 @@ name: macos-no-runner
 
 on:
   workflow_run:
-    workflows: [macos, macos-no-runner-wait]
+    workflows: [macos, macos-no-runner-wait, macos-no-runner-wait-macos]
     types: [completed]
 
 permissions: {}
 
-# One at a time per run. A wait's name is "release run <number>", the same for all its attempts;
-# only a workflow_run run has it from this repository's default branch.
+# One at a time per run. A wait's name is "release run <number>" or "macos run <number>", the same
+# for all its attempts; only a workflow_run run has it from this repository's default branch.
 concurrency:
-  group: macos-no-runner-${{ github.event.workflow_run.event == 'workflow_run' && github.event.workflow_run.display_title || github.event.workflow_run.id }}
+  group: macos-no-runner-${{ github.event.workflow_run.event == 'workflow_run' && github.event.workflow_run.display_title || format('macos run {0}', github.event.workflow_run.id) }}
   cancel-in-progress: false
 
 jobs:
@@ -70,6 +87,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     outputs:
       authorized: ${{ steps.decide.outputs.authorized }}
       agreed: ${{ steps.decide.outputs.agreed }}
@@ -86,18 +104,21 @@ jobs:
           AGREED: ""
         run: &policy |
           python3 -I - <<'POLICY'
-          import datetime, json, os, re, sys, time, urllib.error, urllib.request
+          import datetime, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["REPO"]
           ASK = os.environ["ASK"] == "yes"  # the retry job: decide again, then ask once
           BASE = f"/repos/{REPO}/actions"
-          MACOS, RELEASE, WAIT = (".github/workflows/" + f for f in ("macos.yml", "release.yml", "macos-no-runner-wait.yml"))
-          # Per workflow file: its macOS job's name, and how many automatic retries a run may have.
-          WORKFLOWS = {MACOS: ("macos (", 2), RELEASE: ("macos arm64 (", 8)}
+          MACOS, RELEASE, WAIT, WAIT_MACOS = (".github/workflows/" + f for f in (
+              "macos.yml", "release.yml", "macos-no-runner-wait.yml", "macos-no-runner-wait-macos.yml"))
+          # Per workflow file: its macOS job's name, how many automatic retries a run may have,
+          # and how many of them are asked for at once; the others after a wait.
+          WORKFLOWS = {MACOS: ("macos (", 8, 2), RELEASE: ("macos arm64 (", 8, 0)}
+          WAITS = {WAIT: ("release", RELEASE), WAIT_MACOS: ("macos", MACOS)}  # what each waits for
           RELEASE_JOB = "release ("  # attests and drafts: skipped until all four programs are built
-          RELEASE_WAIT = 30 * 60  # seconds from a lost Mac to the next request, at least
-          RELEASE_END = 8 * 60 * 60  # seconds from the run's beginning: no request from then on
+          LEAST_WAIT = 30 * 60  # seconds from a lost Mac to a request after a wait, at least
+          END = 8 * 60 * 60  # seconds from the run's beginning: no request from then on
           LAST_READ = 20  # no attempt after this one is looked at
           VERSION_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
           SHA = re.compile("[0-9a-f]{40}")
@@ -120,9 +141,9 @@ jobs:
               except urllib.error.HTTPError as e:
                   return e.code, None
 
-          def get(path, what):
+          def get(path, what, kind=dict):
               status, body = call("GET", path)
-              if status != 200 or not isinstance(body, dict):
+              if status != 200 or not isinstance(body, kind):
                   raise No(f"{what} could not be read (HTTP {status})")
               return body
 
@@ -194,27 +215,54 @@ jobs:
                       and job.get("runner_name") == ""
                       and job.get("steps") == [])
 
-          # The run and the attempt this is about: the run that ended, or the one a wait was for.
+          # The run and the attempt this is about: the run that ended, or the one a wait was for;
+          # and whether there was a wait.
           def subject():
               trigger, attempt = os.environ["TRIGGER_ID"], os.environ["TRIGGER_ATTEMPT"]
               if not (re.fullmatch("[1-9][0-9]*", trigger) and re.fullmatch("[1-9][0-9]*", attempt)):
                   raise No("the run or its attempt is not a number")
-              run, path = our_run(trigger, (MACOS, WAIT))
+              run, path = our_run(trigger, (MACOS, *WAITS))
               if path == MACOS:
-                  return run, path, int(attempt)
+                  return run, path, int(attempt), False
+              word, waited_for = WAITS[path]
               if run.get("event") != "workflow_run" or run.get("head_branch") != "main":
                   raise No("the wait was not started by a run that ended")
               if run.get("status") != "completed" or run.get("conclusion") != "success":
                   raise No("there was no wait, or it was stopped")
-              title = re.fullmatch("release run ([1-9][0-9]*)", str(run.get("display_title")))
+              title = re.fullmatch(word + " run ([1-9][0-9]*)", str(run.get("display_title")))
               jobs = jobs_of(trigger, attempt)
               waited = re.fullmatch(r"wait \(after attempt ([1-9][0-9]*)\)", str(jobs[0].get("name"))) if len(jobs) == 1 else None
               if not title or not waited or jobs[0].get("conclusion") != "success":
                   raise No("the wait does not say which attempt it was for")
-              run, path = our_run(title[1], (RELEASE,))
-              return run, path, int(waited[1])
+              run, path = our_run(title[1], (waited_for,))
+              return run, path, int(waited[1]), True
 
-          # A tag's run: the tag as it is now. A dry run: main as it is now.
+          # A pull request's run: the one open pull request of its branch, as it is now.
+          def pull_still_there(run, name):
+              commit = run.get("head_sha")
+              if not SHA.fullmatch(str(commit)) or not isinstance(name, str) or not name:
+                  raise No("the run's commit or branch is not known")
+              head = urllib.parse.quote(f"{REPO.split('/')[0]}:{name}", safe="")
+              pulls = get(f"/repos/{REPO}/pulls?state=open&head={head}&per_page=100", "the pull request", list)
+              if len(pulls) != 1 or not isinstance(pulls[0], dict):
+                  raise No(f"not one open pull request has the run's branch, but {len(pulls)}")
+              pull = pulls[0]
+              ours, base = part(pull, "head"), part(pull, "base")
+              if not number(pull.get("number")) or part(ours, "repo").get("full_name") != REPO or part(base, "repo").get("full_name") != REPO or ours.get("ref") != name:
+                  raise No("the pull request is not one of this repository's with the run's branch")
+              if pull.get("state") != "open" or pull.get("draft") is not False:
+                  raise No("the pull request is not open, or is a draft")
+              if ours.get("sha") != commit:
+                  raise No("the pull request has gone on to another commit")
+              if when(pull.get("created_at"), "the pull request was made") > when(run.get("created_at"), "the run began"):
+                  raise No("the pull request is younger than the run")
+              # The ones GitHub names for the run itself: often none.
+              of_run = run.get("pull_requests")
+              if not isinstance(of_run, list) or of_run and [part({"it": one}, "it").get("number") for one in of_run] != [pull["number"]]:
+                  raise No("the run is not of this pull request alone")
+              return commit, pull["number"]
+
+          # A tag's run: the tag as it is now. A run on main: main as it is now.
           def commit_still_there(run, name, tag):
               commit = run.get("head_sha")
               if not SHA.fullmatch(str(commit)):
@@ -235,8 +283,9 @@ jobs:
                   raise No("the version tag does not point at the run's commit")
               return commit, held["sha"]
 
-          # The attempts so far: none may have reached the release job, and the retries are counted.
-          def retries(run_id, attempt):
+          # The attempts so far: the retries are counted, and none of a release may have reached
+          # the release job.
+          def retries(run_id, attempt, release):
               asked = 0
               for n in range(1, attempt + 1):
                   record = get(f"{BASE}/runs/{run_id}/attempts/{n}", f"attempt {n}")
@@ -244,7 +293,7 @@ jobs:
                   if record.get("run_attempt") != n or not isinstance(who, str) or not who:
                       raise No(f"who asked for attempt {n} is not known")
                   asked += n > 1 and who == "github-actions[bot]"
-                  if n < attempt and not release_was_skipped(jobs_of(run_id, n)):
+                  if release and n < attempt and not release_was_skipped(jobs_of(run_id, n)):
                       raise No(f"the release job was not skipped in attempt {n}; a person decides")
               return asked
 
@@ -258,23 +307,25 @@ jobs:
                   raise No(f"it ended as {run.get('conclusion')}, not as failure; a person decides")
 
           def before(deadline):
-              if deadline and time.time() >= deadline:
+              if time.time() >= deadline:
                   raise No("the run began 8 hours ago or more; a person re-runs its failed jobs")
 
           def decide():
-              run, path, attempt = subject()
+              run, path, attempt, waited = subject()
               run_id, event, name = run.get("id"), run.get("event"), run.get("head_branch")
-              prefix, most = WORKFLOWS[path]
+              prefix, most, at_once = WORKFLOWS[path]
               release = path == RELEASE
               tag = release and event == "push" and isinstance(name, str) and bool(VERSION_TAG.fullmatch(name))
               if not (event == "push" and (name == "main" or tag) or event == "pull_request" and not release):
                   raise No("not a run this workflow acts on")
               still_lost(run, path, attempt)
-              if release and attempt > LAST_READ:
+              if attempt > LAST_READ:
                   raise No(f"no retry after attempt {LAST_READ}")
-              asked = retries(run_id, attempt) if release else attempt - 1
+              asked = retries(run_id, attempt, release)
               if asked >= most:
                   raise No(f"no retry after {most}; a person re-runs its failed jobs")
+              if waited != (asked >= at_once):
+                  raise No(f"{asked} of {most} retries used; the next is asked for " + ("at once, not after a wait" if waited else "after a wait, not at once"))
               jobs = jobs_of(run_id, attempt)
               if release and not release_was_skipped(jobs):
                   raise No("the release job was not skipped; a person decides")
@@ -284,15 +335,17 @@ jobs:
               if any(j.get("status") != "completed" or j.get("conclusion") not in ("success", "skipped") for j in jobs if j is not macs[0]):
                   raise No("another job did not succeed")
               lost = when(macs[0].get("completed_at"), "the Mac was lost")
-              commit, tag_object, deadline = "", "", 0
-              if release:
-                  if time.time() - lost < RELEASE_WAIT:
-                      raise No(f"only {int(time.time() - lost)} seconds since the Mac was lost")
-                  deadline = int(when(run.get("created_at"), "the run began")) + RELEASE_END
-                  before(deadline)
-                  # Last, after all the reading above: nothing long comes between this and the request.
+              if waited and time.time() - lost < LEAST_WAIT:
+                  raise No(f"only {int(time.time() - lost)} seconds since the Mac was lost")
+              deadline = int(when(run.get("created_at"), "the run began")) + END
+              before(deadline)
+              # Last, after all the reading above: nothing long comes between this and the request.
+              tag_object, pull = "", 0
+              if event == "pull_request":
+                  commit, pull = pull_still_there(run, name)
+              else:
                   commit, tag_object = commit_still_there(run, name, tag)
-              found = {"run": run_id, "attempt": attempt, "commit": commit, "tag_object": tag_object, "deadline": deadline}
+              found = {"run": run_id, "attempt": attempt, "commit": commit, "tag_object": tag_object, "pull": pull, "deadline": deadline}
               return found, asked, most, run, path
 
           # The last look, after everything else: the very same run, its latest attempt still
@@ -353,6 +406,7 @@ jobs:
     permissions:
       actions: write
       contents: read
+      pull-requests: read
     steps:
       - name: Decide again on what is there now, then ask once for the failed jobs to run again
         env:
