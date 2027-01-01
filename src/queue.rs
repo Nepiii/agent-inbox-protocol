@@ -278,6 +278,8 @@ impl Queue {
         tokio::spawn(async move {
             while let Some((number, snapshot, done, held_open)) = jobs.recv().await {
                 let written = store.write(snapshot).await;
+                // The write is over. Whoever is told so may open the store again at once.
+                drop(held_open);
                 if written.is_err() {
                     write_failed.store(true, Ordering::SeqCst);
                     // Announced too: whoever waits for this entry's fate (a grant's
@@ -295,7 +297,6 @@ impl Queue {
                         .retain(|e| e.leaving.is_none_or(|left_out_by| left_out_by > number));
                     announce.send_modify(|v| *v += 1);
                 }
-                drop(held_open);
                 let _ = done.send(written);
             }
         });
@@ -1495,6 +1496,35 @@ mod tests {
         queue.watch_reply(KEY, "a", at(900));
         queue.push(entry("a", "pairing-0001", 900)).await.unwrap();
         (queue, disk)
+    }
+
+    /// Whoever waits for a write may close the store and open it again as soon as the write is
+    /// confirmed. So the writing task has let go of what keeps the store open by then: this looks
+    /// at the very moment the wait is woken.
+    #[tokio::test]
+    async fn a_confirmed_write_no_longer_keeps_the_store_open() {
+        struct Looks(HeldOpen, Mutex<Vec<usize>>);
+        impl std::task::Wake for Looks {
+            fn wake(self: Arc<Self>) {
+                self.1.lock().unwrap().push(Arc::strong_count(&self.0));
+            }
+        }
+        for fails in [None, Some(2)] {
+            let (queue, disk) = watching(9).await;
+            *disk.fails.lock().unwrap() = fails;
+            let looks = Arc::new(Looks(queue.0.held_open.clone(), Mutex::default()));
+            let mut due = std::pin::pin!(queue.prune(at(900)));
+            let waker = looks.clone().into();
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(due.as_mut().poll(&mut context).is_pending());
+            // Not asked again before it was woken: that would put another waker in its place.
+            while looks.1.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(due.await.is_ok(), fails.is_none());
+            // The queue itself and this test.
+            assert_eq!(*looks.1.lock().unwrap(), [2], "{fails:?}");
+        }
     }
 
     /// Only the relay's answer to this very event makes a reply "relayed": not its storing,
