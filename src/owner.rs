@@ -302,6 +302,16 @@ pub trait Line: Clone {
     /// Deletes stored ciphertext that is due, then offers the rest to the relay. No
     /// delivery is begun for an entry that is due or whose pairing is gone.
     fn deliver(&self) -> impl Future<Output = Result<(), String>>;
+    /// One try for the stored reply to this request, if it is the next to go. What is due is
+    /// deleted first, as by [`Line::deliver`]; nothing else is delivered. It is not begun at
+    /// `until` or later. May be dropped.
+    fn deliver_reply(
+        &self,
+        _key: &ItemKey,
+        _until: tokio::time::Instant,
+    ) -> impl Future<Output = Result<(), String>> {
+        std::future::ready(Ok(()))
+    }
     /// Whether nothing is delivered yet, because what happened in the rooms while this inbox
     /// did not look is not known.
     fn waits_to_send(&self) -> bool {
@@ -883,6 +893,15 @@ fn missed_again(line: &impl Line, missed: u32) -> u32 {
     }
 }
 
+/// The replies with the owner's yes that a stopped loop still works on.
+#[derive(Default)]
+pub struct Unfinished {
+    /// Not saved yet: one that is never saved is lost.
+    pub unsaved: Vec<ItemKey>,
+    /// Saved, and not confirmed by the relay.
+    pub saved: Vec<ItemKey>,
+}
+
 /// Where the owner's commands come from and where the answers go.
 pub trait Console {
     /// The next command; `None` when there will be no more. May be dropped before it
@@ -988,6 +1007,20 @@ pub trait Console {
     fn yes_to(&self, _key: &ItemKey) -> Option<(OffsetDateTime, u32)> {
         None
     }
+    /// Asked when the loop was told to stop: until when replies with the owner's yes may still
+    /// be finished, counted from the moment the loop was stopped from outside. `None` for a
+    /// stop that the owner typed: then nothing is finished, and nothing is given up.
+    fn finish_until(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+    /// Polled while those replies are finished, for what the owner is told meanwhile; `left` is
+    /// kept current. It decides nothing, and is dropped when that is over.
+    fn finishing(&mut self, _left: &std::cell::RefCell<Unfinished>) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+    /// The loop was stopped from outside, and this reply, which had the owner's yes, was given
+    /// up before any of it was taken: nothing of it was saved or sent, and it is destroyed.
+    fn not_sent(&mut self, _key: &ItemKey) {}
     /// The loop ends now; nothing more is told after this.
     fn closing(&mut self) {}
     /// The contacts and projects whose replies go out without asking now, as (pairing,
@@ -1804,12 +1837,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
-            let asks_due = self.asks_due();
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let asks_due = [asks_due, self.channel.next_end()]
-                .into_iter()
-                .flatten()
-                .min();
+            let asks_due = self.others_due();
             let reporting = self.requester.reports_pending();
             let on_way: Vec<ItemKey> = self.on_way.iter().map(|(key, _)| key.clone()).collect();
             let woke = {
@@ -1820,24 +1848,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         || agent_taking.load(std::sync::atomic::Ordering::SeqCst)
                 };
                 let held_now = held.clone();
-                // Wakes this at the next deadline, and after that at every change. It never ends.
-                let due = async {
-                    loop {
-                        reached(&mut held, &line, asks_due, &sleep_until).await;
-                        let seen = line.version();
-                        let (mut desk, mut stored) =
-                            (pin!(held.changed()), pin!(line.changed_since(seen)));
-                        std::future::poll_fn(|cx| {
-                            match desk.as_mut().poll(cx).is_ready()
-                                || stored.as_mut().poll(cx).is_ready()
-                            {
-                                true => Poll::Ready(()),
-                                false => Poll::Pending,
-                            }
-                        })
-                        .await;
-                    }
-                };
+                let due = wake_at_deadlines(&mut held, &line, asks_due, &sleep_until);
                 let pause = async {
                     match [listen_after, deliver_after].into_iter().flatten().min() {
                         Some(t) => sleep_until(t).await,
@@ -1997,6 +2008,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Due | Woke::Pause | Woke::Settled => {}
                 Woke::NotDelivered => deliver_after = Some((self.clock)() + RELAY_PAUSE),
                 Woke::Command(None | Some(Command::Stop)) => {
+                    let unsaved = self.finish_approved(console, &sleep_until).await;
                     tell_settled(&mut self.desk, &mut self.on_way, &line, console);
                     self.tell_asks(console);
                     for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
@@ -2004,6 +2016,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     }
                     for event in std::mem::take(&mut self.agent_events) {
                         console.agent_event(event);
+                    }
+                    for key in &unsaved {
+                        console.not_sent(key);
                     }
                     console.closing();
                     line.told_is_stored().await;
@@ -2175,6 +2190,190 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
             }
         }
+    }
+
+    /// What every turn of the loop does first: what is due is ended or destroyed. Local.
+    async fn end_what_is_due(&mut self) {
+        self.owe_unsupported();
+        self.expire();
+        self.line.begin_prune();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.channel.end_due((self.clock)()).await;
+    }
+
+    /// The next deadline of anything but held replies and stored ciphertext.
+    fn others_due(&self) -> Option<OffsetDateTime> {
+        let asks_due = self.asks_due();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let asks_due = [asks_due, self.channel.next_end()]
+            .into_iter()
+            .flatten()
+            .min();
+        asks_due
+    }
+
+    /// The loop was stopped from outside: what the owner said yes to before that, and only that,
+    /// is still saved, in the order of the yeses, until [`Console::finish_until`]. Then each
+    /// reply saved here is tried once at the relay, if nothing waits before it. Nothing else is
+    /// taken in, asked, refused or delivered. What had a yes and was never taken is given up:
+    /// it is destroyed, and returned.
+    ///
+    /// Every check of a hand-over is made as always, and deadlines are kept as in the loop. A
+    /// hand-over that is taken goes on, but not longer than [`HAND_OVER_LIMIT`] after the end of
+    /// that time or after the earliest deadline that was reached, whichever is first (G12a).
+    async fn finish_approved<K: Console, S: Future<Output = ()>>(
+        &mut self,
+        console: &mut K,
+        sleep_until: &impl Fn(OffsetDateTime) -> S,
+    ) -> Vec<ItemKey> {
+        let Some(until) = console.finish_until() else {
+            return Vec::new();
+        };
+        let keys = self.desk.approved();
+        // What was taken when the stop came is saved by now. The loop takes the outcome of each
+        // reply before it goes on delivering, so nothing of these was tried yet.
+        let saved = self.desk.just_committed();
+        if keys.is_empty() && saved.is_empty() {
+            return keys;
+        }
+        let over = || tokio::time::Instant::now() >= until;
+        let last = until + HAND_OVER_LIMIT.unsigned_abs();
+        let line = self.line.clone();
+        let committing = self.desk.committing();
+        let left = std::cell::RefCell::new(Unfinished {
+            unsaved: keys.clone(),
+            saved,
+        });
+        {
+            let mut says = pin!(console.finishing(&left));
+            let mut said = false;
+            'replies: for key in &keys {
+                loop {
+                    self.end_what_is_due().await;
+                    if over() {
+                        break 'replies;
+                    }
+                    let world = World {
+                        time: (self.clock)(),
+                        rules: &self.rules,
+                        facts: &self.facts,
+                    };
+                    if !self.desk.goes_by_a_yes(key, &world) {
+                        break;
+                    }
+                    let others_due = self.others_due();
+                    let mut held = self.desk.deadlines();
+                    let held_now = held.clone();
+                    let clock = &self.clock;
+                    let due = || {
+                        [*held_now.borrow(), line.next_deadline(), others_due]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .filter(|due| clock() >= *due)
+                    };
+                    let mut timers = pin!(async {
+                        tokio::join!(
+                            wake_at_deadlines(&mut held, &line, others_due, sleep_until),
+                            wake_at(until),
+                            wake_at(last),
+                        )
+                    });
+                    let mut cut: Option<(OffsetDateTime, std::pin::Pin<Box<S>>)> = None;
+                    let mut release = pin!(self.desk.release(key, &world, &mut self.channel));
+                    let released = std::future::poll_fn(|cx| {
+                        if !said {
+                            said = says.as_mut().poll(cx).is_ready();
+                        }
+                        // The timers only wake this. What counts is read at each step, before
+                        // any work goes on: one that fires late moves nothing.
+                        let _ = timers.as_mut().poll(cx);
+                        let reached = due();
+                        if committing.load(std::sync::atomic::Ordering::SeqCst) {
+                            if tokio::time::Instant::now() >= last {
+                                return Poll::Ready(None);
+                            }
+                            if let Some(at) = reached.map(|due| due + HAND_OVER_LIMIT) {
+                                if clock() >= at {
+                                    return Poll::Ready(None);
+                                }
+                                if cut.as_ref().is_none_or(|(armed, _)| at < *armed) {
+                                    cut = Some((at, Box::pin(sleep_until(at))));
+                                }
+                                if let Some((_, timer)) = cut.as_mut() {
+                                    if timer.as_mut().poll(cx).is_ready() {
+                                        cut = None;
+                                        cx.waker().wake_by_ref();
+                                    }
+                                }
+                            }
+                        } else if reached.is_some() || over() {
+                            return Poll::Ready(None);
+                        }
+                        release.as_mut().poll(cx).map(Some)
+                    })
+                    .await;
+                    match released {
+                        Some(Ok(Released::Sent)) => left.borrow_mut().saved.push(key.clone()),
+                        Some(_) => {}
+                        // What fell due goes now; the reply is looked at again.
+                        None => continue,
+                    }
+                    break;
+                }
+                left.borrow_mut().unsaved.retain(|k| k != key);
+            }
+            left.borrow_mut().unsaved.clear();
+            let saved = left.borrow().saved.clone();
+            'tries: for key in &saved {
+                let mut sending = pin!(line.deliver_reply(key, until));
+                loop {
+                    // Also while the relay does not answer. The try itself goes on.
+                    self.end_what_is_due().await;
+                    if over() {
+                        break 'tries;
+                    }
+                    let ended = ReplyFate::Ended;
+                    let fate = line.reply_fate(key);
+                    if line.gone(&key.pairing_id) || fate == ended(ReplyEnd::TimeOver) {
+                        break;
+                    }
+                    let others_due = self.others_due();
+                    let mut held = self.desk.deadlines();
+                    let held_now = held.clone();
+                    let clock = &self.clock;
+                    let mut timers = pin!(async {
+                        tokio::join!(
+                            wake_at_deadlines(&mut held, &line, others_due, sleep_until),
+                            wake_at(until),
+                        )
+                    });
+                    let sent = std::future::poll_fn(|cx| {
+                        if !said {
+                            said = says.as_mut().poll(cx).is_ready();
+                        }
+                        let _ = timers.as_mut().poll(cx);
+                        let due = [*held_now.borrow(), line.next_deadline(), others_due];
+                        if over() || due.into_iter().flatten().any(|due| clock() >= due) {
+                            return Poll::Ready(None);
+                        }
+                        sending.as_mut().poll(cx).map(|sent| Some(sent.is_ok()))
+                    })
+                    .await;
+                    match sent {
+                        Some(true) => break,
+                        Some(false) => break 'tries,
+                        None => {}
+                    }
+                }
+                left.borrow_mut().saved.retain(|k| k != key);
+            }
+        }
+        let lost = self.desk.approved();
+        for key in &lost {
+            self.desk.give_up(key);
+        }
+        lost
     }
 
     /// How this contact is answered now, over all its rules in every project.
@@ -2755,6 +2954,33 @@ fn owe_staged<L: Line>(desk: &mut Desk, line: &L, now: OffsetDateTime) {
             desk.unsupported(&pairing_id, &request_id, until);
         }
     }
+}
+
+/// Wakes whoever polls this at the next deadline, and after that at every change. It never ends.
+async fn wake_at_deadlines<L: Line, S: Future<Output = ()>>(
+    held: &mut tokio::sync::watch::Receiver<Option<OffsetDateTime>>,
+    line: &L,
+    asks: Option<OffsetDateTime>,
+    sleep_until: &impl Fn(OffsetDateTime) -> S,
+) {
+    loop {
+        reached(held, line, asks, sleep_until).await;
+        let seen = line.version();
+        let (mut desk, mut stored) = (pin!(held.changed()), pin!(line.changed_since(seen)));
+        std::future::poll_fn(|cx| {
+            match desk.as_mut().poll(cx).is_ready() || stored.as_mut().poll(cx).is_ready() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        })
+        .await;
+    }
+}
+
+/// Wakes whoever polls this then, once. It never ends.
+async fn wake_at(when: tokio::time::Instant) {
+    tokio::time::sleep_until(when).await;
+    std::future::pending().await
 }
 
 /// Returns when the earliest deadline among held replies and stored ciphertext is

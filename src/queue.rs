@@ -445,6 +445,35 @@ impl Queue {
         }
     }
 
+    /// One try for this watched reply, and only if it is the next to go: nothing else is
+    /// delivered by this, and nothing that waits is overtaken. As in [`Queue::deliver`], what
+    /// is due or gone is deleted first, and the store has confirmed that; what may be sent is
+    /// decided after that wait. So is whether it may still be begun: `may`.
+    pub async fn deliver_reply<E, F: Future<Output = Result<(), E>>>(
+        &self,
+        key: (&str, &str),
+        clock: impl Fn() -> OffsetDateTime,
+        may: impl Fn() -> bool,
+        send: impl FnOnce(Outgoing) -> F,
+    ) -> Result<(), Undelivered<E>> {
+        self.prune(clock()).await.map_err(Undelivered::Store)?;
+        let txn_id = {
+            let watched = self.watched();
+            let of = |w: &&Watched| w.key.0 == key.0 && w.key.1 == key.1 && w.end.is_none();
+            watched.iter().find(of).map(|w| w.txn_id.clone())
+        };
+        let next = self.first(clock()).filter(|_| !self.failed() && may());
+        let Some(next) = next.filter(|next| Some(&next.txn_id) == txn_id.as_ref()) else {
+            return Ok(());
+        };
+        let txn_id = next.txn_id.clone();
+        send(next).await.map_err(Undelivered::Send)?;
+        self.ended(&txn_id, ReplyEnd::Relayed);
+        self.remove_as(&txn_id, ReplyEnd::Relayed, clock())
+            .await
+            .map_err(Undelivered::Store)
+    }
+
     /// True once a write failed. Nothing more is queued or delivered then.
     pub fn failed(&self) -> bool {
         self.0.failed.load(Ordering::SeqCst)
@@ -1616,6 +1645,98 @@ mod tests {
                 assert!(queue.push(entry("b", "pairing-0001", 900)).await.is_err());
             }
             assert_eq!(queue.reply_fate(KEY), ENDED(end));
+        }
+    }
+
+    /// The one try for a reply sends that reply or nothing: never what waits before it, which
+    /// it does not overtake either, and not what ended, is not watched, or is not stored.
+    #[tokio::test]
+    async fn one_try_for_a_reply_sends_nothing_else() {
+        let (queue, _disk) = watching(9).await;
+        let later = ("pairing-0001", "req-2");
+        queue.watch_reply(later, "b", at(900));
+        queue.push(entry("b", "pairing-0001", 900)).await.unwrap();
+        let sent = Mutex::new(Vec::new());
+        let send = |e: Outgoing| {
+            sent.lock().unwrap().push(e.txn_id);
+            std::future::ready(Ok::<(), ()>(()))
+        };
+        let now = || at(100);
+        for key in [later, ("pairing-0001", "req-3")] {
+            assert!(queue.deliver_reply(key, now, || true, send).await.is_ok());
+        }
+        assert!(sent.lock().unwrap().is_empty());
+        // Its try fails: it waits as before, and is tried once.
+        let fails = |_: Outgoing| std::future::ready(Err(()));
+        assert!(queue.deliver_reply(KEY, now, || true, fails).await.is_err());
+        assert_eq!(queue.reply_fate(KEY), ReplyFate::OnItsWay(at(900)));
+        for _ in 0..2 {
+            assert!(queue.deliver_reply(KEY, now, || true, send).await.is_ok());
+            assert_eq!(*sent.lock().unwrap(), ["a"]);
+        }
+        assert_eq!(queue.reply_fate(KEY), ENDED(ReplyEnd::Relayed));
+        // Now it is the first, but its time is over: it is deleted, and never sent.
+        for time in [900, 100] {
+            let tried = queue.deliver_reply(later, || at(time), || true, send);
+            assert!(tried.await.is_ok());
+        }
+        assert_eq!(*sent.lock().unwrap(), ["a"]);
+        assert_eq!(queue.reply_fate(later), ENDED(ReplyEnd::TimeOver));
+    }
+
+    /// The same barrier as for every delivery: an older entry is due or gone, and its deletion
+    /// hangs at the store, or fails. Nothing is sent before the store has confirmed it, and
+    /// nothing at all after a failure. What may be sent is decided after that wait.
+    #[tokio::test]
+    async fn one_try_for_a_reply_waits_for_every_deletion() {
+        for (fails, later, may, sends) in [
+            (false, 100, true, true),
+            (true, 100, true, false),
+            (false, 900, true, false),
+            (false, 100, false, false),
+        ] {
+            for gone in [false, true] {
+                let disk = Disk::holding(&[]);
+                disk.let_through(2);
+                let queue = Queue::new(disk.clone(), Vec::new(), ());
+                let old = entry("old", "pairing-0002", if gone { 900 } else { 100 });
+                queue.push(old).await.unwrap();
+                queue.watch_reply(KEY, "a", at(900));
+                queue.push(entry("a", "pairing-0001", 900)).await.unwrap();
+                if gone {
+                    queue.mark_gone("pairing-0002");
+                }
+                // Begun already, as the loop does it.
+                queue.begin_prune(at(100));
+                *disk.fails.lock().unwrap() = fails.then_some(3);
+                let (now, allowed) = (Arc::new(Mutex::new(at(100))), Arc::new(Mutex::new(true)));
+                let sent = Arc::new(Mutex::new(Vec::new()));
+                let trying = {
+                    let (queue, sent) = (queue.clone(), sent.clone());
+                    let (now, allowed) = (now.clone(), allowed.clone());
+                    tokio::spawn(async move {
+                        let send = |e: Outgoing| {
+                            sent.lock().unwrap().push(e.txn_id);
+                            std::future::ready(Ok::<(), ()>(()))
+                        };
+                        let clock = || *now.lock().unwrap();
+                        let may = || *allowed.lock().unwrap();
+                        queue.deliver_reply(KEY, clock, may, send).await.is_ok()
+                    })
+                };
+                settle().await;
+                assert!(sent.lock().unwrap().is_empty(), "before the deletion");
+                // Meanwhile its own time, or the time for it, ran out, or not.
+                *now.lock().unwrap() = at(later);
+                *allowed.lock().unwrap() = may;
+                disk.let_through(9);
+                assert_eq!(trying.await.unwrap(), !fails);
+                assert_eq!(
+                    sent.lock().unwrap().len(),
+                    usize::from(sends),
+                    "{fails} {later}"
+                );
+            }
         }
     }
 

@@ -113,6 +113,10 @@ struct Wire {
     news_at: Vec<OffsetDateTime>,
     /// While set: a hand-over reads the reply's bytes and then does not finish.
     stalled_after_reading: bool,
+    /// If set: what a hand-over asks the relay before it reads the reply takes this long.
+    slow_before_reading: Option<std::time::Duration>,
+    /// Replies for which the line was asked to send just that one.
+    tried: Vec<String>,
     /// If set: after reading the reply's bytes, the hand-over's local work takes this
     /// long (encryption and storing, on a slow machine).
     slow_after_reading: Option<std::time::Duration>,
@@ -203,6 +207,10 @@ impl Outbox for Recorder {
         let request_id = reply.request_id().to_owned();
         while_stalled(|| self.wire.borrow().stalled_for.as_deref() == Some(&request_id)).await;
         let not_after = reply.not_after();
+        let slow = self.wire.borrow().slow_before_reading;
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         self.check(not_after).await?;
         let _bytes = reply.take();
         while_stalled(|| self.wire.borrow().stalled_after_reading).await;
@@ -441,6 +449,15 @@ impl Line for Kept {
         self.wire.borrow_mut().delivered += 1;
         Ok(())
     }
+    async fn deliver_reply(
+        &self,
+        key: &ItemKey,
+        _until: tokio::time::Instant,
+    ) -> Result<(), String> {
+        self.wire.borrow_mut().tried.push(key.request_id.clone());
+        while_stalled(|| self.wire.borrow().deliver_stalled).await;
+        Ok(())
+    }
     fn next_deadline(&self) -> Option<OffsetDateTime> {
         let wire = self.wire.borrow();
         let stored = match wire.stored_until {
@@ -524,10 +541,27 @@ struct Script {
     bound: Vec<(String, String)>,
     /// The contacts the console was told may ask with each reply waiting.
     may_ask: Vec<String>,
+    /// If set: the stop comes from outside, and gives this long for what has a yes.
+    finishes: Option<std::time::Duration>,
+    not_sent: Vec<String>,
+    /// What half a second after the stop was still unsaved, and saved and still tried.
+    still: Vec<(Vec<String>, Vec<String>)>,
     clock: Clock,
 }
 
 impl Console for Script {
+    fn finish_until(&self) -> Option<tokio::time::Instant> {
+        self.finishes.map(|time| tokio::time::Instant::now() + time)
+    }
+    async fn finishing(&mut self, left: &RefCell<agent_inbox::owner::Unfinished>) {
+        tokio::time::sleep(seconds(0.5)).await;
+        let of = |keys: &[ItemKey]| keys.iter().map(|k| k.request_id.clone()).collect();
+        let left = left.borrow();
+        self.still.push((of(&left.unsaved), of(&left.saved)));
+    }
+    fn not_sent(&mut self, key: &ItemKey) {
+        self.not_sent.push(key.request_id.clone());
+    }
     fn committed(&mut self, pairing_id: &str, request_id: &str) {
         self.order.push(format!("committed:{request_id}"));
         self.committed
@@ -607,6 +641,9 @@ fn script(clock: Clock) -> Script {
         unasked: Vec::new(),
         bound: Vec::new(),
         may_ask: Vec::new(),
+        finishes: None,
+        not_sent: Vec::new(),
+        still: Vec::new(),
         clock,
     }
 }
@@ -4494,5 +4531,404 @@ async fn what_falls_due_gives_an_agents_question_past_its_take_ten_seconds() {
             |e: &&(OffsetDateTime, AgentEvent)| matches!(e.1, AgentEvent::Uncertain { .. });
         let told = b.events.iter().filter(uncertain).count();
         assert_eq!(told, usize::from(!in_time), "{:?}", b.events);
+    }
+}
+
+/// What an owner stopped from outside leaves behind: what went out, what was tried at the
+/// relay, what was told as settled, what was told as not sent, and when it ended.
+type Stopped = (
+    Vec<Out>,
+    Vec<String>,
+    Vec<(String, Released)>,
+    Vec<String>,
+    OffsetDateTime,
+);
+
+/// Runs the loop from 10:00:00 with these commands. At 10:30:00.300 a stop comes from outside
+/// (`within`: five seconds for what has a yes) or as `quit`.
+async fn stopped(b: &mut Bench, within: bool, commands: Vec<(&str, Command)>) -> Stopped {
+    let clock = b.clock;
+    let mut script = script(clock);
+    script.finishes = within.then(|| std::time::Duration::from_secs(5));
+    script.todo = commands.into_iter().map(|(t, c)| (at(t), c)).collect();
+    let stop = (at("2030-02-12T10:30:00.300Z"), Command::Stop);
+    script.todo.push_back(stop);
+    b.owner
+        .run(&mut script, |when| clock.sleep_until(when))
+        .await;
+    let settled = script.settled.into_iter();
+    (
+        b.out(),
+        b.wire.borrow().tried.clone(),
+        settled.map(|(_, k, r)| (k.request_id, r)).collect(),
+        script.not_sent,
+        clock.now(),
+    )
+}
+
+const YES_AT: &str = "2030-02-12T10:30:00Z";
+
+async fn yes(b: &mut Bench, id: &str) -> (&'static str, Command) {
+    let (key, revision) = (key(id), b.hold(id).await);
+    (YES_AT, Command::Approve { key, revision })
+}
+
+fn seconds(s: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(s)
+}
+
+/// Stopped from outside right after a yes, while the relay is still asked for the contact's
+/// keys: the reply is saved, tried once, and told. At `quit`, which warned, it is not.
+#[tokio::test(start_paused = true)]
+async fn a_reply_with_a_yes_is_finished_before_a_stop_from_outside() {
+    for within in [true, false] {
+        let mut b = bench("finish-one");
+        b.wire.borrow_mut().slow_before_reading = Some(seconds(1.0));
+        let yes = yes(&mut b, "req-x1").await;
+        let (out, tried, settled, lost, ended) = stopped(&mut b, within, vec![yes]).await;
+        assert!(lost.is_empty());
+        if within {
+            assert_eq!(out, [Out::Reply("req-x1".into())]);
+            assert_eq!(tried, ["req-x1"]);
+            assert_eq!(settled, [("req-x1".into(), Released::Sent)]);
+            // The relay is asked from the start again, and no longer than that.
+            assert_eq!(ended, at("2030-02-12T10:30:01.300Z"));
+        } else {
+            assert!(out.is_empty() && tried.is_empty() && settled.is_empty());
+            assert_eq!(ended, at("2030-02-12T10:30:00.300Z"));
+        }
+    }
+}
+
+/// The relay does not answer in time: the reply never left, and that is told at the limit.
+#[tokio::test(start_paused = true)]
+async fn what_can_not_be_finished_in_time_is_told_as_not_sent() {
+    let mut b = bench("finish-late");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(60.0));
+    let yeses = vec![yes(&mut b, "req-x1").await, yes(&mut b, "req-x2").await];
+    let (out, tried, settled, lost, ended) = stopped(&mut b, true, yeses).await;
+    assert!(out.is_empty() && tried.is_empty() && settled.is_empty());
+    assert_eq!(lost, ["req-x1", "req-x2"]);
+    assert_eq!(ended, at("2030-02-12T10:30:05.300Z"));
+
+    // Refused at once by the relay: nothing is tried again and again.
+    let mut b = bench("finish-down");
+    b.wire.borrow_mut().down = true;
+    let yes = yes(&mut b, "req-x1").await;
+    let (out, _, _, lost, ended) = stopped(&mut b, true, vec![yes]).await;
+    assert!(out.is_empty());
+    assert_eq!(lost, ["req-x1"]);
+    assert_eq!(ended, at("2030-02-12T10:30:00.300Z"));
+}
+
+/// A reply that is taken is not cut off at the limit, and nothing more is begun after it. A
+/// store that never answers is given up ten seconds later: then it is not known.
+#[tokio::test(start_paused = true)]
+async fn a_taken_reply_outlives_the_limit_but_not_for_ever() {
+    let mut b = bench("finish-taken");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(3.0));
+    b.wire.borrow_mut().slow_after_reading = Some(seconds(4.0));
+    let yeses = vec![yes(&mut b, "req-x1").await, yes(&mut b, "req-x2").await];
+    let (out, tried, settled, lost, ended) = stopped(&mut b, true, yeses).await;
+    assert_eq!(out, [Out::Reply("req-x1".into())]);
+    assert!(tried.is_empty());
+    assert_eq!(settled, [("req-x1".into(), Released::Sent)]);
+    assert_eq!(lost, ["req-x2"]);
+    assert_eq!(ended, at("2030-02-12T10:30:07.300Z"));
+
+    let mut b = bench("finish-stuck");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(3.0));
+    b.wire.borrow_mut().stalled_after_reading = true;
+    let yes = yes(&mut b, "req-x1").await;
+    let (out, _, settled, lost, ended) = stopped(&mut b, true, vec![yes]).await;
+    assert!(out.is_empty() && lost.is_empty());
+    assert_eq!(settled, [("req-x1".into(), Released::Uncertain)]);
+    assert_eq!(ended, at("2030-02-12T10:30:15.300Z"));
+}
+
+/// Only what has a yes: no reply that waits for one, no refusal that is owed, no question of
+/// the owner, no news. All are saved, in the order of the yeses, before one is tried.
+#[tokio::test(start_paused = true)]
+async fn nothing_but_what_has_a_yes_is_finished() {
+    let mut b = bench("finish-only");
+    b.hold("req-a0").await;
+    let mut yeses = vec![yes(&mut b, "req-x2").await, yes(&mut b, "req-x1").await];
+    yeses[1].0 = "2030-02-12T10:30:00.100Z";
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.slow_before_reading = Some(seconds(1.0));
+        wire.requests_down = true;
+        let news = (
+            at("2030-02-12T10:30:00.200Z"),
+            vec![refused("req-r")],
+            false,
+        );
+        wire.later.push_back(news);
+        let news = (at("2030-02-12T10:30:01Z"), vec![billing("req-new")], false);
+        wire.later.push_back(news);
+    }
+    let asks = Command::Ask {
+        pairing_id: PEER.into(),
+        message: question("req-own", "2030-02-12T12:00:00Z"),
+    };
+    let mut commands = yeses;
+    commands.insert(1, (YES_AT, asks));
+    let (out, tried, settled, lost, _) = stopped(&mut b, true, commands).await;
+    let both = ["req-x2", "req-x1"];
+    assert_eq!(out, both.map(|id| Out::Reply(id.into())));
+    assert_eq!(tried, both);
+    assert_eq!(settled, both.map(|id| (id.to_owned(), Released::Sent)));
+    assert!(lost.is_empty() && b.wire.borrow().asked.is_empty());
+    assert!(b.owner.held().any(|k| *k == key("req-a0")));
+}
+
+/// A yes that no longer stands sends nothing: its time ran out, or the contact was removed.
+#[tokio::test(start_paused = true)]
+async fn a_yes_that_no_longer_stands_is_not_finished() {
+    let mut b = bench("finish-expired");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(3.0));
+    let mut short = billing("req-short");
+    short["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:30:02Z");
+    let answer = b.owner.on_request(PEER, &short).await.unwrap();
+    assert_eq!(answer, Answer::Composed(Released::Held));
+    let revision = b.owner.review(&key("req-short")).unwrap().revision;
+    let key = key("req-short");
+    let yeses = vec![
+        (YES_AT, Command::Approve { key, revision }),
+        yes(&mut b, "req-x1").await,
+    ];
+    let (out, _, settled, lost, ended) = stopped(&mut b, true, yeses).await;
+    assert_eq!(out, [Out::Reply("req-x1".into())]);
+    let ends = [
+        ("req-short", Released::Discarded),
+        ("req-x1", Released::Sent),
+    ];
+    assert_eq!(settled, ends.map(|(id, end)| (id.to_owned(), end)));
+    assert!(lost.is_empty());
+    assert_eq!(ended, at("2030-02-12T10:30:05Z"));
+
+    let mut b = bench("finish-revoked");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(3.0));
+    let revoke = Command::Revoke(PEER.into());
+    let commands = vec![yes(&mut b, "req-x1").await, (YES_AT, revoke)];
+    let (out, tried, settled, lost, _) = stopped(&mut b, true, commands).await;
+    assert!(out.is_empty() && tried.is_empty() && lost.is_empty());
+    assert_eq!(settled, [("req-x1".into(), Released::Discarded)]);
+}
+
+/// The stop comes while the reply is being saved: it is saved, and then it has its one try as
+/// well. One that was already told as on its way has none: a send of it may be under way.
+#[tokio::test(start_paused = true)]
+async fn a_reply_saved_at_the_very_stop_is_tried_once() {
+    let mut b = bench("finish-saving");
+    b.wire.borrow_mut().slow_after_reading = Some(seconds(1.0));
+    let yeses = vec![yes(&mut b, "req-x1").await, yes(&mut b, "req-x2").await];
+    let (out, tried, settled, lost, ended) = stopped(&mut b, true, yeses).await;
+    let saved: Vec<_> = tried.iter().map(|id| Out::Reply(id.clone())).collect();
+    assert_eq!((&out, out.len()), (&saved, 2));
+    assert_eq!((settled.len(), lost.len()), (2, 0));
+    assert_eq!(ended, at("2030-02-12T10:30:02Z"));
+
+    // An automatic reply is saved as always, and has no extra try.
+    let mut b = bench("finish-auto");
+    b.wire.borrow_mut().slow_after_reading = Some(seconds(1.0));
+    let automatic = example("request")["content"]["body"]["message"].clone();
+    let news = (at(YES_AT), vec![automatic], false);
+    b.wire.borrow_mut().later.push_back(news);
+    let (out, tried, ..) = stopped(&mut b, true, vec![]).await;
+    assert_eq!((out.len(), tried.len()), (1, 0));
+
+    let mut b = bench("finish-saved");
+    b.wire.borrow_mut().slow_after_reading = Some(seconds(0.1));
+    let yes = yes(&mut b, "req-x1").await;
+    let (out, tried, ..) = stopped(&mut b, true, vec![yes]).await;
+    assert_eq!((out.len(), tried.len()), (1, 0));
+}
+
+/// The stop came long before the loop could look at it: no time is left, nothing is begun, and
+/// what had a yes is told all the same.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_is_seen_late_still_says_what_was_not_sent() {
+    let mut b = bench("finish-none");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(1.0));
+    let clock = b.clock;
+    let mut script = script(clock);
+    script.finishes = Some(seconds(0.0));
+    let (when, yes) = yes(&mut b, "req-x1").await;
+    script.todo = [
+        (at(when), yes),
+        (at("2030-02-12T10:30:00.300Z"), Command::Stop),
+    ]
+    .into();
+    b.owner
+        .run(&mut script, |when| clock.sleep_until(when))
+        .await;
+    assert!(b.out().is_empty() && script.settled.is_empty());
+    assert_eq!(script.not_sent, ["req-x1"]);
+}
+
+/// The relay does not answer the one try: the reply stays saved, and the loop ends at the limit.
+#[tokio::test(start_paused = true)]
+async fn the_one_try_ends_with_the_time() {
+    let mut b = bench("finish-try");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(1.0));
+    b.wire.borrow_mut().deliver_stalled = true;
+    let yeses = vec![yes(&mut b, "req-x1").await, yes(&mut b, "req-x2").await];
+    let (out, tried, _, lost, ended) = stopped(&mut b, true, yeses).await;
+    assert_eq!((out.len(), lost.len()), (2, 0));
+    assert_eq!(tried, ["req-x1"]);
+    assert_eq!(ended, at("2030-02-12T10:30:05.300Z"));
+}
+
+/// Runs `work`, and after this long lets so much time pass at once: every timer that was reached
+/// in it fires late, together.
+async fn with_a_late_wake(work: impl std::future::Future<Output = ()>, after: f64, jump: f64) {
+    let jumps = async {
+        tokio::time::sleep(seconds(after)).await;
+        tokio::time::advance(seconds(jump)).await;
+    };
+    tokio::join!(work, jumps);
+}
+
+/// The limit of a taken hand-over is ten seconds after the earliest deadline that was reached, a
+/// question's of the owner too, or after the end of the time, whichever is first. It is a fixed
+/// moment: seen late, with the work ready as well, it is over all the same.
+#[tokio::test(start_paused = true)]
+async fn the_limit_of_a_taken_reply_is_a_fixed_moment() {
+    // Taken at 10:30:01.3; the time ends at 10:30:05.3, and its limit is at 10:30:15.3.
+    for (due, needs, late, sent) in [
+        // (something else due, seconds the work needs, all seen late, sent)
+        (None, 13.0, false, true),
+        (None, 15.0, false, false),
+        (None, 15.0, true, false),
+        (Some("2030-02-12T10:30:02Z"), 10.0, false, true),
+        (Some("2030-02-12T10:30:02Z"), 11.5, false, false),
+        (Some("2030-02-12T10:30:02Z"), 11.5, true, false),
+    ] {
+        for ask in [false, true] {
+            let mut b = bench("finish-limit");
+            b.wire.borrow_mut().slow_before_reading = Some(seconds(1.0));
+            b.wire.borrow_mut().slow_after_reading = Some(seconds(needs));
+            let mut commands = vec![yes(&mut b, "req-x1").await];
+            match due {
+                Some(due) if ask => {
+                    let asks = Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-own", due),
+                    };
+                    commands.insert(0, ("2030-02-12T10:20:00Z", asks));
+                }
+                _ => b.wire.borrow_mut().stored_until = due.map(at),
+            }
+            let mut outcome = None;
+            let clock = b.clock;
+            let jumps = async {
+                if late {
+                    clock.go_to("2030-02-12T10:30:04Z").await;
+                    tokio::time::advance(seconds(20.0)).await;
+                }
+            };
+            let work = async { outcome = Some(stopped(&mut b, true, commands).await) };
+            tokio::join!(work, jumps);
+            let (out, tried, settled, lost, _) = outcome.unwrap();
+            let end = if sent {
+                Released::Sent
+            } else {
+                Released::Uncertain
+            };
+            let what = format!("{due:?} {needs} {late} {ask}");
+            assert_eq!(settled, [("req-x1".into(), end)], "{what}");
+            assert_eq!((out.len(), lost.len()), (usize::from(sent), 0), "{what}");
+            // After the time nothing is begun.
+            assert!(tried.is_empty(), "{what}");
+        }
+    }
+}
+
+/// Not taken yet when its time is over, and the relay's answer comes at the same late moment:
+/// nothing is begun.
+#[tokio::test(start_paused = true)]
+async fn a_late_wake_begins_nothing_after_the_time() {
+    let mut b = bench("finish-late-wake");
+    b.wire.borrow_mut().slow_before_reading = Some(seconds(6.0));
+    let yeses = vec![yes(&mut b, "req-x1").await];
+    let mut outcome = None;
+    let after = (at("2030-02-12T10:30:01Z") - b.clock.now()).as_seconds_f64();
+    let work = async { outcome = Some(stopped(&mut b, true, yeses).await) };
+    with_a_late_wake(work, after, 20.0).await;
+    let (out, tried, settled, lost, _) = outcome.unwrap();
+    assert!(out.is_empty() && tried.is_empty() && settled.is_empty());
+    assert_eq!(lost, ["req-x1"]);
+}
+
+/// The relay does not answer the one try, and deadlines are kept all the same: a held reply, a
+/// share's question and stored ciphertext go at their own time. The try is not made again.
+#[tokio::test(start_paused = true)]
+async fn deadlines_are_kept_while_the_one_try_is_stuck() {
+    let mut b = bench("finish-stuck-try");
+    b.wire.borrow_mut().deliver_stalled = true;
+    b.wire.borrow_mut().slow_after_reading = Some(seconds(1.0));
+    let mut short = billing("req-short");
+    short["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:30:02Z");
+    let answer = b.owner.on_request(PEER, &short).await.unwrap();
+    assert_eq!(answer, Answer::Composed(Released::Held));
+    b.wire.borrow_mut().stored_until = Some(at("2030-02-12T10:30:03Z"));
+    b.wire.borrow_mut().share_ends = Some(at("2030-02-12T10:30:04Z"));
+    let yeses = vec![yes(&mut b, "req-x1").await];
+    let (out, tried, settled, lost, ended) = stopped(&mut b, true, yeses).await;
+    assert_eq!((out.len(), lost.len()), (1, 0));
+    assert_eq!(tried, ["req-x1"]);
+    assert!(settled.contains(&("req-short".into(), Released::Discarded)));
+    let wire = b.wire.borrow();
+    assert_eq!(wire.pruned_at, [at("2030-02-12T10:30:03Z")]);
+    assert_eq!(wire.share_ended_at, [at("2030-02-12T10:30:04Z")]);
+    // The stop was served after the save, at 10:30:01; this console counts from there.
+    assert_eq!(ended, at("2030-02-12T10:30:06Z"));
+}
+
+/// What was told as not sent is gone: the very same owner, run again with a relay that answers,
+/// sends nothing of it. After `quit` it is still there, as ever, and goes.
+#[tokio::test(start_paused = true)]
+async fn what_was_told_as_not_sent_never_goes_out_later() {
+    for within in [true, false] {
+        let mut b = bench("finish-again");
+        b.wire.borrow_mut().slow_before_reading = Some(seconds(60.0));
+        let waits = b.hold("req-a0").await;
+        let yeses = vec![yes(&mut b, "req-x1").await];
+        let (out, _, _, lost, _) = stopped(&mut b, within, yeses).await;
+        assert!(out.is_empty());
+        assert_eq!(lost.len(), usize::from(within));
+        let held: Vec<ItemKey> = b.owner.held().cloned().collect();
+        assert!(held.contains(&key("req-a0")) && waits > 0);
+        assert_eq!(held.contains(&key("req-x1")), !within);
+
+        b.wire.borrow_mut().slow_before_reading = None;
+        b.run(vec![("2030-02-12T10:40:00Z", Command::Stop)]).await;
+        let sent = [Out::Reply("req-x1".into())];
+        assert_eq!(b.out(), if within { &[][..] } else { &sent[..] });
+    }
+}
+
+/// What the owner reads while it takes a moment is what is so then: one that is not saved yet,
+/// or one that is saved and whose one try the relay does not answer.
+#[tokio::test(start_paused = true)]
+async fn what_is_still_worked_on_is_told_as_it_is_then() {
+    for (keys_take, saved) in [(1.0, false), (0.4, true)] {
+        let mut b = bench("finish-still");
+        b.wire.borrow_mut().slow_before_reading = Some(seconds(keys_take));
+        b.wire.borrow_mut().deliver_stalled = true;
+        let clock = b.clock;
+        let mut script = script(clock);
+        script.finishes = Some(seconds(5.0));
+        let (when, yes) = yes(&mut b, "req-x1").await;
+        let stop = (at("2030-02-12T10:30:00.300Z"), Command::Stop);
+        script.todo = [(at(when), yes), stop].into();
+        b.owner
+            .run(&mut script, |when| clock.sleep_until(when))
+            .await;
+        let one = vec!["req-x1".to_owned()];
+        let still = if saved { (vec![], one) } else { (one, vec![]) };
+        assert_eq!(script.still, [still], "{keys_take}");
+        assert!(script.not_sent.is_empty());
     }
 }

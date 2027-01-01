@@ -4834,6 +4834,15 @@ impl PromptOnScreen {
         self.0.store(state, std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Starts a new line: the terminal itself has just written `^C` where the cursor was.
+    fn after_ctrl_c(&self, out: &mut impl Write) {
+        if self.get() {
+            self.0
+                .store(PROMPT_LEFT, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = writeln!(out).and_then(|()| out.flush());
+    }
+
     /// Writes `line` and its end to `out`, starting a new line first if the cursor is
     /// after the prompt. Erases nothing and does not redraw the prompt. Whether all of it
     /// was written.
@@ -4889,8 +4898,81 @@ pub async fn run_observed<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     run_with(dir, secrets, input, output, Some(read), None).await
 }
 
+/// What stopped the program from outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedBy {
+    /// Ctrl+C.
+    Interrupt,
+    Terminate,
+    /// The terminal is gone.
+    Hangup,
+    /// The owner's terminal gives no more input: it is gone, or Ctrl+D was pressed.
+    EndOfInput,
+}
+
+/// What a signal does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtSignal {
+    /// It is the first stop: the loop is told.
+    Stop,
+    /// It is the second: the program ends at once.
+    Exit,
+    Nothing,
+}
+
+/// What stopped the program, and when it came.
+pub type Stopped = (std::time::Instant, StoppedBy);
+
+/// The first stop from outside. Whoever sees one notes it here.
+#[derive(Clone, Debug, Default)]
+pub struct FirstStop {
+    first: std::sync::Arc<std::sync::OnceLock<Stopped>>,
+    /// It was a signal, and [`FirstStop::signal`] has had it.
+    had: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    heard: Option<fn() -> Option<Stopped>>,
+}
+
+impl FirstStop {
+    /// `heard` gives the first signal that came, if one did, always the same: also one that is
+    /// not noted here yet.
+    pub fn heard_by(heard: fn() -> Option<Stopped>) -> Self {
+        Self {
+            heard: Some(heard),
+            ..Self::default()
+        }
+    }
+
+    /// Notes this stop if it is the first, and gives the first.
+    fn note(&self, by: StoppedBy) -> Stopped {
+        *self.first.get_or_init(|| {
+            let now = std::time::Instant::now();
+            self.heard.and_then(|heard| heard()).unwrap_or((now, by))
+        })
+    }
+
+    /// Notes a signal that came at `at`; the first that was heard is given first. A closed window often gives more than one hangup, from
+    /// the system and from the shell, and its input ends as well, maybe before: a hangup after any
+    /// of these is the same stop. Every other second signal is a person's, or a program's, that
+    /// wants it to end now.
+    pub fn signal(&self, by: StoppedBy, at: std::time::Instant) -> AtSignal {
+        let mut first = false;
+        let noted = *self.first.get_or_init(|| {
+            first = true;
+            (at, by)
+        });
+        let it = noted == (at, by) && !self.had.swap(true, std::sync::atomic::Ordering::SeqCst);
+        match (first, by, noted.1) {
+            (true, ..) => AtSignal::Stop,
+            // The end of the input came after it, and was seen before it.
+            _ if it => AtSignal::Nothing,
+            (_, StoppedBy::Hangup, StoppedBy::Hangup | StoppedBy::EndOfInput) => AtSignal::Nothing,
+            _ => AtSignal::Exit,
+        }
+    }
+}
+
 /// What the program adds to `run`'s owner input (#71): a second input read for listings
-/// only, and a signal that stops the loop as `quit` does.
+/// only, and a signal that stops the loop, without the question that `quit` may ask.
 #[derive(Default)]
 pub struct RunExtras {
     /// `setup` opens this session, right after making the inbox: it opens with setup's
@@ -5004,7 +5086,10 @@ pub async fn run_program<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     endpoint: Option<&Path>,
     extras: RunExtras,
 ) -> Result<(), Failure> {
-    run_with_extras(dir, secrets, owner, output, None, endpoint, extras, false).await
+    run_with_extras(
+        dir, secrets, owner, output, None, endpoint, extras, false, None,
+    )
+    .await
 }
 
 /// [`run_program`] with `owner` and `output` both the owner's own controlling terminal, which
@@ -5018,7 +5103,37 @@ pub async fn run_on_own_terminal<R: AsyncBufRead + Unpin, W: Write + Clone + 'st
     endpoint: Option<&Path>,
     extras: RunExtras,
 ) -> Result<(), Failure> {
-    run_with_extras(dir, secrets, owner, output, None, endpoint, extras, true).await
+    run_with_extras(
+        dir, secrets, owner, output, None, endpoint, extras, true, None,
+    )
+    .await
+}
+
+/// [`run_on_own_terminal`] for a program that notes the first stop from outside in `first`: a
+/// loop stopped by `extras.stop`, or by the end of `owner`, then still has a few seconds for the
+/// replies that have the owner's yes. Without this, it just ends.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_on_own_terminal_and_finish<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    owner: R,
+    output: W,
+    endpoint: Option<&Path>,
+    extras: RunExtras,
+    first: FirstStop,
+) -> Result<(), Failure> {
+    run_with_extras(
+        dir,
+        secrets,
+        owner,
+        output,
+        None,
+        endpoint,
+        extras,
+        true,
+        Some(first),
+    )
+    .await
 }
 
 async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
@@ -5038,6 +5153,7 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         endpoint,
         RunExtras::default(),
         false,
+        None,
     )
     .await
 }
@@ -5052,6 +5168,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     endpoint: Option<&Path>,
     extras: RunExtras,
     own_terminal: bool,
+    first_stop: Option<FirstStop>,
 ) -> Result<(), Failure> {
     // An agent endpoint that could not be served is refused first, before the store is
     // opened or any secret is asked for.
@@ -5280,6 +5397,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if let Some(stop) = extras.stop {
         terminal = terminal.with_stop(stop);
     }
+    if let Some(first) = first_stop {
+        terminal = terminal.with_first_stop(first);
+    }
     if let Some(fd) = extras.paste_terminal {
         terminal = terminal.with_paste_terminal(fd);
     }
@@ -5399,6 +5519,11 @@ pub struct Terminal<R, W> {
     machine: Option<BoundedLines>,
     /// When it fires, the loop stops as if `quit` had been typed (SIGINT, SIGTERM).
     stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The stop came, and was not given to the loop yet.
+    stopping: bool,
+    first_stop: Option<FirstStop>,
+    /// The first stop from outside, if replies with a yes are finished after it.
+    stopped: Option<(tokio::time::Instant, StoppedBy)>,
     /// The listing being answered was asked for on the machine input: it is shown, but
     /// does not become the listing that `show <n>` and the other numbers refer to.
     machine_listing: bool,
@@ -6328,6 +6453,23 @@ struct Saved {
     told: bool,
 }
 
+/// How long replies with a yes may still be saved and sent once the session was stopped from
+/// outside, counted from that moment.
+const FINISH_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long that goes on without a word.
+const FINISH_UNSAID: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Waits for the stop signal.
+async fn stopped(stop: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    match stop.as_mut() {
+        Some(stop) => {
+            let _ = stop.await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// How long the relay has to confirm a reply before the owner is told that it has not.
 const CONFIRMED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -6419,6 +6561,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             fresh_first: false,
             machine: None,
             stop: None,
+            stopping: false,
+            first_stop: None,
+            stopped: None,
             machine_listing: false,
             machine_out: None,
             reply_to_machine: false,
@@ -7382,10 +7527,6 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
-    /// Stops the loop, as `quit` does, when `stop` fires or its sender is dropped.
-    /// Lets `accept` and `confirm` read a pasted block from `fd`, the owner's controlling
-    /// terminal, which must be the terminal the owner's lines come from, read through a
-    /// reader that never reads past the line it returns.
     /// The session `setup` opened (golden path, step 2): with no contacts yet, the first
     /// listing gives setup's hints for adding one.
     pub fn with_setup_hints(mut self) -> Self {
@@ -7501,6 +7642,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// Lets `accept` and `confirm` read a pasted block from `fd`, the owner's controlling
+    /// terminal, which must be the terminal the owner's lines come from, read through a
+    /// reader that never reads past the line it returns.
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
         // The owner's own terminal: the inbox shows its prompt there.
@@ -7882,6 +8026,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// Gives the stop to the loop, once what was under way at the terminal has ended.
+    async fn stop_now(&mut self) -> Option<Command> {
+        self.end_pairing().await;
+        self.stopping = false;
+        Some(Command::Stop)
+    }
+
     /// Asks for the contact's name, which is what accepts (or confirms) the kept block. Only
     /// what is typed after the question was written in full can be the name: what was
     /// waiting on the terminal before is discarded, so that a `quit` typed too early is
@@ -8176,6 +8327,80 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         format!("{place} of {when}")
     }
 
+    /// What the owner reads when closing takes a moment: what is not saved yet can be lost; if
+    /// all is saved, nothing is.
+    fn still_finishing(&self, left: &crate::owner::Unfinished) -> String {
+        let all_saved = left.unsaved.is_empty();
+        let keys = if all_saved {
+            &left.saved
+        } else {
+            &left.unsaved
+        };
+        let mut whom: Vec<&str> = Vec::new();
+        for key in keys {
+            let (name, _) = self.earlier_whom(&key.pairing_id);
+            if !whom.contains(&name) {
+                whom.push(name);
+            }
+        }
+        let names = match whom.as_slice() {
+            [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+            one => one.concat(),
+        };
+        let replies = match (keys.len(), whom.len()) {
+            (1, _) => format!("your reply to {names}."),
+            (n, 1) => format!("{n} replies to {names}."),
+            (n, _) => format!("{n} replies, to {names}."),
+        };
+        let does = match all_saved {
+            true => "Your inbox is closing. It is still trying to send",
+            false => "Your inbox is closing. It is still working on",
+        };
+        let then = match (all_saved, keys.len()) {
+            (true, 1) => "the reply is saved.",
+            (true, _) => "the replies are saved.",
+            (false, 1) => "the reply may then be lost.",
+            (false, _) => "the replies may then be lost.",
+        };
+        let again = match self.stopped {
+            Some((_, StoppedBy::Interrupt)) => " again",
+            _ => "",
+        };
+        let first = joined(does, &replies);
+        format!("{first}\nPress Ctrl+C{again} to stop now: {then}")
+    }
+
+    /// The end of a reply with a yes that the closing inbox leaves behind. `again`: nothing of
+    /// it can have left, so the question may be asked once more.
+    fn say_lost(&mut self, key: &ItemKey, end: &str, again: bool) {
+        let yes = self.approved.get(key).map(|item| (item.at, item.nth));
+        let (whom, active) = self.earlier_whom(&key.pairing_id);
+        let others = |k: &&ItemKey| *k != key && k.pairing_id == key.pairing_id;
+        let several = self.approved.keys().any(|k| others(&k))
+            || self.saved.keys().any(|k| others(&k))
+            || yes.is_some_and(|(at, nth)| nth > 1 || self.yeses_beside(key, at).count() > 1);
+        let which = match yes.filter(|_| several) {
+            Some((at, nth)) => self.answer_of(key, at, nth),
+            None => "reply".to_owned(),
+        };
+        let mut text = joined(&format!("Your {which} to {whom}"), end);
+        // Nobody is told to ask a contact who is gone.
+        if active {
+            let named = whom != NAMELESS;
+            let them = if named { whom } else { "them" };
+            let needs = match named {
+                true => format!("  If {whom} still needs it,"),
+                false => "  If they still need it,".to_owned(),
+            };
+            text.push('\n');
+            text.push_str(&match again {
+                true => joined(&needs, &format!("ask {them} to send the question again.")),
+                false => format!("  If it matters, ask {them}."),
+            });
+        }
+        self.say(text);
+    }
+
     /// Whether another reply to who is called so is saved and not confirmed.
     fn others_saved(&self, key: &ItemKey) -> bool {
         let whom = self.whom(&key.pairing_id);
@@ -8292,9 +8517,29 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// Stops the loop when `stop` fires or its sender is dropped. Nothing is asked, as `quit`
+    /// may do.
     pub fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.stop = Some(stop);
         self
+    }
+
+    /// See [`run_on_own_terminal_and_finish`].
+    pub fn with_first_stop(mut self, first: FirstStop) -> Self {
+        self.first_stop = Some(first);
+        self
+    }
+
+    /// The session was stopped from outside. This is kept until the loop has it: whoever waits
+    /// for the next command may go away meanwhile.
+    fn stops(&mut self, by: StoppedBy) {
+        self.stop = None;
+        self.stopping = by != StoppedBy::EndOfInput;
+        let first = self.first_stop.as_ref().map(|first| first.note(by));
+        self.stopped = first.map(|(at, by)| (at.into(), by));
+        if self.own_terminal && matches!(self.stopped, Some((_, StoppedBy::Interrupt))) {
+            self.prompted.after_ctrl_c(&mut self.out);
+        }
     }
 
     /// What a share command did, in the words of [`crate::share::words`].
@@ -9162,18 +9407,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let stop = &mut self.stop;
         let read = tokio::select! {
             biased;
-            _ = async {
-                match stop.as_mut() {
-                    Some(stop) => { let _ = stop.await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => None,
+            () = stopped(stop) => None,
             read = task => Some(read),
         };
         let Some(read) = read else {
-            self.stop = None;
-            self.end_pairing().await;
-            return Some(Command::Stop);
+            self.stops(StoppedBy::Terminate);
+            return self.stop_now().await;
         };
         self.pairing = None;
         self.pairing_cancel = None;
@@ -10178,6 +10417,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Bell,
         }
         loop {
+            if self.stopping {
+                return self.stop_now().await;
+            }
             if self.input_unusable {
                 return None;
             }
@@ -10203,21 +10445,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 };
                 let ended = tokio::select! {
                     biased;
-                    _ = async {
-                        match stop.as_mut() {
-                            Some(stop) => { let _ = stop.await; }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => None,
+                    () = stopped(stop) => None,
                     ended = wait => Some(ended),
                 };
                 let Some(ended) = ended else {
                     // Stopped while waiting for the paste or the typed answer: the read
                     // ends now, without more input, and the terminal is put back before
                     // the session goes on to stop. Nothing is accepted.
-                    self.stop = None;
-                    self.end_pairing().await;
-                    return Some(Command::Stop);
+                    self.stops(StoppedBy::Terminate);
+                    return self.stop_now().await;
                 };
                 let unread = || Failure::refused("the terminal could not be read");
                 match (self.pairing.take().expect("checked"), ended) {
@@ -10282,12 +10518,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
                 tokio::select! {
                     biased;
-                    _ = async {
-                        match stop.as_mut() {
-                            Some(stop) => { let _ = stop.await; }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => Got::Stop,
+                    () = stopped(stop) => Got::Stop,
                     line = lines.next() => Got::Owner(line),
                     _ = async {
                         match hold {
@@ -10336,11 +10567,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     continue;
                 }
                 Got::Stop => {
-                    self.stop = None;
-                    return Some(Command::Stop);
+                    self.stops(StoppedBy::Terminate);
+                    return self.stop_now().await;
                 }
-                // The owner's input ended: so does the loop, as before.
-                Got::Owner(None) => return None,
+                // The owner's input ended: so does the loop. A closed window is seen here
+                // as well, maybe before its signal.
+                Got::Owner(None) => {
+                    self.stops(StoppedBy::EndOfInput);
+                    return None;
+                }
                 Got::Owner(Some((line, ended))) => {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.bell.typed();
@@ -10412,6 +10647,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // A reply decided by `review`: its outcome in the review's words (golden path,
         // step 6), when it is one of the two the decision asked for.
         let decided = self.reviewed.remove(key);
+        if released == Released::Uncertain
+            && self.stopped.is_some()
+            && self.approved.contains_key(key)
+        {
+            self.say_lost(key, "may not have been sent.", false);
+            self.approved.remove(key);
+            return;
+        }
         // Whether an approval stands now: a recorded refusal or edit after a yes ended it.
         let approved = self.approved.remove(key).map(|item| (item.at, item.nth));
         let saved = self.saved.remove(key);
@@ -10609,6 +10852,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn yes_to(&self, key: &ItemKey) -> Option<(OffsetDateTime, u32)> {
         let item = self.approved.get(key)?;
         Some((item.at, u32::try_from(item.nth).unwrap_or(u32::MAX)))
+    }
+
+    fn finish_until(&self) -> Option<tokio::time::Instant> {
+        self.stopped.map(|(at, _)| at + FINISH_WITHIN)
+    }
+
+    async fn finishing(&mut self, left: &std::cell::RefCell<crate::owner::Unfinished>) {
+        tokio::time::sleep(FINISH_UNSAID).await;
+        let text = self.still_finishing(&left.borrow());
+        self.say(text);
+    }
+
+    fn not_sent(&mut self, key: &ItemKey) {
+        self.say_lost(key, "was not sent.", true);
     }
 
     fn closing(&mut self) {
@@ -15944,6 +16201,128 @@ mod tests {
         }
     }
 
+    /// What an inbox that was stopped from outside says of the replies with a yes: after half a
+    /// second that it still works on them, and one honest end for each it leaves behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_inbox_says_what_it_still_does_and_what_it_leaves() {
+        use crate::owner::Unfinished;
+        let keys = |n: usize| -> Vec<ItemKey> {
+            let key = |i| ItemKey::new("pairing-0001", &format!("req-{i}"));
+            (0..n).map(key).collect()
+        };
+        let left = |n: usize, saved: bool| {
+            let (unsaved, saved) = match saved {
+                true => (Vec::new(), keys(n)),
+                false => (keys(n), Vec::new()),
+            };
+            std::cell::RefCell::new(Unfinished { unsaved, saved })
+        };
+        let stopped = |n: usize| {
+            let mut t = named("", "ana");
+            for key in keys(n) {
+                t.changing = Some((key, Change::Approve));
+                t.answer(Outcome::Decided);
+            }
+            t.out.clear();
+            t.stopped = Some((tokio::time::Instant::now(), StoppedBy::Interrupt));
+            t
+        };
+        let began = tokio::time::Instant::now;
+        // No time for `quit`, and five seconds from the stop, however late it is asked.
+        let mut t = stopped(1);
+        let at = began();
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        assert_eq!(t.finish_until().unwrap() - at, FINISH_WITHIN);
+        t.stopped = None;
+        assert!(t.finish_until().is_none());
+
+        let closing = "Your inbox is closing. It is still";
+        let again = "Press Ctrl+C again to stop now:";
+        for (n, saved, does, then) in [
+            (
+                1,
+                false,
+                "working on your reply to ana.",
+                "the reply may then be lost.",
+            ),
+            (
+                2,
+                false,
+                "working on 2 replies to ana.",
+                "the replies may then be lost.",
+            ),
+            (
+                1,
+                true,
+                "trying to send your reply to ana.",
+                "the reply is saved.",
+            ),
+            (
+                2,
+                true,
+                "trying to send 2 replies to ana.",
+                "the replies are saved.",
+            ),
+        ] {
+            let mut t = stopped(n);
+            let start = began();
+            t.finishing(&left(n, saved)).await;
+            assert_eq!(start.elapsed(), FINISH_UNSAID);
+            assert_eq!(printed(&t), format!("{closing} {does}\n{again} {then}\n"));
+        }
+        // Only after a Ctrl+C is it pressed again.
+        for by in [StoppedBy::Terminate, StoppedBy::EndOfInput] {
+            let mut t = stopped(1);
+            t.stopped = Some((began(), by));
+            t.finishing(&left(1, true)).await;
+            assert!(printed(&t).ends_with("\nPress Ctrl+C to stop now: the reply is saved.\n"));
+        }
+        // Two contacts, and only what is not saved yet as long as there is some.
+        let mut t = stopped(1);
+        let mut sam = t.contacts[0].clone();
+        sam.pairing_id = "pairing-0002".into();
+        sam.name = Some("sam".into());
+        t.contacts.push(sam);
+        let two = vec![keys(1).remove(0), ItemKey::new("pairing-0002", "req-9")];
+        let of = |unsaved, saved| std::cell::RefCell::new(Unfinished { unsaved, saved });
+        t.finishing(&of(two, keys(1))).await;
+        let says = format!("{closing} working on 2 replies, to ana and sam.\n{again} the replies may then be lost.\n");
+        assert_eq!(printed(&t), says);
+        let needs = "  If ana still needs it, ask ana to send the question again.\n";
+        for lost in [true, false] {
+            let end = |t: &mut Terminal<&'static [u8], Vec<u8>>, key: &ItemKey| match lost {
+                true => t.not_sent(key),
+                false => t.settled(key, Released::Uncertain),
+            };
+            let (says, advice) = match lost {
+                true => ("was not sent.", needs),
+                false => ("may not have been sent.", "  If it matters, ask ana.\n"),
+            };
+            let mut t = stopped(1);
+            end(&mut t, &keys(1)[0]);
+            assert_eq!(printed(&t), format!("Your reply to ana {says}\n{advice}"));
+            // Two to one contact are told apart.
+            let mut t = stopped(2);
+            for key in keys(2).iter().rev() {
+                end(&mut t, key);
+            }
+            let out = printed(&t);
+            assert!(out.contains("Your second answer of "), "{out}");
+            assert!(out.contains("Your first answer of "), "{out}");
+            assert!(!out.contains("req-") && !out.contains("pairing-"), "{out}");
+            // One who is gone is not named by an ID, and nobody is told to ask them.
+            let mut t = stopped(1);
+            t.contacts.clear();
+            end(&mut t, &keys(1)[0]);
+            let gone = format!("Your reply to a contact you no longer have {says}\n");
+            assert_eq!(printed(&t), gone);
+            let mut t = stopped(1);
+            t.contacts[0].name = None;
+            end(&mut t, &keys(1)[0]);
+            assert!(!printed(&t).contains("pairing-") && printed(&t).contains("ask them"));
+        }
+    }
+
     /// What the next start says of the replies of an earlier run (#363): the agreed lines, word
     /// for word, one end for each, and nothing of an internal ID.
     #[tokio::test(start_paused = true)]
@@ -17297,7 +17676,7 @@ mod tests {
         assert!(matches!(t.next().await, Some(Command::Peers)));
     }
 
-    /// The stop signal ends the loop as `quit` does.
+    /// The stop signal ends the loop.
     #[tokio::test]
     async fn the_stop_signal_stops_the_loop() {
         let (tell, stop) = tokio::sync::oneshot::channel();
@@ -17306,6 +17685,139 @@ mod tests {
         tell.send(()).unwrap();
         assert!(matches!(t.next().await, Some(Command::Stop)));
         drop(owner_in);
+    }
+
+    /// Without the program's own note of the first stop, nothing is different from before: the
+    /// loop just ends, also if the sender of the stop goes away. With it, the signal and the end
+    /// of the owner's input count from the first of them.
+    #[tokio::test]
+    async fn only_with_the_note_of_the_first_stop_is_there_time_to_finish() {
+        // Heard late: the time counts from the signal itself.
+        let now = std::time::Instant::now();
+        let came = now.checked_sub(std::time::Duration::from_secs(2)).unwrap();
+        for noted in [false, true] {
+            for way in ["signal", "sender gone", "end of input"] {
+                let (tell, stop) = tokio::sync::oneshot::channel();
+                let (owner_in, owner_out) = tokio::io::duplex(64);
+                let input = tokio::io::BufReader::new(owner_out);
+                let mut t = Terminal::new(input, Vec::new()).with_stop(stop);
+                let first = FirstStop::default();
+                if noted {
+                    t = t.with_first_stop(first.clone());
+                }
+                let mut keep = None;
+                match way {
+                    "signal" => {
+                        assert_eq!(first.signal(StoppedBy::Interrupt, came), AtSignal::Stop);
+                        tell.send(()).unwrap();
+                        keep = Some(owner_in);
+                    }
+                    "sender gone" => {
+                        drop(tell);
+                        keep = Some(owner_in);
+                    }
+                    _ => drop(owner_in),
+                }
+                let ended = t.next().await;
+                assert_eq!(ended.is_none(), way == "end of input", "{way}");
+                assert_eq!(t.finish_until().is_some(), noted, "{way}");
+                if let (Some(until), "signal") = (t.finish_until(), way) {
+                    assert_eq!(until.into_std(), came + FINISH_WITHIN);
+                }
+                let by = t.stopped.map(|(_, by)| by);
+                let expected = match way {
+                    "signal" => StoppedBy::Interrupt,
+                    "sender gone" => StoppedBy::Terminate,
+                    _ => StoppedBy::EndOfInput,
+                };
+                assert_eq!(by, noted.then_some(expected), "{way}");
+                drop(keep);
+            }
+        }
+    }
+
+    /// Whoever waits for a command may go away while a stop ends a pairing step: the stop is
+    /// not lost by it.
+    #[tokio::test]
+    async fn a_stop_is_kept_until_the_loop_has_it() {
+        let (mut owner_in, owner_out) = tokio::io::duplex(64);
+        let mut t = Terminal::new(tokio::io::BufReader::new(owner_out), Vec::new());
+        // A paste is under way, and its end takes a moment.
+        let (read, ends) = std::sync::mpsc::channel::<()>();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = ends.recv();
+            // There is no real terminal to give back.
+            std::panic::resume_unwind(Box::new(()))
+        });
+        t.pairing = Some(PairStep::Block(crate::pairfile::Kind::Invite, task));
+        let (tell, stop) = tokio::sync::oneshot::channel();
+        t = t.with_stop(stop);
+        tell.send(()).unwrap();
+        let waited = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(waited, t.next()).await.is_err());
+        drop(read);
+        assert!(matches!(t.next().await, Some(Command::Stop)));
+        // Once: the same terminal can be used again.
+        tokio::io::AsyncWriteExt::write_all(&mut owner_in, b"peers\n")
+            .await
+            .unwrap();
+        assert!(matches!(t.next().await, Some(Command::Peers)));
+    }
+
+    #[test]
+    fn a_second_signal_ends_the_program_except_one_window_s_hangups() {
+        use AtSignal::{Exit, Nothing, Stop};
+        use StoppedBy::{EndOfInput, Hangup, Interrupt, Terminate};
+        let now = std::time::Instant::now();
+        for (signals, expected) in [
+            (
+                vec![Hangup, Hangup, Hangup, Terminate],
+                vec![Stop, Nothing, Nothing, Exit],
+            ),
+            (vec![Hangup, Interrupt], vec![Stop, Exit]),
+            (vec![Interrupt, Interrupt], vec![Stop, Exit]),
+            (vec![Interrupt, Hangup], vec![Stop, Exit]),
+            (vec![Terminate, Interrupt], vec![Stop, Exit]),
+        ] {
+            let first = FirstStop::default();
+            let does: Vec<_> = signals.iter().map(|by| first.signal(*by, now)).collect();
+            assert_eq!(does, expected, "{signals:?}");
+        }
+        // The input ended first: nothing is waiting for a first Ctrl+C any more.
+        for (by, does) in [(Interrupt, Exit), (Terminate, Exit), (Hangup, Nothing)] {
+            let first = FirstStop::default();
+            first.note(EndOfInput);
+            assert_eq!(first.signal(by, now), does, "{by:?}");
+        }
+    }
+
+    /// A signal comes, and then the input ends, and that is seen first: the time counts from the
+    /// signal, and the signal itself, read late, is not taken for a second one.
+    #[tokio::test]
+    async fn the_end_of_input_gives_no_more_time_than_a_signal_before_it() {
+        static CAME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = std::time::Instant::now();
+        let came = now.checked_sub(std::time::Duration::from_secs(3)).unwrap();
+        CAME.set(came).unwrap();
+        for by in [StoppedBy::Hangup, StoppedBy::Interrupt] {
+            let first = FirstStop::heard_by(match by {
+                StoppedBy::Hangup => || CAME.get().map(|at| (*at, StoppedBy::Hangup)),
+                _ => || CAME.get().map(|at| (*at, StoppedBy::Interrupt)),
+            });
+            let (owner_in, owner_out) = tokio::io::duplex(64);
+            drop(owner_in);
+            let input = tokio::io::BufReader::new(owner_out);
+            let mut t = Terminal::new(input, Vec::new()).with_first_stop(first.clone());
+            assert!(t.next().await.is_none());
+            assert_eq!(t.finish_until().unwrap().into_std(), came + FINISH_WITHIN);
+            assert_eq!(first.signal(by, came), AtSignal::Nothing);
+            let again = match by {
+                StoppedBy::Hangup => AtSignal::Nothing,
+                _ => AtSignal::Exit,
+            };
+            assert_eq!(first.signal(by, came), again, "another, in the same moment");
+            assert_eq!(first.signal(StoppedBy::Interrupt, now), AtSignal::Exit);
+        }
     }
 
     /// Outcomes and failures are reported without content. The texts that are printed

@@ -402,6 +402,8 @@ pub struct Desk {
     /// Replies among `finished` that were sent without asking the owner, under a binding of
     /// their facts; bounded with `finished`.
     unasked: std::collections::BTreeSet<ItemKey>,
+    /// Replies among `finished` that were committed by the owner's yes; bounded with `finished`.
+    by_a_yes: std::collections::BTreeSet<ItemKey>,
 }
 
 /// A uniform refusal that is owed for a request.
@@ -485,6 +487,7 @@ impl Default for Desk {
             outcomes: tokio::sync::watch::Sender::new(0),
             yeses: BTreeMap::new(),
             unasked: std::collections::BTreeSet::new(),
+            by_a_yes: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -837,6 +840,7 @@ impl Desk {
     /// owner, under a binding of its facts ([`crate::unasked`]).
     pub fn take_finished_marked(&mut self) -> Vec<(ItemKey, Released, bool)> {
         let unasked = std::mem::take(&mut self.unasked);
+        self.by_a_yes.clear();
         std::mem::take(&mut self.finished)
             .into_iter()
             .map(|(key, released)| {
@@ -871,8 +875,10 @@ impl Desk {
         if self.finished.len() >= FINISHED_KEPT {
             let (dropped, _) = self.finished.remove(0);
             self.unasked.remove(&dropped);
+            self.by_a_yes.remove(&dropped);
         }
         self.unasked.remove(key);
+        self.by_a_yes.remove(key);
         self.yeses.remove(key);
         self.finished.push((key.clone(), released));
         self.outcomes.send_modify(|n| *n += 1);
@@ -1218,6 +1224,7 @@ impl Desk {
             return Err(ReleaseError::NotHeld);
         };
         let record = self.records.remove(key);
+        let by_a_yes = record.is_some() && !unasked;
         // By the owner's yes as the console named it (kept if the reply comes back). Without
         // an approval, as by a plain `auto` rule, nobody was asked.
         let note = match (&record, self.yeses.get(key)) {
@@ -1268,8 +1275,12 @@ impl Desk {
             .take();
         handover.reported = true;
         handover.desk.finish(key, released);
-        if unasked && released == Released::Sent {
-            handover.desk.unasked.insert(key.clone());
+        if released == Released::Sent {
+            if unasked {
+                handover.desk.unasked.insert(key.clone());
+            } else if by_a_yes {
+                handover.desk.by_a_yes.insert(key.clone());
+            }
         }
         Ok(released)
     }
@@ -1279,6 +1290,50 @@ impl Desk {
         if self.held.contains_key(key) {
             self.yeses.insert(key.clone(), (at, nth));
         }
+    }
+
+    /// The replies here that the owner said yes to, in the order of the yeses.
+    pub(crate) fn approved(&self) -> Vec<ItemKey> {
+        let yes = |key: &ItemKey| {
+            let record = self.records.get(key);
+            record.filter(|r| r.decision == OwnerDecision::Approved)
+        };
+        let mut all: Vec<_> = self
+            .held
+            .keys()
+            .filter_map(|key| Some((yes(key)?.decided_at, key.clone())))
+            .collect();
+        all.sort();
+        all.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// A reply that the owner said yes to is given up before any of it was taken: it and the
+    /// decision are destroyed, so that nothing here can send it later.
+    pub(crate) fn give_up(&mut self, key: &ItemKey) {
+        self.forget(key);
+    }
+
+    /// The replies committed by a yes whose outcome nobody has taken yet ([`Desk::take_finished`]),
+    /// in that order.
+    pub(crate) fn just_committed(&self) -> Vec<ItemKey> {
+        self.finished
+            .iter()
+            .filter(|(key, end)| *end == Released::Sent && self.by_a_yes.contains(key))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether [`Desk::release`] would hand over this reply now, by the owner's yes to this very
+    /// revision: nothing is refused, dropped or sent without asking by it.
+    pub(crate) fn goes_by_a_yes<R: Rules, F: FactScopes>(
+        &self,
+        key: &ItemKey,
+        world: &World<'_, R, F>,
+    ) -> bool {
+        let record = self.records.get(key);
+        let held = self.held.get(key);
+        record.is_some_and(|r| r.decision == OwnerDecision::Approved)
+            && held.is_some_and(|h| matches!(verdict(h, record, world), Verdict::Send))
     }
 
     /// G12: puts every held reply through the gate again, each on its own: a failure for
