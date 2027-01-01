@@ -221,9 +221,24 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     let (again, _) = bob.once(&["pair", "invite"], "");
     assert!(again.contains("inviteId"), "{again}");
 
-    // quit on alice's terminal stops her at once, with her standard input still open.
+    // Her second question was not answered. quit on standard input is refused there and then: it
+    // closes nothing, and asks nothing that nobody could answer.
+    let refused = a.text().lines().count();
+    a.type_machine("quit");
+    a.type_machine("held");
+    let (line, _) = a.wait_for(refused, "O| ");
+    assert!(line.contains("Refused on standard input"), "{line}");
+    a.wait_for(refused, "O| Nothing is held.");
+    assert!(!a.text().contains("You asked"), "{}", a.text());
+
+    // quit on alice's terminal stops her at once, with her standard input still open. She is
+    // asked first.
     let start = std::time::Instant::now();
     a.type_terminal("quit");
+    let open = "You asked a contact a question that is still open.";
+    let at = a.wait_for(at, open).1;
+    a.wait_for(at, "T|   Quit anyway? [y = quit / Return = stay]");
+    a.type_terminal("y");
     let status = wait_exit(&mut a.child, "alice's run");
     assert!(status.success(), "alice's run ended with {status}");
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
@@ -4002,8 +4017,22 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.type_line("peers");
     a.wait_for(at, "robert: pairing-0001,");
 
+    // Alice quits with two questions that Bob still can answer, those he is asked about below.
     a.type_line("quit");
-    a.wait_for(0, "Your inbox is closed.");
+    at = a
+        .wait_for(at, "You asked robert 2 questions that are still open.")
+        .1;
+    at = a
+        .wait_for(at, "  If you quit now, you will not see the answers.")
+        .1;
+    at = a
+        .wait_for(at, "  To get them, you would have to ask again.")
+        .1;
+    at = a
+        .wait_for(at, "  Quit anyway? [y = quit / Return = stay]")
+        .1;
+    a.type_line("y");
+    a.wait_for(at, "Your inbox is closed.");
     // Bob quits with two replies waiting for him (the seed delivery and the last seed
     // order question): asked first. Return stays; y quits.
     let quit_question = "2 replies to alice are waiting and will be dropped;";

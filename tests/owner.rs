@@ -535,6 +535,8 @@ struct Script {
     /// What the console was told, in order: `committed:`, `unsent:`, `uncertain:`,
     /// `arrived:` with the request ID, and `answer` for each command's outcome.
     order: Vec<String>,
+    /// The questions that could still be answered, at each summary.
+    open: Vec<Vec<String>>,
     /// Replies the console was told went out without asking the owner.
     unasked: Vec<ItemKey>,
     /// What the console was last told goes out without asking, as (pairing, project).
@@ -618,6 +620,18 @@ impl Console for Script {
         self.clock.sleep_until(when).await;
         self.todo.pop_front().map(|(_, command)| command)
     }
+    fn summary(
+        &mut self,
+        held: Vec<agent_inbox::release::HeldSummary>,
+        open: &dyn Fn() -> Vec<(String, String)>,
+    ) {
+        let open = open().into_iter().map(|(pairing, id)| {
+            assert_eq!(pairing, PEER);
+            id
+        });
+        self.open.push(open.collect());
+        self.answer(Outcome::Summary(held));
+    }
     fn answer(&mut self, outcome: Outcome) {
         self.order.push("answer".into());
         self.answers.push((self.clock.now(), outcome));
@@ -638,6 +652,7 @@ fn script(clock: Clock) -> Script {
         uncertain: Vec::new(),
         closed: Vec::new(),
         order: Vec::new(),
+        open: Vec::new(),
         unasked: Vec::new(),
         bound: Vec::new(),
         may_ask: Vec::new(),
@@ -669,6 +684,8 @@ struct Bench {
     /// The owner's own requests reported as not known to be sent, in the last run.
     uncertain: Vec<(String, String, String)>,
     closed: Vec<(String, String, bool)>,
+    /// The questions that could still be answered, at each summary of the last run.
+    open: Vec<Vec<String>>,
     /// What the console was told, in order, in the last run (see `Script::order`).
     order: Vec<String>,
     /// Replies the loop reported as sent without asking, in the last run.
@@ -711,6 +728,7 @@ fn bench(name: &str) -> Bench {
         clock,
         read,
         settled: Vec::new(),
+        open: Vec::new(),
         arrived: Vec::new(),
         refused: Vec::new(),
         events: Vec::new(),
@@ -775,6 +793,7 @@ impl Bench {
         self.uncertain = script.uncertain;
         self.closed.extend(script.closed);
         self.order = script.order;
+        self.open = script.open;
         self.unasked = script.unasked;
         self.bound = script.bound;
         self.may_ask = script.may_ask;
@@ -1482,6 +1501,64 @@ async fn only_answers_to_live_questions_of_this_owner_reach_the_console() {
         .map(|a| (a.pairing_id.clone(), a.in_reply_to.clone()))
         .collect();
     assert_eq!(seen, [(PEER.to_owned(), "req-q1".to_owned())]);
+}
+
+/// What closing the inbox would lose: each question of the owner's own, from the moment it is
+/// asked until it is answered, its time is over, or its pairing is ended.
+#[tokio::test(start_paused = true)]
+async fn a_summary_names_the_questions_that_can_still_be_answered() {
+    let mut b = bench("summary-open");
+    for look in ["2030-02-12T10:02:00Z", "2030-02-12T10:40:00Z"] {
+        let news = (at(look), Vec::new(), false);
+        b.wire.borrow_mut().later.push_back(news);
+    }
+    let wire = b.wire.clone();
+    let clock = b.clock;
+    let ask = |id: &str, until: &str| Command::Ask {
+        pairing_id: PEER.into(),
+        message: question(id, until),
+    };
+    let answers = tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:01:30Z").await;
+                wire.borrow_mut().arrivals.push(answer_to(PEER, "req-q1"));
+            });
+            b.run(vec![
+                ("2030-02-12T10:01:00Z", Command::Summary),
+                (
+                    "2030-02-12T10:01:00Z",
+                    ask("req-q1", "2030-02-12T11:00:00Z"),
+                ),
+                (
+                    "2030-02-12T10:01:00Z",
+                    ask("req-q2", "2030-02-12T10:30:00Z"),
+                ),
+                (
+                    "2030-02-12T10:01:00Z",
+                    ask("req-q3", "2030-02-12T12:00:00Z"),
+                ),
+                ("2030-02-12T10:01:10Z", Command::Summary),
+                ("2030-02-12T10:02:30Z", Command::Summary),
+                ("2030-02-12T10:30:00Z", Command::Summary),
+                ("2030-02-12T10:31:00Z", Command::Revoke(PEER.into())),
+                ("2030-02-12T10:32:00Z", Command::Summary),
+                ("2030-02-12T10:41:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    assert_eq!(
+        b.open,
+        [
+            vec![] as Vec<&str>,
+            vec!["req-q1", "req-q2", "req-q3"],
+            vec!["req-q2", "req-q3"],
+            vec!["req-q3"],
+            vec![]
+        ],
+        "{answers:?}"
+    );
 }
 
 /// An answer that arrives while the question's commit is still being repeated (the

@@ -391,9 +391,12 @@ and sees:
 ```
 Asked sam. No answer yet: sam may need to approve it.
   It stays open for 60 minutes.
-  The answer will appear here.
+  The answer will appear here. If you close this inbox first,
+  you will not see it.
 inbox>
 ```
+
+(Coming in 0.3.3, not in 0.3.2: there the last line ends after "The answer will appear here.")
 
 then, when Sam has approved:
 
