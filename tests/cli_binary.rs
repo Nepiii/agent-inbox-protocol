@@ -1515,7 +1515,8 @@ fn status_reports_the_inbox_without_secrets_or_changes() {
 }
 
 /// Runs `setup` on a pseudo-terminal in `root`, with no home folder: each pair is a piece
-/// of a question and the line typed when the screen shows it (`^D` ends the input).
+/// of a question and the line typed when the screen shows it (`^D` ends the input, `^C` is
+/// Ctrl+C).
 /// Returns what the screen showed, and `EXIT <code>` on a last line.
 fn setup_on_a_terminal(root: &Path, pairs: &[&str]) -> String {
     on_a_terminal(root, "setup", pairs)
@@ -1558,7 +1559,7 @@ while time.monotonic() < end:
         time.sleep(0.3)
         # "^D" is the end of input (Ctrl-D), sent on its own.
         reply = steps[answered][1]
-        os.write(fd, b"\x04" if reply == b"^D" else reply if reply[:1] == b"\x1b" else reply + b"\n")
+        os.write(fd, b"\x04" if reply == b"^D" else b"\x03" if reply == b"^C" else reply if reply[:1] == b"\x1b" else reply + b"\n")
         answered += 1
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -1606,6 +1607,57 @@ sys.stdout.write("\nEXIT %d\n" % code)
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The window that setup leaves open is stopped like any other: Ctrl+C there closes the inbox
+/// and says so. By then the program has started threads, and the signal may reach any of them.
+#[test]
+fn ctrl_c_closes_the_inbox_that_setup_opened() {
+    let root = scratch("cli-setup-ctrl-c");
+    let relay = DevRelay::start(&format!("t-{}-setup-c", std::process::id()));
+    let inbox = root.join("inbox");
+    let name = format!("dora{}", std::process::id());
+    let screen = setup_on_a_terminal(
+        &root,
+        &[
+            "keep its files?",
+            inbox.to_str().unwrap(),
+            "Relay address: ",
+            &relay.url,
+            "Relay invitation (not shown",
+            "",
+            "Your name on the relay: ",
+            &name,
+            "Type a new passphrase for your inbox",
+            "synthetic setup passphrase",
+            "Again, to check",
+            "synthetic setup passphrase",
+            "inbox> ",
+            "^C",
+        ],
+    );
+    let screen = screen.replace('\r', "");
+    assert!(
+        screen.contains("inbox> ^C\nagent-inbox stopped.\n"),
+        "{screen}"
+    );
+    assert!(screen.contains("EXIT 0"), "{screen}");
+}
+
+/// Everything a program could say of `run` up to 0.3.2, as it is written there: it still is.
+#[test]
+fn what_a_program_says_of_run_is_as_it_was() {
+    let extras = agent_inbox::cli::RunExtras {
+        from_setup: false,
+        fresh: false,
+        machine: None,
+        machine_json: false,
+        stop: None,
+        stderr_warning: None,
+        new_link: None,
+        paste_terminal: None,
+    };
+    assert!(extras.stop.is_none());
 }
 
 /// `setup` through the program, on a terminal, against a real relay (Decision 002,

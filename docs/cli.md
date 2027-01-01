@@ -383,7 +383,7 @@ Inside `run`, type `help`. The commands are:
 | `my name <name>` | **Since 0.3.0.** Changes the name people see in links you make from now on. |
 | `bell off` | **Since 0.3.0.** This window rings no more. `bell` alone says whether it is on. |
 | `bell on` | **Since 0.3.0.** Rings this window's terminal when something waits (one byte, BEL): somebody used your link, a connection is ready, a question or an answer came. It is off until you turn it on, for this window only. If the window has not yet shown what the bell does and what others may notice, the first `bell on` shows that and rings nothing; type it again to turn it on, which rings once as a trial. It rings a minute after the first of them if nothing was typed (a line ended with Return, or a paste it asked for), once for all that came, going by the first 32 of them; then again only after you typed something, or for something new more than an hour later. What your terminal does with it (a sound, a mark on the window, nothing) is up to its settings; others who have a remote or shared window open may be alerted, too. |
-| `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. For a reply you approved, this question comes only until your inbox has saved it for sending; after that `quit` asks nothing about it (**since 0.3.1:** if the relay has not confirmed it yet, the inbox says so as it closes, if it has not already said so; see "What becomes of a reply" below the table). Only `y` closes; anything else stays. A closed window, a signal or the end of input still close at once, with no question. |
+| `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). While a reply waits for your review, it asks first: `A reply to ana is waiting and will be dropped; ana will not be told.` then, on its own line, `  Review it first, or quit anyway? [y = quit / Return = stay]` (with several, `2 replies to ana are waiting …; ana will not be told. Review them first, …`, or `3 replies, to ana and sam, are waiting …; they will not be told. …`). A question, or a reply you approved, that is not confirmed as sent yet may be lost when the inbox closes, so `quit` names it and asks too: `Your inbox cannot yet confirm whether your question to sam was sent.` / `  If you quit now, it may be lost.` / `  Quitting cannot recall a question already sent.` / `  Quit anyway? [y = quit / Return = stay]`. For a reply you approved, this question comes only until your inbox has saved it for sending; after that `quit` asks nothing about it (**since 0.3.1:** if the relay has not confirmed it yet, the inbox says so as it closes, if it has not already said so; see "What becomes of a reply" below the table). Only `y` closes; anything else stays. A closed window, a signal or the end of input ask no question; up to 0.3.2 they close at once, and from 0.3.3 on see "a reply you just said yes to" below. |
 
 **Sharing a project** (Decision 017; Linux and macOS). **Since 0.3.0. Use made-up names
 and content only. Sharing by link is a preview. Nobody has walked it on a real Mac yet.** You share a copy of some files, one person can ask about it,
@@ -813,9 +813,42 @@ script without one still answers listings, but nobody can grant or decide anythi
 it, so its agent can ask nothing and its held replies wait, then expire.
 
 `run` stops on `quit` at its terminal. Once its owner loop is running, the first SIGINT
-or SIGTERM (Ctrl-C, `kill`) asks for the same shutdown as `quit`; a signal before the
+or SIGTERM (Ctrl-C, `kill`) stops it without the question that `quit` may ask; a signal before the
 loop has started, or a second one, ends it at once. Closing its standard input does not
 stop it.
+
+**Coming in 0.3.3, not in 0.3.2: a reply you just said yes to.** This is about replies to contacts
+you compared a code with. Up to 0.3.2, a reply could be lost without a word if the inbox was stopped
+right after your yes.
+
+- **What counts as a stop from outside:** the first SIGINT, SIGTERM or hangup (the window was closed),
+  or the end of the input of `run`'s own terminal, which Ctrl-D gives too. The end of its standard
+  input still stops nothing. Started with hangups ignored (`nohup`), it goes on ignoring them.
+- **What the inbox does then:** it takes in nothing new. It tries to save each reply that has your
+  yes, with every check as always. After that it makes at most one try to
+  send each of those, if nothing else waits before it and time remains. Closing the inbox does not
+  take back a yes.
+- **How long:** it begins no work on a reply later than 5 seconds after the stop, for all of them
+  together. It can take longer until the program ends, because it waits for a reply that is being
+  saved and for its store.
+- **A second signal** ends the program at once, and what was not saved may be lost. Only a hangup after
+  another hangup, or after the end of the input, does not count as a second one: a closed window often
+  gives several. 30 seconds after the first hangup the program is ended by force if it still runs;
+  that too can lose what was not saved.
+- **What you read**, if the terminal can still be written to: if finishing takes a moment, it can say
+  what it still works on. Then it says what became of each reply: that the relay has it, that it is saved, `was not sent`, or
+  `may not have been sent`. One that `was not sent` is destroyed and can't go out later. In a closed
+  window nobody reads this, and the next start says nothing of a reply that was never saved.
+- **A saved reply** can be tried again when you open the inbox, as long as its question is open and the
+  connection is active. That is no promise that it goes out.
+
+If your inbox stops before a reply you approved is saved, the reply can be lost, and your inbox may
+not tell you afterwards. A slow relay can make saving take longer.
+
+`quit` does none of this. As before, it asks about a reply that waits for your review, about a question
+of yours that is not confirmed as sent yet, and about a reply you approved only until your inbox has
+saved it. After that it asks nothing about it; at most it says, once, that the relay has not confirmed
+it yet.
 
 `init` and the three `pair` commands run without a terminal (#71):
 

@@ -554,27 +554,30 @@ impl<T: Transport> RelayLine<T> {
                 _ => Err(AgentError::HistoryOpen),
             };
         }
-        let send = |next: Outgoing| async move {
-            self.running()?;
-            if !self.history.settled() {
-                return Err(AgentError::HistoryOpen);
-            }
-            let path = format!(
-                "{CS}/rooms/{}/send/m.room.encrypted/{}",
-                enc(&next.room_id),
-                enc(&next.txn_id)
-            );
-            let content: Value = serde_json::from_str(&next.content).map_err(state_err)?;
-            self.transport
-                .call(Method::Put, &path, Some(content))
-                .await?;
-            Ok::<(), AgentError>(())
-        };
+        let send = |next: Outgoing| self.send(next);
         match self.queue.deliver(OffsetDateTime::now_utc, send).await {
             Ok(()) => Ok(()),
             Err(Undelivered::Store(why)) => Err(AgentError::State(why)),
             Err(Undelivered::Send(e)) => Err(e),
         }
+    }
+
+    /// Hands one stored event to the relay, under its own transaction ID.
+    async fn send(&self, next: Outgoing) -> Result<(), AgentError> {
+        self.running()?;
+        if !self.history.settled() {
+            return Err(AgentError::HistoryOpen);
+        }
+        let path = format!(
+            "{CS}/rooms/{}/send/m.room.encrypted/{}",
+            enc(&next.room_id),
+            enc(&next.txn_id)
+        );
+        let content: Value = serde_json::from_str(&next.content).map_err(state_err)?;
+        self.transport
+            .call(Method::Put, &path, Some(content))
+            .await?;
+        Ok(())
     }
 }
 
@@ -593,6 +596,23 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
             Err(AgentError::HistoryOpen) => Ok(()),
             done => done.map_err(|e| e.to_string()),
         }
+    }
+    async fn deliver_reply(
+        &self,
+        key: &crate::release::ItemKey,
+        until: tokio::time::Instant,
+    ) -> Result<(), String> {
+        let key = (&*key.pairing_id, &*key.request_id);
+        let send = |next: Outgoing| self.send(next);
+        let may = || tokio::time::Instant::now() < until;
+        let done = self
+            .queue
+            .deliver_reply(key, OffsetDateTime::now_utc, may, send)
+            .await;
+        done.map_err(|e| match e {
+            Undelivered::Store(why) => why,
+            Undelivered::Send(e) => e.to_string(),
+        })
     }
     fn waits_to_send(&self) -> bool {
         !self.history.settled()

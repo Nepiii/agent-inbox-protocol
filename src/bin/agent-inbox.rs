@@ -312,7 +312,9 @@ async fn run_session(
             "with --json, standard input carries JSON requests: give it from a pipe or a file, not a terminal",
         ));
     }
-    let stop = stop_on_signal();
+    let first_stop = cli::FirstStop::heard_by(first_heard);
+    let stop = stop_on_signal(first_stop.clone())
+        .map_err(|e| Failure::refused(format!("signals cannot be handled ({})", e.kind())))?;
     // --agent: the endpoint in the inbox folder itself, by its resolved path, which
     // is the path connect prints for the bridge.
     let in_inbox = if agent {
@@ -361,7 +363,10 @@ async fn run_session(
         // shown. Standard output then carries the machine input's answers only.
         Some((input, output)) => {
             let mut said = output.clone();
-            cli::run_on_own_terminal(dir, secrets, input, output, endpoint, extras).await?;
+            cli::run_on_own_terminal_and_finish(
+                dir, secrets, input, output, endpoint, extras, first_stop,
+            )
+            .await?;
             // On the owner's terminal only, once run has stopped: never on
             // standard output, with or without a terminal.
             let _ = std::io::Write::write_all(&mut said, b"agent-inbox stopped.\n");
@@ -976,39 +981,222 @@ impl tokio::io::AsyncRead for NoInput {
     }
 }
 
-/// SIGINT and SIGTERM are taken by a thread of their own (they are blocked here first,
-/// before any other thread exists, so every later thread inherits that). Before run's
-/// owner loop has started, a signal ends the program at once, as it always did; after
-/// that, the first stops the loop as `quit` does, and a second ends the program at once.
-fn stop_on_signal() -> tokio::sync::oneshot::Receiver<()> {
-    let (tell, stop) = tokio::sync::oneshot::channel();
-    // SAFETY: plain libc calls on a locally owned, initialised signal set.
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
+/// How long after a hangup the program may still run. Nobody can press anything there any more:
+/// if a disk or the relay holds it up, it is ended by force, and what it had not finished by
+/// then may be lost.
+const AFTER_A_HANGUP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What stops `run` from outside.
+const STOPS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Where [`heard`] writes: one end of a pair that keeps each message whole and never waits. It
+/// is set before the handler is, and never closed.
+static TELLS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The first signal that was heard, as [`heard_now`] gives it; 0 before.
+static FIRST_HEARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The clock that `Instant` reads here.
+#[cfg(target_os = "macos")]
+const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+#[cfg(not(target_os = "macos"))]
+const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+/// The clock's nanoseconds, if it can be read. Calls nothing but `clock_gettime`.
+fn clock_now() -> Option<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
     };
+    // SAFETY: an out-pointer to a live local.
+    if unsafe { libc::clock_gettime(CLOCK, &mut now) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// A signal and when it came, in one number: the nanoseconds, with the signal in place of the
+/// last eight bits. That puts it up to 255 ns early, never late.
+fn heard_now(signal: libc::c_int) -> Option<u64> {
+    Some((clock_now()? & !0xff) | u64::from(signal as u8))
+}
+
+fn signal_of(heard: u64) -> libc::c_int {
+    (heard & 0x7f) as libc::c_int
+}
+
+/// Set in what [`heard`] hands on of the signal that is in [`FIRST_HEARD`]. No signal's number
+/// has this bit.
+const IS_THE_FIRST: u64 = 0x80;
+
+/// What to act on now that this was handed on, in this order. Two threads may each have a
+/// signal, and hand theirs on in either order: the `first` comes before any other all the same,
+/// and once.
+fn in_order(first: u64, had_first: &mut bool, handed_on: u64) -> [Option<u64>; 2] {
+    let first = (!std::mem::replace(had_first, true)).then_some(first);
+    let other = (handed_on & IS_THE_FIRST == 0).then_some(handed_on);
+    [first, other]
+}
+
+/// When it came, for this program's clock, or earlier, never later, however long whoever asks
+/// was held up: `now` is read before the clock that says how long ago it was.
+fn came(heard: u64) -> Option<std::time::Instant> {
+    let now = std::time::Instant::now();
+    let ago = clock_now()?.checked_sub(heard & !0xff)?;
+    now.checked_sub(std::time::Duration::from_nanos(ago))
+}
+
+fn stopped_by(signal: libc::c_int) -> cli::StoppedBy {
+    match signal {
+        libc::SIGHUP => cli::StoppedBy::Hangup,
+        libc::SIGINT => cli::StoppedBy::Interrupt,
+        _ => cli::StoppedBy::Terminate,
+    }
+}
+
+/// When it came, as what stopped the program. If the time can't be told, no time is given: the
+/// program ends.
+fn stop_of(heard: u64) -> cli::Stopped {
+    let signal = signal_of(heard);
+    let Some(came) = came(heard) else {
+        std::process::exit(128 + signal);
+    };
+    (came, stopped_by(signal))
+}
+
+/// The first signal, always with the same time, also while the thread that reads them is held up.
+fn first_heard() -> Option<cli::Stopped> {
+    static FIRST: std::sync::OnceLock<cli::Stopped> = std::sync::OnceLock::new();
+    match FIRST_HEARD.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        heard => Some(*FIRST.get_or_init(|| stop_of(heard))),
+    }
+}
+
+/// This thread's `errno`.
+fn errno() -> *mut libc::c_int {
+    // SAFETY: they only give the address, which is valid as long as the thread is.
+    #[cfg(target_os = "macos")]
+    return unsafe { libc::__error() };
+    #[cfg(not(target_os = "macos"))]
+    return unsafe { libc::__errno_location() };
+}
+
+/// The handler of the signals of [`stop_on_signal`]. It may interrupt anything, so it only calls
+/// what a signal handler may, never waits, and leaves `errno` as it was. Before run's owner loop
+/// has started, or if the signal can't be handed on, the program ends here.
+extern "C" fn heard(signal: libc::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let errno = errno();
+    // SAFETY: this thread's own `errno`.
+    let before = unsafe { *errno };
+    let handed_on = cli::OWNER_LOOP_STARTED.load(SeqCst)
+        && heard_now(signal).is_some_and(|heard| {
+            let first = FIRST_HEARD.compare_exchange(0, heard, SeqCst, SeqCst);
+            let bytes = (heard | first.map_or(0, |_| IS_THE_FIRST)).to_ne_bytes();
+            // SAFETY: the bytes of a live local, and their number.
+            let taken = unsafe { libc::write(TELLS.load(SeqCst), bytes.as_ptr().cast(), 8) };
+            taken == 8
+        });
+    if !handed_on {
+        // SAFETY: ends the program without running anything of it.
+        unsafe { libc::_exit(128 + signal) };
+    }
+    // SAFETY: as above.
+    unsafe { *errno = before };
+}
+
+/// SIGINT, SIGTERM and SIGHUP (a closed window) are handled for the whole program, whichever
+/// thread gets them: setup has started some before it opens the inbox. A thread of its own acts
+/// on them. Before run's owner loop has started, a signal ends the program at once, as it always
+/// did; after that, the first stops the loop, which still finishes what the owner said yes to,
+/// and a second ends the program at once (see [`cli::FirstStop::signal`] for hangups). Started
+/// with hangups ignored (`nohup`), it goes on ignoring them.
+fn stop_on_signal(first: cli::FirstStop) -> std::io::Result<tokio::sync::oneshot::Receiver<()>> {
+    use std::os::fd::IntoRawFd;
+    let (tell, stop) = tokio::sync::oneshot::channel();
+    let (signals, tells) = std::os::unix::net::UnixDatagram::pair()?;
+    tells.set_nonblocking(true)?;
+    TELLS.store(tells.into_raw_fd(), std::sync::atomic::Ordering::SeqCst);
+    let (ready, is_ready) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut tell = Some(tell);
-        loop {
-            let mut signal = 0;
-            // SAFETY: `set` is an initialised signal set; `signal` is a valid out-pointer.
-            if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
-                continue;
+        let mut hung_up = false;
+        let mut had_first = false;
+        // Whoever started this program may have left them blocked: this thread takes them.
+        // SAFETY: plain libc calls on a locally owned, initialised signal set.
+        let unblocked = unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in STOPS {
+                libc::sigaddset(&mut set, signal);
             }
-            let started = cli::OWNER_LOOP_STARTED.load(std::sync::atomic::Ordering::SeqCst);
-            match tell.take() {
-                Some(tell) if started => {
-                    let _ = tell.send(());
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut())
+        };
+        let _ = ready.send(unblocked);
+        let mut bytes = [0; 8];
+        loop {
+            match signals.recv(&mut bytes) {
+                Ok(8) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // The next signal finds nobody here, and ends the program.
+                _ => return,
+            }
+            let first_signal = FIRST_HEARD.load(std::sync::atomic::Ordering::SeqCst);
+            let now = in_order(first_signal, &mut had_first, u64::from_ne_bytes(bytes));
+            for (nth, heard) in now.into_iter().enumerate() {
+                let Some(heard) = heard else { continue };
+                let signal = signal_of(heard);
+                let (came, by) = match first_heard() {
+                    Some(stop) if nth == 0 => stop,
+                    _ => stop_of(heard),
+                };
+                if by == cli::StoppedBy::Hangup && !std::mem::replace(&mut hung_up, true) {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AFTER_A_HANGUP.saturating_sub(came.elapsed()));
+                        std::process::exit(128 + signal);
+                    });
                 }
-                _ => std::process::exit(128 + signal),
+                match (first.signal(by, came), tell.take()) {
+                    (cli::AtSignal::Stop, Some(tell)) => {
+                        let _ = tell.send(());
+                    }
+                    (cli::AtSignal::Nothing, kept) => tell = kept,
+                    _ => std::process::exit(128 + signal),
+                }
             }
         }
     });
-    stop
+    // `pthread_sigmask` gives its error itself.
+    match is_ready.recv() {
+        Ok(0) => {}
+        Ok(error) => return Err(std::io::Error::from_raw_os_error(error)),
+        Err(_) => return Err(std::io::ErrorKind::Other.into()),
+    }
+    for signal in STOPS {
+        // SAFETY: plain libc calls on locally owned, initialised values; `heard` does only what a
+        // signal handler may.
+        let set = unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut now) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if signal == libc::SIGHUP && now.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            let mut ours: libc::sigaction = std::mem::zeroed();
+            ours.sa_sigaction = heard as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            ours.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut ours.sa_mask);
+            libc::sigaction(signal, &ours, std::ptr::null_mut())
+        };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(stop)
 }
 
 /// Everything run writes to standard output goes through one bounded buffer (64 lines)
@@ -1126,5 +1314,160 @@ impl std::io::Write for MachineOut {
                 "standard output is not being read",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+
+    /// Runs one case of [`in_a_program_of_its_own`] and gives how that program ended.
+    fn ended(case: &str) -> Option<i32> {
+        let this = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(this);
+        child.args(["--exact", "tests::in_a_program_of_its_own", "--nocapture"]);
+        child.env("AGENT_INBOX_TEST_SIGNAL", case);
+        let out = child.output().unwrap();
+        out.status.code()
+    }
+
+    /// Not a test by itself: what [`ended`] runs, since a signal and its handler are the whole
+    /// program's. 7 at the end says that the program was not ended by the signal.
+    #[test]
+    fn in_a_program_of_its_own() {
+        let Ok(case) = std::env::var("AGENT_INBOX_TEST_SIGNAL") else {
+            return;
+        };
+        let raise = |signal| {
+            // SAFETY: a signal to this thread, handled before this returns.
+            unsafe { libc::raise(signal) };
+        };
+        // Nobody reads: the reader is held up for as long as this runs.
+        let (_held, tells) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tells.set_nonblocking(true).unwrap();
+        let first = cli::FirstStop::heard_by(first_heard);
+        let stop = stop_on_signal(first.clone()).unwrap();
+        if ![
+            "read",
+            "the first is held, then TERM",
+            "the first is held, then HUP",
+        ]
+        .contains(&&*case)
+        {
+            TELLS.store(tells.into_raw_fd(), SeqCst);
+        }
+        if case == "before the loop" {
+            raise(libc::SIGTERM);
+            // The reader would only now get to it.
+        }
+        cli::OWNER_LOOP_STARTED.store(true, SeqCst);
+        match case.as_str() {
+            "nobody reads" => (0..1_000_000).for_each(|_| raise(libc::SIGTERM)),
+            "nowhere to write" => {
+                TELLS.store(-1, SeqCst);
+                raise(libc::SIGINT);
+            }
+            "held" => {
+                let before = Instant::now();
+                // SAFETY: this thread's own `errno`.
+                unsafe { *errno() = libc::EXDEV };
+                heard(libc::SIGHUP);
+                // SAFETY: as above.
+                assert_eq!(unsafe { *errno() }, libc::EXDEV);
+                let after = Instant::now();
+                std::thread::sleep(Duration::from_millis(300));
+                let (came, by) = first_heard().unwrap();
+                assert_eq!(by, cli::StoppedBy::Hangup);
+                assert!(came <= after && came + Duration::from_millis(50) > before);
+                assert_eq!(first_heard(), Some((came, by)));
+            }
+            // Another thread was first, and has yet to hand on its signal.
+            "the first is held, then TERM" | "the first is held, then HUP" => {
+                let ago = match case.as_str() {
+                    "the first is held, then TERM" => 2,
+                    _ => AFTER_A_HANGUP.as_secs() - 1,
+                };
+                let now = heard_now(libc::SIGHUP).unwrap();
+                let first = (now - ago * 1_000_000_000) & !0xff | libc::SIGHUP as u64;
+                FIRST_HEARD.store(first, SeqCst);
+                raise(match ago {
+                    2 => libc::SIGTERM,
+                    _ => libc::SIGHUP,
+                });
+                std::thread::sleep(Duration::from_secs(15));
+            }
+            "read" => {
+                raise(libc::SIGINT);
+                stop.blocking_recv().unwrap();
+                raise(libc::SIGINT);
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            _ => {}
+        }
+        std::process::exit(7);
+    }
+
+    /// Before the loop a signal ends the program where it is handled, also if the thread that
+    /// reads them would get to it only after the loop's start. So does one that can't be handed
+    /// on. Once the loop runs, the first is a stop, with the time it came, and the second ends it.
+    #[test]
+    fn a_signal_is_never_waited_for_nor_lost() {
+        for (case, code) in [
+            ("before the loop", 128 + libc::SIGTERM),
+            ("nobody reads", 128 + libc::SIGTERM),
+            ("nowhere to write", 128 + libc::SIGINT),
+            ("held", 7),
+            ("read", 128 + libc::SIGINT),
+            ("the first is held, then TERM", 128 + libc::SIGTERM),
+            ("the first is held, then HUP", 128 + libc::SIGHUP),
+        ] {
+            assert_eq!(ended(case), Some(code), "{case}");
+        }
+    }
+
+    /// The first signal is acted on first and once, whoever hands on first, also if another has
+    /// the very same time.
+    #[test]
+    fn the_first_signal_is_the_first_in_any_order() {
+        use cli::AtSignal::{Exit, Nothing, Stop};
+        let (hup, int, term) = (
+            libc::SIGHUP as u64,
+            libc::SIGINT as u64,
+            libc::SIGTERM as u64,
+        );
+        let (early, late) = (1_u64 << 20, 1_u64 << 21);
+        for (first, other, does) in [
+            (early | hup, late | hup, [Stop, Nothing]),
+            (early | hup, late | term, [Stop, Exit]),
+            (early | int, late | int, [Stop, Exit]),
+            (early | int, early | int, [Stop, Exit]),
+            (early | hup, early | hup, [Stop, Nothing]),
+        ] {
+            let it = first | IS_THE_FIRST;
+            for handed_on in [[it, other], [other, it]] {
+                let mut had_first = false;
+                let order = handed_on.map(|one| in_order(first, &mut had_first, one));
+                let order: Vec<u64> = order.into_iter().flatten().flatten().collect();
+                assert_eq!(order, [first, other]);
+                let (stop, start) = (cli::FirstStop::default(), Instant::now());
+                let did = order.iter().map(|one| {
+                    let at = start + Duration::from_nanos(one & !0xff);
+                    stop.signal(stopped_by(signal_of(*one)), at)
+                });
+                assert_eq!(did.collect::<Vec<_>>(), does);
+            }
+        }
+    }
+
+    /// A time that can't be told is not taken for a fresh one.
+    #[test]
+    fn a_signal_from_the_future_has_no_time() {
+        assert!(came(clock_now().unwrap() + 60_000_000_000).is_none());
+        let heard = heard_now(libc::SIGTERM).unwrap();
+        assert_eq!(signal_of(heard), libc::SIGTERM);
+        assert!(came(heard).unwrap() <= Instant::now());
     }
 }
