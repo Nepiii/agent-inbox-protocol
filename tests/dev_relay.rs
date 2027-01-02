@@ -841,6 +841,116 @@ fn the_dev_relay_starts_with_an_empty_environment() {
     relay.stop();
 }
 
+/// The script refuses when something else listens on the port its forwarder was given, and says
+/// what it saw in kinds and process numbers only. A test then starts it again, at most twice.
+/// The other listener is a stand-in: an `ss` that adds a line of its own, without a process, as
+/// long as the file beside it says so.
+#[test]
+fn a_taken_port_is_described_and_the_relay_is_started_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let n = name("taken-port");
+    let dir = common::scratch("taken-port-ss");
+    let (ss, left) = (dir.join("ss"), dir.join("left"));
+    let script = r#"#!/bin/bash
+real="$(PATH="${PATH#*:}" command -v ss)"
+out="$("$real" "$@")"
+[ -z "$out" ] || echo "$out"
+left="$(cat "${0%/*}/left")"
+if [ "$1" = -Hltnp ] && [ -n "$out" ] && [ "$left" -gt 0 ]; then
+  echo $((left - 1)) > "${0%/*}/left"
+  echo "LISTEN 0 5 127.0.0.2:${2##*:} 0.0.0.0:*"
+fi
+"#;
+    std::fs::write(&ss, script).unwrap();
+    std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", dir.display());
+    let env = [("PATH", path.as_str())];
+    let refusals = |n: u32| std::fs::write(&left, n.to_string()).unwrap();
+    let remaining = || std::fs::read_to_string(&left).unwrap().trim().to_owned();
+
+    refusals(1);
+    let began = std::time::Instant::now();
+    let Err((code, said)) = DevRelay::start_once(&n, &env) else {
+        panic!("the relay started beside another listener");
+    };
+    assert!(common::process::port_taken(code, &said), "{code:?} {said}");
+    assert!(
+        began.elapsed() < common::process::WAIT / 2,
+        "{:?}",
+        began.elapsed()
+    );
+    let seen: Vec<&str> = said.lines().filter(|l| l.contains("seen: ")).collect();
+    assert_eq!(seen.len(), 2, "{said}");
+    let own = "  seen: a listener on 127.0.0.1, process ";
+    assert!(seen[0].starts_with(own) && seen[0].ends_with("(the forwarder started here)"));
+    assert_eq!(
+        seen[1],
+        "  seen: a listener on another loopback address, no process shown"
+    );
+    assert!(seen.iter().all(|l| !l.contains('/') && !l.contains('"')));
+
+    // Twice, and the third start is ready.
+    refusals(2);
+    let relay = DevRelay::start_with_env(&n, &env);
+    assert_eq!(remaining(), "0");
+    relay.stop();
+
+    // Never a fourth start.
+    refusals(9);
+    let started = std::panic::catch_unwind(|| drop(DevRelay::start_with_env(&n, &env)));
+    assert!(started.is_err());
+    assert_eq!(remaining(), "6");
+    let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+    assert!(status.success(), "{text}");
+}
+
+/// Only that refusal is a reason for another start: the script's own sentence, whole, once, and
+/// its exit code. Here the script is ended before its first line, with what it is given to say.
+#[test]
+fn nothing_but_that_refusal_starts_the_relay_again() {
+    let dir = common::scratch("no-second-start");
+    let (early, starts) = (dir.join("early"), dir.join("starts"));
+    // The script's own bash reads this first. It names no script: bash before 5.2 does not know
+    // the script's name yet.
+    let ends = r#"echo start >> "$TEST_STARTS"
+echo "$TEST_SAYS" >&2
+exit "$TEST_CODE"
+"#;
+    std::fs::write(&early, ends).unwrap();
+    let taken = "another process listens on port 40123; the relay was stopped and nothing is ready";
+    let port = |p: &str| taken.replace("40123", p);
+    for (says, code, expected) in [
+        (taken.to_owned(), "1", 3),
+        (taken.to_owned(), "2", 1),
+        (taken.to_owned(), "0", 1),
+        ("the relay did not become ready".to_owned(), "1", 1),
+        (String::new(), "1", 1),
+        (format!("{taken}."), "1", 1),
+        (format!("note: {taken}"), "1", 1),
+        (format!("{taken}\n{taken}"), "1", 1),
+        (taken.replace(" and nothing is ready", ""), "1", 1),
+        (port("0"), "1", 1),
+        (port("65536"), "1", 1),
+        (port("+5"), "1", 1),
+        (port("05"), "1", 1),
+        (port(""), "1", 1),
+    ] {
+        std::fs::write(&starts, "").unwrap();
+        let env = [
+            ("BASH_ENV", early.to_str().unwrap()),
+            ("TEST_STARTS", starts.to_str().unwrap()),
+            ("TEST_SAYS", says.as_str()),
+            ("TEST_CODE", code),
+        ];
+        let n = name("no-second-start");
+        let started = std::panic::catch_unwind(|| drop(DevRelay::start_with_env(&n, &env)));
+        assert!(started.is_err(), "{says:?} {code}");
+        let count = std::fs::read_to_string(&starts).unwrap().lines().count();
+        assert_eq!(count, expected, "{says:?} {code}");
+    }
+}
+
 /// The same for the relay the tests start (tests/common). The synthetic variables go to
 /// its launcher only, not to this test process. Control: the launcher has them.
 #[test]

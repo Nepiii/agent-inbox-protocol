@@ -32,8 +32,22 @@ name: macos-no-runner
 #   - it must have ended as "failure", as it does when only the runner was missing: a run that
 #     was cancelled ends as "cancelled", and stays as it is;
 #   - the release job must have been skipped in every attempt so far: a run that may have
-#     attested or drafted anything is left to a person;
+#     attested or drafted anything is never asked for as a whole again;
 #   - a tag must still be there, annotated, on the run's commit.
+# - The one thing asked for after a draft was made is its last check, the job draft-on-mac of a
+#   version tag's run, when that job alone got no Mac. It is asked for by its own ID, never with
+#   "failed jobs", and no job needs it, so nothing else runs again. For this also:
+#   - the release job succeeded, once: every attempt since shows that same execution (its start,
+#     its end and its runner), and every attempt before shows it skipped, this check as well.
+#     The two jobs here must agree on that execution too;
+#   - the run has exactly the jobs of a tag's run, each once, and every one succeeded, but for the
+#     dry run's, which is skipped, and this one;
+#   - this one never had a runner or a step in any attempt: after a real failure nothing is asked;
+#   - asked for a release of the tag, GitHub answers 404: none is public.
+#   The wait, the 8 retries and the 8 hours are the run's, shared with its build's retries.
+#   Only a job that may write can see a draft. This one may not, so that 404 does NOT show that the
+#   draft is there or still as it was made; nor does the check, which gets the bytes read back then. Who
+#   publishes compares the draft afresh (docs/release-procedure.md).
 # - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, an empty name) and
 #   an empty list of steps, each present in GitHub's answer: missing data shows nothing. That
 #   shows that no runner was given; it does not show who cancelled it: a person who cancels only
@@ -117,6 +131,11 @@ jobs:
           WORKFLOWS = {MACOS: ("macos (", 8, 2), RELEASE: ("macos arm64 (", 8, 0)}
           WAITS = {WAIT: ("release", RELEASE), WAIT_MACOS: ("macos", MACOS)}  # what each waits for
           RELEASE_JOB = "release ("  # attests and drafts: skipped until all four programs are built
+          DRAFT_CHECK = "draft check on hosted macOS ("  # after it: starts the draft's Mac program
+          DRY_RUN = "dry run ("  # what a run that does not release has in its place
+          # Every job of a run that released, each there once: one that is missing shows nothing.
+          RELEASED = ("plan (", "linux x86_64 (", "linux x86_64 static musl (", "linux aarch64 (",
+                      WORKFLOWS[RELEASE][0], RELEASE_JOB, DRY_RUN, DRAFT_CHECK)
           LEAST_WAIT = 30 * 60  # seconds from a lost Mac to a request after a wait, at least
           END = 8 * 60 * 60  # seconds from the run's beginning: no request from then on
           LAST_READ = 20  # no attempt after this one is looked at
@@ -206,6 +225,56 @@ jobs:
               held = named(jobs, RELEASE_JOB)
               return len(held) == 1 and held[0].get("status") == "completed" and held[0].get("conclusion") == "skipped"
 
+          # The one execution of the release job that succeeded, as every later attempt repeats it
+          # (seen 2027-01-02: another job ID, the same start, end and runner). None: there is none.
+          def release_made(jobs):
+              held = named(jobs, RELEASE_JOB)
+              if len(held) != 1 or held[0].get("status") != "completed" or held[0].get("conclusion") != "success":
+                  return None
+              made, steps = held[0], held[0].get("steps")
+              if not number(made.get("runner_id")) or made["runner_id"] < 1 or not isinstance(steps, list) or not steps:
+                  return None
+              return when(made.get("started_at"), "the release job began"), when(made.get("completed_at"), "the release job ended"), made["runner_id"]
+
+          def whole(jobs, attempt):
+              if len(jobs) != len(RELEASED) or any(len(named(jobs, one)) != 1 for one in RELEASED):
+                  raise No(f"attempt {attempt} does not have each job of a release once; a person decides")
+
+          # After a draft was made: its check is the only job missing, and never had a Mac. The
+          # attempts in their order: first those without a release, then that one release again
+          # and again.
+          def only_the_draft_check_is_missing(jobs, attempt, earlier, made):
+              whole(jobs, attempt)
+              check = named(jobs, DRAFT_CHECK)[0]
+              if not no_runner(check):
+                  raise No("the release job has run, and it is not the draft's check alone that got no runner; a person decides")
+              for j in jobs:
+                  ended = "skipped" if str(j.get("name", "")).startswith(DRY_RUN) else "success"
+                  if j is not check and (j.get("status") != "completed" or j.get("conclusion") != ended):
+                      raise No("another job did not succeed")
+              released = False
+              for n, listed in earlier:
+                  whole(listed, n)
+                  then = named(listed, DRAFT_CHECK)[0]
+                  if release_was_skipped(listed):
+                      if released:
+                          raise No(f"the release job is skipped in attempt {n}, after it had run; a person decides")
+                      if then.get("status") != "completed" or then.get("conclusion") != "skipped":
+                          raise No(f"the draft's check was not skipped in attempt {n}, without a release; a person decides")
+                      continue
+                  released = True
+                  if release_made(listed) != made:
+                      raise No(f"the release job of attempt {n} is another one; a person decides")
+                  if not no_runner(then):
+                      raise No(f"the draft's check had a runner in attempt {n}; a person decides")
+              return check
+
+          # GitHub's answer "not found" is the good one here: a draft is not shown to this token.
+          def not_public(name):
+              status, _ = call("GET", f"/repos/{REPO}/releases/tags/{name}")
+              if status != 404:
+                  raise No(f"a release is public for the tag, or that could not be read (HTTP {status})")
+
           # Exactly what GitHub gives for a job that got no runner (seen 2026-12-10, 12-22 and
           # 12-24). A field that is absent, null or of another type shows nothing.
           def no_runner(job):
@@ -283,19 +352,19 @@ jobs:
                   raise No("the version tag does not point at the run's commit")
               return commit, held["sha"]
 
-          # The attempts so far: the retries are counted, and none of a release may have reached
-          # the release job.
+          # The attempts so far: the retries are counted; and, of a release, the jobs of each
+          # attempt before this one.
           def retries(run_id, attempt, release):
-              asked = 0
+              asked, earlier = 0, []
               for n in range(1, attempt + 1):
                   record = get(f"{BASE}/runs/{run_id}/attempts/{n}", f"attempt {n}")
                   who = part(record, "triggering_actor").get("login")
                   if record.get("run_attempt") != n or not isinstance(who, str) or not who:
                       raise No(f"who asked for attempt {n} is not known")
                   asked += n > 1 and who == "github-actions[bot]"
-                  if release and n < attempt and not release_was_skipped(jobs_of(run_id, n)):
-                      raise No(f"the release job was not skipped in attempt {n}; a person decides")
-              return asked
+                  if release and n < attempt:
+                      earlier.append((n, jobs_of(run_id, n)))
+              return asked, earlier
 
           # The attempt is still the latest, and it ended the way that may be retried.
           def still_lost(run, path, attempt):
@@ -308,7 +377,7 @@ jobs:
 
           def before(deadline):
               if time.time() >= deadline:
-                  raise No("the run began 8 hours ago or more; a person re-runs its failed jobs")
+                  raise No("the run began 8 hours ago or more; the rest is a person's")
 
           def decide():
               run, path, attempt, waited = subject()
@@ -321,20 +390,32 @@ jobs:
               still_lost(run, path, attempt)
               if attempt > LAST_READ:
                   raise No(f"no retry after attempt {LAST_READ}")
-              asked = retries(run_id, attempt, release)
+              asked, earlier = retries(run_id, attempt, release)
               if asked >= most:
-                  raise No(f"no retry after {most}; a person re-runs its failed jobs")
+                  raise No(f"no retry after {most}; the rest is a person's")
               if waited != (asked >= at_once):
                   raise No(f"{asked} of {most} retries used; the next is asked for " + ("at once, not after a wait" if waited else "after a wait, not at once"))
               jobs = jobs_of(run_id, attempt)
-              if release and not release_was_skipped(jobs):
-                  raise No("the release job was not skipped; a person decides")
-              macs = named(jobs, prefix)
-              if len(macs) != 1 or not no_runner(macs[0]):
-                  raise No("no macOS job without a runner")
-              if any(j.get("status") != "completed" or j.get("conclusion") not in ("success", "skipped") for j in jobs if j is not macs[0]):
-                  raise No("another job did not succeed")
-              lost = when(macs[0].get("completed_at"), "the Mac was lost")
+              made, check = release_made(jobs) if tag else None, 0
+              if made:
+                  mac = only_the_draft_check_is_missing(jobs, attempt, earlier, made)
+                  check = mac.get("id")
+                  if not number(check) or check < 1 or mac.get("run_id") != run_id or mac.get("run_attempt") != attempt:
+                      raise No("the draft's check is not known by its ID, as this attempt's")
+                  not_public(name)
+              else:
+                  if release and not release_was_skipped(jobs):
+                      raise No("the release job was not skipped; a person decides")
+                  for n, listed in earlier:
+                      if not release_was_skipped(listed):
+                          raise No(f"the release job was not skipped in attempt {n}; a person decides")
+                  macs = named(jobs, prefix)
+                  if len(macs) != 1 or not no_runner(macs[0]):
+                      raise No("no macOS job without a runner")
+                  mac = macs[0]
+                  if any(j.get("status") != "completed" or j.get("conclusion") not in ("success", "skipped") for j in jobs if j is not mac):
+                      raise No("another job did not succeed")
+              lost = when(mac.get("completed_at"), "the Mac was lost")
               if waited and time.time() - lost < LEAST_WAIT:
                   raise No(f"only {int(time.time() - lost)} seconds since the Mac was lost")
               deadline = int(when(run.get("created_at"), "the run began")) + END
@@ -345,7 +426,7 @@ jobs:
                   commit, pull = pull_still_there(run, name)
               else:
                   commit, tag_object = commit_still_there(run, name, tag)
-              found = {"run": run_id, "attempt": attempt, "commit": commit, "tag_object": tag_object, "pull": pull, "deadline": deadline}
+              found = {"run": run_id, "attempt": attempt, "commit": commit, "tag_object": tag_object, "pull": pull, "draft_check": check, "released": list(made or ()), "deadline": deadline}
               return found, asked, most, run, path
 
           # The last look, after everything else: the very same run, its latest attempt still
@@ -365,8 +446,10 @@ jobs:
           found, wrong = None, True
           try:
               found, asked, most, run, path = decide()
-              line = f"run {found['run']}, attempt {found['attempt']}: the macOS job got no runner (cancelled, no runner, no steps); {asked} of {most} retries used; "
-              line += "a retry is asked for" if switch == "on" else "a person should re-run its failed jobs"
+              what = f"the draft's check (job {found['draft_check']})" if found["draft_check"] else "the macOS job"
+              line = f"run {found['run']}, attempt {found['attempt']}: {what} got no runner (cancelled, no runner, no steps); {asked} of {most} retries used; "
+              by_hand = "a person may re-run that one job, and no other" if found["draft_check"] else "a person should re-run its failed jobs"
+              line += "a retry is asked for" if switch == "on" else by_hand
           except No as why:
               wrong = not isinstance(why, Superseded)
               line = f"{why}; nothing to do"
@@ -392,8 +475,12 @@ jobs:
               print(f"{why}; nothing asked")
               sys.exit(0 if isinstance(why, Superseded) else 1)
           # One call, never repeated.
-          status, _ = call("POST", f"{BASE}/runs/{found['run']}/rerun-failed-jobs")
-          print(f"run {found['run']}, attempt {found['attempt']}: re-run of its failed jobs asked for (HTTP {status})")
+          if found["draft_check"]:
+              what, path = f"the draft's check alone, job {found['draft_check']},", f"jobs/{found['draft_check']}/rerun"
+          else:
+              what, path = "its failed jobs", f"runs/{found['run']}/rerun-failed-jobs"
+          status, _ = call("POST", f"{BASE}/{path}")
+          print(f"run {found['run']}, attempt {found['attempt']}: re-run of {what} asked for (HTTP {status})")
           sys.exit(0 if status == 201 else 1)
           POLICY
 
