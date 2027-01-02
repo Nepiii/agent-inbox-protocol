@@ -52,7 +52,7 @@ def ago(seconds):
 
 def job(name, conclusion="success", **changes):
     ran = conclusion in ("success", "failure")
-    return {"name": name, "status": "completed", "conclusion": conclusion, "completed_at": ago(41 * MINUTE),
+    return {"name": name, "status": "completed", "conclusion": conclusion, "started_at": ago(56 * MINUTE), "completed_at": ago(41 * MINUTE),
             "runner_id": 7 if ran else None, "runner_name": "GitHub Actions 7" if ran else None,
             "steps": [{"name": "x"}] if ran else [], **changes}
 
@@ -82,6 +82,19 @@ def release_jobs(macos=None, release=None):
             job("linux aarch64 (tests, release build, checks, tar)"),
             {**lost(RELEASE_MAC), **(macos or {})}, {**job(RELEASE_JOB, "skipped"), **(release or {})},
             job("dry run (nothing uploaded, attested or released)", "skipped"), job(DRAFT_MAC, "skipped")]
+
+
+CHECK = 3000003  # the ID of the draft's check in the newest attempt
+MADE = {"started_at": "2027-01-02T10:36:02Z", "completed_at": "2027-01-02T10:36:24Z", "runner_id": 98}
+
+
+def drafted(attempt=1, check=None, release=None, **others):
+    """The jobs of a tag's run that made its draft, and whose last check got no runner, as GitHub
+    gave them on 2027-01-02: a later attempt repeats the others with new IDs, the same times and runners."""
+    jobs = release_jobs(macos=job(RELEASE_MAC), release={**job(RELEASE_JOB), **MADE, **(release or {})})[:-1]
+    for name, changes in others.items():
+        next(j for j in jobs if j["name"].startswith(name.replace("_", " "))).update(changes)
+    return jobs + [{**lost(DRAFT_MAC), "id": CHECK, "run_id": RUN, "run_attempt": attempt, **(check or {})}]
 
 
 def record(file, **changes):
@@ -161,7 +174,7 @@ class World:
 
             def do_POST(self):
                 world.log.append(("POST", self.path))
-                self.answer(201 if self.path == f"{BASE}/runs/{RUN}/rerun-failed-jobs" else 404, {})
+                self.answer(201 if self.path in (f"{BASE}/runs/{RUN}/rerun-failed-jobs", f"{BASE}/jobs/{CHECK}/rerun") else 404, {})
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
@@ -236,7 +249,7 @@ class Decide(Cases):
 
     def test_what_is_agreed_on_is_the_run_the_attempt_the_commit_and_the_tag_object(self):
         _, _, outputs = self.decide(World(attempts=(PERSON, BOT)))
-        whole = {"run": RUN, "attempt": 2, "commit": COMMIT, "tag_object": TAG_OBJECT, "pull": 0}
+        whole = {"run": RUN, "attempt": 2, "commit": COMMIT, "tag_object": TAG_OBJECT, "pull": 0, "draft_check": 0, "released": []}
         agreed = json.loads(outputs["agreed"])
         self.assertAlmostEqual(agreed.pop("deadline"), time.time() + (8 * 60 - 90) * MINUTE, delta=30)
         self.assertEqual(agreed, whole)
@@ -246,7 +259,7 @@ class Decide(Cases):
             _, _, outputs = self.decide(World(**arguments))
             agreed = json.loads(outputs["agreed"])
             self.assertAlmostEqual(agreed.pop("deadline"), time.time() + (8 * 60 - 90) * MINUTE, delta=30)
-            self.assertEqual(agreed, {"run": RUN, "attempt": 1, "commit": COMMIT, "tag_object": "", "pull": number})
+            self.assertEqual(agreed, {"run": RUN, "attempt": 1, "commit": COMMIT, "tag_object": "", "pull": number, "draft_check": 0, "released": []})
 
     def test_the_switch_is_on_only_when_it_is_exactly_on(self):
         for value in ("on", "", "On", "ON", "true", "on "):
@@ -451,10 +464,9 @@ class Release(Cases):
                 "a pull request": ({"run": {"event": "pull_request"}}, "not a run this workflow acts on"),
                 "a fork": ({"run": {"head_repository": {"full_name": "someone/fork"}}}, "not from a branch"),
                 "macos.yml's ID": ({"run": {"workflow_id": IDS["macos.yml"]}}, "the run is not of"),
-                "the release job ran": ({"jobs": release_jobs(release=real)}, "the release job was not skipped"),
+                "the release job ran": ({"jobs": release_jobs(release=real)}, "the release job " + ("has run" if name == TAG else "was not skipped")),
                 "the release job was cancelled": ({"jobs": release_jobs(release={"conclusion": "cancelled"})}, "the release job was not skipped"),
                 "the release job waits": ({"jobs": release_jobs(release={"status": "queued"})}, "the release job was not skipped"),
-                "the draft check's Mac, after the draft was made": ({"jobs": release_jobs(macos=job(RELEASE_MAC), release=real)[:-1] + [lost(DRAFT_MAC)]}, "the release job was not skipped"),
                 "two release jobs": ({"jobs": release_jobs() + [job(RELEASE_JOB, "skipped")]}, "the release job was not skipped"),
                 "no release job": ({"jobs": [j for j in release_jobs() if j["name"] != RELEASE_JOB]}, "the release job was not skipped"),
                 "it ran in an earlier attempt": ({"attempts": two, "earlier": {1: release_jobs(release=real)}}, "not skipped in attempt 1"),
@@ -508,6 +520,85 @@ class Release(Cases):
         }, False)
 
 
+class DraftCheck(Cases):
+    """After a draft was made: its last check alone, by its ID, and only if it never had a Mac."""
+
+    def test_it_is_asked_for_when_it_is_the_only_job_missing(self):
+        two = (PERSON, BOT)
+        self.every({
+            "the first attempt": ({"jobs": drafted()}, f"the draft's check (job {CHECK}) got no runner"),
+            "a candidate's": ({"name": "v0.2.0-rc.1", "jobs": drafted()}, "0 of 8 retries used"),
+            "lost twice": ({"attempts": two, "jobs": drafted(2), "earlier": {1: drafted()}}, "1 of 8 retries used"),
+            "after the build had lost its Mac": ({"attempts": (PERSON, BOT, BOT), "jobs": drafted(3), "earlier": {2: drafted(2)}}, "2 of 8 retries used"),
+            "the seventh was the last": ({"attempts": (PERSON,) + (BOT,) * 7, "jobs": drafted(8), "earlier": {n: drafted(n) for n in range(5, 8)}}, "7 of 8 retries used"),
+        }, True)
+        _, text, outputs = self.decide(World(jobs=drafted()))
+        self.assertEqual(json.loads(outputs["agreed"])["draft_check"], CHECK)
+        _, text, outputs = self.decide(World(jobs=drafted()), switch="off")
+        self.assertEqual(outputs["authorized"], "false")
+        self.assertIn("a person may re-run that one job, and no other (retry switch off)", text)
+
+    def test_what_is_left_to_a_person(self):
+        two, three, hours = (PERSON, PERSON), (PERSON,) * 3, 8 * 60 * MINUTE
+        once = "does not have each job of a release once"
+        alone, other, ran = "not the draft's check alone", "another job did not succeed", "had a runner in attempt 1"
+
+        def now(words, **arguments):
+            return {"jobs": drafted(**arguments)}, words
+
+        def before(words, **arguments):
+            return {"attempts": two, "jobs": drafted(2), "earlier": {1: drafted(**arguments)}}, words
+        self.every({
+            "it had a runner": now(alone, check={"runner_id": 7}), "it had a runner's name": now(alone, check={"runner_name": "x"}),
+            "it had a step": now(alone, check={"steps": [{"name": "Set up job"}]}), "it failed": now(alone, check=job(DRAFT_MAC, "failure")),
+            "it succeeded": now(alone, check=job(DRAFT_MAC)), "it waits": now(alone, check={"status": "queued", "conclusion": None}),
+            "it timed out": now(alone, check={"conclusion": "timed_out"}),
+            **{f"no {key}": now(alone, check={key: None}) for key in ("runner_id", "runner_name", "steps")},
+            "two checks": ({"jobs": drafted() + [lost(DRAFT_MAC)]}, once), "no check": ({"jobs": drafted()[:-1]}, once),
+            **{f"without {gone['name']}": ({"jobs": [j for j in drafted() if j["name"] != gone["name"]]}, once) for gone in drafted() if gone["name"] != RELEASE_JOB},
+            **{f"{twice['name']} twice": ({"jobs": drafted() + [twice]}, once) for twice in drafted() if twice["name"] != RELEASE_JOB},
+            **{f"{gone['name']} gone, the count made up by another": ({"jobs": [j for j in drafted() if j["name"] != gone["name"]] + [drafted()[n - 1]]}, once)
+               for n, gone in enumerate(drafted()) if gone["name"] != RELEASE_JOB and n != 6},
+            "a job gone in an earlier attempt": ({"attempts": two, "jobs": drafted(2), "earlier": {1: drafted()[1:]}}, "attempt 1 does not have each job"),
+            "a job twice in an earlier attempt": ({"attempts": two, "jobs": drafted(2), "earlier": {1: drafted()[1:] + [drafted()[1]]}}, "attempt 1 does not have each job"),
+            "a job gone before the release": ({"attempts": two, "jobs": drafted(2), "earlier": {1: release_jobs()[1:]}}, "attempt 1 does not have each job"),
+            "the build lost its Mac too": now(other, macos_arm64=lost(RELEASE_MAC)),
+            "a build was skipped": now(other, linux_aarch64={"conclusion": "skipped"}), "a build failed": now(other, linux_aarch64={"conclusion": "failure"}),
+            "plan was skipped": now(other, plan={"conclusion": "skipped"}), "the dry run ran as well": now(other, dry_run={"conclusion": "success"}),
+            "a job nobody knows was skipped": ({"jobs": drafted() + [job("new", "skipped")]}, once),
+            **{f"the release job: {c!r}": now("the release job was not skipped", release={"conclusion": c}) for c in ("failure", "cancelled", "timed_out", None)},
+            "the release job still runs": now("the release job was not skipped", release={"status": "in_progress"}),
+            "the release job had no runner": now("the release job was not skipped", release={"runner_id": 0}),
+            "the release job had no step": now("the release job was not skipped", release={"steps": []}),
+            "two release jobs": ({"jobs": drafted() + [job(RELEASE_JOB)]}, "the release job was not skipped"),
+            "nobody knows when it began": now("is not known", release={"started_at": None}), "nobody knows when it ended": now("is not known", release={"completed_at": ""}),
+            **{f"its ID is {i!r}": now("not known by its ID", check={"id": i}) for i in (None, 0, -1, str(CHECK), True, float(CHECK))},
+            "it is another run's": now("not known by its ID", check={"run_id": RUN + 1}), "another attempt's": now("not known by its ID", check={"run_attempt": 2}),
+            "earlier it failed": before(ran, check=job(DRAFT_MAC, "failure")), "earlier it had a step": before(ran, check={"steps": [{"name": "x"}]}),
+            "earlier it succeeded": before(ran, check=job(DRAFT_MAC)), "earlier it was not there": ({"attempts": two, "jobs": drafted(2), "earlier": {1: drafted()[:-1]}}, once),
+            "skipped again after it had run": ({"attempts": three, "jobs": drafted(3), "earlier": {1: drafted()}}, "skipped in attempt 2, after it had run"),
+            "skipped again between two that show it": ({"attempts": three + (PERSON,), "jobs": drafted(4), "earlier": {2: drafted(2)}}, "skipped in attempt 3, after it had run"),
+            **{f"without a release, the check was there before: {c}": ({"attempts": two, "jobs": drafted(2), "earlier": {1: release_jobs()[:-1] + [one]}}, "was not skipped in attempt 1, without a release")
+               for c, one in (("lost", lost(DRAFT_MAC)), ("failed", job(DRAFT_MAC, "failure")), ("passed", job(DRAFT_MAC)), ("waiting", job(DRAFT_MAC, "skipped", status="queued")))},
+            **{f"the release job ran twice: another {key}": before("the release job of attempt 1 is another one", release={key: value})
+               for key, value in (("started_at", "2027-01-02T09:00:00Z"), ("completed_at", "2027-01-02T10:36:25Z"), ("runner_id", 99))},
+            "earlier the release job failed": before("the release job of attempt 1 is another one", release={"conclusion": "failure"}),
+            "the release job was made, then is skipped": ({"attempts": two, "earlier": {1: drafted()}}, "not skipped in attempt 1"),
+            "the run was cancelled": ({"jobs": drafted(), "run": {"conclusion": "cancelled"}}, "it ended as cancelled"),
+            "on main": ({"name": "main", "jobs": drafted()}, "the release job was not skipped"),
+            "the tag went": ({"jobs": drafted(), "ref": {"object": {"type": "commit", "sha": COMMIT}}}, "not an annotated tag"),
+            "just under 30 minutes": now("seconds since the Mac was lost", check={"completed_at": ago(30 * MINUTE - 20)}),
+            "8 hours": ({"jobs": drafted(), "run": {"created_at": ago(hours)}}, "8 hours ago or more"),
+            "eight retries": ({"attempts": (PERSON,) + (BOT,) * 8, "jobs": drafted(9)}, "no retry after 8"),
+            "an incomplete list": ({"jobs": drafted(), "count": lambda page, real: real + 1}, "the list of jobs"),
+        }, False)
+        public = World(jobs=drafted())
+        public.answers[f"/repos/{REPO}/releases/tags/{TAG}"] = {"draft": False}
+        eligible, text, _ = self.decide(public)
+        self.assertFalse(eligible)
+        self.assertIn("a release is public for the tag", text)
+
+
 class Retry(Cases):
     """The two jobs one after the other, as the workflow runs them."""
 
@@ -534,6 +625,38 @@ class Retry(Cases):
             # The jobs of every attempt and of the wait for a release; of the last one and of a wait, if any, for macos.yml.
             read = 1 + bool(arguments.get("waited")) if arguments.get("file") else len(arguments.get("attempts", "1")) + 1
             self.assertEqual(sum("/jobs?" in path for _, path in world.log[:-2]), read, "it did not decide again")
+
+    def test_the_drafts_check_is_asked_for_alone_and_once(self):
+        ref, public = f"/repos/{REPO}/git/ref/tags/{TAG}", f"/repos/{REPO}/releases/tags/{TAG}"
+        two = {"attempts": (PERSON, BOT), "jobs": drafted(2), "earlier": {1: drafted()}}
+        for arguments in ({"jobs": drafted()}, two):
+            r, world = self.after_the_decision(**arguments)
+            self.assertEqual((r.returncode, posts(world)), (0, [f"{BASE}/jobs/{CHECK}/rerun"]), r.stdout + r.stderr)
+            self.assertEqual(world.log[-2:], [("GET", f"{BASE}/runs/{RUN}"), ("POST", posts(world)[0])])
+            self.assertIn(("GET", public), world.log)
+        last = lambda world: world.jobs[RUN, 1][-1]
+        for case, change in {
+            "it has a step now": lambda world: last(world).update(steps=[{"name": "x"}]),
+            "it is another job now": lambda world: last(world).update(id=CHECK + 1),
+            "the release job is another now": lambda world: next(j for j in world.jobs[RUN, 1] if j["name"] == RELEASE_JOB).update(conclusion="failure"),
+            "the draft was published": lambda world: world.answers.update({public: {"draft": False}}),
+            "the tag was removed": lambda world: world.answers.pop(ref),
+            "the run was cancelled": lambda world: world.answers[f"{BASE}/runs/{RUN}"].update(conclusion="cancelled"),
+            "the release job is skipped now: never as failed jobs": lambda world: world.jobs.update({(RUN, 1): release_jobs()}),
+        }.items():
+            r, world = self.after_the_decision(change, jobs=drafted())
+            self.assertEqual((r.returncode, posts(world)), (1, []), f"{case}: {r.stdout}{r.stderr}")
+        # Another execution of the release job, as good as the first: what was agreed on is that first one.
+        for key, value in (("started_at", "2027-01-02T10:36:01Z"), ("completed_at", "2027-01-02T10:36:25Z"), ("runner_id", 99)):
+            def another(world):
+                for jobs in (world.jobs[RUN, n] for n in range(1, world.attempt + 1)):
+                    next(j for j in jobs if j["name"] == RELEASE_JOB)[key] = value
+            for arguments in ({"jobs": drafted()}, {**two, "jobs": drafted(2), "earlier": {1: drafted()}}):
+                r, world = self.after_the_decision(another, **arguments)
+                self.assertEqual((r.returncode, posts(world)), (1, []), f"{key}: {r.stdout}{r.stderr}")
+                self.assertIn("not what was decided on", r.stderr)
+        r, world = self.after_the_decision(lambda world: world.answers[f"{BASE}/runs/{RUN}"].update(run_attempt=2, status="queued", conclusion=None), jobs=drafted())
+        self.assertEqual((r.returncode, posts(world)), (0, []), "a person pressed")
 
     def test_nothing_is_asked_when_something_changed_in_between(self):
         run, ref, tag = f"{BASE}/runs/{RUN}", f"/repos/{REPO}/git/ref/tags/{TAG}", f"/repos/{REPO}/git/tags/"
@@ -636,7 +759,7 @@ class Retry(Cases):
             left = (8 * 60 - 90) * MINUTE
             r, world = self.after_the_decision(name=name, during=then({}, clock=left + 5))
             self.assertEqual((r.returncode, posts(world)), (1, []), r.stdout)
-            self.assertIn("8 hours ago or more; a person re-runs its failed jobs; nothing asked", r.stdout)
+            self.assertIn("8 hours ago or more; the rest is a person's; nothing asked", r.stdout)
             r, world = self.after_the_decision(name=name, during=then({}, clock=left - MINUTE))
             self.assertEqual((r.returncode, len(posts(world))), (0, 1), f"a minute before (control): {r.stdout}")
 
@@ -737,7 +860,16 @@ class Files(unittest.TestCase):
         self.assertEqual(release.count("\n    name: macos arm64 ("), 1)
         self.assertEqual(release.count("\n    name: release ("), 1)
         self.assertEqual(release.count("\n    name: " + DRAFT_MAC + "\n"), 1)
+        self.assertEqual(release.count("\n    name: dry run ("), 1)
         self.assertEqual(macos.count("\n    name: macos ("), 1)
+
+    def test_no_job_needs_the_drafts_check(self):
+        """GitHub runs a job asked for by its ID together with every job that needs it."""
+        jobs = (FILES / "release.yml").read_text().split("\njobs:\n")[1]
+        needs = re.findall(r"^    needs: *(.*(?:\n      .*)*)", jobs, re.M)
+        self.assertGreaterEqual(len(needs), 3)
+        self.assertEqual([n for n in needs if "draft-on-mac" in n], [])
+        self.assertEqual(jobs.count("\n  draft-on-mac:\n"), 1)
 
 
 if __name__ == "__main__":
