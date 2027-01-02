@@ -206,11 +206,13 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    `agent-inbox --help`. review-security makes
    the final verification of the candidate here.
 
-   `draft-on-mac` must have passed as well. Until it has agreed once with the owner's own check
-   on a Mac, on a real tag, the owner's check is still needed too. If the job got no machine from GitHub,
-   a person may re-run that job alone; nothing else is run again, and the automatic retry leaves
-   it. If it failed for any other reason, the draft is not published. If it gets no machine at
-   all, only the lead's explicit approval and the owner's check stand in for it, for that one
+   `draft-on-mac` must have passed as well. The owner's own check on a Mac is no longer a step beside it;
+   it is the fallback below. If the job got no machine from GitHub,
+   the automatic retry asks for that job alone again, after a wait, while its switch is on
+   ([Decision 012](decisions/012-macos-runner-shortage.md)); a person may do the same. Nothing else is run
+   again. Then look that only `draft-on-mac` ran again: plan, the four builds and the release job must show
+   the same start, end and runner as before. Their IDs are new in each attempt. If it failed for any
+   other reason, the draft is not published. If it gets no machine at all, only the lead's explicit approval and the owner's check stand in for it, for that one
    release; that is not proof that the job works.
 
    A re-run of `draft-on-mac` tests the bytes that the release job read back earlier. It does not
@@ -264,7 +266,7 @@ specification), and nothing claims more than the release and its checked evidenc
 - **Before the tag:** fix it on `main` through review, and start again at step 1.
 - **After the tag, before publishing:**
   - Hold first, and delete nothing: compare by hand what exists (step 7). If only
-    `draft-on-mac` got no machine, keep the draft: that job may be re-run alone, or the lead's
+    `draft-on-mac` got no machine, keep the draft: that job is asked for again alone, or the lead's
     approval and the owner's check stand in for it.
   - Only if the owner then decides to give this release up: delete the draft
     (`gh release delete v0.1.0 --yes`, which keeps the tag).
