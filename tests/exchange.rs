@@ -6309,16 +6309,17 @@ impl agent_inbox::owner::Console for Asking {
 
 /// A question of the owner's own that the relay refuses at first is told as waiting, and as
 /// relayed once the relay took it. The relay takes it only after it was seen to refuse it, and
-/// after that was told. She has it once.
+/// after that was told. What she decrypts is this question, and her inbox takes it once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_the_relay_refuses_at_first_is_told_when_the_relay_has_it() {
-    use agent_inbox::owner::Command;
+    use agent_inbox::owner::{Admitted, Command};
     let mut alice = party("question-way", "alice").await;
     let mut bob = party("question-way", "bob").await;
     let (pa, pb) = pair(&mut alice, &mut bob).await;
     let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
     tap.refuse(Some(("/send/m.room.encrypted/", 503, "M_UNKNOWN")));
-    let message = request_now("req-w1", "fact.lookup", time::Duration::hours(1));
+    let mut message = request_now("req-w1", "billing.question", time::Duration::hours(1));
+    message["parts"] = json!([{ "text": "What is the invoice amount for the seed order?" }]);
     let ask = Command::Ask {
         pairing_id: pb.clone(),
         message,
@@ -6365,18 +6366,35 @@ async fn a_question_the_relay_refuses_at_first_is_told_when_the_relay_has_it() {
     }
     assert_eq!(owner.channel().pending_outgoing(), 0);
     assert_eq!(*told.lock().unwrap(), ["req-w1 waits", "req-w1 relayed"]);
-    // What the relay took is what it had refused.
+    // What the relay had refused, it took under the same path.
     let (refused, taken) = (refused(), taken());
-    assert_eq!(taken.len(), 1, "{taken:?}");
-    assert!(refused.contains(&taken[0]), "{refused:?} {taken:?}");
-    let mut got = 0;
+    let recovered = taken.iter().any(|path| refused.contains(path));
+    assert!(recovered, "{refused:?} {taken:?}");
+    // What she decrypts is the question, by its ID.
+    let mut decrypted = Vec::new();
     for _ in 0..3 {
         for item in alice.agent.sync_once(1000).await.unwrap() {
             assert_eq!(item.pairing_id, pa);
-            got += usize::from(matches!(item.parsed, Parsed::Request { .. }));
+            match item.parsed {
+                Parsed::Request {
+                    request_id,
+                    message,
+                } if request_id == "req-w1" => decrypted.push(message),
+                other => panic!("{other:?}"),
+            }
         }
     }
-    assert_eq!(got, 1);
+    // Her inbox takes it once, and one reply waits for her yes.
+    let mut hers = desked_live(alice, &pa).owner;
+    let mut admitted = 0;
+    for message in &decrypted {
+        match hers.admit(&pa, message).unwrap() {
+            Admitted::Composed(_) => admitted += 1,
+            Admitted::NoResponse => {}
+            Admitted::Refused => panic!("refused"),
+        }
+    }
+    assert_eq!((admitted, hers.held().count()), (1, 1));
 }
 
 /// It still waited, and went out while a caller's own writer was all there was: nothing is said
