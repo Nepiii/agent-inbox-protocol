@@ -117,7 +117,7 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     let mut at = a.wait_for(0, "T| Your inbox is open in this window.").1;
     at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
-    a.wait_for(at, "T| Your question (one line):");
+    a.wait_for(at, "T| Your question (one line), or Return to stop:");
     a.type_terminal("What is the invoice amount for the seed order?");
     at = a.wait_for(at, &format!("T| {}", asked("pairing-0001"))).1;
     bt = b.wait_for(bt, &format!("T| {WAITING}")).1;
@@ -159,7 +159,7 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     // A second question in the same scope, which no fact answers: its review shows its own
     // question, not the first one.
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
-    a.wait_for(at, "T| Your question (one line):");
+    a.wait_for(at, "T| Your question (one line), or Return to stop:");
     a.type_terminal("What colour is the synthetic barn?");
     a.wait_for(at, &format!("T| {}", asked("pairing-0001")));
     bt = b.wait_for(bt, &format!("T| {WAITING}")).1;
@@ -351,7 +351,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
 
     // 1. An authorised question: answered automatically, with its source.
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("When is the seed order due?");
     let next = a.wait_for(at, &asked("pairing-0001")).1;
     let (lines, next) = answer_lines(&a, next, "pairing-0001", "When is the seed order due?");
@@ -367,7 +367,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     // 2. A billing question: held for Bob, with nothing sent and only the fixed alert.
     let mut bt = b.count();
     a.type_line("ask pairing-0001 --type billing.question --project example-garden-app");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("What is the invoice amount for the seed order?");
     at = a.wait_for(at, &asked("pairing-0001")).1;
     bt = b.wait_for(bt, WAITING).1;
@@ -430,7 +430,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     // 3. A denied activity query: the uniform refusal, and the activity fact never
     // appears.
     a.type_line("ask pairing-0001 --type activity.query --project example-garden-app --minutes 30");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("What did the owner work on for the seed order?");
     let next = a.wait_for(at, &asked("pairing-0001")).1;
     at = refusal(
@@ -459,7 +459,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
 
     // 4. Bob refuses a held reply: Alice gets the same uniform refusal.
     a.type_line("ask pairing-0001 --type billing.question --project example-garden-app");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("Is invoice 7 paid?");
     at = a.wait_for(at, &asked("pairing-0001")).1;
     bt = b.wait_for(bt, WAITING).1;
@@ -488,7 +488,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         )
         .1;
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("When is the seed order due?");
     let next = a
         .wait_for(
@@ -894,7 +894,7 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     let at = a.wait_for(0, "T| Your inbox is open in this window.").1;
     let at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
-    a.wait_for(at, "T| Your question (one line):");
+    a.wait_for(at, "T| Your question (one line), or Return to stop:");
     a.type_terminal("What is the synthetic run-json invoice amount?");
     let at = a.wait_for(at, &format!("T| {}", asked("pairing-0001"))).1;
     let bt = b.wait_for(bt, &format!("T| {WAITING}")).1;
@@ -1212,7 +1212,7 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
     // cannot show where the question itself falls.
     a.type_line("peers");
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("When is the seed order due?");
     let next = a.wait_for(at, &asked("pairing-0001")).1;
     let (lines, _) = answer_lines(&a, next, "pairing-0001", "When is the seed order due?");
@@ -3772,7 +3772,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.type_line("ask carol --type fact.lookup --project example-garden-app");
     at = a.wait_for(at, "No contact or project is called carol").1;
     a.type_line("ask bob --type fact.lookup --project example-garden-app");
-    a.wait_for(at, "Your question (one line):");
+    a.wait_for(at, "Your question (one line), or Return to stop:");
     a.type_line("When is the seed order due?");
     let next = a.wait_for(at, &asked("bob")).1;
     let (lines, next) = answer_lines(&a, next, "bob", "When is the seed order due?");

@@ -7485,7 +7485,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             project,
             minutes,
         });
-        self.say("Your question (one line):");
+        self.say("Your question (one line), or Return to stop:");
         None
     }
 
@@ -7925,6 +7925,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         text: &str,
     ) -> Option<Command> {
         let text = &plain_spaces(text);
+        // Return alone, or only blanks, is somebody who changed their mind.
+        if text.trim().is_empty() {
+            self.say("Nothing was asked.");
+            return None;
+        }
         // A peer refuses a longer question (spec 5.1): say so instead of sending it.
         if crate::envelope::chars_up_to(text, crate::envelope::MAX_TEXT_CHARS)
             > crate::envelope::MAX_TEXT_CHARS
@@ -18482,6 +18487,54 @@ mod tests {
         }
     }
 
+    /// Return or blanks alone at the prompt for the question, or a question on the `ask` line that
+    /// is empty once its enclosing quotes are dropped: nothing is asked, nothing of it is kept, and
+    /// what is typed next is read as usual.
+    #[tokio::test]
+    async fn return_or_blanks_alone_or_empty_quotes_on_the_ask_line_ask_nothing() {
+        let asks = "Your question (one line), or Return to stop:\n";
+        for (typed, asked_for) in [
+            ("ask pairing-0001\n\n", true),
+            ("ask pairing-0001\n  \t \n", true),
+            ("ask pairing-0001\n \u{3000}\u{a0}\n", true),
+            ("ask pairing-0001 --minutes 5\n\n", true),
+            ("ask pairing-0001 \"\"\n", false),
+            ("ask pairing-0001 \"  \"\n", false),
+            ("ask pairing-0001 \"\u{3000}\"\n", false),
+        ] {
+            let input = format!("{typed}held\nquit\n");
+            let mut t = terminal(Box::leak(input.into_boxed_str()));
+            assert!(
+                matches!(t.next().await, Some(Command::Summary)),
+                "{typed:?}"
+            );
+            let shown = printed(&t);
+            assert!(shown.contains("Nothing was asked.\n"), "{typed:?}: {shown}");
+            assert_eq!(shown.contains(asks), asked_for, "{typed:?}: {shown}");
+            assert!(t.asking.is_none() && t.asked_at.is_empty(), "{typed:?}");
+            // `quit` has nothing to ask about.
+            t.summary(vec![], &Vec::new);
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.summary(vec![], &Vec::new);
+            assert!(matches!(t.next().await, Some(Command::Stop)), "{typed:?}");
+            assert!(!printed(&t).contains("Quit anyway?"), "{typed:?}");
+        }
+    }
+
+    /// At the prompt for the question, two typed quotes are text, and blanks around a question
+    /// are kept.
+    #[tokio::test]
+    async fn quotes_and_blanks_around_text_at_the_question_prompt_are_sent() {
+        for typed in ["\"\"", "\"  \"", "  Is it late? "] {
+            let input = format!("ask pairing-0001\n{typed}\n");
+            let mut t = terminal(Box::leak(input.into_boxed_str()));
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("{typed:?}: {}", printed(&t))
+            };
+            assert_eq!(message["parts"][0]["text"], typed);
+        }
+    }
+
     /// The same where a name may be a contact or a shared project, which is found out first: the
     /// question comes back as words, and the spaces are those of the line it was typed on. Words
     /// that are not that line's have one space between them.
@@ -18724,7 +18777,12 @@ mod tests {
         let printed = printed(&t);
         assert!(printed.contains("A project name is at most 128 bytes. Nothing was asked."));
         assert!(!printed.contains(&over));
-        assert_eq!(printed.matches("Your question (one line):").count(), 1);
+        assert_eq!(
+            printed
+                .matches("Your question (one line), or Return to stop:")
+                .count(),
+            1
+        );
         assert_eq!(
             message["metadata"][REQUEST_EXT]["project"],
             at_limit.as_str()
