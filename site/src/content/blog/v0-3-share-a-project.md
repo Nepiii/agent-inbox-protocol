@@ -33,7 +33,7 @@ Answered, less than a minute after you asked:
 Sam chose that passage and saw it before it was sent. Ana can see which file it comes from.
 
 It is an early preview. **Use made-up names and content only.** The version to take is
-[v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2).
+[v0.3.3](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.3).
 
 Do you use Agent Inbox already? Then read [What `Sent` got wrong](#what-sent-got-wrong) first.
 

@@ -44,7 +44,7 @@ Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
 Take the install line only from the
 [install page on GitHub](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md), not from a message.
-On that page, take only the line labelled v0.3.2. If it has none, wait, and
+On that page, take only the line labelled v0.3.3. If it has none, wait, and
 do not use another version's line. Do you have an earlier version? First read
 [How to upgrade](https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/install.md#how-to-upgrade-from-01x).
 
@@ -55,9 +55,9 @@ It downloads the installer and checks it, then the program and checks it, before
 It worked if you see:
 
 ```
-Agent Inbox 0.3.2 for macOS (Apple silicon)
+Agent Inbox 0.3.3 for macOS (Apple silicon)
 Downloaded. Checking it…
-Matches the SHA-256 this installer pins for v0.3.2.
+Matches the SHA-256 this installer pins for v0.3.3.
 Installed.
 Another day, in any window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
@@ -368,7 +368,8 @@ and sees:
 ```
 Asked sam. No answer yet: sam may need to approve it.
   It stays open for 60 minutes.
-  The answer will appear here.
+  The answer will appear here. If you close this inbox first,
+  you will not see it.
 ```
 
 You can go on typing meanwhile.
@@ -425,8 +426,8 @@ If Sam types `n` instead, his window says
 ## Coming back later
 
 Are you waiting for an answer from someone you paired with by comparing codes? Wait for it first. If it comes while your inbox is
-closed, your inbox does not show it later. Once your question has gone out, `quit` does not warn you that you will miss the
-answer. Closing the window stops your inbox without asking.
+closed, your inbox does not show it later. While your question is open, `quit` tells you so and asks first. Closing the window,
+Ctrl+C and Ctrl+D stop your inbox without asking.
 
 Type `quit` to close your inbox. It says:
 
@@ -459,8 +460,8 @@ inbox>
 
 Your contacts, facts and permissions are kept. Replies that were waiting for you are dropped
 when the inbox closes, and the person who asked is not told, so `quit` asks you first when one
-is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`. It also asks first when
-it cannot yet confirm that a question or a reply of yours was sent. Press Return to stay. Your
+is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`. It also asks first while
+a question of yours to someone you paired with by comparing codes is open, and when it has not yet saved a question or a reply of yours for sending. Press Return to stay. Your
 inbox can retry while the question is open.
 
 `help` lists every command.
@@ -606,7 +607,7 @@ real model.
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly. Then paste the line your screen shows under it, answer the questions as before, and paste the invitation again. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Stop. Check who is on the call and what was sent before starting over with a new `invite`. |
-| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `sam may not have seen it. Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
+| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `sam may not have seen it. Ask again if you still need it.` Ask them, on your call or chat, whether it arrived: your window does not tell you if the relay has not taken it ([#382](https://github.com/Nepiii/agent-inbox-protocol/issues/382)). Ask again only if you still need an answer. Asking again may send the question twice. |
 | `* Your inbox cannot yet confirm whether your question to sam was sent.` (or `your reply to ana`) | It may already have been sent. Keep your inbox open. It can retry while the question is open. If you ask again, the other person may get the question twice. |
 | `This relay needs a relay invitation. Ask its operator for one.` `[registration-closed]` | If you have none, ask the operator for one. Then paste the line your screen shows under it, answer the questions as before, and paste the relay invitation when it asks. |
 | `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
@@ -629,7 +630,7 @@ These instructions are for an operator running a test relay with
 **Which script.** Manage a relay you have with the script of the version that installed it, not with a newer one. If that is
 v0.2.1, read [issue #313](https://github.com/Nepiii/agent-inbox-protocol/issues/313) before you use its `rollback`.
 
-For a new test relay, use a clean Git clone checked out at the tag `v0.3.2`: `scripts/own-relay.py` needs
+For a new test relay, use a clean Git clone checked out at the tag `v0.3.3`: `scripts/own-relay.py` needs
 `scripts/relay-guard.py` beside it. Nobody can register before `registration-activate` has succeeded, and then only with a
 valid invitation. The guard, `invite --batch` and `uninvite --all` are previews: made-up data only.
 
