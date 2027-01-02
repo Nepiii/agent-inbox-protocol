@@ -37,12 +37,17 @@ it was there when the run began; if GitHub names a pull request for the run, it 
 GitHub often names none. Then another pull request of the same branch, closed since, may be the one the run
 was started for; the branch and the commit are the same.
 For a release run also: it ended as
-"failure"; its release job was skipped in every attempt so far; for a tag, the tag is still there,
-annotated and on the run's commit. So a merge during the wait ends the retries of a run on `main`, and
+"failure"; for a retry of its builds, its release job was skipped in every attempt so far; for a tag,
+the tag is still there, annotated and on the run's commit. So a merge during the wait ends the retries of a run on `main`, and
 does not touch those of a tag.
 
-**The separate check of the draft on a Mac is never retried automatically.** If it gets no runner, a person may
-re-run that check alone. Never re-run the release job once it has run.
+**The separate check of the draft on a Mac** (`draft-on-mac`, version tags only) is asked for again in the same
+way since 2027-01-02, alone and by its own ID, if it is the only job missing and never had a runner in any
+attempt. The release job must have succeeded exactly once, and GitHub must answer 404 when asked for a release of
+the tag. Wait, number and hours are the run's own, shared with its build. That 404 says only that none is public:
+this token cannot see a draft, so it does not show that the draft exists or is unchanged. Who publishes checks
+that. After a real failure of the check nothing is asked. The release job is never run again once it has run, by
+anybody.
 
 The conditions, and the reasons for each, are written in `.github/workflows/macos-no-runner.yml`,
 `macos-no-runner-wait.yml` (for releases) and `macos-no-runner-wait-macos.yml`. `scripts/macos-no-runner-test.py` tests them. If this page and the workflows
