@@ -72,11 +72,43 @@ def app_of(environ):
 # The broker's own check of an installation token (scripts/github-app-token.py, GITHUB_TOKEN_RE).
 TOKEN_RE = re.compile(r"ghs_[A-Za-z0-9._-]{36,2048}")
 
+# Why the broker gave no token: its own sentences (scripts/github-app-token.py), whole, and nothing
+# else that it or sudo may print. The self-test holds this list against the broker's source.
+REASON_RE = re.compile("aip-gh-token: refused: (" + "|".join([
+    r"the broker's configuration (?:is not of the expected shape|is unavailable|is not JSON"
+    r"|must be a root-owned file only root can write)",
+    r"the App's Infisical credential (?:is unavailable|is malformed"
+    r"|must be a private regular file the broker owns \(0600\))",
+    r"Infisical could not provide the (?:agents|review) App's key",
+    r"Infisical's value for the (?:agents|review) App's key is larger than any RSA key",
+    r"the App's key (?:is larger than any RSA key it could be|is not a PEM private key"
+    r"|could not be handed to openssl in full)",
+    r"openssl (?:could not sign the App's JWT|did not sign the App's JWT in time)",
+    r"GitHub answered with a redirect \(HTTP [0-9]{3}\); not followed",
+    r"GitHub refused the token request \(HTTP [0-9]{3}\)",
+    r"GitHub could not be reached for the token",
+    r"GitHub answered HTTP [0-9]{3}, not 201 with a bounded answer",
+    r"GitHub's answer (?:is not JSON|holds no installation token)",
+    r"the token's permissions are not exactly the App's",
+    r"the token is not limited to exactly this repository",
+]) + ")")
+
+
+def no_token(stderr):
+    """What is said when there is no token: with the broker's reason if it gave exactly one line."""
+    reason = REASON_RE.fullmatch(stderr.removesuffix("\n"))
+    why = f": {reason[1]}" if reason else ""
+    return Refused(f"the broker gave no token{why}. The helper supplied no token.")
+
+
 def broker_mint(app):
-    run = subprocess.run([*BROKER, app], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
+    try:
+        run = subprocess.run([*BROKER, app], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise no_token("") from None
     token = run.stdout.strip()
     if run.returncode != 0 or not TOKEN_RE.fullmatch(token):
-        raise Refused("the broker gave no token")
+        raise no_token(run.stderr)
     return token
 
 
