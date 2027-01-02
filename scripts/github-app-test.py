@@ -4,6 +4,7 @@ scripts/github-app-adapters.py). Nothing here touches GitHub, Infisical or a rea
 throwaway RSA key, a local stub of GitHub's token endpoint that verifies each JWT's signature
 with the matching public key, and a fake broker for the adapters. Run: python3 -I scripts/github-app-test.py
 """
+import ast
 import http.server
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -143,6 +145,55 @@ class BrokerTest(unittest.TestCase):
         self.assertTrue(adapters.TOKEN_RE.fullmatch(STATELESS_TOKEN))
         self.assertTrue(adapters.TOKEN_RE.fullmatch(FAKE_TOKEN))
         self.assertEqual(adapters.TOKEN_RE.pattern, broker.GITHUB_TOKEN_RE.pattern)
+
+    def test_the_brokers_reason_is_passed_on_and_nothing_else(self):
+        # Every sentence with which the broker itself refuses, read from its source.
+        said = []
+        for node in ast.walk(ast.parse((HERE / "github-app-token.py").read_text())):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.func.id == "Refused":
+                text = node.exc.args[0]
+                parts = text.values if isinstance(text, ast.JoinedStr) else [text]
+                said.append("".join(p.value if isinstance(p, ast.Constant)
+                                    else "agents" if ast.unparse(p.value) == "app" else "503" for p in parts))
+        said.remove("no App agents")  # the adapter itself asks for no other App
+        self.assertGreater(len(said), 15)
+        end = ". The helper supplied no token."
+        for reason in said:
+            with self.subTest(reason=reason):
+                self.assertEqual(str(adapters.no_token(f"aip-gh-token: refused: {reason}\n")),
+                                 f"the broker gave no token: {reason}{end}")
+        one = "aip-gh-token: refused: GitHub could not be reached for the token"
+        for other in ("", "sudo: a password is required\n", f"{one} ghs_x\n", f"{one}\nmore\n", f"{one}\n\n",
+                      f"sudo: x\n{one}\n", "aip-gh-token: refused: no App 'x'\n"):
+            with self.subTest(other=other):
+                self.assertEqual(str(adapters.no_token(other)), f"the broker gave no token{end}")
+
+    def test_a_broker_that_fails_gives_its_reason_or_none(self):
+        line = "aip-gh-token: refused: GitHub refused the token request (HTTP 429)"
+        before = adapters.BROKER
+        try:
+            for script, words in [(f"echo '{line}' >&2; exit 1", r"token: GitHub refused .*\(HTTP 429\)\. The helper supplied no token\.$"),
+                                  ("echo secret-like; echo other >&2; exit 1", r"^the broker gave no token\. The helper supplied no token\.$"),
+                                  ("echo not-a-token", r"^the broker gave no token\. The helper supplied no token\.$"),
+                                  ("printf '\\377' >&2; exit 1", r"^the broker gave no token\. The helper supplied no token\.$")]:
+                adapters.BROKER = ["/bin/sh", "-c", script]
+                with self.subTest(script=script), self.assertRaisesRegex(adapters.Refused, words):
+                    adapters.broker_mint("agents")
+            adapters.BROKER = ["/nonexistent/broker"]
+            with self.assertRaisesRegex(adapters.Refused, r"^the broker gave no token\. The helper supplied no token\.$"):
+                adapters.broker_mint("agents")
+        finally:
+            adapters.BROKER = before
+
+    def test_a_broker_that_takes_too_long_gives_no_reason_and_is_not_quoted(self):
+        # As subprocess reports it, with what the broker had printed by then. Nothing waits here.
+        late = subprocess.TimeoutExpired(["broker", "dummy-argument"], 60, output=b"dummy-stdout", stderr=b"dummy-stderr")
+        with mock.patch.object(adapters.subprocess, "run", side_effect=late) as run:
+            with self.assertRaises(adapters.Refused) as refused:
+                adapters.broker_mint("agents")
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+        self.assertEqual(str(refused.exception), "the broker gave no token. The helper supplied no token.")
+        self.assertTrue(refused.exception.__suppress_context__)
 
     def test_refusals(self):
         cases = {"redirect": "redirect", "wider": "permissions", "two-repos": "exactly this repository",
