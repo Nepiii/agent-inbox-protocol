@@ -400,6 +400,20 @@ pub struct DevRelay {
     pub name: String,
 }
 
+/// The script's own sentence when something else listens on its port, whole, with a real port.
+fn is_taken_line(line: &str) -> bool {
+    let port = line
+        .strip_prefix("another process listens on port ")
+        .and_then(|l| l.strip_suffix("; the relay was stopped and nothing is ready"));
+    port.and_then(|p| p.parse::<u16>().ok().filter(|n| n.to_string() == p))
+        .is_some_and(|port| port > 0)
+}
+
+/// Whether the script ended for that one reason: as a refusal, with that sentence once.
+pub fn port_taken(code: Option<i32>, text: &str) -> bool {
+    code == Some(1) && text.lines().filter(|l| is_taken_line(l)).count() == 1
+}
+
 impl DevRelay {
     /// Starts it on a free port that its forwarder binds itself (`--port 0`): no port is
     /// picked here and released for another process to take first.
@@ -407,14 +421,63 @@ impl DevRelay {
         Self::start_with_env(name, &[])
     }
 
-    /// [`DevRelay::start`], with these variables in the script's environment.
+    /// [`DevRelay::start`], with these variables in the script's environment. If the script
+    /// refuses because something else listens on the port its forwarder was given, it is started
+    /// again, at most twice, and so on a port given anew; each refusal is written to this
+    /// process's own standard error, which the test runner does not hold back, with what the
+    /// script saw and nothing else of its output. Any other end of the script before the relay
+    /// is ready fails at once.
     pub fn start_with_env(name: &str, env: &[(&str, &str)]) -> Self {
+        for again in [true, true, false] {
+            let (code, text) = match Self::start_once(name, env) {
+                Ok(relay) => return relay,
+                Err(ended) => ended,
+            };
+            assert!(
+                again && port_taken(code, &text),
+                "the relay script ended ({code:?}) before the relay was ready:\n{text}"
+            );
+            let said = |l: &&str| l.starts_with("  seen: a listener on ") || is_taken_line(l);
+            let said: Vec<&str> = text.lines().filter(said).collect();
+            let said = said.join("\n");
+            let _ = writeln!(
+                std::io::stderr(),
+                "--- a local test relay is started again after: ---\n{said}"
+            );
+        }
+        unreachable!("the last start returns or fails")
+    }
+
+    /// One start: the relay, or the exit code and all that the script printed if it ended before
+    /// that. [`WAIT`] is the limit for all of it together; what takes longer fails.
+    pub fn start_once(name: &str, env: &[(&str, &str)]) -> Result<Self, (Option<i32>, String)> {
         let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
         command
             .args(["--port", "0", "--name", name])
             .envs(env.iter().copied())
             .current_dir(repo());
-        let script = Running::start(command);
+        let mut script = Running::start(command);
+        let ready = |l: &str| l.contains("local relay ready: ");
+        let start = Instant::now();
+        let in_time = |script: &Running, what: &str| {
+            assert!(
+                start.elapsed() < WAIT,
+                "the relay script {what} after {WAIT:?}:\n{}",
+                script.text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        while script.seen(0, ready).is_none() {
+            if let Some(status) = script.child.try_wait().unwrap() {
+                // The readers finish once the streams close.
+                while Arc::strong_count(&script.lines) > 1 {
+                    in_time(&script, "ended, but its output is still open");
+                }
+                return Err((status.code(), script.text()));
+            }
+            in_time(&script, "is neither ready nor ended");
+        }
+        // It is there: this only reads it.
         let (line, _) = script.wait_for(0, "local relay ready: ");
         // "local relay ready: http://127.0.0.1:<port> (...". The port is the one the
         // forwarder bound itself.
@@ -431,11 +494,11 @@ impl DevRelay {
                     .is_ok_and(|p| p > 0),
             "{line}"
         );
-        Self {
+        Ok(Self {
             script,
             url,
             name: name.to_owned(),
-        }
+        })
     }
 
     /// Stops it the way the script's Ctrl-C does, checks that it ended cleanly, and
