@@ -13,7 +13,7 @@ use super::reply::{lines, marked};
 use super::talk::day;
 use super::using::{yes, OTHER_WORDS};
 use super::waiting::{AT_ONCE, A_DAY};
-use crate::cli::{inert_text, local_exact, local_hh_mm};
+use crate::cli::{inert_text, local_exact, local_hh_mm, plain_spaces};
 
 pub enum Act {
     /// `ask <word> …` was typed. What the word means is decided here, before the words after
@@ -200,6 +200,7 @@ impl Asks {
     }
 
     pub fn answer(&mut self, typed: &str, now: OffsetDateTime) -> Next {
+        let typed = &plain_spaces(typed);
         let typed = typed.trim();
         match std::mem::replace(&mut self.at, At::Question) {
             At::Question if typed.is_empty() => Next::Stop(STOPPED.into()),

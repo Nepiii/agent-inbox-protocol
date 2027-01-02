@@ -11,7 +11,7 @@ use super::digits::{fit, fit_news};
 use super::link::{name_fits, Link, PREFIX};
 use super::record::same_project;
 use super::talk::is_word;
-use crate::cli::inert_text;
+use crate::cli::{inert_text, plain_spaces};
 
 /// The account the request comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +215,7 @@ impl Using {
                  way whether they sent it.",
                 inert_text(self.link.from())
             ))),
-            Step::Question => match line.trim() {
+            Step::Question => match plain_spaces(line).trim() {
                 "" => {
                     self.step = Step::Yes(None);
                     ask(self.summary(None), true)
@@ -227,7 +227,7 @@ impl Using {
                 }
             },
             Step::Words(text) => {
-                let text = match line.trim() {
+                let text = match plain_spaces(line).trim() {
                     "" => text,
                     more => format!("{text} ({more})"),
                 };

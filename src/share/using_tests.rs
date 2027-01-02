@@ -108,6 +108,31 @@ fn a_question_that_is_too_long_is_asked_again_and_never_cut() {
     assert!(fresh && all.contains("Do it?"));
 }
 
+/// The first question and the words added to it: what is shown before the yes is what is sent.
+#[test]
+fn a_wide_space_in_a_typed_question_is_an_ordinary_one() {
+    let (mut using, _) = Using::start(link("payments-api", "sam"), new(), None);
+    using.answer("y", now());
+    asked(using.answer("\u{3000}明日\u{3000}晴れ？  a \u{3000}b", now()));
+    let (shown, fresh) = asked(using.answer("天気\u{3000}空", now()));
+    let sent = "明日 晴れ？  a  b (天気 空)";
+    assert!(fresh && shown.contains(sent), "{shown}");
+    let Next::Use { question, .. } = using.answer("y", now()) else {
+        panic!("not used")
+    };
+    assert_eq!(question.unwrap().text(), sent);
+}
+
+/// A question that was not typed here is not changed: its wide space is shown as what it is.
+#[test]
+fn a_wide_space_in_a_received_question_stays_and_is_shown_as_its_escape() {
+    let text = "明日\u{3000}晴れ？";
+    let question = Question::ask(text, now()).unwrap();
+    assert_eq!(question.text(), text);
+    let shown = crate::share::reply::marked(question.text());
+    assert_eq!(shown, "   | 明日\\u{3000}晴れ？\n");
+}
+
 #[test]
 fn an_account_that_exists_is_kept_and_nobody_is_told_of_a_new_one() {
     let kept = || Account::Kept("@ana:relay.example.org".into());

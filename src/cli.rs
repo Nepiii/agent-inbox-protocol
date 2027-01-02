@@ -4585,6 +4585,47 @@ pub fn inert_text(text: &str) -> String {
     inert(text)
 }
 
+/// A word of a typed line, and what was typed between it and the word before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Typed<'a> {
+    gap: &'a str,
+    word: &'a str,
+}
+
+/// The words of `line` as [`str::split_whitespace`] finds them, each with the spaces before it. A
+/// gap that holds anything but ordinary and wide spaces (a tab, a no-break space) is one space.
+fn typed(line: &str) -> Vec<Typed<'_>> {
+    let mut end = 0;
+    let words = line.split_whitespace().map(|word| {
+        let start = end + line[end..].find(|c: char| !c.is_whitespace()).unwrap_or(0);
+        let gap = &line[end..start];
+        end = start + word.len();
+        let kept = gap.chars().all(|c| matches!(c, ' ' | '\u{3000}'));
+        let gap = if kept { gap } else { " " };
+        Typed { gap, word }
+    });
+    words.collect()
+}
+
+/// A question as a person typed it, with each wide space (U+3000, used in Japanese) as one
+/// ordinary space. It looks like spaces and would be shown as its escape; so what is shown, saved
+/// and sent is the same text. Only for what is typed here: never for text that was received.
+pub(crate) fn plain_spaces(typed: &str) -> String {
+    typed.replace('\u{3000}', " ")
+}
+
+/// The text of these words, with the gaps between them.
+fn text_of(words: &[Typed<'_>]) -> String {
+    let mut text = String::new();
+    for (n, t) in words.iter().enumerate() {
+        if n > 0 {
+            text.push_str(t.gap);
+        }
+        text.push_str(t.word);
+    }
+    text
+}
+
 /// What follows the contact in 0.1.x's `ask <peer> <type> <project> [minutes]`: exactly one
 /// of its three types, one word and at most a number. Today those words would be sent as the
 /// question. In quotes they are a question like any other.
@@ -5634,6 +5675,9 @@ pub struct Terminal<R, W> {
     /// question by its time when its text is no longer kept. In memory only; the oldest
     /// is forgotten past [`ASKED_AT_KEPT`].
     asked_at: std::collections::VecDeque<(String, OffsetDateTime)>,
+    /// What was typed after `ask <word>` last, while it is found out whether the word is a
+    /// contact or a project.
+    ask_line: Option<String>,
     /// The agent's questions by request ID, with the pairing each was asked of: names the
     /// contact in the lines that follow. In memory only, bounded by [`AGENT_ASKED_KEPT`].
     agent_asked: std::collections::VecDeque<(String, String)>,
@@ -6649,6 +6693,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             asked_text: std::collections::BTreeMap::new(),
             asked_order: std::collections::VecDeque::new(),
             asked_at: std::collections::VecDeque::new(),
+            ask_line: None,
             agent_asked: std::collections::VecDeque::new(),
             asking: None,
             quiet_done: false,
@@ -7320,14 +7365,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     linked: self.is_linked(&pairing_id),
                     pairing_id,
                 });
+                let after = text_of(typed(line).get(2..).unwrap_or_default());
+                self.ask_line = Some(after);
                 Some(asked_act(crate::share::asked::Act::Begin {
                     word: (*word).to_owned(),
                     contact,
                     rest: rest.iter().map(|w| (*w).to_owned()).collect(),
                 }))
             }
-            ["ask", peer, rest @ ..] => match self.contact(peer) {
-                Ok(pairing_id) => self.ask_person(pairing_id, rest),
+            ["ask", peer, ..] => match self.contact(peer) {
+                Ok(pairing_id) => {
+                    let rest = typed(line);
+                    self.ask_person(pairing_id, rest.get(2..).unwrap_or_default())
+                }
                 Err(why) => {
                     self.say(format!("{why} Nothing was asked."));
                     None
@@ -7347,25 +7397,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     }
 
     /// `ask <contact> …`, once it is sure that the contact is meant.
-    fn ask_person(&mut self, pairing_id: String, rest: &[&str]) -> Option<Command> {
+    fn ask_person(&mut self, pairing_id: String, rest: &[Typed<'_>]) -> Option<Command> {
         // Decision 015, 4: the type is fact.lookup and the project general unless
         // named; the question follows the contact on the line, or comes on the next.
         let usage =
             "ask <contact> <question>\n  (options: --project <name>, --type <type>, --minutes <n>)";
         let (mut request_type, mut project, mut minutes) =
             (DEFAULT_TYPE.to_owned(), DEFAULT_PROJECT.to_owned(), 60_i64);
-        let mut text: Vec<&str> = Vec::new();
+        let mut text: Vec<Typed<'_>> = Vec::new();
+        let mut after_option = false;
         let mut words = rest.iter();
-        while let Some(word) = words.next() {
-            match *word {
+        while let Some(&Typed { gap, word }) = words.next() {
+            match word {
                 "--type" | "--project" | "--minutes" => {
-                    let Some(value) = words.next() else {
+                    let Some(&Typed { word: value, .. }) = words.next() else {
                         self.say(usage);
                         return None;
                     };
-                    match *word {
-                        "--type" => request_type = (*value).to_owned(),
-                        "--project" => project = (*value).to_owned(),
+                    after_option = true;
+                    match word {
+                        "--type" => request_type = value.to_owned(),
+                        "--project" => project = value.to_owned(),
                         _ => match value.parse::<i64>() {
                             Ok(m) if (1..=7 * 24 * 60).contains(&m) => minutes = m,
                             _ => {
@@ -7381,7 +7433,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say(usage);
                     return None;
                 }
-                other => text.push(other),
+                word => {
+                    // Two parts with an option between them are joined with one space.
+                    let gap = if after_option { " " } else { gap };
+                    text.push(Typed { gap, word });
+                    after_option = false;
+                }
             }
         }
         // A peer refuses a longer project (spec 5.1). The name is not repeated.
@@ -7397,7 +7454,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ));
             return None;
         }
-        if let Some(old) = old_ask_form(rest) {
+        let words: Vec<&str> = rest.iter().map(|t| t.word).collect();
+        if let Some(old) = old_ask_form(&words) {
             let today = match old {
                 Ok(options) => format!(
                     "Type this line. Your inbox then asks for your question:\n  ask {}{options}",
@@ -7411,9 +7469,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             return None;
         }
         if !text.is_empty() {
-            // The question as typed after the contact, with its words as they were
-            // (only the spaces between them made single), without enclosing quotes.
-            let joined = text.join(" ");
+            // The question as typed after the contact, with the spaces between its words,
+            // without enclosing quotes.
+            let joined = text_of(&text);
             let question = joined
                 .strip_prefix('"')
                 .and_then(|q| q.strip_suffix('"'))
@@ -7866,6 +7924,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         minutes: i64,
         text: &str,
     ) -> Option<Command> {
+        let text = &plain_spaces(text);
         // A peer refuses a longer question (spec 5.1): say so instead of sending it.
         if crate::envelope::chars_up_to(text, crate::envelope::MAX_TEXT_CHARS)
             > crate::envelope::MAX_TEXT_CHARS
@@ -9030,13 +9089,58 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// What came of a command: said on the terminal, or to the machine that asked.
+    fn came_of(&mut self, outcome: Outcome) {
+        // An approval that was recorded is on its way from now on, until it is settled. What
+        // failed leaves an earlier approval, and its time, as they were.
+        match (self.changing.take(), &outcome) {
+            (Some((key, Change::Approve)), Outcome::Decided) => {
+                if !self.approved.contains_key(&key) {
+                    let mut item = OnTheWay::now(&key.pairing_id);
+                    item.nth = self.nth_yes(&key, item.at);
+                    self.approved.insert(key, item);
+                }
+            }
+            (Some((key, Change::Decline)), Outcome::Decided)
+            | (Some((key, Change::Edit)), Outcome::Edited { .. }) => {
+                self.approved.remove(&key);
+            }
+            _ => {}
+        }
+        // A `review` decision that was recorded: nothing is said until it is settled
+        // ([`Terminal::settled`]), which says what became of it.
+        if let Some(key) = self.deciding.take() {
+            if matches!(outcome, Outcome::Decided) {
+                self.reviewed.insert(key);
+                self.hold_prompt();
+                return;
+            }
+        }
+        // An answer to a machine-input command goes back to the machine output only.
+        self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
+        if self.writing_to_machine && self.machine_json {
+            self.answer_json(outcome);
+        } else {
+            self.answer_now(outcome);
+        }
+        self.writing_to_machine = false;
+        self.close_machine_if_failed();
+    }
+
     /// What came of asking a project.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn asked_done(&mut self, done: crate::share::asked::Done) {
         use crate::share::asked::{self, Asks, Done};
         let now = OffsetDateTime::now_utc();
+        let before = self.ask_line.take();
+        let line_of = |words: &[String]| {
+            let same = |line: &String| line.split_whitespace().eq(words.iter());
+            before.filter(same).unwrap_or_else(|| words.join(" "))
+        };
         match done {
             Done::Ask(line, typed) => {
+                let words: Vec<String> = typed.split_whitespace().map(str::to_owned).collect();
+                let typed = line_of(&words);
                 let (asks, next) = Asks::start(line, &typed, now);
                 let next = self.asks_next(Box::new(asks), next);
                 self.pending.extend(next);
@@ -9045,8 +9149,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Done::Which(lines) => self.say(asked::which(&lines)),
             Done::Both(word, lines) => self.say(asked::both(&word, &lines)),
             Done::Person(pairing_id, rest) => {
-                let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-                let next = self.ask_person(pairing_id, &rest);
+                let line = line_of(&rest);
+                let next = self.ask_person(pairing_id, &typed(&line));
                 self.pending.extend(next);
             }
             Done::Waits(line) => self.say(asked::waits(&line)),
@@ -10754,40 +10858,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn answer(&mut self, outcome: Outcome) {
-        // An approval that was recorded is on its way from now on, until it is settled. What
-        // failed leaves an earlier approval, and its time, as they were.
-        match (self.changing.take(), &outcome) {
-            (Some((key, Change::Approve)), Outcome::Decided) => {
-                if !self.approved.contains_key(&key) {
-                    let mut item = OnTheWay::now(&key.pairing_id);
-                    item.nth = self.nth_yes(&key, item.at);
-                    self.approved.insert(key, item);
-                }
-            }
-            (Some((key, Change::Decline)), Outcome::Decided)
-            | (Some((key, Change::Edit)), Outcome::Edited { .. }) => {
-                self.approved.remove(&key);
-            }
-            _ => {}
-        }
-        // A `review` decision that was recorded: nothing is said until it is settled
-        // ([`Terminal::settled`]), which says what became of it.
-        if let Some(key) = self.deciding.take() {
-            if matches!(outcome, Outcome::Decided) {
-                self.reviewed.insert(key);
-                self.hold_prompt();
-                return;
-            }
-        }
-        // An answer to a machine-input command goes back to the machine output only.
-        self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
-        if self.writing_to_machine && self.machine_json {
-            self.answer_json(outcome);
-        } else {
-            self.answer_now(outcome);
-        }
-        self.writing_to_machine = false;
-        self.close_machine_if_failed();
+        self.came_of(outcome);
+        // Whatever came of `ask`, what was typed with it is not needed any more.
+        self.ask_line = None;
     }
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
@@ -18348,6 +18421,180 @@ mod tests {
             "{}",
             printed(&t)
         );
+    }
+
+    /// A question on the line is sent with the spaces typed between its words, a wide space as an
+    /// ordinary one. The ends, the options and the quotes around it are left out as before.
+    #[tokio::test]
+    async fn a_question_on_the_line_keeps_the_spaces_typed_in_it() {
+        for (typed, sent) in [
+            ("明日\u{3000}晴れ？", "明日 晴れ？"),
+            ("明日\u{3000}\u{3000}晴れ？", "明日  晴れ？"),
+            ("a \u{3000} b", "a   b"),
+            ("a \u{3000}\tb", "a b"),
+            ("\"明日\u{3000}晴れ？\"", "明日 晴れ？"),
+            ("  a   b  ", "a   b"),
+            ("\u{3000}明日\u{3000}", "明日"),
+            ("a,  b; c!", "a,  b; c!"),
+            // Any other space between two words: one ordinary space, as before.
+            ("a\u{a0}b", "a b"),
+            ("a  \u{a0}b\u{2003}c", "a b c"),
+            ("--project p a  b --minutes 5", "a  b"),
+            ("a  --type x  b  c", "a b  c"),
+            ("\"Is  it late?\"", "Is  it late?"),
+            ("say \"a  b\"", "say \"a  b\""),
+            ("a  --other  b", "a  --other  b"),
+            ("a\tb \t c", "a b c"),
+            ("a \u{b} b\u{85}c\u{2028}d", "a b c d"),
+        ] {
+            let line = format!("ask   pairing-0001 {typed}\n");
+            let mut t = terminal(Box::leak(line.into_boxed_str()));
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("{typed:?}: {}", printed(&t))
+            };
+            assert_eq!(message["parts"][0]["text"], sent, "{typed:?}");
+        }
+    }
+
+    /// A question on a line of its own: each wide space is an ordinary one there too, and the
+    /// rest is as typed.
+    #[tokio::test]
+    async fn a_question_on_its_own_line_has_ordinary_spaces_for_wide_ones() {
+        let long = "明日\u{3000}晴れ？  ".repeat(40);
+        let long = long.trim_end();
+        let long_sent = "明日 晴れ？  ".repeat(40);
+        for (typed, sent) in [
+            ("明日\u{3000}晴れ？", "明日 晴れ？"),
+            ("a\u{3000}\u{3000}b   c", "a  b   c"),
+            ("a \u{3000} b", "a   b"),
+            ("a\u{a0}b", "a\u{a0}b"),
+            (long, long_sent.trim_end()),
+        ] {
+            let lines = format!("ask pairing-0001\n{typed}\n");
+            let mut t = terminal(Box::leak(lines.into_boxed_str()));
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("{typed:?}: {}", printed(&t))
+            };
+            assert_eq!(message["parts"][0]["text"], sent, "{typed:?}");
+            // What the window keeps to name the question by is what was sent.
+            let kept = t.asking.as_ref().map(|(_, text, ..)| text.as_str());
+            assert_eq!(kept, Some(sent));
+        }
+    }
+
+    /// The same where a name may be a contact or a shared project, which is found out first: the
+    /// question comes back as words, and the spaces are those of the line it was typed on. Words
+    /// that are not that line's have one space between them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_question_keeps_its_spaces_where_a_name_may_be_a_project() {
+        use crate::share::{asked, attempt::Line};
+        let sharing = |input: &'static str| {
+            let relay = crate::relay::Origin::parse("http://127.0.0.1:1").unwrap();
+            terminal(input).with_sharing("/nonexistent".into(), relay, "@ana:relay.example.org")
+        };
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let line = || Line {
+            id: "synthetic".into(),
+            project: "seed-orders".into(),
+            theirs: "seed-orders".into(),
+            from: "Sam".into(),
+            name: "sam".into(),
+            owner: "@sam:relay.example.org".into(),
+            digits: None,
+            connected: true,
+            linked: true,
+            asks: false,
+            question_until: None,
+            unsent: false,
+            unreached: false,
+            leaving: None,
+            until: None,
+            open: 0,
+            today: 0,
+        };
+
+        let mut t = sharing("ask pairing-0001 --project p  明日\u{3000}晴れ？  a   b\n");
+        assert!(matches!(t.next().await, Some(Command::Share(_))));
+        let rest = words("--project p 明日 晴れ？ a b");
+        t.asked_done(asked::Done::Person("pairing-0001".into(), rest));
+        let Some(Command::Ask { message, .. }) = t.pending.pop_front() else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!(message["parts"][0]["text"], "明日 晴れ？  a   b");
+
+        let mut t = sharing("ask seed-orders  明日\u{3000}晴れ？  a   b\n\n");
+        assert!(matches!(t.next().await, Some(Command::Share(_))));
+        t.asked_done(asked::Done::Ask(line(), "明日 晴れ？ a b".into()));
+        assert!(t.next().await.is_none());
+        let shown = printed(&t);
+        assert!(shown.contains("   | 明日 晴れ？  a   b\n"), "{shown}");
+
+        let (mut asks, _) =
+            asked::Asks::start(line(), "明日\u{3000}晴れ？", OffsetDateTime::now_utc());
+        asks.answer("天気\u{3000}空", OffsetDateTime::now_utc());
+        let asked::Next::Send { question, .. } = asks.answer("y", OffsetDateTime::now_utc()) else {
+            panic!("not sent")
+        };
+        assert_eq!(question.text(), "明日 晴れ？ (天気 空)");
+
+        // Whatever comes of it, what was typed is not kept: also when nothing was asked.
+        let not = || asked::Done::Not {
+            line: line(),
+            why: crate::share::asking::NotAsked::Open,
+            typed: true,
+        };
+        let share = |done| {
+            let mine = crate::share::attempt::Done::Ask(done);
+            Outcome::Share(Box::new(crate::share::acts::Done::Mine(Box::new(mine))))
+        };
+        for outcome in [
+            share(asked::Done::Unknown("seed-orders".into())),
+            share(asked::Done::Both("seed-orders".into(), vec![line()])),
+            share(asked::Done::Which(vec![line(), line()])),
+            share(asked::Done::Waits(line())),
+            share(not()),
+            share(asked::Done::Gone),
+            share(asked::Done::Ask(line(), "a b".into())),
+            share(asked::Done::Person("pairing-0001".into(), words("a b"))),
+            Outcome::Failed("synthetic".into()),
+        ] {
+            let mut t = sharing("ask seed-orders a   b\n");
+            assert!(matches!(t.next().await, Some(Command::Share(_))));
+            assert_eq!(t.ask_line.as_deref(), Some("a   b"));
+            let what = format!("{outcome:?}");
+            t.answer(outcome);
+            assert_eq!(t.ask_line, None, "{what}");
+        }
+
+        // The words of another line.
+        let mut t = sharing("ask pairing-0001 c   d\n");
+        assert!(matches!(t.next().await, Some(Command::Share(_))));
+        t.asked_done(asked::Done::Person("pairing-0001".into(), words("a b")));
+        let Some(Command::Ask { message, .. }) = t.pending.pop_front() else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!(message["parts"][0]["text"], "a b");
+    }
+
+    /// The words are those of `split_whitespace`, and the gaps are all that is between them.
+    #[test]
+    fn typed_words_are_split_as_before() {
+        for line in [
+            "ask sam 明日\u{3000}晴れ？",
+            "  ask\tsam  a  ",
+            "",
+            "\u{3000}",
+            "ask sam \u{85}x\u{a0}y",
+        ] {
+            let words: Vec<&str> = typed(line).iter().map(|t| t.word).collect();
+            assert_eq!(
+                words,
+                line.split_whitespace().collect::<Vec<_>>(),
+                "{line:?}"
+            );
+        }
+        assert_eq!(text_of(&typed(" a \u{3000} b  c ")), "a \u{3000} b  c");
     }
 
     /// 0.1.x's `ask <peer> <type> <project> [minutes]` is told how to ask today, and its words
