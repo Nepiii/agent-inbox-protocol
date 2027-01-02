@@ -911,11 +911,11 @@ fi
 fn nothing_but_that_refusal_starts_the_relay_again() {
     let dir = common::scratch("no-second-start");
     let (early, starts) = (dir.join("early"), dir.join("starts"));
-    let ends = r#"if [ "${0##*/}" = dev-relay.sh ]; then
-  echo start >> "$TEST_STARTS"
-  echo "$TEST_SAYS" >&2
-  exit "$TEST_CODE"
-fi
+    // The script's own bash reads this first. It names no script: bash before 5.2 does not know
+    // the script's name yet.
+    let ends = r#"echo start >> "$TEST_STARTS"
+echo "$TEST_SAYS" >&2
+exit "$TEST_CODE"
 "#;
     std::fs::write(&early, ends).unwrap();
     let taken = "another process listens on port 40123; the relay was stopped and nothing is ready";
