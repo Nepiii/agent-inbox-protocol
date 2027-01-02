@@ -93,6 +93,10 @@ async fn while_stalled(stalled: impl Fn() -> bool) {
 #[derive(Default)]
 struct Wire {
     out: Vec<Out>,
+    /// What the line says of the owner's own questions; of any other, that the relay has it.
+    ways: std::collections::BTreeMap<String, agent_inbox::owner::ReplyFate>,
+    /// Questions of which nothing more is asked at the line.
+    forgotten: Vec<String>,
     /// Replies the owner is said to have been told of.
     told: Vec<ItemKey>,
     /// Suspended pairings the owner has not been told of yet, with their reasons.
@@ -409,6 +413,15 @@ struct Kept {
 impl Line for Kept {
     type News = (Vec<Value>, bool);
 
+    fn question_fate(&self, _: &str, request_id: &str) -> agent_inbox::owner::ReplyFate {
+        use agent_inbox::owner::{ReplyEnd, ReplyFate};
+        let way = self.wire.borrow().ways.get(request_id).copied();
+        way.unwrap_or(ReplyFate::Ended(ReplyEnd::Relayed))
+    }
+    fn forget_question(&self, _: &str, request_id: &str) {
+        self.wire.borrow_mut().forgotten.push(request_id.to_owned());
+    }
+
     fn told_reply(&self, key: &ItemKey) {
         self.wire.borrow_mut().told.push(key.clone());
     }
@@ -568,6 +581,13 @@ impl Console for Script {
         self.order.push(format!("committed:{request_id}"));
         self.committed
             .push((pairing_id.to_owned(), request_id.to_owned()));
+    }
+    fn question_on_its_way(&mut self, _: &str, request_id: &str, until: OffsetDateTime) {
+        self.order
+            .push(format!("waits:{request_id} until {}", until.time()));
+    }
+    fn question_relayed(&mut self, _: &str, request_id: &str) {
+        self.order.push(format!("relayed:{request_id}"));
     }
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.order.push(format!("unsent:{request_id}"));
@@ -1559,6 +1579,78 @@ async fn a_summary_names_the_questions_that_can_still_be_answered() {
         ],
         "{answers:?}"
     );
+}
+
+/// A question that is stored and that the relay has not confirmed is told as such, right after
+/// it is told as committed, and then once that the relay has it: as soon as that is known, with
+/// nothing else to wake the loop. Nothing more is said of the way of one that is answered or
+/// whose time runs out meanwhile, or of one that the relay had at once. In the end the line is
+/// asked about none of them.
+#[tokio::test(start_paused = true)]
+async fn a_question_the_relay_has_not_confirmed_is_told_and_then_its_confirmation() {
+    use agent_inbox::owner::{ReplyEnd, ReplyFate};
+    let mut b = bench("question-way");
+    let until = "2030-02-12T10:30:00Z";
+    for id in ["req-q1", "req-q2", "req-q3"] {
+        let way = ReplyFate::OnItsWay(at(until));
+        b.wire.borrow_mut().ways.insert(id.into(), way);
+    }
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    let ask = |id: &str| {
+        let message = question(id, until);
+        let pairing_id = PEER.into();
+        let ask = Command::Ask {
+            pairing_id,
+            message,
+        };
+        ("2030-02-12T10:01:00Z", ask)
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:01:30Z").await;
+                {
+                    let mut w = wire.borrow_mut();
+                    let relayed = ReplyFate::Ended(ReplyEnd::Relayed);
+                    w.ways.insert("req-q1".into(), relayed);
+                    w.version.send_modify(|v| *v += 1);
+                }
+                clock.go_to("2030-02-12T10:02:00Z").await;
+                let mut w = wire.borrow_mut();
+                w.arrivals.push(answer_to(PEER, "req-q2"));
+                w.news.push_back((Vec::new(), false));
+            });
+            let mut todo = Vec::from(["req-q1", "req-q2", "req-q3", "req-q4"].map(ask));
+            todo.push(("2030-02-12T10:01:50Z", Command::Summary));
+            todo.push(("2030-02-12T10:31:00Z", Command::Stop));
+            b.run(todo).await
+        })
+        .await;
+    let told: Vec<&str> = b.order.iter().map(String::as_str).collect();
+    let of = |id: &str| -> Vec<&str> {
+        let of = told.iter().filter(|said| said.contains(id));
+        of.copied().collect()
+    };
+    let waits = |id: &str| format!("waits:{id} until 10:30:00.0");
+    let (w1, w2, w3) = (waits("req-q1"), waits("req-q2"), waits("req-q3"));
+    assert_eq!(
+        of("req-q1")[..3],
+        ["committed:req-q1", &w1, "relayed:req-q1"]
+    );
+    assert_eq!(of("req-q2"), ["committed:req-q2", &w2, "arrived:req-q2"]);
+    assert_eq!(of("req-q3"), ["committed:req-q3", &w3, "closed:req-q3"]);
+    assert_eq!(of("req-q4")[0], "committed:req-q4");
+    assert!(!told.contains(&"waits:req-q4") && !told.contains(&"relayed:req-q4"));
+    // Before the command that came 20 seconds after it.
+    let relayed = told.iter().position(|said| *said == "relayed:req-q1");
+    let answers = told
+        .iter()
+        .enumerate()
+        .filter(|(_, said)| **said == "answer");
+    assert!(relayed < answers.map(|(i, _)| i).nth(4), "{told:?}");
+    let mut forgotten = b.wire.borrow().forgotten.clone();
+    forgotten.sort();
+    assert_eq!(forgotten, ["req-q1", "req-q2", "req-q3", "req-q4"]);
 }
 
 /// An answer that arrives while the question's commit is still being repeated (the
