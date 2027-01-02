@@ -6464,6 +6464,8 @@ struct SavedAsk {
     /// When that is said, unless the relay confirmed it first.
     due: tokio::time::Instant,
     told: bool,
+    /// The relay confirmed it after that was said, and this is not said yet.
+    relayed: bool,
 }
 
 /// How long replies with a yes may still be saved and sent once the session was stopped from
@@ -8481,6 +8483,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             let until = format!("until {until}.");
             let tries = joined("  Your inbox can keep trying while it is open,", &until);
             self.say(format!("{first}\n{tries}"));
+        }
+    }
+
+    /// Says, once for each, which questions the relay has now after all.
+    fn tell_asks_relayed(&mut self) {
+        let mut has: Vec<(OffsetDateTime, String, String)> = Vec::new();
+        self.asks_saved.retain(|id, ask| {
+            if ask.relayed {
+                has.push((ask.at, ask.pairing_id.clone(), id.clone()));
+            }
+            !ask.relayed
+        });
+        // In the order they were asked.
+        has.sort();
+        for (_, pairing_id, id) in has {
+            let question = self.question_to(&pairing_id, &id);
+            self.say(wrapped(&format!("* The relay has your {question} now.")));
         }
     }
 
@@ -10607,6 +10626,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             }
             if self.waiting.is_none() {
                 self.tell_saved(false);
+                self.tell_asks_relayed();
                 self.tell_asks_saved();
             }
             // The prompt, once for each wait for a command (not inside a question), after the
@@ -11430,16 +11450,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             until,
             due: tokio::time::Instant::now() + UNCONFIRMED_AFTER,
             told: false,
+            relayed: false,
         };
         self.asks_saved.insert(request_id.to_owned(), saved);
     }
 
-    /// Said only if it was said before that the relay had not confirmed it.
-    fn question_relayed(&mut self, pairing_id: &str, request_id: &str) {
-        let told = self.asks_saved.remove(request_id).is_some_and(|s| s.told);
-        if told {
-            let question = self.question_to(pairing_id, request_id);
-            self.say(wrapped(&format!("* The relay has your {question} now.")));
+    /// Said only if it was said before that the relay had not confirmed it; while the inbox asks
+    /// something here, after that.
+    fn question_relayed(&mut self, _pairing_id: &str, request_id: &str) {
+        match self.asks_saved.get_mut(request_id) {
+            Some(ask) if ask.told => ask.relayed = true,
+            _ => {
+                self.asks_saved.remove(request_id);
+            }
+        }
+        if self.waiting.is_none() && self.pairing.is_none() {
+            self.tell_asks_relayed();
         }
     }
 
@@ -16946,7 +16972,27 @@ mod tests {
             assert_eq!(out.text(), "");
             t.waiting = None;
             idle(&mut t, 1).await;
-            assert!(flat(&out.text()).starts_with(&waits), "{}", out.text());
+            let said = flat(&out.text());
+            assert!(said.starts_with(&waits), "{said}");
+            // Nor does the second line come in the middle of one: once after it, or never if
+            // the question ended meanwhile.
+            t.waiting = Some(Waiting::QuitConfirm);
+            t.question_relayed("pairing-0001", "q1");
+            idle(&mut t, 60_000).await;
+            assert_eq!(flat(&out.text()), said);
+            t.waiting = None;
+            idle(&mut t, 1).await;
+            idle(&mut t, 60_000).await;
+            assert_eq!(flat(&out.text()), format!("{said} {has}"));
+            let (_keys, mut t, out) = start();
+            idle(&mut t, 20_000).await;
+            let said = out.text();
+            t.waiting = Some(Waiting::QuitConfirm);
+            t.question_relayed("pairing-0001", "q1");
+            t.question_closed("pairing-0001", "q1", false);
+            t.waiting = None;
+            idle(&mut t, 60_000).await;
+            assert_eq!(out.text(), said);
         }
     }
 

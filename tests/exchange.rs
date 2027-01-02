@@ -5872,12 +5872,6 @@ fn synthetic_yes() -> time::OffsetDateTime {
 }
 
 impl agent_inbox::owner::Console for Typing {
-    fn question_on_its_way(&mut self, _: &str, request_id: &str, _: time::OffsetDateTime) {
-        self.saved.push(format!("{request_id} waits"));
-    }
-    fn question_relayed(&mut self, _: &str, request_id: &str) {
-        self.saved.push(format!("{request_id} relayed"));
-    }
     fn on_its_way(&mut self, key: &agent_inbox::release::ItemKey, _: time::OffsetDateTime) {
         self.saved.push(format!("{} waits", key.request_id));
     }
@@ -6287,8 +6281,35 @@ async fn a_confirmed_reply_nobody_was_told_of_is_told_at_the_next_start() {
     assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
 }
 
+/// Asks one question, notes what is told of its way, and stops half a second after the relay has it.
+struct Asking {
+    ask: Option<(Duration, agent_inbox::owner::Command)>,
+    told: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+const HALF_A_SECOND: Duration = Duration::from_millis(500);
+
+impl agent_inbox::owner::Console for Asking {
+    fn question_on_its_way(&mut self, _: &str, id: &str, _: time::OffsetDateTime) {
+        self.told.lock().unwrap().push(format!("{id} waits"));
+    }
+    fn question_relayed(&mut self, _: &str, id: &str) {
+        self.told.lock().unwrap().push(format!("{id} relayed"));
+        self.ask = Some((HALF_A_SECOND, agent_inbox::owner::Command::Stop));
+    }
+    async fn next(&mut self) -> Option<agent_inbox::owner::Command> {
+        let Some((after, _)) = self.ask else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(after).await;
+        self.ask.take().map(|(_, command)| command)
+    }
+    fn answer(&mut self, _: agent_inbox::owner::Outcome) {}
+}
+
 /// A question of the owner's own that the relay refuses at first is told as waiting, and as
-/// relayed once the relay took it. She has it once.
+/// relayed once the relay took it. The relay takes it only after it was seen to refuse it, and
+/// after that was told. She has it once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_the_relay_refuses_at_first_is_told_when_the_relay_has_it() {
     use agent_inbox::owner::Command;
@@ -6298,19 +6319,56 @@ async fn a_question_the_relay_refuses_at_first_is_told_when_the_relay_has_it() {
     let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
     tap.refuse(Some(("/send/m.room.encrypted/", 503, "M_UNKNOWN")));
     let message = request_now("req-w1", "fact.lookup", time::Duration::hours(1));
-    let pairing_id = pb.clone();
     let ask = Command::Ask {
-        pairing_id,
+        pairing_id: pb.clone(),
         message,
     };
-    let mut typing = Typing::new(vec![(0, ask), (16, Command::Stop)]);
+    let told = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let mut asking = Asking {
+        ask: Some((Duration::ZERO, ask)),
+        told: told.clone(),
+    };
+    // The sends of an encrypted message: nothing but this question is sent in this room now.
+    let sends = |paths: Vec<String>| -> Vec<String> {
+        let sent = |path: &String| path.contains("/send/m.room.encrypted/");
+        paths.into_iter().filter(sent).collect()
+    };
+    let refused = || sends(tap.cut_off.lock().unwrap().clone());
+    let before = tap.calls().len();
+    let taken = || {
+        sends(
+            tap.calls()[before..]
+                .iter()
+                .map(|c| c.path.clone())
+                .collect(),
+        )
+    };
     let recovers = async {
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        common::until("a refused send, and the word of it", || {
+            !refused().is_empty() && !told.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(*told.lock().unwrap(), ["req-w1 waits"]);
+        assert_eq!(taken(), [""; 0]);
         tap.refuse(None);
     };
-    tokio::join!(owner.run(&mut typing, real_sleep), recovers);
-    assert_eq!(typing.saved, ["req-w1 waits", "req-w1 relayed"]);
+    let both = async { tokio::join!(owner.run(&mut asking, real_sleep), recovers) };
+    let ended = tokio::time::timeout(Duration::from_secs(120), both).await;
+    assert!(ended.is_ok(), "told so far: {:?}", told.lock().unwrap());
+    // What was stored of it goes while the inbox runs on, and nothing more is told.
+    for _ in 0..60 {
+        if owner.channel().pending_outgoing() == 0 {
+            break;
+        }
+        asking.ask = Some((HALF_A_SECOND, Command::Stop));
+        owner.run(&mut asking, real_sleep).await;
+    }
     assert_eq!(owner.channel().pending_outgoing(), 0);
+    assert_eq!(*told.lock().unwrap(), ["req-w1 waits", "req-w1 relayed"]);
+    // What the relay took is what it had refused.
+    let (refused, taken) = (refused(), taken());
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert!(refused.contains(&taken[0]), "{refused:?} {taken:?}");
     let mut got = 0;
     for _ in 0..3 {
         for item in alice.agent.sync_once(1000).await.unwrap() {
