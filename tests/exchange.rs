@@ -5872,6 +5872,12 @@ fn synthetic_yes() -> time::OffsetDateTime {
 }
 
 impl agent_inbox::owner::Console for Typing {
+    fn question_on_its_way(&mut self, _: &str, request_id: &str, _: time::OffsetDateTime) {
+        self.saved.push(format!("{request_id} waits"));
+    }
+    fn question_relayed(&mut self, _: &str, request_id: &str) {
+        self.saved.push(format!("{request_id} relayed"));
+    }
     fn on_its_way(&mut self, key: &agent_inbox::release::ItemKey, _: time::OffsetDateTime) {
         self.saved.push(format!("{} waits", key.request_id));
     }
@@ -6279,6 +6285,40 @@ async fn a_confirmed_reply_nobody_was_told_of_is_told_at_the_next_start() {
     let (starts, got) = told_after_reopening("again-sent", 3600, false, calm, true, false).await;
     let told = vec!["earlier Relayed".to_owned()];
     assert_eq!((starts, got), (vec![vec![], told, vec![]], 1));
+}
+
+/// A question of the owner's own that the relay refuses at first is told as waiting, and as
+/// relayed once the relay took it. She has it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_the_relay_refuses_at_first_is_told_when_the_relay_has_it() {
+    use agent_inbox::owner::Command;
+    let mut alice = party("question-way", "alice").await;
+    let mut bob = party("question-way", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+    tap.refuse(Some(("/send/m.room.encrypted/", 503, "M_UNKNOWN")));
+    let message = request_now("req-w1", "fact.lookup", time::Duration::hours(1));
+    let pairing_id = pb.clone();
+    let ask = Command::Ask {
+        pairing_id,
+        message,
+    };
+    let mut typing = Typing::new(vec![(0, ask), (16, Command::Stop)]);
+    let recovers = async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        tap.refuse(None);
+    };
+    tokio::join!(owner.run(&mut typing, real_sleep), recovers);
+    assert_eq!(typing.saved, ["req-w1 waits", "req-w1 relayed"]);
+    assert_eq!(owner.channel().pending_outgoing(), 0);
+    let mut got = 0;
+    for _ in 0..3 {
+        for item in alice.agent.sync_once(1000).await.unwrap() {
+            assert_eq!(item.pairing_id, pa);
+            got += usize::from(matches!(item.parsed, Parsed::Request { .. }));
+        }
+    }
+    assert_eq!(got, 1);
 }
 
 /// It still waited, and went out while a caller's own writer was all there was: nothing is said

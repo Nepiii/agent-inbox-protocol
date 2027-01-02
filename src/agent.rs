@@ -664,6 +664,12 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     fn forget_reply(&self, key: &crate::release::ItemKey) {
         self.queue.forget_reply((&key.pairing_id, &key.request_id));
     }
+    fn question_fate(&self, pairing_id: &str, request_id: &str) -> crate::owner::ReplyFate {
+        self.queue.question_fate((pairing_id, request_id))
+    }
+    fn forget_question(&self, pairing_id: &str, request_id: &str) {
+        self.queue.forget_question((pairing_id, request_id));
+    }
     fn told_reply(&self, key: &crate::release::ItemKey) {
         self.queue.told_reply((&key.pairing_id, &key.request_id));
     }
@@ -4842,7 +4848,16 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         let content =
             serde_json::to_string(envelope.content()).map_err(|e| Unsent::Never(e.to_string()))?;
         let deadline = crate::inbox::expiry_of(message);
-        let sent = match self.commit(pairing_id, || Some(content), deadline).await {
+        // What becomes of it is noted from before it can be delivered.
+        let txn_id = TransactionId::new().to_string();
+        if let (Some(id), Some(until)) = (message["messageId"].as_str(), deadline) {
+            self.outgoing
+                .watch_question((pairing_id, id), &txn_id, until);
+        }
+        let sent = self
+            .commit_as(pairing_id, || Some(content), deadline, txn_id, None)
+            .await;
+        let sent = match sent {
             Ok(Queued::Stored(_)) => Ok(()),
             // Past the queue, with an outcome that is not known: not "not now", which
             // would mean nothing was queued.
