@@ -18,13 +18,13 @@ right.
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Two-machine pilot (#48) | **Reported by the pilot's operator, not independently checked**: on 2026-12-06, at `2b2e64e`, a Linux machine ran the relay, one owner and an AI agent; the other owner, on a Mac, reached the relay through an SSH tunnel over gcloud IAP; all four pilot scenarios reported as passed with synthetic data ([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)). An independently checked two-owner pilot follows the release |
-| Release | **[v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2)**, for the local pilot ([install](../install.md)) |
+| Release | **[v0.3.3](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.3)**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to
 127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
 the built program; one walkthrough by hand of an earlier revision of the command-line
 path during #35; and, separately, a hand check of the final relay start and stop. No use
-with real data has been verified. [v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2) is released for this local pilot.
+with real data has been verified. [v0.3.3](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.3) is released for this local pilot.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
@@ -68,7 +68,8 @@ the window. After a restart or a log-out it has to be opened again.
   owner's yes.
 - **A contact you paired by comparing codes:** a reply waiting for your approval is dropped. The other person gets no notice of the
   drop. If you asked a question yourself and the answer comes while your inbox is closed, you never see it. Wait for the answer, or
-  ask again.
+  ask again. `quit` asks first while such a question is open; closing the window,
+  Ctrl+C and Ctrl+D do not ask.
 
 We tried this with a local build on Linux only, with made-up people.
 
@@ -89,9 +90,15 @@ received it, or that they read it. For anything important, ask them.
 - It says nothing of a reply that an older version saved, and opening the inbox with an older version loses these notices. Once 30
   days have passed since the reply ended, or if more than 64 notices are waiting, you might not see it.
 - "May not have been sent" is not a no: the relay may have the reply all the same.
-- To a contact you paired by comparing codes, a reply you approved that is not saved for sending yet can be lost when your inbox
-  closes. If that happens, your inbox won't tell you when you reopen it. `quit` asks first; closing the window can't.
+- To a contact you paired by comparing codes: if your inbox stops before a reply you approved is saved for sending, the reply can
+  be lost, and your inbox may not tell you afterwards. Since v0.3.3, closing the window right after your yes no longer stops it at
+  once: it first tries to save that reply. A slow relay can make saving take longer. Close with `quit`: it asks first while
+  such a reply is not saved yet. Closing the inbox does not take back a yes.
 - A refusal can still expire without a warning before it reaches the other person.
+
+**Your own question** to such a contact: `Asked sam.` does not mean that the relay has the question, and your inbox does not warn
+you if the relay has not confirmed it ([#382](https://github.com/Nepiii/agent-inbox-protocol/issues/382)). If a question matters,
+ask the other person in another way whether it arrived. Asking again may send it twice.
 
 ## Fixed in v0.1.1
 
@@ -345,7 +352,7 @@ Source: threat model, section 4.
 
 ## Release assurance
 
-Release [v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2) is the 0.1 draft for a local pilot. Which versions receive
+Release [v0.3.3](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.3) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
 software is fit for confidential or personal data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).
