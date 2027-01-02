@@ -19,7 +19,7 @@ before anything is published.
 | Older 0.3.x releases, all 0.2.x and 0.1.x releases, and release candidates | No fixes for new reports (see below): upgrade to the latest 0.3.x release |
 | `main` | Yes; reports against it are welcome |
 
-The latest release is [v0.3.2](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.2).
+The latest release is [v0.3.3](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.3.3).
 If you have an earlier version, upgrade before you open your inbox again: the steps are under "How to upgrade" in its notes, and you keep your
 inbox's folder. If you have v0.1.0 or v0.1.1, read the
 [upgrade notice](https://github.com/Nepiii/agent-inbox-protocol/issues/279) too.
