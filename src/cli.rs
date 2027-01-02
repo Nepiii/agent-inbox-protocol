@@ -5658,6 +5658,8 @@ pub struct Terminal<R, W> {
     approved: std::collections::BTreeMap<ItemKey, OnTheWay>,
     /// Replies approved here, stored and not confirmed by the relay, until their end is said.
     saved: std::collections::BTreeMap<ItemKey, Saved>,
+    /// Questions asked here that are saved and that the relay has not confirmed yet, by their ID.
+    asks_saved: std::collections::BTreeMap<String, SavedAsk>,
     /// The last approvals given here, oldest first: the reply, when, and its place among
     /// those of its minute to who is called the same.
     yeses: std::collections::VecDeque<(ItemKey, OffsetDateTime, usize)>,
@@ -6453,6 +6455,19 @@ struct Saved {
     told: bool,
 }
 
+/// A question asked here that is stored and that the relay has not confirmed yet.
+struct SavedAsk {
+    pairing_id: String,
+    /// When it was asked.
+    at: OffsetDateTime,
+    until: OffsetDateTime,
+    /// When that is said, unless the relay confirmed it first.
+    due: tokio::time::Instant,
+    told: bool,
+    /// The relay confirmed it after that was said, and this is not said yet.
+    relayed: bool,
+}
+
 /// How long replies with a yes may still be saved and sent once the session was stopped from
 /// outside, counted from that moment.
 const FINISH_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
@@ -6481,6 +6496,24 @@ const CONFIRMED_AT_START: std::time::Duration = std::time::Duration::from_secs(8
 fn joined(first: &str, rest: &str) -> String {
     let fits = first.chars().count() + 1 + rest.chars().count() <= 80;
     format!("{first}{}{rest}", if fits { " " } else { "\n  " })
+}
+
+/// `text` in lines of at most 80, broken at single spaces only, each after the first set in by two.
+/// A word that is longer than a line stays whole.
+fn wrapped(text: &str) -> String {
+    let mut lines = vec![String::new()];
+    for (nth, word) in text.split(' ').enumerate() {
+        let line = lines.last_mut().expect("there is one");
+        if nth == 0 {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= 80 {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(format!("  {word}"));
+        }
+    }
+    lines.join("\n")
 }
 
 /// `at` on the owner's clock, exactly, with its day if that is not today's.
@@ -6628,6 +6661,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             hold_prompt_until: None,
             reviewed: std::collections::BTreeSet::new(),
             saved: std::collections::BTreeMap::new(),
+            asks_saved: std::collections::BTreeMap::new(),
             yeses: std::collections::VecDeque::new(),
             earlier: std::collections::BTreeSet::new(),
             unwritten: false,
@@ -8205,6 +8239,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             .filter(|item| !item.told)
             .map(|item| item.since + UNCONFIRMED_AFTER)
             .chain(self.saved.values().filter(|s| !s.told).map(|s| s.due))
+            .chain(self.asks_saved.values().filter(|s| !s.told).map(|s| s.due))
             .min()
     }
 
@@ -8448,6 +8483,59 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             let until = format!("until {until}.");
             let tries = joined("  Your inbox can keep trying while it is open,", &until);
             self.say(format!("{first}\n{tries}"));
+        }
+    }
+
+    /// Says, once for each, which questions the relay has now after all.
+    fn tell_asks_relayed(&mut self) {
+        let mut has: Vec<(OffsetDateTime, String, String)> = Vec::new();
+        self.asks_saved.retain(|id, ask| {
+            if ask.relayed {
+                has.push((ask.at, ask.pairing_id.clone(), id.clone()));
+            }
+            !ask.relayed
+        });
+        // In the order they were asked.
+        has.sort();
+        for (_, pairing_id, id) in has {
+            let question = self.question_to(&pairing_id, &id);
+            self.say(wrapped(&format!("* The relay has your {question} now.")));
+        }
+    }
+
+    /// Says, once for each, which questions are saved and not confirmed by the relay, when their
+    /// time for it is up.
+    fn tell_asks_saved(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut due: Vec<(OffsetDateTime, OffsetDateTime, String, String)> = Vec::new();
+        for (id, ask) in &mut self.asks_saved {
+            if !ask.told && ask.due <= now {
+                ask.told = true;
+                due.push((ask.at, ask.until, ask.pairing_id.clone(), id.clone()));
+            }
+        }
+        // In the order they were asked.
+        due.sort();
+        for (_, until, pairing_id, id) in due {
+            let first = wrapped(&format!(
+                "* Your {} is saved.",
+                self.question_to(&pairing_id, &id)
+            ));
+            let until = format!("until {}.", local_until(until, OffsetDateTime::now_utc()));
+            let tries = joined("  Your inbox can keep trying while it is open,", &until);
+            self.say(format!(
+                "{first}\n  The relay has not confirmed it yet.\n{tries}"
+            ));
+        }
+    }
+
+    /// `question to ana "When is …?"`; by its time if its words are not kept.
+    fn question_to(&self, pairing_id: &str, request_id: &str) -> String {
+        let whom = self.whom(pairing_id);
+        match self.question_words(request_id) {
+            Some(words) if words.starts_with('"') => format!("question to {whom} {words}"),
+            Some(time) => format!("question {time} to {whom}"),
+            None => format!("question to {whom}"),
         }
     }
 
@@ -10538,6 +10626,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             }
             if self.waiting.is_none() {
                 self.tell_saved(false);
+                self.tell_asks_relayed();
+                self.tell_asks_saved();
             }
             // The prompt, once for each wait for a command (not inside a question), after the
             // last command's own result line when that line is on its way.
@@ -10940,6 +11030,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     /// The other place content is printed: the answer to the owner's own question.
     fn arrived(&mut self, arrival: Arrival) {
+        // It reached the other side: nothing more is said of its way.
+        self.asks_saved.remove(&arrival.in_reply_to);
         // The question, by its words when they are kept, else by its time (v0.2.1).
         let question = match self.question_words(&arrival.in_reply_to) {
             Some(words) => format!("your question {words}"),
@@ -11350,6 +11442,33 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
+    fn question_on_its_way(&mut self, pairing_id: &str, request_id: &str, until: OffsetDateTime) {
+        let typed = self.asked_at.iter().find(|(id, _)| id == request_id);
+        let saved = SavedAsk {
+            pairing_id: pairing_id.to_owned(),
+            at: typed.map_or_else(OffsetDateTime::now_utc, |(_, at)| *at),
+            until,
+            due: tokio::time::Instant::now() + UNCONFIRMED_AFTER,
+            told: false,
+            relayed: false,
+        };
+        self.asks_saved.insert(request_id.to_owned(), saved);
+    }
+
+    /// Said only if it was said before that the relay had not confirmed it; while the inbox asks
+    /// something here, after that.
+    fn question_relayed(&mut self, _pairing_id: &str, request_id: &str) {
+        match self.asks_saved.get_mut(request_id) {
+            Some(ask) if ask.told => ask.relayed = true,
+            _ => {
+                self.asks_saved.remove(request_id);
+            }
+        }
+        if self.waiting.is_none() && self.pairing.is_none() {
+            self.tell_asks_relayed();
+        }
+    }
+
     /// The owner's question whose send is not known: what was attempted, then what is not
     /// known and what follows. The relay's own reason is not repeated.
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, _why: &str) {
@@ -11371,6 +11490,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn question_closed(&mut self, pairing_id: &str, request_id: &str, timed_out: bool) {
         self.asks_pending.remove(request_id);
+        self.asks_saved.remove(request_id);
         // What is kept of the question goes with it. Its time ran out: said, with its text
         // if it was kept (golden path, step 5). Gone with its pairing: nothing is said here.
         let kept = self.asked_text.get(request_id).cloned();
@@ -16760,6 +16880,120 @@ mod tests {
             unconfirmed("* ", "question", "annamariabee-garden", 1),
             "* Your inbox cannot yet confirm whether\n  your question to annamariabee-garden was sent."
         );
+    }
+
+    /// A question that is saved and that the relay has not confirmed is said to be so once, 10
+    /// seconds after `Asked`, and then when the relay has it. With a relay that takes it before
+    /// that, nothing is added. Nothing more is said of its way once it was answered or is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_the_relay_has_not_confirmed_is_said_once_and_then_its_confirmation() {
+        async fn idle(t: &mut Terminal<impl AsyncBufRead + Unpin, Shared>, millis: u64) {
+            let time = std::time::Duration::from_millis(millis);
+            assert!(tokio::time::timeout(time, t.next()).await.is_err());
+        }
+        let asked = OffsetDateTime::now_utc();
+        let until = asked + time::Duration::hours(1);
+        let long = "a".repeat(32);
+        let wordy =
+            "When is the seed order due, and who has to be told before it goes out? ".repeat(3);
+        for (who, text) in [
+            ("ana", Some("When is the seed order due?")),
+            (long.as_str(), Some(wordy.trim_end())),
+            ("ana", Some("Is it\u{1b}[2J due?")),
+            (long.as_str(), None),
+            ("", None),
+        ] {
+            let start = || {
+                let (keys, input) = tokio::io::duplex(1024);
+                let out = Shared::default();
+                let mut t = Terminal::new(tokio::io::BufReader::new(input), out.clone());
+                if !who.is_empty() {
+                    t.contacts = named("", who).contacts.clone();
+                }
+                t.contacts_known = true;
+                t.asked_at.push_back(("q1".into(), asked));
+                if let Some(text) = text {
+                    t.asked_text.insert("q1".into(), (text.into(), 60));
+                }
+                t.question_on_its_way("pairing-0001", "q1", until);
+                (keys, t, out)
+            };
+            let whom = if who.is_empty() { "a contact" } else { who };
+            let time = local_hh_mm(asked);
+            let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let day = local(until);
+            let zone = zone(day.offset().whole_minutes().into());
+            let question = match text {
+                Some(text) => format!("question to {whom} \"{}\"", inert(text)),
+                None => format!("question of {time} to {whom}"),
+            };
+            let waits = format!("* Your {question} is saved. The relay has not confirmed it yet. Your inbox can keep trying while it is open, until ");
+            let has = format!("* The relay has your {question} now.");
+
+            let (_keys, mut t, out) = start();
+            idle(&mut t, 9_900).await;
+            assert_eq!(out.text(), "");
+            idle(&mut t, 200).await;
+            let said = flat(&out.text());
+            assert!(said.starts_with(&waits), "{said}");
+            assert!(said.ends_with(&format!("({zone}).")), "{said}");
+            idle(&mut t, 600_000).await;
+            assert_eq!(flat(&out.text()), said, "said twice");
+            t.question_relayed("pairing-0001", "q1");
+            idle(&mut t, 60_000).await;
+            assert_eq!(flat(&out.text()), format!("{said} {has}"));
+            let text = out.text();
+            assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+            assert!(!text.contains("pairing-"), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text}");
+
+            // The relay has it in time: nothing is added.
+            let (_keys, mut t, out) = start();
+            idle(&mut t, 9_000).await;
+            t.question_relayed("pairing-0001", "q1");
+            idle(&mut t, 60_000).await;
+            assert_eq!(out.text(), "");
+
+            // Over before that, or after it was said.
+            for before in [5_000, 20_000] {
+                let (_keys, mut t, out) = start();
+                idle(&mut t, before).await;
+                t.question_closed("pairing-0001", "q1", false);
+                let said = out.text();
+                idle(&mut t, 60_000).await;
+                t.question_relayed("pairing-0001", "q1");
+                assert_eq!(out.text(), said);
+            }
+
+            // Never in the middle of a question asked here; after it, at once.
+            let (_keys, mut t, out) = start();
+            t.waiting = Some(Waiting::QuitConfirm);
+            idle(&mut t, 60_000).await;
+            assert_eq!(out.text(), "");
+            t.waiting = None;
+            idle(&mut t, 1).await;
+            let said = flat(&out.text());
+            assert!(said.starts_with(&waits), "{said}");
+            // Nor does the second line come in the middle of one: once after it, or never if
+            // the question ended meanwhile.
+            t.waiting = Some(Waiting::QuitConfirm);
+            t.question_relayed("pairing-0001", "q1");
+            idle(&mut t, 60_000).await;
+            assert_eq!(flat(&out.text()), said);
+            t.waiting = None;
+            idle(&mut t, 1).await;
+            idle(&mut t, 60_000).await;
+            assert_eq!(flat(&out.text()), format!("{said} {has}"));
+            let (_keys, mut t, out) = start();
+            idle(&mut t, 20_000).await;
+            let said = out.text();
+            t.waiting = Some(Waiting::QuitConfirm);
+            t.question_relayed("pairing-0001", "q1");
+            t.question_closed("pairing-0001", "q1", false);
+            t.waiting = None;
+            idle(&mut t, 60_000).await;
+            assert_eq!(out.text(), said);
+        }
     }
 
     /// `quit` asks while a question of the owner's own can still be answered, and says what is

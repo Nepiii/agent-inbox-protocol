@@ -189,6 +189,23 @@ struct Watched {
     end: Option<ReplyEnd>,
 }
 
+fn watch(watched: &mut Vec<Watched>, key: (&str, &str), txn_id: &str, until: OffsetDateTime) {
+    let key = (key.0.to_owned(), key.1.to_owned());
+    watched.retain(|w| w.key != key);
+    // More than the queue holds are here only if nobody takes the ends: the oldest goes,
+    // and is "not known" from then on.
+    if watched.len() >= 2 * MAX_QUEUED {
+        let oldest = watched.iter().position(|w| w.end.is_some()).unwrap_or(0);
+        watched.remove(oldest);
+    }
+    watched.push(Watched {
+        key,
+        txn_id: txn_id.to_owned(),
+        until,
+        end: None,
+    });
+}
+
 /// Where the queue is kept at rest. A write replaces everything stored before.
 pub(crate) trait QueueStore: Send + 'static {
     fn write(&self, entries: Vec<Stored>) -> impl Future<Output = Result<(), String>> + Send;
@@ -229,6 +246,9 @@ struct Inner {
     gone: Mutex<BTreeSet<String>>,
     /// The replies being watched. Locked after the entries, never before.
     watched: Mutex<Vec<Watched>>,
+    /// This owner's own questions, by the same rules but apart: the ID of a question somebody
+    /// asked here is theirs to choose, and may be that of one asked from here.
+    questions: Mutex<Vec<Watched>>,
     /// Set when a write failed: memory and store may differ.
     failed: Arc<AtomicBool>,
     /// Counts every change of the entries or of `gone`, and every confirmed write.
@@ -306,6 +326,7 @@ impl Queue {
             untold: Mutex::new(untold),
             gone: Mutex::default(),
             watched: Mutex::default(),
+            questions: Mutex::default(),
             failed,
             version,
             confirmed,
@@ -336,27 +357,33 @@ impl Queue {
     /// relay may have it before whoever stored it goes on. An earlier try for the same request
     /// is forgotten.
     pub fn watch_reply(&self, key: (&str, &str), txn_id: &str, until: OffsetDateTime) {
-        let mut watched = self.watched();
-        let key = (key.0.to_owned(), key.1.to_owned());
-        watched.retain(|w| w.key != key);
-        // More than the queue holds are here only if nobody takes the ends: the oldest goes,
-        // and is "not known" from then on.
-        if watched.len() >= 2 * MAX_QUEUED {
-            let oldest = watched.iter().position(|w| w.end.is_some()).unwrap_or(0);
-            watched.remove(oldest);
-        }
-        watched.push(Watched {
-            key,
-            txn_id: txn_id.to_owned(),
-            until,
-            end: None,
-        });
+        watch(&mut self.watched(), key, txn_id, until);
+    }
+
+    /// The same for a question of this owner, by its own ID.
+    pub fn watch_question(&self, key: (&str, &str), txn_id: &str, until: OffsetDateTime) {
+        watch(&mut self.questions(), key, txn_id, until);
     }
 
     /// What is known of a watched reply now. That its entry is gone says nothing by itself.
     pub fn reply_fate(&self, key: (&str, &str)) -> ReplyFate {
         let entries = self.entries();
-        let watched = self.watched();
+        self.fate(&entries, &self.watched(), key)
+    }
+
+    /// The same for a watched question.
+    pub fn question_fate(&self, key: (&str, &str)) -> ReplyFate {
+        let entries = self.entries();
+        self.fate(&entries, &self.questions(), key)
+    }
+
+    /// The question was answered, or nothing more is told of its way.
+    pub fn forget_question(&self, key: (&str, &str)) {
+        self.questions()
+            .retain(|w| w.key.0 != key.0 || w.key.1 != key.1);
+    }
+
+    fn fate(&self, entries: &[Entry], watched: &[Watched], key: (&str, &str)) -> ReplyFate {
         let Some(w) = watched
             .iter()
             .find(|w| w.key.0 == key.0 && w.key.1 == key.1)
@@ -379,10 +406,15 @@ impl Queue {
 
     /// The first end of an entry is the one that counts.
     fn ended(&self, txn_id: &str, end: ReplyEnd) {
-        let mut watched = self.watched();
-        if let Some(w) = watched.iter_mut().find(|w| w.txn_id == txn_id) {
-            w.end.get_or_insert(end);
+        for mut watched in [self.watched(), self.questions()] {
+            if let Some(w) = watched.iter_mut().find(|w| w.txn_id == txn_id) {
+                w.end.get_or_insert(end);
+            }
         }
+    }
+
+    fn questions(&self) -> std::sync::MutexGuard<'_, Vec<Watched>> {
+        self.0.questions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn watched(&self) -> std::sync::MutexGuard<'_, Vec<Watched>> {
@@ -1646,6 +1678,31 @@ mod tests {
             }
             assert_eq!(queue.reply_fate(KEY), ENDED(end));
         }
+    }
+
+    /// A question of this owner may have the ID that somebody chose for theirs: what becomes of
+    /// one is never said of the other. A question ends as a reply does.
+    #[tokio::test]
+    async fn a_question_and_a_reply_of_one_id_are_told_apart() {
+        let (queue, _disk) = watching(9).await;
+        queue.watch_question(KEY, "q", at(800));
+        queue.push(entry("q", "pairing-0001", 800)).await.unwrap();
+        assert_eq!(queue.reply_fate(KEY), ReplyFate::OnItsWay(at(900)));
+        assert_eq!(queue.question_fate(KEY), ReplyFate::OnItsWay(at(800)));
+        // The relay takes the reply, which is the first, and not the question.
+        let only = |e: Outgoing| {
+            let taken = if e.txn_id == "a" { Ok(()) } else { Err(()) };
+            std::future::ready(taken)
+        };
+        assert!(queue.deliver(|| at(100), only).await.is_err());
+        assert_eq!(queue.reply_fate(KEY), ENDED(ReplyEnd::Relayed));
+        assert_eq!(queue.question_fate(KEY), ReplyFate::OnItsWay(at(800)));
+        queue.forget_reply(KEY);
+        assert_eq!(queue.question_fate(KEY), ReplyFate::OnItsWay(at(800)));
+        queue.prune(at(800)).await.unwrap();
+        assert_eq!(queue.question_fate(KEY), ENDED(ReplyEnd::TimeOver));
+        queue.forget_question(KEY);
+        assert_eq!(queue.question_fate(KEY), ENDED(ReplyEnd::Unknown));
     }
 
     /// The one try for a reply sends that reply or nothing: never what waits before it, which

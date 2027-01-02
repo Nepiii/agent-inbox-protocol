@@ -378,6 +378,12 @@ pub trait Line: Clone {
     fn reply_fate(&self, _key: &ItemKey) -> ReplyFate {
         ReplyFate::Ended(ReplyEnd::Relayed)
     }
+    /// The same of a question of this owner, which the channel said is committed.
+    fn question_fate(&self, _pairing_id: &str, _request_id: &str) -> ReplyFate {
+        ReplyFate::Ended(ReplyEnd::Relayed)
+    }
+    /// Nothing more is asked about the way of this question.
+    fn forget_question(&self, _pairing_id: &str, _request_id: &str) {}
     /// Nothing more is asked about the reply to this request.
     fn forget_reply(&self, _key: &ItemKey) {}
     /// The owner was told what became of the reply to this request: its end is not kept for
@@ -715,8 +721,12 @@ pub enum AgentEvent {
 /// Tells the console what became of the owner's own questions since it was last told:
 /// committed, not sent, or not known. On the fields it uses, so that it can also run
 /// while the channel is taking in news.
+#[allow(clippy::too_many_arguments)]
 fn tell_asks_of(
     console: &mut impl Console,
+    line: &impl Line,
+    asked: &std::collections::BTreeMap<(String, String), OffsetDateTime>,
+    on_way: &mut Vec<(String, String)>,
     committed: &mut Vec<(String, String)>,
     unsent: &mut Vec<(String, String, String)>,
     uncertain: &mut Vec<(String, String, String)>,
@@ -726,12 +736,32 @@ fn tell_asks_of(
     reported.store(false, std::sync::atomic::Ordering::SeqCst);
     for (pairing_id, request_id) in std::mem::take(committed) {
         console.committed(&pairing_id, &request_id);
+        if let ReplyFate::OnItsWay(until) = line.question_fate(&pairing_id, &request_id) {
+            console.question_on_its_way(&pairing_id, &request_id, until);
+            on_way.push((pairing_id, request_id));
+        } else {
+            line.forget_question(&pairing_id, &request_id);
+        }
     }
+    // One that is no longer open was answered, or its end is told below.
+    on_way.retain(|key| {
+        let fate = line.question_fate(&key.0, &key.1);
+        let waits = asked.contains_key(key) && matches!(fate, ReplyFate::OnItsWay(_));
+        if !waits {
+            if asked.contains_key(key) && fate == ReplyFate::Ended(ReplyEnd::Relayed) {
+                console.question_relayed(&key.0, &key.1);
+            }
+            line.forget_question(&key.0, &key.1);
+        }
+        waits
+    });
     for (pairing_id, request_id, why) in std::mem::take(unsent) {
         console.unsent(&pairing_id, &request_id, &why);
+        line.forget_question(&pairing_id, &request_id);
     }
     for (pairing_id, request_id, why) in std::mem::take(uncertain) {
         console.uncertain(&pairing_id, &request_id, &why);
+        line.forget_question(&pairing_id, &request_id);
     }
     for (pairing_id, request_id, timed_out) in std::mem::take(closed) {
         console.question_closed(&pairing_id, &request_id, timed_out);
@@ -929,6 +959,18 @@ pub trait Console {
     /// be delivered (or deleted, undelivered, at its deadline). Called once for each, and
     /// only for a request that was committed.
     fn committed(&mut self, _pairing_id: &str, _request_id: &str) {}
+    /// Told right after [`Console::committed`] if the relay has not confirmed the question yet;
+    /// it can be tried until `until`.
+    fn question_on_its_way(
+        &mut self,
+        _pairing_id: &str,
+        _request_id: &str,
+        _until: OffsetDateTime,
+    ) {
+    }
+    /// The relay confirmed a question of which [`Console::question_on_its_way`] was told. It says
+    /// nothing about the other side. Not called for one that ends without that.
+    fn question_relayed(&mut self, _pairing_id: &str, _request_id: &str) {}
     /// A request this owner asked to send will not be sent.
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
     /// A request this owner asked to send is no longer tried, and whether it was sent
@@ -1173,6 +1215,9 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Committed replies whose end the console was not told yet, each with whether it goes
     /// without asking. At most as many as the line watches: every other one has an end.
     on_way: Vec<(ItemKey, bool)>,
+    /// Questions of this owner that are committed and that the relay had not confirmed when
+    /// that was last looked at. Each is in `asked`, so there are never more.
+    asks_on_way: Vec<(String, String)>,
     /// Requests of this owner that are not committed yet.
     asks: Vec<(String, Value)>,
     /// Requests of this owner that were committed and may still be answered, as
@@ -1243,6 +1288,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             alerts,
             line,
             on_way: Vec::new(),
+            asks_on_way: Vec::new(),
             asks: Vec::new(),
             asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
@@ -1335,6 +1381,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     fn tell_asks(&mut self, console: &mut impl Console) {
         tell_asks_of(
             console,
+            &self.line,
+            &self.asked,
+            &mut self.asks_on_way,
             &mut self.committed,
             &mut self.unsent,
             &mut self.uncertain,
@@ -1865,6 +1914,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             let asks_due = self.others_due();
             let reporting = self.requester.reports_pending();
             let on_way: Vec<ItemKey> = self.on_way.iter().map(|(key, _)| key.clone()).collect();
+            let asks_on_way = self.asks_on_way.clone();
             let woke = {
                 // Once the transport has taken a reply's or an answer's bytes, what remains of
                 // that hand-over is local work.
@@ -1908,15 +1958,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 let settling = self.settle();
                 let reported = outcomes.changed();
                 // While a grant's final report waits for a write, a change of what is
-                // stored is a reason for a turn (G7). So is the end of a reply on its way, but
+                // stored is a reason for a turn (G7). So is the end of a reply or a question on its way, but
                 // no other change: a turn drops the delivery that is under way.
                 let stored_changed = async {
                     let ended = |key: &ItemKey| matches!(line.reply_fate(key), ReplyFate::Ended(_));
+                    let arrived = |key: &(String, String)| {
+                        matches!(line.question_fate(&key.0, &key.1), ReplyFate::Ended(_))
+                    };
                     let mut seen = stored_seen;
                     loop {
                         line.changed_since(seen).await;
                         seen = line.version();
-                        if reporting || on_way.iter().any(ended) {
+                        if reporting || on_way.iter().any(ended) || asks_on_way.iter().any(arrived)
+                        {
                             return;
                         }
                     }
@@ -2160,6 +2214,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             );
                             tell_asks_of(
                                 console,
+                                &line,
+                                &self.asked,
+                                &mut self.asks_on_way,
                                 &mut self.committed,
                                 &mut self.unsent,
                                 &mut self.uncertain,
