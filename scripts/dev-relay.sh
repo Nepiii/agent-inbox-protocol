@@ -129,6 +129,25 @@ own_dir "$leaf"
 # The port must be free, and the listener found there later must be the relay started
 # here: a process that already answers on it is never taken for the relay.
 listeners() { ss -Hltnp "sport = :$port" 2>/dev/null; }
+# What the check below saw, for the refusal: kinds of address and process numbers only, no
+# program's name, command line or path.
+what_listens() { # the lines of ss, the number of the forwarder started here
+  local local_ users where pids pid who
+  while read -r _ _ _ local_ _ users; do
+    case "$local_" in
+      "127.0.0.1:$port") where="127.0.0.1" ;;
+      127.*) where="another loopback address" ;;
+      "0.0.0.0:$port" | "*:$port" | "[::]:$port") where="every address" ;;
+      *) where="another address" ;;
+    esac
+    pids="$(grep -oE 'pid=[0-9]+' <<<"$users" || true)"
+    who=""
+    for pid in ${pids//pid=/}; do
+      if [ "$pid" = "$2" ]; then who="$who process $pid (the forwarder started here)"; else who="$who process $pid"; fi
+    done
+    echo "  seen: a listener on $where,${who:- no process shown}" >&2
+  done <<<"$1"
+}
 command -v ss >/dev/null || fail "ss (iproute2) is needed to check who listens on the port"
 # --port 0: the forwarder binds a free port itself and writes it to $portfile, which is
 # read before the readiness checks below; nothing picks a port that another process could
@@ -269,6 +288,7 @@ for _ in $(seq 1 240); do
   fi
   if [ -n "$found" ] && grep -qv "pid=$fpid," <<<"$found"; then
     stop >/dev/null
+    what_listens "$found" "$fpid"
     fail "another process listens on port $port; the relay was stopped and nothing is ready"
   fi
   sleep 0.25
